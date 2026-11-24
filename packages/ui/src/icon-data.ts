@@ -18,12 +18,14 @@ export type IconName =
   | 'folder'
   | 'chevron-right'
   | 'chevron-down'
+  | 'chevron-left'
   | 'eye'
   | 'eye-off'
   | 'search'
   | 'plus'
   | 'check'
   | 'close'
+  | 'more'
   | 'copy'
   | 'trash'
   | 'arrow-right'
@@ -46,6 +48,11 @@ export type IconName =
   | 'replay'
   | 'clock'
   | 'comment'
+  /* 移动端(56 号):底部导航与全屏面板的返回/入口图标。 */
+  | 'grid'
+  | 'list'
+  | 'panel-left'
+  | 'panel-right'
 
 export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   /* 基座面板:半环仪表 + 指针,表达「观测/控制台」而非通用齿轮。 */
@@ -85,6 +92,11 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M6.5 9.5L12 15l5.5-5.5' } },
   ],
 
+  /* 移动端:返回(chevron-right 的镜像;全屏面板与二级页的左上角)。 */
+  'chevron-left': [
+    { tag: 'path', attrs: { d: 'M14.5 6.5L9 12l5.5 5.5' } },
+  ],
+
   eye: [
     { tag: 'path', attrs: { d: 'M2.8 12S6.4 5.5 12 5.5 21.2 12 21.2 12 17.6 18.5 12 18.5 2.8 12 2.8 12z' } },
     { tag: 'circle', attrs: { cx: 12, cy: 12, r: 2.8 } },
@@ -112,6 +124,13 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
 
   close: [
     { tag: 'path', attrs: { d: 'M6 6l12 12M18 6L6 18' } },
+  ],
+
+  /* 移动端:更多/溢出菜单。三个空心圆——图标语言限定每张至多一个实心节点。 */
+  more: [
+    { tag: 'circle', attrs: { cx: 5, cy: 12, r: 1.7 } },
+    { tag: 'circle', attrs: { cx: 12, cy: 12, r: 1.7 } },
+    { tag: 'circle', attrs: { cx: 19, cy: 12, r: 1.7 } },
   ],
 
   copy: [
@@ -236,6 +255,29 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   /* 补充说明/退回说明(38 号 T7 三动作、T6 结果卡退回;原型 01/02 内联 SVG 落库提案,iconography §6)。 */
   comment: [
     { tag: 'path', attrs: { d: 'M6.3 4.5h11.4a2 2 0 0 1 2 2v6.9a2 2 0 0 1-2 2h-5.9l-4.6 4v-4h-.9a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2z' } },
+  ],
+  /* 移动端底部导航(56 号):面板入口。四格与插件卡片的「面板=四格」同义。 */
+  grid: [
+    { tag: 'rect', attrs: { x: 4, y: 4, width: 6.6, height: 6.6, rx: 1.8 } },
+    { tag: 'rect', attrs: { x: 13.4, y: 4, width: 6.6, height: 6.6, rx: 1.8 } },
+    { tag: 'rect', attrs: { x: 4, y: 13.4, width: 6.6, height: 6.6, rx: 1.8 } },
+    { tag: 'rect', attrs: { x: 13.4, y: 13.4, width: 6.6, height: 6.6, rx: 1.8 } },
+  ],
+  /* 移动端底部导航(56 号):会话列表入口。三条长短不一的圆角行,不用实心节点。 */
+  list: [
+    { tag: 'rect', attrs: { x: 4, y: 5, width: 16, height: 4.2, rx: 1.6 } },
+    { tag: 'rect', attrs: { x: 4, y: 10.9, width: 12, height: 4.2, rx: 1.6 } },
+    { tag: 'rect', attrs: { x: 4, y: 16.8, width: 8.5, height: 4.2, rx: 1.6 } },
+  ],
+  /* 移动端(56 号):左侧栏开关,与上游壳「打开侧边栏」同形。 */
+  'panel-left': [
+    { tag: 'rect', attrs: { x: 3.5, y: 5, width: 17, height: 14, rx: 2.5 } },
+    { tag: 'path', attrs: { d: 'M9.5 5v14' } },
+  ],
+  /* 移动端(56 号):右侧栏开关,与上游壳「打开右侧边栏」同形。 */
+  'panel-right': [
+    { tag: 'rect', attrs: { x: 3.5, y: 5, width: 17, height: 14, rx: 2.5 } },
+    { tag: 'path', attrs: { d: 'M14.5 5v14' } },
   ],
 }
 
