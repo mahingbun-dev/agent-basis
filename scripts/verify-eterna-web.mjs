@@ -160,6 +160,10 @@ const HOST_KEPT_ROWS = [
   // observe/src/signals.ts 参数属性触发 strip-only 语法错，行静默不激活、client 半边
   // 不进花名册）。本行断言 enabled+active，正是这类缺口的回归面。
   'eterna-session-eval',
+  // 会话协作（2026-11-27 P1 生产挂载：花名册/收件箱/重叠告警 + presence_* 七工具；
+  // @eterna/presence 单面插件，Host 半边零路由，HTTP 面由 access 登记）。同
+  // session-eval 的理由列入：缺链时该行静默不激活，必须断言 enabled+active。
+  'eterna-presence',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -255,7 +259,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-web: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }

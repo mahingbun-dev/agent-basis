@@ -213,6 +213,10 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 实时评测(2026-11-25,56 号 P0):停用后右栏「评测」tab 与导引卡消失;
   // access 的 /access/api/session-eval/* 因服务面缺席回 503 fail-closed(不是 500)。
   { id: 'eterna-session-eval', label: '实时评测' },
+  // 会话协作(2026-11-27):停用后花名册/收件箱/重叠告警整块消失,主会话不再收到
+  // [presence] 纪律段,presence_* 七工具不再注册;access 的 /access/api/presence/*
+  // 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-presence', label: '会话协作' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {

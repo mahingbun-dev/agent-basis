@@ -1,0 +1,24 @@
+# @eterna/presence bundle:会话间协作(单面插件,Host 半边)。
+#
+# 装载形态:insert 语义插入基础树(裸 id 行只覆写既有行,基础树无 eterna-presence
+# 行会被 applyPatches 丢弃;与 @eterna/panel / @eterna/adviser 同款)。
+#
+# - Host 半边:name 解析到本包 exports "."(src/index.ts)——承载服务面
+#   (`ctx.provide('eternaPresence')`,花名册/声明/查重/投递/收件箱)、7 个 presence_*
+#   工具(根 ctx 注册)、[presence] 纪律段(systemPrompt.section,order 9070)与补投轮次。
+#
+# - **本包暂无浏览器半边**:P1 只交付数据面与工具;侧栏页/设置分区在 P2 落地时
+#   在 package.json 补 dsh.client(platform: web)声明 + exports ./client。
+#   故此处**不要**写第二面,否则 client-modules 扫描会去找不存在的 lib/client.js,
+#   表现为「行在场但从未激活」。
+#
+# - HTTP 面不在本包:铁律 T2(packctl tenant-scan 强制),全部由 eterna-access 的
+#   /access/api/presence/* 守卫路由登记,两端经结构面相遇(presence 侧 provide,
+#   access 侧 ctx.reflect.get 现读),两包互不 import。
+#
+# - 参谋等私人旁注会话不进花名册、不可投递:authorize.ts 的 reserved 分支硬拒
+#   (id 约定 `<parent>--adviser-N` 与 agentPreset === 'eterna-adviser' 两路识别),
+#   与 packages/adviser/src/section.ts 的「主会话不得主动寻址参谋」同向。
+- insert:
+    - id: eterna-presence
+      name: '@eterna/presence'

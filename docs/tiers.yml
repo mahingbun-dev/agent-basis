@@ -13,8 +13,11 @@
 # adviser 登记(2026-11-24):同「新包落地时登记」纪律——54 号(参谋面板)双面包已落地
 # (packages/adviser,insert 行 + dsh.client),入 tier1 参与 TIER001 扫描。
 # 设计依据 docs/design/54-adviser-P0-probe.md。
+# presence 登记(2026-11-27):会话间协作(packages/presence)——花名册/重叠预警/点对点
+# 消息投递,补上游 send_message 够不到的**跨 subagent 树**平面。Host 半边零路由(T2),
+# HTTP 面由 access /access/api/presence/* 登记。同「新包落地时登记」纪律入 tier1。
 tier1:
-  # ── packages/ 26 名(2026-11-19 toolkit 落地 +1;2026-11-24 adviser +1;2026-11-25 session-eval +1)──
+  # ── packages/ 27 名(…;2026-11-27 presence +1)──
   - access
   - adviser
   - attachments
@@ -36,6 +39,7 @@ tier1:
   - memory
   - observe
   - panel
+  - presence
   - prompt-studio
   - session-eval
   - toolkit

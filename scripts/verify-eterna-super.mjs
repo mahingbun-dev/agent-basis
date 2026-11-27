@@ -157,6 +157,9 @@ const HOST_KEPT_ROWS = [
   // 捕捉「导入失败 → enabled=true 但 fiberPhase=null」的静默不激活（首轮实测的
   // observe 参数属性语法错即此类；client 半边因此不进花名册）。
   'eterna-session-eval',
+  // 会话协作（2026-11-27 P1，与 eterna-web 同构）：Host 半边零路由（T2），
+  // 缺链时该行静默不激活，故同 session-eval 列入 enabled+active 断言面。
+  'eterna-presence',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -263,7 +266,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-super: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
