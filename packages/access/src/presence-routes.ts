@@ -23,7 +23,7 @@
  */
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
-import { clientIp } from './http.ts'
+import { clientIp, parseJsonBody } from './http.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
 export const PRESENCE_ROUTE_PREFIX = '/access/api/presence/'
@@ -79,15 +79,20 @@ function readMode(value: unknown): 'queue' | 'steer' | 'inject' | undefined {
   return value === 'queue' || value === 'steer' || value === 'inject' ? value : undefined
 }
 
-/** 解析 JSON 请求体(失败 → undefined)。 */
-function readBody(raw: unknown): Record<string, unknown> | undefined {
-  if (typeof raw !== 'string' || raw === '') return undefined
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return typeof parsed === 'object' && parsed !== null ? parsed as Record<string, unknown> : undefined
-  } catch {
-    return undefined
-  }
+/**
+ * 解析 JSON 请求体。
+ *
+ * **不复用 http.ts 的 `parseJsonBody` 之外再写一份**:这里直接调用它。历史实现
+ * 在本文件里自写了一个只吃 `string` 的解析器,而 `AccessRequest.body` 的类型是
+ * `Uint8Array`(由 plugin 的 `Buffer.concat` 填充)——于是**每个 presence 端点都读到
+ * 空 body**,所有带 `session` 参数的动作恒 404「会话不存在或不属于你」。
+ * 这个缺陷在单测里不可见(单测直接传字符串 body),只在真容器里暴露。
+ *
+ * @param raw - 适配层收集的原始字节。
+ * @returns 解析后的对象;非 JSON/空体 → undefined。
+ */
+function readBody(raw: Uint8Array | undefined): Record<string, unknown> | undefined {
+  return parseJsonBody(raw)
 }
 
 /**

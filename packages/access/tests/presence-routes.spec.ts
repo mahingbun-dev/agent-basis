@@ -19,7 +19,13 @@ import type { AccessRequest } from '../src/http.ts'
 
 const T0 = 1_760_000_000_000
 
-/** 造请求。 */
+/**
+ * 造请求。
+ *
+ * body 必须是 **Uint8Array**:`AccessRequest.body` 的真实类型就是它(plugin 的
+ * 适配层用 Buffer.concat 填充)。曾经这里传字符串,于是测试全绿、真容器里每个
+ * 端点都读到空 body 恒 404——单测的 body 形状必须与适配层一致,否则测不到这条缝。
+ */
 function request(pathname: string, body?: Record<string, unknown>): AccessRequest {
   return {
     method: 'POST',
@@ -30,7 +36,7 @@ function request(pathname: string, body?: Record<string, unknown>): AccessReques
     host: 'app.example.com',
     xff: '10.0.0.1',
     contentType: 'application/json',
-    body: body === undefined ? '' : JSON.stringify(body),
+    body: body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body)),
   }
 }
 
@@ -150,6 +156,21 @@ describe('会话协作端点:方法与非 POST', () => {
     const req = { ...request('snapshot'), method: 'GET' }
     const reply = await handlePresenceRequest(deps({ face }), req)
     expect(reply.status).toBe(405)
+  })
+
+  it('Uint8Array body 被正确解码(snapshot 拿到会话 id)——真适配层形状', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('snapshot', { session: 's-9' }))
+    expect(reply.status).toBe(200)
+    // 若 body 解码失败会走成空 session → 404;这条断言把「字节 → 对象」钉住。
+    expect(calls).toEqual(['roster:s-9'])
+  })
+
+  it('空 body → 404(缺 session 参数,而不是 400/500)', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('snapshot'))
+    expect(reply.status).toBe(404)
+    expect(calls).toEqual([])
   })
 
   it('跨源 Origin → 403', async () => {
