@@ -90,7 +90,17 @@ export interface AccessDeps {
    * 同步签名,实现方自吞异常(登出不能被资源回收失败阻断)。
    */
   readonly onLogout?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
+  /**
+   * 会话协作服务面(2026-11-27 P2;反射键 'eternaPresence' 的结构面):
+   * 每次请求现读,presence 插件未装载返回 undefined → 端点 503(fail-closed)。
+   * access 为 Tier1,**不 import @eterna/presence**——结构面声明在
+   * `presence-routes.ts`(adviser/session-eval 同纪律;铁律 T2)。
+   */
+  readonly presence?: (() => PresenceFaceShape | undefined) | undefined
 }
+
+/** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
+export type PresenceFaceShape = import('./presence-routes.ts').PresenceFace
 
 /**
  * 参谋服务面(结构子集;`packages/adviser/src/service.ts` 的 AdviserService 签名)。

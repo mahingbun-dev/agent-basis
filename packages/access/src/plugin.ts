@@ -30,6 +30,7 @@ import {
   handleSessionEvalRequest,
   type AccessDeps, type AdviserFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
+import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
 import { loadOrCreateSecret, SessionService } from './session.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
@@ -158,9 +159,11 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
       // 参谋面与评测面是异步路由面(服务面 Promise),走独立入口;其余全部同步。
       const reply = pathname.startsWith(ADVISER_ROUTE_PREFIX)
         ? await handleAdviserRequest(deps, request)
-        : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
-          ? await handleSessionEvalRequest(deps, request)
-          : handleAccessRequest(deps, request)
+        : pathname.startsWith(PRESENCE_ROUTE_PREFIX)
+          ? await handlePresenceRequest(deps, request)
+          : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
+            ? await handleSessionEvalRequest(deps, request)
+            : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       for (const [name, value] of reply.headers) res.setHeader(name, value)
       if (reply.body === undefined) res.end()
@@ -368,6 +371,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           if (raw === undefined) return undefined
           return typeof raw.snapshot === 'function'
             ? raw as unknown as SessionEvalFace
+            : undefined
+        },
+        // 会话协作服务面(2026-11-27 P2):反射键 'eternaPresence' 现读
+        // (@eterna/presence 的 provide;插件未装载 → 端点 503)。只认 roster/
+        // sendMessage 两个方法做结构校验(fail-closed;access 不 import presence)。
+        presence: (): PresenceFace | undefined => {
+          const raw = ctx.reflect.get('eternaPresence', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.roster === 'function' && typeof raw.sendMessage === 'function'
+            ? raw as unknown as PresenceFace
             : undefined
         },
         // B14:登出即摘除个人 MCP live scope(50 §3.4.3 生命周期接线;失败由

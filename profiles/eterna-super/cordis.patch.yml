@@ -903,9 +903,10 @@
       name: '@eterna/session-eval'
 
     # ── 会话协作挂载（2026-11-27，与 eterna-web 同构）─────────────────────────
-    # @eterna/presence 单面插件（Host 半边服务面 + 7 个 presence_* 工具 + [presence]
-    # 纪律段）。前置：profile node_modules symlink @eterna/presence；缺链即整行静默
-    # disable（presence_* 不注册、access 的 /access/api/presence/* 恒 503 fail-closed）。
+    # @eterna/presence 双面插件（Host 半边服务面 + 7 个 presence_* 工具 + [presence]
+    # 纪律段；浏览器半边侧栏「会话协作」页 + 设置分区）。前置：profile node_modules
+    # symlink @eterna/presence + lib/client.js；缺一即整行静默 disable
+    # （presence_* 不注册、access 的 /access/api/presence/* 恒 503 fail-closed）。
     - id: eterna-presence
       name: '@eterna/presence'
     # ── eterna-adviser preset（参谋组合：只读工具面 + 独立压缩组）────────────
