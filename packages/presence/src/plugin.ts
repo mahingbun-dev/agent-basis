@@ -179,6 +179,12 @@ export function assemblePresence(
 export function definePresencePlugin(config: PresenceConfig = {}) {
   return {
     name: PRESENCE_PLUGIN_NAME,
+    // 服务面声明(软依赖语义:inject 只决定「何时可访问」,不阻止加载)。
+    // 缺这条时 cordis 会**拦截属性访问并抛** `cannot get property "tools" without
+    // inject`——不是静默 undefined。真容器实测:插件整行 disable(7 个 presence_*
+    // 工具不注册、systemPrompt 纪律段不挂),而日志只有一行 warning,极易漏看。
+    // 列在这里的服务都是「有则用、无则降级」(读取点各自判 undefined)。
+    inject: ['tools', 'systemPrompt', 'agents', 'subagents', 'sessionQuery', 'sessionController'],
     apply(ctx: Context): () => void {
       const log = hostLogger(ctx)
       const disposers: Array<() => void> = []
