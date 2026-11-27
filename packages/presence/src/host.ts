@@ -45,9 +45,15 @@ export interface SubagentsFace {
   resolveName?(rootAgent: unknown, name: string): string | undefined
 }
 
-/** `ctx.sessionQuery` 的最小面(标题 + 冷会话语料 + 会话状态投影)。 */
+/**
+ * `ctx.sessionQuery` 的最小面(标题 + 冷会话语料 + 会话状态投影)。
+ *
+ * 三个方法**全部可选**:本包实际只消费 `listSessions`(冷会话回填枚举),其余是为
+ * 未来接线保留的声明。把任何一个写成硬需求都会让能力更少的宿主整体失去本包的服务面,
+ * 而调用点各自会再判一次(见 `session-probe.ts` 的 `backfill`)。
+ */
 export interface SessionQueryFace {
-  observeSession(sessionId: string, options?: {
+  observeSession?(sessionId: string, options?: {
     readonly projectionMode?: 'all' | 'none'
     readonly signal?: AbortSignal
   }): Promise<{
@@ -136,12 +142,19 @@ function asSubagents(value: unknown): SubagentsFace | undefined {
     : undefined
 }
 
-/** `sessionQuery` 形状检查(observeSession 是硬需求)。 */
+/**
+ * `sessionQuery` 形状检查:observeSession / listSessions 任一在场即收。
+ *
+ * 为什么放宽到「任一」:两者服务于不同用途——`observeSession` 读单个会话的冷语料,
+ * `listSessions` 是冷会话回填(枚举)。把硬需求钉在 observeSession 会让「只装了
+ * 枚举后端」的宿主整体失去回填能力,而调用点各自本来就会再查一次方法是否存在。
+ * 放宽后 fail-closed 的粒度落在**调用点**,比让整个服务面消失更精确。
+ */
 function asSessionQuery(value: unknown): SessionQueryFace | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const candidate = value as Record<string, unknown>
-  return typeof candidate.observeSession === 'function'
-    ? value as unknown as SessionQueryFace
+  return typeof candidate.observeSession === 'function' || typeof candidate.listSessions === 'function'
+    ? candidate
     : undefined
 }
 

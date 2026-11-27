@@ -128,20 +128,33 @@ export function assemblePresence(
   }
   const service = new PresenceService(deps)
 
-  /** 补投往 router 里已知的账号各走一轮(账号集合来自活 Agent)。 */
+  /**
+   * 一轮维护:先回填冷会话(让花名册有东西可列),再补投待送达消息。
+   *
+   * 两件事放同一轮是因为它们同频(都是"每 60 秒一次的后台维护"),分成两个定时器
+   * 只会多一个要清的资源。回填**必须在补投之前 await**:补投选通道依赖目标事实,
+   * 冷会话的事实只有回填后才有——先补投等于对着空缓存判定,启动轮会白跑一遍。
+   */
   const replay = (): void => {
-    for (const account of probe.accountsNow()) {
-      void service.replayAccount(account).then((summary) => {
-        if (summary.attempted > 0) {
-          probe.ports.log(
-            'info',
-            `[eterna-presence] 补投 ${account}: 尝试 ${summary.attempted},送达 ${summary.delivered},过期 ${summary.expired},仍待送 ${summary.stillPending}`,
-          )
-        }
-      }).catch((error: unknown) => {
-        probe.ports.log('warn', `[eterna-presence] 补投异常:${errorText(error)}`)
-      })
+    const runReplay = (): void => {
+      for (const account of probe.accountsNow()) {
+        void service.replayAccount(account).then((summary) => {
+          if (summary.attempted > 0) {
+            probe.ports.log(
+              'info',
+              `[eterna-presence] 补投 ${account}: 尝试 ${summary.attempted},送达 ${summary.delivered},过期 ${summary.expired},仍待送 ${summary.stillPending}`,
+            )
+          }
+        }).catch((error: unknown) => {
+          probe.ports.log('warn', `[eterna-presence] 补投异常:${errorText(error)}`)
+        })
+      }
     }
+    void probe.backfill().then((added) => {
+      if (added > 0) probe.ports.log('info', `[eterna-presence] 冷会话回填 +${added}`)
+    }).catch(() => {
+      // 回填失败(库被锁/服务缺席)不影响补投:补投只看活 Agent 也照样能工作。
+    }).finally(runReplay)
   }
 
   let disposed = false
