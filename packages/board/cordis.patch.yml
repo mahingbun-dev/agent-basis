@@ -1,0 +1,24 @@
+# @eterna/board bundle:任务看板(双面插件)。
+#
+# 装载形态:insert 语义插入基础树(裸 id 行只覆写既有行,基础树无 eterna-board 行
+# 会被 applyPatches 丢弃;与 @eterna/presence / @eterna/panel 同款)。
+#
+# - Host 半边:name 解析到本包 exports "."(src/index.ts)——服务面
+#   (`ctx.provide('eternaBoard')`)、8 个 board_* 工具(根 ctx 注册)、
+#   [board] 纪律段(systemPrompt.section,order 9080)。
+#
+# - 浏览器半边:package.json 的 dsh.client + exports "./client"(lib/client.js),
+#   注册 sidebar.panellist 入口 + main keyed 页 + settings.section 分区。
+#
+# - HTTP 面不在本包:铁律 T2(packctl tenant-scan 强制),全部由 eterna-access 的
+#   /access/api/board/* 守卫路由登记;两端经结构面相遇(board 侧 provide,
+#   access 侧 ctx.reflect.get 现读),两包互不 import。
+#
+# - 存储(本插件在隔离铁律上的唯一例外,见 docs/design/57 §4.3):
+#   个人任务/日程 → <tenantRoot>/<账号>/.eterna/board.sqlite3;
+#   跨租户共享看板 → join(cwd, '.eterna/board-shared.sqlite3') 单池,每次读写
+#   先过 board_member ACL。tools/packctl/src/tenant.ts 的 BOARD_PERSIST_ANCHORS
+#   钉住这两条派生与 ACL 在场证明,改道即红。
+- insert:
+    - id: eterna-board
+      name: '@eterna/board'

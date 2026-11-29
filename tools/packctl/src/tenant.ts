@@ -67,6 +67,43 @@ const PUBLIC_SURFACE_ROUTES: readonly { readonly pkg: string; readonly path: str
   },
 ]
 
+
+/**
+ * board 双库派生锚(2026-11-30;任务看板)。
+ *
+ * 本插件是隔离铁律上的**唯一显式例外**:个人任务/日程落 workspace 派生库,
+ * 跨租户共享看板落 cwd 基单池。两类持久化都必须有「在场证明」:
+ *   ① 个人库派生自 `join(workspaceDir, '.eterna', 'board.sqlite3')`;
+ *   ② 共享池是 cwd 基 `join(process.cwd(), '.eterna', 'board-shared.sqlite3')`;
+ *   ③ 账号名拼路径前必须 assertAccountName(防逃逸);
+ *   ④ 共享池每条读写必须出现 active 成员判定与 denied 失败路径(ACL 在场)。
+ * 任一片段缺席即红——防止有人把共享池改成"不过 ACL 的全局库"或把个人库挪出
+ * workspace。确属改道须同步本表与 docs/PLUGIN-AUTHORING.md §1.1-8 再对账。
+ */
+const BOARD_PERSIST_ANCHORS: readonly {
+  readonly pkg: string
+  readonly file: string
+  readonly requires: readonly string[]
+}[] = [
+  {
+    pkg: 'board',
+    file: 'src/store/paths.ts',
+    requires: [
+      "join(workspaceDir, '.eterna', 'board.sqlite3')", // 个人库派生自账号工作区
+      "join(process.cwd(), '.eterna', 'board-shared.sqlite3')", // 共享池 cwd 基(DSH_HOME 语义)
+      'export function assertAccountName', // 路径段断言在场
+    ],
+  },
+  {
+    pkg: 'board',
+    file: 'src/service.ts',
+    requires: [
+      "member.state !== 'active'", // 共享池 ACL:非 active 成员一律拒
+      "new BoardFailure('denied'", // 拒绝路径类型化(审计可查)
+    ],
+  },
+]
+
 /**
  * 从命中行起截取一次调用的文本块(register({ ... }) 通常跨行书写)。
  *
@@ -294,6 +331,24 @@ export function tenantScan(repoRoot: string): readonly Finding[] {
       if (missing.length > 0) {
         findings.push(error('tenant/knowledge-persist-anchor-missing', `${pkg}/${anchor.file}`,
           `knowledge 账号分库派生锚缺失(${missing.join(';')})——普通账号知识库必须落 <tenantRoot>/<账号>/(wiki + .eterna/knowledge.sqlite3),admin 路由全局库,账号状态面与分库路由不得移除;确属改道则同步 tenant.ts KNOWLEDGE_PERSIST_ANCHORS 与 docs/PLUGIN-AUTHORING.md §1.1 再对账`))
+      }
+    }
+    // board 双库派生锚(2026-11-30):个人库落 workspace、共享池 cwd 基且 ACL
+    // 必须在场——这是本插件在隔离铁律上的显式例外,锚片缺席即红。
+    for (const anchor of BOARD_PERSIST_ANCHORS) {
+      if (anchor.pkg !== pkg) continue
+      let text: string
+      try {
+        text = readFileSync(join(pkgDir, anchor.file), 'utf8')
+      } catch {
+        findings.push(error('tenant/board-persist-anchor-missing', `${pkg}/${anchor.file}`,
+          'board 持久化派生锚文件缺失或不可读——个人库必须落 <workspace>/.eterna/board.sqlite3,共享池必须 cwd 基且带 ACL;确属改道则同步 tenant.ts BOARD_PERSIST_ANCHORS 与 docs/PLUGIN-AUTHORING.md §1.1-8 再对账'))
+        continue
+      }
+      const missing = anchor.requires.filter(piece => !text.includes(piece))
+      if (missing.length > 0) {
+        findings.push(error('tenant/board-persist-anchor-missing', `${pkg}/${anchor.file}`,
+          `board 持久化派生锚缺失(${missing.join(';')})——个人库落 workspace、共享池 cwd 基、ACL 与 assertAccountName 不得移除;确属改道则同步 tenant.ts BOARD_PERSIST_ANCHORS 与 docs/PLUGIN-AUTHORING.md §1.1-8 再对账`))
       }
     }
   }

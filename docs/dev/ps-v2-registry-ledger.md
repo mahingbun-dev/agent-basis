@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(20 条:preset 层 6 / 领域层 4 / 运行时层 8 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律))
+## 对账清单(21 条:preset 层 6 / 领域层 4 / 运行时层 9 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段))
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -53,7 +53,8 @@
 | runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:60,62 | exempt | runtime-rebuilt |
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
 | runtime.basis.skills-catalog | 运行时层 | 运行时注入型 | @basis/skills | packages/skills/src/plugin.ts:23,79,82 | exempt | runtime-rebuilt |
-| runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:216 | exempt | runtime-rebuilt |
+| runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
+| runtime.board.discipline | 运行时层 | 运行时注入型 | @eterna/board | packages/board/src/section.ts:16,19,24 packages/board/src/plugin.ts:156 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
 | meta.studio.ai-review | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/review.md:1-34 | exempt | not-composed-anywhere |
 
@@ -159,10 +160,10 @@
 
 - **required(6 条)**:全部 persona 类条目(两预设 persona、两包 personaPrefix
   与 persona.md)——写链路必检红线锚点,防「编辑把 safety rails 删掉」。
-- **exempt(11 条)**:plan-mode.section×2、agent-instructions×2、运行时 section×2
-  (memory index / tasks active-tickets)、glue 装载点×1、召回前缀×1(M-M1 T5 新增,
-  非 persona 读取纪律行)、v1 agent-loop×1(rc.5 B13 新增,非 persona 装配消费点)、
-  元提示词×2——非 persona
+- **exempt(13 条)**:plan-mode.section×2、agent-instructions×2、运行时 section×4
+  (memory index / tasks active-tickets / board discipline)、glue 装载点×1、召回前缀×1
+  (M-M1 T5 新增,非 persona 读取纪律行)、v1 agent-loop×1(rc.5 B13 新增,非 persona
+  装配消费点)、元提示词×2——非 persona
   条目不做红线检查,防止 T1.6 把 `RED_LINE_RULES` 错配到
   全部条目。(原 time-context×2 随 2026-11-11 不登记裁定移出本清单。)
 - required 条目带规则集 id:`eterna.red-lines.standard` = `validator.ts`
