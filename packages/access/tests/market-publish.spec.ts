@@ -1,7 +1,7 @@
 /**
  * 一键发布(market-publish.ts)行为矩阵:真 git 本地裸仓走完整发布流(无网无
  * GitHub 依赖;validate 以 skipValidate 跳过——其正确性由 eterna-plugins 仓 CI
- * 与生产验收承担),负路径(TS 源/UI 型/越权目录/撞版/远端分支已存在)逐一断言;
+ * 与生产验收承担),负路径(TS 源/UI 工件不全/ctx.http/越权目录/撞版/远端分支已存在)逐一断言;
  * token 凭据纪律用桩 run/postJson 钉死(argv 与 PR body 恒不含 token 本体)。
  */
 import { execFileSync } from 'node:child_process'
@@ -58,6 +58,33 @@ describe('一键发布:submit_plugin_to_market 核心流', () => {
     mkdirSync(src, { recursive: true })
     writeFileSync(join(src, 'package.json'), JSON.stringify({ name, version: '0.0.0', type: 'module', main: 'index.js', description: `${name} 测试插件` }, null, 2))
     writeFileSync(join(src, 'index.js'), `export function apply(ctx) {\n  ctx.tools.register({ name: '${name}_hello', execute: () => 'hi' })\n}\n${body}`)
+  }
+
+  /** UI 半边源插件:合法客户端工件(占位符) + dsh.client 清单。 */
+  function writeUiSourcePlugin(name: string, options?: {
+    token?: boolean
+    inject?: string[]
+    http?: boolean
+  }): void {
+    const src = join(userRoot, 'plugins', name)
+    mkdirSync(join(src, 'lib'), { recursive: true })
+    writeFileSync(join(src, 'package.json'), JSON.stringify({
+      name,
+      version: '0.0.0',
+      type: 'module',
+      main: 'index.js',
+      description: `${name} 测试插件`,
+      exports: { '.': './index.js', './client': './lib/client.js' },
+      dsh: { client: { platform: 'web', inject: options?.inject ?? ['@deepseek-ai/dsh-client-ui-slots'] } },
+    }, null, 2))
+    writeFileSync(join(src, 'index.js'), [
+      'export function apply(ctx) {',
+      `  ctx.tools.register({ name: '${name}_hello', execute: () => 'hi' })`,
+      ...(options?.http === true ? ['  ctx.http.register("items", () => [])'] : []),
+      '}',
+    ].join('\n'))
+    writeFileSync(join(src, 'lib', 'client.js'),
+      `window.__ModuleLoader__.load({ id: "${options?.token === false ? 'hardcoded-id' : '__ETERNA_TENANT_MODULE_ID__'}", factory: (require) => ({ apply() {} }) })\n`)
   }
 
   it('首发全流程:组装/清单重写/两段 commit/push 到裸仓/compare 链接', async () => {
@@ -135,7 +162,23 @@ describe('一键发布:submit_plugin_to_market 核心流', () => {
     expect(dup.message).toContain('远端已存在')
   })
 
-  it('负路径:TS 源拒发/UI 型拒发/越权目录拒发/缺 package.json 拒发', async () => {
+  it('UI 型发布:保留 dsh.client/exports["./client"],占位符改写为市场包名', async () => {
+    writeUiSourcePlugin('ui-plugin')
+    const outcome = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-plugin', author: 'alice', skipValidate: true })
+    expect(outcome.ok).toBe(true)
+    const bundleDir = join(env.repoDir, 'bundles', 'ui-plugin')
+    const manifest = JSON.parse(readFileSync(join(bundleDir, 'package.json'), 'utf8')) as Record<string, unknown>
+    expect(manifest.name).toBe('@eterna/ui-plugin')
+    expect(manifest.exports).toMatchObject({ './client': './lib/client.js' })
+    expect(manifest.dsh).toMatchObject({ client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-slots'] } })
+    const client = readFileSync(join(bundleDir, 'lib', 'client.js'), 'utf8')
+    expect(client).toContain('"@eterna/ui-plugin"')
+    expect(client).not.toContain('__ETERNA_TENANT_MODULE_ID__')
+    // 宿主半边仍走 wrapper(工具型注入面),原文入包
+    expect(existsSync(join(bundleDir, '__eterna_entry.js'))).toBe(true)
+  })
+
+  it('负路径:TS 源拒发/UI 工件不全/ctx.http 拒发/越权目录拒发/缺 package.json 拒发', async () => {
     // TS 源(个人层契约只装载 .js/.mjs;发布面同口径拒绝)
     const ts = join(userRoot, 'plugins', 'ts-plugin')
     mkdirSync(ts, { recursive: true })
@@ -145,14 +188,29 @@ describe('一键发布:submit_plugin_to_market 核心流', () => {
     const tsOutcome = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ts-plugin' })
     expect(tsOutcome.ok).toBe(false)
     expect(tsOutcome.message).toContain('TypeScript')
-    // UI 型(dsh.client)不在一键发布范围
-    const ui = join(userRoot, 'plugins', 'ui-plugin')
-    mkdirSync(ui, { recursive: true })
-    writeFileSync(join(ui, 'package.json'), JSON.stringify({ name: 'ui-plugin', main: 'index.js', dsh: { client: { inject: ['x'], platform: 'web' } } }))
-    writeFileSync(join(ui, 'index.js'), 'export function apply() {}\n')
-    const uiOutcome = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-plugin' })
-    expect(uiOutcome.ok).toBe(false)
-    expect(uiOutcome.message).toContain('UI')
+    // UI 声明缺 exports["./client"]
+    const uiNoExport = join(userRoot, 'plugins', 'ui-no-export')
+    mkdirSync(uiNoExport, { recursive: true })
+    writeFileSync(join(uiNoExport, 'package.json'), JSON.stringify({ name: 'ui-no-export', main: 'index.js', dsh: { client: { inject: ['x'], platform: 'web' } } }))
+    writeFileSync(join(uiNoExport, 'index.js'), 'export function apply() {}\n')
+    const uiNoExportOutcome = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-no-export' })
+    expect(uiNoExportOutcome.ok).toBe(false)
+    expect(uiNoExportOutcome.message).toContain('exports["./client"]')
+    // UI 工件缺注册键占位符
+    writeUiSourcePlugin('ui-no-token', { token: false })
+    const uiNoToken = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-no-token' })
+    expect(uiNoToken.ok).toBe(false)
+    expect(uiNoToken.message).toContain('__ETERNA_TENANT_MODULE_ID__')
+    // UI 的 dsh.client.inject 为空(市场 validate 要求非空)
+    writeUiSourcePlugin('ui-empty-inject', { inject: [] })
+    const uiEmpty = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-empty-inject' })
+    expect(uiEmpty.ok).toBe(false)
+    expect(uiEmpty.message).toContain('dsh.client.inject')
+    // 使用个人数据面 ctx.http → 市场 bundle 没有该面
+    writeUiSourcePlugin('ui-http', { http: true })
+    const uiHttp = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: 'ui-http' })
+    expect(uiHttp.ok).toBe(false)
+    expect(uiHttp.message).toContain('ctx.http')
     // 越权路径(resolve 逃出本人 plugins 根)
     const outside = await publishPersonalPlugin(defaultMarketPublishDeps(), env, { userRoot, pluginDirName: '../escape' })
     expect(outside.ok).toBe(false)

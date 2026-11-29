@@ -8,8 +8,9 @@
  * + tenant-plugins.ts 装载器(进程内 mount,免重启,仅本人会话可见)。
  *
  * 权限语义:个人安装/启停免审批(2026-11-10 隔离计划裁定);无主会话(系统任务)
- * 明确拒绝;目录钳制在本人 plugins 根内(与 fs 工具钳制同口径)。UI/bundle 型
- * manifest 一律拒载(诚实边界,指引管理员 bundle 安装路径)。
+ * 明确拒绝;目录钳制在本人 plugins 根内(与 fs 工具钳制同口径)。bundle 型
+ * (dsh.bundle.patch)仍拒载;UI 半边(dsh.client)自 2026-11-30 起支持——装载后
+ * 浏览器经「我的插件」宿主热加载,数据面走受限 ctx.http。
  */
 import { basename, resolve, sep } from 'node:path'
 import { userRootFor } from './tenant.ts'
@@ -27,10 +28,12 @@ export function defineInstallPersonalPluginTool(deps: {
   return {
     name: INSTALL_PERSONAL_PLUGIN_TOOL_NAME,
     description:
-      '安装当前用户开发在个人 plugins 目录下的工具型插件,进程内即时装载(免重启,仅本人会话可见,免审批)。' +
+      '安装当前用户开发在个人 plugins 目录下的插件,进程内即时装载(免重启,仅本人会话可见,免审批)。' +
       'dir 是你的 plugins 目录下的子目录名(或该目录的绝对路径,必须在你的 plugins 目录之内);name 缺省取目录名。' +
       '插件契约:目录含 package.json,main 指向纯 JS 入口,入口导出 apply(ctx) 且在 ctx.tools.register 上注册工具;' +
-      'UI 型(dsh.client)与 bundle 型(dsh.bundle.patch)不支持,需管理员走 bundle 安装。' +
+      '可选 UI 半边(dsh.client:exports["./client"] 指向 window.__ModuleLoader__ 工件,id 写 "__ETERNA_TENANT_MODULE_ID__"),' +
+      '可选数据面 ctx.http.register(path, handler)(挂 /access/api/my-plugins/http,按属主鉴权);' +
+      'bundle 型(dsh.bundle.patch)不支持,需管理员走 bundle 安装。' +
       '装载成功返回注册的工具名(自动加 user_<账号>_ 前缀);如需全员可用,引导用户在设置弹窗「我的插件」发起转内置(管理员审批)。',
     parameters: {
       type: 'object',
@@ -85,9 +88,10 @@ export function defineInstallPersonalPluginTool(deps: {
         return `已登记 ${outcome.pluginId},但装载失败:${mount.error ?? '未知原因'}(修复插件文件后可重新安装,或在「我的插件」停用)`
       }
       const tools = mount.tools ?? []
+      const uiSuffix = mount.ui === undefined ? '' : ';含界面半边,刷新页面后由「我的插件」宿主加载'
       return tools.length === 0
-        ? `已安装并装载 ${outcome.pluginId},但插件未注册任何工具(检查 apply 内 ctx.tools.register 调用)`
-        : `已安装并装载 ${outcome.pluginId},工具即刻可用(仅本人会话可见):${tools.join(', ')}。如需全员使用,请在设置弹窗「我的插件」对该插件发起转内置(管理员审批)。`
+        ? `已安装并装载 ${outcome.pluginId},但插件未注册任何工具(检查 apply 内 ctx.tools.register 调用)${uiSuffix}`
+        : `已安装并装载 ${outcome.pluginId},工具即刻可用(仅本人会话可见):${tools.join(', ')}${uiSuffix}。如需全员使用,请在设置弹窗「我的插件」对该插件发起转内置(管理员审批)。`
     },
   }
 }

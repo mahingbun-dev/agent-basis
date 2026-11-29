@@ -210,7 +210,7 @@ pnpm add @deepseek-ai/dsh-experimental-plugin-market-bundle@0.2.2-rc.1
 - 自动完成:bundle 化改写 → 官方仓库分支 commit(bundle + 索引两段,索引钉 bundle SHA)→ 零漂移校验 → push → **开 PR**;
 - 你只做一件事:**合并 PR**(仓库 main 有分支保护,CI validate 绿才能合;PR 链接工具会直接给出);
 - 合并后:管理员在「插件 → 发现 → 插件索引」菜单刷新 → 新版本卡片出现 → 安装 → 启用(HMR 配置重载即时生效,浏览器刷新页面;替换已装载插件代码的新版本需重启容器);
-- 边界:仅工具型插件(UI 型不支持)、纯 JS 入口、版本自动递增(可显式传 version)。手工六步配方保留为等效路径,见 eterna-plugins 仓 `docs/PUBLISHING.md`。
+- 边界:UI 半边(`dsh.client`)可随包发布(工件里注册键写 `"__ETERNA_TENANT_MODULE_ID__"`,发布时改写为市场包名);使用个人数据面 `ctx.http` 的插件暂不支持发布(市场 bundle 没有该面);纯 JS 入口;版本自动递增(可显式传 version)。手工六步配方保留为等效路径,见 eterna-plugins 仓 `docs/PUBLISHING.md`。
 
 ### Web「发现」标签(推荐)
 
@@ -291,7 +291,7 @@ cd ~/.dsh/profiles/eterna-web && pnpm install
 - **OpenDesign（Go 套餐）分组**（2026-11-12）：模型选择器新增 OpenDesign 分组（anthropic-messages 协议直连 `amr-link.open-design.ai`），14 个模型（Claude Haiku 5.5 / DeepSeek V4 与 V4.1 系 / GLM 5.3 Flash 系 / GPT-6 Luna / Kimi K2.7 Code / MiMo V2.6 系 / MiniMax M3.1 等）。key 经 `OPENDESIGN_API_KEY` env 注入；上下文声明统一 300K（Kimi K2.7 Code 按官方元数据 262K）。
 - **会话与工作区隔离**：成员只能看到自己的工作区与会话（含侧栏列表与搜索）；「添加工作区」走目录树，只能在本人目录内选择与新建文件夹。
 - **用量统计**：侧栏「用量统计」面板查看 Token 总量、缓存命中率、近 14 天趋势与按模型分布。普通成员看本人，管理员看全局。
-- **我的插件**：侧栏「插件」页 →「我的插件」标签（全员可操作，无需管理员）——把工具型插件放进本人 `plugins/` 目录即可安装，仅本人可见；安装/启停/移除**即时生效，无需重启**（T6 装载器，2026-11-18）。创造模式里开发的插件，点「扫描 plugins 目录」一键导入；会话里代理也可直接调 `install_personal_plugin` 帮你装。行内徽标显示装载状态（已装载 n 个工具/装载失败原因）；「转内置」提交申请，管理员在「审批队列」通过后**即刻全员可用**（「恒灵插件」页签「共享工具」分区可启停）。契约与边界见 `docs/dev/tenant-plugins.md`：仅工具型（UI/bundle 型需管理员 bundle 安装），最小模板在品牌技能 `templates/personal-tool/`。
+- **我的插件**：侧栏「插件」页 →「我的插件」标签（全员可操作，无需管理员）——把插件放进本人 `plugins/` 目录即可安装，仅本人可见；安装/启停/移除**即时生效，无需重启**（T6 装载器，2026-11-18）。创造模式里开发的插件，点「扫描 plugins 目录」一键导入；会话里代理也可直接调 `install_personal_plugin` 帮你装。行内徽标显示装载状态（已装载 n 个工具/装载失败原因）；带界面的插件（`dsh.client`，2026-11-30 起支持）由页面宿主热加载，徽标追加「含界面/界面已加载/界面加载失败」，数据面经 `ctx.http` 按属主鉴权；「转内置」提交申请，管理员在「审批队列」通过后**即刻全员可用**（「恒灵插件」页签「共享工具」分区可启停）。契约与边界见 `docs/dev/tenant-plugins.md`；模板在品牌技能 `templates/personal-tool/`（纯工具）与 `templates/personal-ui/`（带界面）。
 - **消息与审批**：设置弹窗新分区——审批结果与待办的站内提醒。
 - 已知问题：浏览器若缓存了旧版登录页，密码小眼睛可能出现位移——硬刷新（⌘⇧R）即可。
 - 全部功能验收证据：`acceptance/team-platform/`（分阶段门禁 gate-summary 与工件）。

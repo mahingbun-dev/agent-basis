@@ -182,6 +182,8 @@ const CSS = `
   [data-eterna-access-root] .ea-phead { gap: 10px; padding: 12px 0; }
   [data-eterna-access-root] .ea-ptitle { white-space: normal; }
   [data-eterna-access-root] .ea-row-actions { width: 100%; margin-left: 0; }
+  /* 装载徽标含「含界面/界面已加载」后变长:窄屏独占一行,避免被视口裁掉。 */
+  [data-eterna-access-root] .ea-row-meta { flex: 1 1 100%; min-width: 0; }
   [data-eterna-access-root] .ea-table { min-width: 560px; }
 }
 

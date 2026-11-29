@@ -27,7 +27,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import {
   ADVISER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
-  handleSessionEvalRequest,
+  handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
   type AccessDeps, type AdviserFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
 import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
@@ -44,6 +44,7 @@ import { mountAccessSkills } from './skills-provider.ts'
 import { SkillMarket } from './skill-market.ts'
 import { SkillStore } from './skills-store.ts'
 import { createTenantPluginLoader, type TenantPluginToolsFace } from './tenant-plugins.ts'
+import { listTenantUi, readTenantUiBundle } from './tenant-plugin-ui.ts'
 import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
@@ -163,7 +164,9 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
           ? await handlePresenceRequest(deps, request)
           : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
             ? await handleSessionEvalRequest(deps, request)
-            : handleAccessRequest(deps, request)
+            : pathname === TENANT_PLUGIN_HTTP_ROUTE
+              ? await handleTenantPluginHttpRequest(deps, request)
+              : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       for (const [name, value] of reply.headers) res.setHeader(name, value)
       if (reply.body === undefined) res.end()
@@ -340,6 +343,36 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         approvalBridge,
         questionBridge,
         releaseNotes,
+        // 个人/共享 UI 插件接入面(2026-11-30):清单/工件/数据面。归属判定统一在
+        // access(会话 → 用户);装载器只认已确认身份(见 tenant-plugin-ui.ts 头注)。
+        tenantPlugins: {
+          list: (userId: number) => {
+            // UI-only 插件没有工具调用可触发补扫;清单请求本身就是「tools 已就绪」的
+            // 明确信号(浏览器已登录取数据),补一次 bootScan(幂等、异步,首次可能空表)。
+            ensureBootScan()
+            return listTenantUi(
+              {
+                userPluginsOfOwner: ownerId => store.userPluginsOfOwner(ownerId),
+                userPluginOwner: target => store.userPluginOwner(target),
+                sharedPlugins: () => store.sharedPlugins(),
+              },
+              { uiOf: (pluginId, layer) => pluginLoader.uiOf(pluginId, layer) },
+              userId,
+            )
+          },
+          bundle: (pluginId: string, userId: number) => readTenantUiBundle(
+            {
+              userPluginsOfOwner: ownerId => store.userPluginsOfOwner(ownerId),
+              userPluginOwner: target => store.userPluginOwner(target),
+              sharedPlugins: () => store.sharedPlugins(),
+            },
+            { uiOf: (pluginId2, layer) => pluginLoader.uiOf(pluginId2, layer) },
+            pluginId,
+            userId,
+          ),
+          http: (pluginId: string, path: string, args: unknown, user: { readonly id: number; readonly account: string }) =>
+            pluginLoader.dispatchHttp(pluginId, path, args, user),
+        },
         // tasks 设置面(2026-11-19 任务设置分区):反射键 'tasks' 现读(ctx.provide('tasks', runtime)
         // 的服务;ephemeral/装配竞态下缺席 → 端点 503)。三键齐备才算就绪(结构校验 fail-closed,
         // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。

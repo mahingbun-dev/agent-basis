@@ -123,6 +123,8 @@ interface Harness {
   doc: FakeDocument
   slots: RegisteredSlot[]
   exports: Record<string, unknown>
+  /** 客户端 UI 宿主启动时 ctx.inject 声明的服务清单(逐次记录)。 */
+  injected: string[][]
   dispose(): void
 }
 
@@ -165,7 +167,15 @@ async function loadBundle(role: string | undefined): Promise<Harness> {
   expect(registrations[0]?.id).toBe('@eterna/access')
 
   const slots: RegisteredSlot[] = []
+  const injected: string[][] = []
   const fakeCtx = {
+    // 客户端 UI 宿主用惰性 inject 等 loader/modules(不进静态 inject 表)。
+    inject: (services: string[], callback: (inner: unknown) => unknown) => {
+      injected.push([...services])
+      // 浏览器壳就绪时回调会带 loader/modules;冒烟按服务缺席跑(降级分支)。
+      callback({})
+      return () => undefined
+    },
     slots: {
       // inject 的 contribute 回调由壳在席位声明出现时调用;冒烟立即触发以断言注册面。
       inject: (_slot: string, contribute: () => unknown) => { contribute(); return () => undefined },
@@ -191,7 +201,7 @@ async function loadBundle(role: string | undefined): Promise<Harness> {
   const dispose = (exports.apply as (ctx: unknown) => () => void)(fakeCtx)
   // 角色链是 two-then 微任务,等它落定(不依赖定时器精度)
   for (let tick = 0; tick < 10; tick += 1) await Promise.resolve()
-  return { doc, slots, exports, dispose }
+  return { doc, slots, exports, injected, dispose }
 }
 
 const idsIn = (harness: Harness, slot: string): string[] =>
@@ -206,6 +216,18 @@ describe('模块装载冒烟(vm)', () => {
     const harness = await loadBundle('user')
     expect(typeof harness.exports.apply).toBe('function')
     expect(harness.exports.inject).toEqual(['slots', 'locale', 'theme', 'layout', 'uiWorkspace', 'sessions', 'configForms'])
+    harness.dispose()
+  })
+
+  it('个人 UI 插件宿主:惰性 inject loader/modules,不污染静态 inject 表', async () => {
+    const harness = await loadBundle('user')
+    expect(harness.injected).toContainEqual(['loader', 'modules'])
+    // 服务缺席的降级分支不得抛错(上面 apply 已跑完即为证)
+    expect(harness.exports.inject).not.toContain('loader')
+    expect(harness.exports.inject).not.toContain('modules')
+    const code = readFileSync(bundlePath, 'utf8')
+    expect(code).toContain('data-eterna-plugin-ui')
+    expect(code).toContain('/access/api/my-plugins/ui')
     harness.dispose()
   })
 
