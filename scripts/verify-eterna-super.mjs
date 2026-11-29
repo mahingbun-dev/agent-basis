@@ -61,7 +61,7 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-23 /clear:command-clear 为组内嵌套行(顶层 `- ` 行口径不变),常量不动。
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
-const EXPECTED_HOST_ENTRIES = 241
+const EXPECTED_HOST_ENTRIES = 242
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
