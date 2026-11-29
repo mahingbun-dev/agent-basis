@@ -183,19 +183,19 @@ describe('T1.3 ②条目模型完整性(每条 {id,层,来源,定位,当前值,�
     expect(result.ok).toBe(true)
   })
 
-  it('description:17 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
+  it('description:20 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
     for (const e of PROMPT_REGISTRY_ENTRIES) {
       expect(e.description.trim().length, e.id).toBeGreaterThan(0)
       expect(/[\u4e00-\u9fff]/u.test(e.description), `${e.id}: description 应为中文说明`).toBe(true)
     }
   })
 
-  it('存量规模与分布:preset×6 / 领域×4 / 运行时×9 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline);patch 值型×12 / 运行时注入型×9', () => {
-    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(21)
+  it('存量规模与分布:preset×7 / 领域×4 / 运行时×9 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline 与 preset.domain-expert-builder.persona);patch 值型×13 / 运行时注入型×9', () => {
+    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(22)
     const byLayer = countBy(PROMPT_REGISTRY_ENTRIES, e => LAYER_LABELS[e.layer])
-    expect(byLayer).toEqual({ 'preset 层': 6, '领域层': 4, '运行时层': 9, '元提示词层': 2 })
+    expect(byLayer).toEqual({ 'preset 层': 7, '领域层': 4, '运行时层': 9, '元提示词层': 2 })
     const byKind = countBy(PROMPT_REGISTRY_ENTRIES, e => ENTRY_KIND_LABELS[e.kind])
-    expect(byKind).toEqual({ 'patch 值型': 12, '运行时注入型': 9 })
+    expect(byKind).toEqual({ 'patch 值型': 13, '运行时注入型': 9 })
   })
 
   it('每型至少 1 条被真文件钉住:全部条目锚点对真文件核对通过(分型不缺判据)', () => {

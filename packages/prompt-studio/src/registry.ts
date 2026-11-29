@@ -183,7 +183,8 @@ export const DEFAULT_ENTRY_ID = 'preset.standard.persona'
 const UPGRADE_OVERWRITE_RISK = 'profile/pack 升级合并可能覆盖本地编辑——preset 层 6 条托管键自 2026-11-18 起由 entrypoint 渲染门控按基线快照自动移植(docker/profile/migrate-prompt-edits.mjs);其余条目仍以版本库可回滚兜底'
 
 /**
- * 全部存量条目(17 条:preset×6、domain×4、runtime×5、meta×2——meta 层为
+ * 全部存量条目(20 条:preset×7、domain×4、runtime×7、meta×2——2026-11-30 增
+ * preset.domain-expert-builder.persona;meta 层为
  * T3.1 新增的元提示词登记;runtime.memory.search-prefix 为 M-M1 T5 新增,
  * 19 §3-T5;runtime.agent-loop 为 rc.5 B13 新增,v1 agent-loop 注入登记)。
  * 行号锚 2026-11-20 按 rc.5 容器模板重测（B13：模板 = 生产渲染源）;
@@ -315,6 +316,29 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     effect: {
       radius: 'immediate-new-session',
       note: '与 standard 档同机制:写回后改后新开的 plan 模式会话立即用新段(t7-e2e 15.18-15.23 实测于同构 cordis 预设行;plan 模式激活时才注入)。',
+    },
+  },
+  // ── preset 层:领域专家开发助手(58 号规范,2026-11-30)────────────────────
+  {
+    id: 'preset.domain-expert-builder.persona',
+    layer: 'preset',
+    kind: 'patch-value',
+    source: '@deepseek-ai/dsh-persona',
+    // 整文件值:persona 文本只在 packages/domain-expert/persona.md 维护,模板/live
+    // patch 用 !!js 读取(不重复文本)。故按 persona.md 整文件登记,锚点首项必须是
+    // 真值文件(readEntryText 以 anchors[0].file 全文为值)。
+    anchors: [
+      { file: 'packages/domain-expert/persona.md', line: 1, contains: '# 领域专家开发助手' },
+      { file: WEB_PATCH, line: 845, contains: 'prefix: !!js' },
+    ],
+    note: '创建器人格整文件值(模板行 prefix 用 !!js 从 @eterna/domain-expert/persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
+    description: '「领域专家开发助手」预设的人格前缀:访谈优先、安装前必须用户明确同意、需要界面时如实说明个人层不支持 dsh.client、停用/删除会注销预设并让已有会话不可恢复。只影响选择了该预设的会话。',
+    risks: [UPGRADE_OVERWRITE_RISK, '人格是行为约束:改写若删掉「安装前二次确认」「界面能力如实告知」两条,创建器可能直接安装或承诺做不到的 UI。'],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'immediate-new-session',
+      note: '文件真值 + !!js 读取:改 persona.md 后新会话立即用新文;进行中会话沿用开启时快照。',
     },
   },
   // ── 领域层:两 pack 的 system-prompt.personaPrefix(>- 块标量)+ persona.md 全文 ──
@@ -693,6 +717,16 @@ export const PROMPT_TEMPLATE_REGISTRATIONS: readonly PromptTemplateRegistration[
   {
     yaml: { file: SUPER_PATCH, rowId: 'preset-standard', pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
     note: 'super 模板 preset-standard plan-mode section = base 模板同键同文镜像(真值条目 preset.standard.plan-mode.section);super 侧不立双条目',
+  },
+  {
+    // 扫描器口径:insert 块内的行归属「前一个顶层 - id: 行」,故 rowId 取 directory-picker
+    // (两份模板 insert 块前的最后一个顶层行);真实宿主行由 pluginPath 标识。
+    yaml: { file: WEB_PATCH, rowId: 'directory-picker', pluginPath: ['preset-domain-expert-builder', 'persona'], configKey: 'prefix' },
+    note: 'base 模板 preset-domain-expert-builder persona prefix = 整文件条目 preset.domain-expert-builder.persona 的 !!js 读取点;insert 块内行的扫描归属=前一个顶层行(directory-picker),真值仍以 persona.md 为准',
+  },
+  {
+    yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-domain-expert-builder', 'persona'], configKey: 'prefix' },
+    note: 'super 模板 preset-domain-expert-builder persona prefix = base 模板同键同文镜像(真值条目 preset.domain-expert-builder.persona,registry yaml 锚定 packages/domain-expert/persona.md);super 侧不立双条目',
   },
   {
     yaml: { file: ACP_PATCH, rowId: 'system-prompt', configKey: 'personaPrefix' },

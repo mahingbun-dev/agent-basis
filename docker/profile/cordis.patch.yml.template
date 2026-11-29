@@ -818,6 +818,89 @@
           - id: tool-guard
             name: '@eterna/adviser/tool-guard'
 
+    # ── 领域专家开发助手（2026-11-30，58 号规范）──────────────────────────────
+    # @eterna/domain-expert：访谈式创建器（6 个 domain_pack_* 工具）+ 产品级预设。
+    # 前置：profile node_modules symlink @eterna/domain-expert（entrypoint 第 3 步
+    # 清单）；缺链即整行静默 disable。预设必须在此定义（同 adviser 2026-11-24 定谳：
+    # profile 的 patch 不加载包内 bundle patch）。
+    - id: eterna-domain-expert
+      name: '@eterna/domain-expert'
+    - id: preset-domain-expert-builder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-domain-expert-builder
+        name: 领域专家开发助手
+        description: "访谈式创建领域专家插件包:调研、澄清、固化规范,生成个人插件+个人预设+技能+MCP 并安装到你的个人插件列表。"
+        order: 93
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'persona.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+            config:
+              mode: timed
+              timeout: 300
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/basic-plugin'
+                config: {}
+              - id: command-compact
+                name: '@eterna/compaction/command-plugin'
+              - id: tool-result-pruner
+                name: '@eterna/compaction/pruner-plugin'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
 # ── Companion 浏览器执行面（E4 生产挂载，2026-11-11）：用户浏览器=执行面 ────
 # dsh-mcp-client stdio 挂 browser-relay 的 MCP server（三工具 mcp__browser__*）；
 # relay 同容器 127.0.0.1:9310（entrypoint 后台拉起，扩展 ws 连入）。

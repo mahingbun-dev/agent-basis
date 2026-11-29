@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(21 条:preset 层 6 / 领域层 4 / 运行时层 9 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段))
+## 对账清单(22 条:preset 层 7 / 领域层 4 / 运行时层 9 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)与 preset.domain-expert-builder.persona)
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -42,6 +42,7 @@
 | preset.cordis.agent-instructions | preset 层 | patch 值型 | @deepseek-ai/dsh-agent-instructions | docker/profile/cordis.patch.yml.template:228 | exempt | immediate-new-session |
 | preset.cordis.plan-mode.section | preset 层 | patch 值型 | @deepseek-ai/dsh-plan-mode | docker/profile/cordis.patch.yml.template:262-273 | exempt | immediate-new-session |
 | preset.cordis.time-context | preset 层 | **不登记**(2026-11-11 用户裁定:工作室只展示拥有提示词文本的插件;原行锚点只读型行保留注记) | @deepseek-ai/dsh-time-context | docker/profile/cordis.patch.yml.template:229-230 | — | — |
+| preset.domain-expert-builder.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:845 packages/domain-expert/persona.md:1 | exempt | immediate-new-session |
 | domain.event-planning.persona-prefix | 领域层 | patch 值型 | @event/pack | packs/event-planning/cordis.patch.yml:12-17 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.event-planning.persona-md | 领域层 | patch 值型 | @event/pack | packs/event-planning/persona.md:1-31 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.industrial-analysis.persona-prefix | 领域层 | patch 值型 | @industrial-analysis/pack | packs/industrial-analysis/cordis.patch.yml:12-19 | required(eterna.red-lines.industrial-analysis) | not-composed-anywhere |
