@@ -18,6 +18,7 @@ export type PluginArtName =
   | 'brand'
   | 'panel'
   | 'prompt'
+  | 'board'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   governance: [
@@ -78,6 +79,13 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   prompt: [
     { tag: 'path', attrs: { d: 'M6.5 9h11M6.5 15h11M6.5 21h6' } },
     { tag: 'path', attrs: { d: 'M20 26.5l7-7 3 3-7 7-4 .9.9-3.9z', fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 任务看板(57 号,2026-11-30):三列高度不等的看板,中列用强调色表示"进行中"。 */
+  board: [
+    { tag: 'rect', attrs: { x: 6, y: 7, width: 7, height: 22, rx: 2.5 } },
+    { tag: 'rect', attrs: { x: 14.5, y: 7, width: 7, height: 15, rx: 2.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'rect', attrs: { x: 23, y: 7, width: 7, height: 10, rx: 2.5 } },
   ],
 }
 

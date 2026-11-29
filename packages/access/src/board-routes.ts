@@ -120,13 +120,13 @@ function bodyNumber(body: Record<string, unknown> | undefined, key: string): num
 }
 
 /**
- * 任务看板入口(异步:服务面可能懒开库/查库,同步入口会阻塞 handler 链)。
+ * 任务看板入口(同步:服务面全部同步读写;路线上的耗时判定都在 SQL 里)。
  *
  * @param deps - access 依赖面(board 经 deps.board 现读)。
  * @param req - 已解析请求。
  * @returns 应答(永不 reject;内部异常收口为 503)。
  */
-export async function handleBoardRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+export function handleBoardRequest(deps: AccessDeps, req: AccessRequest): AccessReply {
   const method = req.method.toUpperCase()
   const ip = clientIp(req.xff)
   if (method !== 'POST') return reject(405, 'method not allowed')

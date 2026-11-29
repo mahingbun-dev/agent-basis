@@ -84,4 +84,9 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
     desc: 'persona 查看与受治理的编辑、版本回滚与导入导出。',
     Artwork: artworkFor('prompt'),
   },
+  'eterna-board': {
+    title: '任务看板',
+    desc: '看板/日历/清单三视图管理任务与日程;跨租户共享看板,一句话创建,到期提醒。',
+    Artwork: artworkFor('board'),
+  },
 }

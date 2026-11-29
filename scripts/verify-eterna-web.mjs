@@ -59,7 +59,7 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-23 /clear:command-clear 为组内嵌套行(顶层 `- ` 行口径不变),常量不动。
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
-const EXPECTED_HOST_ENTRIES = 234
+const EXPECTED_HOST_ENTRIES = 233
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
@@ -164,6 +164,10 @@ const HOST_KEPT_ROWS = [
   // @eterna/presence 单面插件，Host 半边零路由，HTTP 面由 access 登记）。同
   // session-eval 的理由列入：缺链时该行静默不激活，必须断言 enabled+active。
   'eterna-presence',
+  // 任务看板（2026-11-30 57 号生产挂载：三视图 + 跨租户共享 + board_* 八工具；
+  // @eterna/board 双面插件，Host 半边零路由，HTTP 面由 access 登记）。同
+  // session-eval 的理由列入：缺链/缺 bundle 时该行静默不激活，必须断言 enabled+active。
+  'eterna-board',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -259,7 +263,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-web: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
