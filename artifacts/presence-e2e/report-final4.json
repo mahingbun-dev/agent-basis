@@ -1,0 +1,102 @@
+{
+  "suite": "PRES",
+  "startedAt": "2026-11-29T16:36:02.558Z",
+  "finishedAt": "2026-11-29T16:37:32.023Z",
+  "env": {
+    "base": "http://127.0.0.1:3130",
+    "container": "eterna-presence-e2e",
+    "restart": true
+  },
+  "counts": {
+    "PASS": 12,
+    "FAIL": 0,
+    "SKIP": 0,
+    "NOTRUN": 0
+  },
+  "cases": [
+    {
+      "id": "PRES-001",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "同账号两个主会话互相出现在花名册",
+      "detail": "A1 含 A2=true；A2 含 A1=true；status=200/200"
+    },
+    {
+      "id": "PRES-002",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "A 声明主题 → B 声明同主题时收到重叠告警",
+      "detail": "两次声明=200/200；重叠=3 条"
+    },
+    {
+      "id": "PRES-003",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "A 发消息 → B 收件箱可读 → B 能回复",
+      "detail": "发送=200 收件箱=200(1 条) 回复=200"
+    },
+    {
+      "id": "PRES-004",
+      "priority": "P1",
+      "status": "PASS",
+      "title": "主 → 子会话：子会话出现在花名册且可投递（subagents 通道可用）",
+      "detail": "子会话=dc29a6c2-69d9-4db5-aed9-46156b05a86b 在花名册=True；投递=200 channel=subagents"
+    },
+    {
+      "id": "PRES-005",
+      "priority": "P1",
+      "status": "PASS",
+      "title": "参谋子会话不出现在花名册（私人旁注纪律）",
+      "detail": "花名册里参谋条目 0 条"
+    },
+    {
+      "id": "PRES-006",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "第二个账号的会话在 A 的花名册里 0 命中",
+      "detail": "0 命中"
+    },
+    {
+      "id": "PRES-007",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "跨租户投递被拒（403 或类型化 code，不静默成功）",
+      "detail": "status=403"
+    },
+    {
+      "id": "PRES-008",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "别人的/不存在的会话 id → 同一状态码（不泄漏存在性）",
+      "detail": "跨账号=404 不存在=404"
+    },
+    {
+      "id": "PRES-008b",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "无 eterna_session cookie → 401",
+      "detail": "status=401"
+    },
+    {
+      "id": "PRES-004b",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "presence_* 工具已注册（模型真的调得动）",
+      "detail": "工具 presence_list 调用成功，结果 [{\"type\":\"text\",\"text\":\"{\\n  \\\"ok\\\": true,\\n  \\\"me\\\": \\\"session-7ea6b3ec-5976-4fd8-b28e-973910543cca\\\",\\n  \\\"entries\\\": [\\n    {\\n      \\\"sessionId\\\": \\\"session-1ab49387-5da6-49f0-a91e-f68d29a6fe5e\\\",\\n      \\\"role\\\": \\\"主会话\\\",\\n      \\\"activity\\\": \\\"运行中\\\",\\n      \\\"workingOn\\\": \\\"重构会话投递层\\\",\\n      \\"
+    },
+    {
+      "id": "PRES-009",
+      "priority": "P1",
+      "status": "PASS",
+      "title": "服务面在场：settings 回生效配置",
+      "detail": "status=200 defaultMode=queue"
+    },
+    {
+      "id": "PRES-010",
+      "priority": "P0",
+      "status": "PASS",
+      "title": "重启容器后旧会话仍在花名册（冷会话回填）",
+      "detail": "重启后 3030ms 内花名册重新含 A1"
+    }
+  ]
+}
