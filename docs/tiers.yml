@@ -20,8 +20,10 @@
 # 跨租户共享看板 + 一句话创建。Host 半边零路由(T2),HTTP 面由 access
 # /access/api/board/* 登记;个人库落 workspace、共享池 cwd 基且 ACL 在 BoardService
 # (隔离铁律唯一显式例外,锚 BOARD_PERSIST_ANCHORS)。同「新包落地时登记」纪律入 tier1。
+# domain-expert 登记(2026-11-30):58 号领域包规范——访谈式创建器 + 产品级预设,
+# packages/domain-expert 已落地,入 tier1 参与 TIER001 扫描。
 tier1:
-  # ── packages/ 27 名(…;2026-11-27 presence +1)──
+  # ── packages/ 29 名(2026-11-19 toolkit +1;2026-11-24 adviser +1;2026-11-25 session-eval +1;2026-11-27 presence +1;2026-11-30 board +1 / domain-expert +1)──
   - access
   - adviser
   - attachments
@@ -32,6 +34,7 @@ tier1:
   - cache-guard
   - channels
   - compaction
+  - domain-expert
   - evolve
   - extension-companion
   - extra

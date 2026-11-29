@@ -89,4 +89,9 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
     desc: '看板/日历/清单三视图管理任务与日程;跨租户共享看板,一句话创建,到期提醒。',
     Artwork: artworkFor('board'),
   },
+  'eterna-domain-expert': {
+    title: '领域专家开发助手',
+    desc: '访谈式创建领域专家插件包:预设+工具+技能+MCP 一键装入个人插件列表;停用后个人预设随之取消。',
+    Artwork: artworkFor('expert'),
+  },
 }

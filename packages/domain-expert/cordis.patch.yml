@@ -1,0 +1,89 @@
+# @eterna/domain-expert 的 bundle patch。
+#
+# ⚠ 本部署不把 @eterna/* 包放进 dsh.profile.bundles(见 profiles/*/cordis.patch.yml 头注),
+# 因此本文件是**同源副本**:真正的装配行在四个 profile patch 里逐字复述
+# (profiles/eterna-web、profiles/eterna-super、docker/profile/cordis*.patch.yml.template)。
+# 只加挂载行而不在 profile 里定义 preset,会报 `Unknown agent preset:
+# eterna-domain-expert-builder`(adviser 2026-11-24 实机定谳)。
+#
+# persona 文本不复制两份:用 !!js 从包内 persona.md 读取,保证单一事实源。
+- insert:
+    - id: eterna-domain-expert
+      name: '@eterna/domain-expert'
+
+- insert:
+    - id: preset-domain-expert-builder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-domain-expert-builder
+        name: 领域专家开发助手
+        description: "访谈式创建领域专家插件包:调研、澄清、固化规范,生成个人插件+个人预设+技能+MCP 并安装到你的个人插件列表。"
+        order: 93
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'persona.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+            config:
+              mode: timed
+              timeout: 300
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/basic-plugin'
+                config: {}
+              - id: command-compact
+                name: '@eterna/compaction/command-plugin'
+              - id: tool-result-pruner
+                name: '@eterna/compaction/pruner-plugin'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

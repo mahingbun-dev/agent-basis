@@ -61,7 +61,8 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-23 /clear:command-clear 为组内嵌套行(顶层 `- ` 行口径不变),常量不动。
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
-const EXPECTED_HOST_ENTRIES = 242
+// 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
+const EXPECTED_HOST_ENTRIES = 244
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
@@ -164,6 +165,8 @@ const HOST_KEPT_ROWS = [
   // @eterna/board 双面插件，Host 半边零路由，HTTP 面由 access 登记）。同
   // session-eval 的理由列入：缺链/缺 bundle 时该行静默不激活，必须断言 enabled+active。
   'eterna-board',
+  // 领域专家开发助手（2026-11-30 58 号规范，与 eterna-web 同构）
+  'eterna-domain-expert',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -270,7 +273,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-super: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
@@ -485,6 +488,10 @@ pass('eterna-prompt-studio (prompt studio panel) enabled+active',
 const standard = presetByName.get('standard')
 pass('standard preset composed and default', standard !== undefined && standard.isDefault === true,
   standard === undefined ? 'preset standard missing from the roster' : `presets: ${[...presetByName.keys()].join(', ')}`)
+const domainExpert = presetByName.get('eterna-domain-expert-builder')
+pass('domain-expert builder preset composed (not broken)',
+  domainExpert !== undefined && domainExpert.broken === undefined,
+  domainExpert === undefined ? 'preset eterna-domain-expert-builder missing' : `broken=${String(domainExpert.broken ?? 'no')}`)
 if (standard !== undefined) {
   const rowById = new Map(standard.rows.map((row) => [row.entryId, row]))
   const presetMissing = PRESET_KEPT_ROWS.filter((id) => !rowById.has(id))

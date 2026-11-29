@@ -44,8 +44,10 @@ import { installSkillsFetchRoutes } from './skills-routes.ts'
 import { mountAccessSkills } from './skills-provider.ts'
 import { SkillMarket } from './skill-market.ts'
 import { SkillStore } from './skills-store.ts'
-import { createTenantPluginLoader, type TenantPluginToolsFace } from './tenant-plugins.ts'
+import { createTenantPluginLoader, type TenantPluginPresetsFace, type TenantPluginToolsFace } from './tenant-plugins.ts'
 import { listTenantUi, readTenantUiBundle } from './tenant-plugin-ui.ts'
+import { createTenantArtifacts } from './artifacts-service.ts'
+import { DOMAIN_EXPERT_PLUGIN_ID, DOMAIN_EXPERT_PRESET_ID, installPresetGuard } from './preset-guard.ts'
 import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
@@ -287,6 +289,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // register 面(区别于 companion 的 executable 面):本插件已 inject 'tools',
         // 属性直取不触发 get trap;仍留 undefined 兜底(companion readToolsService 同款宽松)。
         readTools: () => (ctx as unknown as { readonly tools?: TenantPluginToolsFace }).tools,
+        // 个人预设注册表(2026-11-30):声明 dsh.presets 的包必需;未就绪时拒载并
+        // 由补扫钩子重试(bootScan 在 agentPresets 就绪后再跑一次)。
+        readAgentPresets: () => ctx.reflect.get('agentPresets', false) as TenantPluginPresetsFace | undefined,
         audit,
       })
       let bootScanStarted = false
@@ -735,6 +740,48 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
         ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
       }, ctx.connection))
+      // ── 租户产物服务(2026-11-30):domain-expert 等 Tier1 插件经进程内服务面消费
+      // 「会话 → 用户根/插件根 / 安装个人插件 / 我的插件列表」,不 import access 内部
+      // 模块(铁律 T2 的服务面口径;presence 的 eternaPresence 同款)。
+      try {
+        const disposeArtifacts = ctx.provide('eternaTenantArtifacts', createTenantArtifacts({
+          tenantDeps: {
+            store,
+            session,
+            reflect: ctx.reflect,
+            tenantRoot,
+            audit,
+            pluginLoader,
+            ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
+          },
+          loader: pluginLoader,
+          audit,
+        }))
+        if (typeof disposeArtifacts === 'function') disposers.push(disposeArtifacts)
+      } catch (error) {
+        audit({
+          kind: 'access.tenant',
+          detail: { action: 'artifacts.provide.failed', error: error instanceof Error ? error.message : String(error) },
+        })
+      }
+      // ── 个人预设租户守卫(2026-11-30):上游 agentPresets 的 roster 是全局的,
+      // 个人包注册的 user:<userId>:<slug> 必须在这里过滤/拒选/拒读(见 preset-guard.ts)。
+      // agentPresets 就绪后再跑一次 bootScan(声明 dsh.presets 的包需要它)。
+      ctx.inject(['agentPresets'], (inner) => {
+        const face: unknown = inner.reflect.get('agentPresets', false)
+        disposers.push(installPresetGuard(face, {
+          sessionOwnerOf: (id: string) => store.sessionOwner(id),
+          // 领域专家开发助手在恒灵插件页签被停用/删除 → 预设取消(58 号 §9):
+          // roster 隐藏 + select/mount 回退部署默认,存量会话恢复切标准模式。
+          presetUnavailable: (presetId: string) => presetId === DOMAIN_EXPERT_PRESET_ID
+            && (store.isPluginDisabled(DOMAIN_EXPERT_PLUGIN_ID) || store.isPluginRemoved(DOMAIN_EXPERT_PLUGIN_ID)),
+          audit,
+        }))
+        // 注册表后到:重跑 bootScan,补挂声明 dsh.presets 的包(首次扫描时可能因
+        // 注册表缺席被记为失败;bootScanStarted 一次性闸门必须在这里复位)。
+        bootScanStarted = false
+        ensureBootScan()
+      })
       // ── B14 个人 MCP 五端点(2026-11-20,T26/T27 接线;54 §13.4 第 4 条):
       // 与租户守卫同一登录门/信封/401 帧(installMcpPersonalFetchRoutes 内部实现,
       // 不 import tenant.ts——tenant 属 T25 车道)。serverName 保留面取当前工具名

@@ -41,6 +41,26 @@
 - **tools 未就绪**:apply 时点可能未就绪(companion wrap 同款时序),装载器 tools 面惰性取用;bootScan 跳过,由首个 `tools/pre-execute`(companion 身份监听内 `ensureBootScan()`)补扫。
 - **失败隔离**:单插件装载失败只记 `stateOf` 错误+审计,绝不炸 boot。
 
+### 2.1 个人预设(T6 扩展,2026-11-30)
+
+个人包可在 `package.json` 的 `dsh.presets[]` 携带领域专家预设(规范见
+[docs/design/58-领域专家插件包规范.md](../design/58-领域专家插件包规范.md)):
+
+| 校验/行为 | 说明 |
+|---|---|
+| 至多 3 个预设 / 每预设 40 行 / 单行 `config` ≤64KB | 超限拒载 |
+| 预设 id `^[a-z0-9][a-z0-9-]{0,31}$` | 装载时改写 `user:<userId>:<slug>`;展示名 `个人 · <name>`,order 下限 500 |
+| `persona` | 包内相对路径,≤16KB;无 `dsh-persona` 行时自动插入(`prefix`=全文) |
+| `skills` | 包内相对目录;并入已有 `skill-filesystem.customSkillDirs` 或插入一行,并补 `tool-skill` |
+| 插件行 | 用户自定义;**拒绝宿主控制面**(plugin-manager/market/mcp-manager/credentials/webserver/connection/approval/permission 及 `@eterna/access|governance|audit|egress`) |
+| 共享(转内置)层 | 不承载预设——转内置后预设归属会变成原作者,保留个人副本使用 |
+| 注册失败 | 整体回滚(工具 + 已注册预设),不留下半装状态 |
+
+上游 `agentPresets` 注册表是**全局**的:access 在实例面过滤——列表中隐藏他人
+`user:<userId>:` 预设,`resolve/readDocument/select/mount` 与
+`/api/session/create` 拒绝外人(`packages/access/src/preset-guard.ts`)。停用/删除
+个人包即注销预设;已用该预设创建的会话无法恢复(安装/删除文案已写明)。
+
 ## 3. 面
 
 | 面 | 落点 | 即时语义 |
@@ -56,7 +76,7 @@
 1. 个人/共享层自 2026-11-30 起承载**工具 + UI 半边 + 数据面**插件;`dsh.bundle.patch` 仍不承载(走管理员 bundle 安装);PTC/TS 运行时产物不在装载范围。
    - UI 工件契约:`exports["./client"]` + `platform:"web"` + 注册键占位符;模板 `packages/brand/skills/dsh-doc/templates/personal-ui/`。
    - 市场发布支持 UI 半边(工件保留、占位符改写为市场包名);**使用 `ctx.http` 的插件拒发**——市场 bundle 没有 access 的属主守卫数据面。
-2. 受限 ctx 非沙箱( tenant-realm.md 既定口径):防线=契约校验+归属可见性+审计+转内置人审。
+2. 受限 ctx 非沙箱( tenant-realm.md 既定口径):防线=契约校验+归属可见性+审计+转内置人审。个人预设的**自定义插件行**同理:它把宿主插件配置权交给普通用户,与个人插件 JS 在宿主进程执行属同一信任级别;控制面拒绝清单只挡自授安装/审批/密钥,不构成 OS 级沙箱。
 3. 装载器在 access 插件 apply 内创建(偏离隔离计划「独立 tenant-plugins 包」的命名,理由:access 已 inject tools+持有 store/tenantRoot,免新增装载行/FOROM 漂移;原计划的挂点名即本文件)。
 4. `shared_plugins` 表:拷贝制(与个人行解耦,原作者删除不影响共享存续——隔离计划 §T7-B 既定)。
 5. 上游四个插件页签(已安装/发现/恒灵插件/全局蒸馏)对**所有角色可见**(T6.2,2026-11-24):服务端按方法名放行读、拒写(`packages/access/src/mux.ts` 的 `MARKET_MEMBER_METHODS` / `MARKET_ADMIN_METHODS`),前端把写控件置灰并拦点击(`client/plugin-page-guard.ts`)。「我的插件」是我方自绘页签,不受该门影响,全员可操作。

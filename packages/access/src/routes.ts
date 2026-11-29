@@ -260,6 +260,11 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 收到 [board] 纪律段,board_* 八工具不再注册;access 的 /access/api/board/*
   // 因服务面缺席回 503 fail-closed(不是 500)。
   { id: 'eterna-board', label: '任务' },
+  // 领域专家开发助手(2026-11-30,58 号):停用=「预设直接取消」——entrypoint 渲染时
+  // 连带裁剪 preset-domain-expert-builder 行(family 展开);运行期 access 网关把该
+  // 预设从 roster 隐藏、select/mount 回退部署默认预设,存量会话恢复时自动切到
+  // 标准模式,不再因预设定义缺席而恢复失败(见 preset-guard.ts)。
+  { id: 'eterna-domain-expert', label: '领域专家开发助手' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {

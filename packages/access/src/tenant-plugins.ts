@@ -9,6 +9,9 @@
  * - manifest 可带 `dsh.client`(UI 半边,2026-11-30 起支持;工件契约见
  *   tenant-plugin-client.ts)——装载成功后浏览器经 access 的 UI 宿主热加载;
  * - manifest 带 `dsh.bundle.patch`(bundle)→ 仍拒载:patch/profile 行面不属个人层。
+ * - manifest 可选 `dsh.presets[]`(2026-11-30,T6 扩展):个人专家预设,注册为
+ *   `user:<userId>:<slug>`,persona/技能行由 pack-presets.ts 归一化;共享层不承载
+ *   预设。预设注册失败整体回滚(工具+已注册预设),不留下半装状态。
  *
  * 受限 ctx(非沙箱——tenant-realm.md 既定口径「isolate 是服务作用域,不是沙箱」):
  * 插件代码拿到的合成对象只有 `tools.register` 与 `http.register` 两个包装面,注册时自动:
@@ -27,6 +30,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { AccessAuditEvent } from './audit.ts'
+import { presetDefinitionOf, readPackPresets, skillNamesOf, type NormalizedPackPreset } from './pack-presets.ts'
 import type { UserStore } from './store.ts'
 import { resolveClientHalf, type TenantClientHalf } from './tenant-plugin-client.ts'
 import { normalizeToolParameters } from './tool-schema.ts'
@@ -66,6 +70,12 @@ export type TenantPluginHttpResult =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly code: 'tenant/not-found' | 'tenant/denied' | 'tenant/internal'; readonly message: string }
 
+/** 宿主 agentPresets 服务的结构面(注册返回注销函数;定义由本装载器归一化)。 */
+export interface TenantPluginPresetsFace {
+  register(definition: Record<string, unknown>): Promise<() => Promise<void>>
+}
+
+
 /** 装载器依赖(结构面;store 取窄子集,测试可换假件)。 */
 export interface TenantPluginLoaderDeps {
   readonly store: Pick<UserStore, 'allEnabledUserPlugins' | 'sharedPlugins' | 'getUserById'>
@@ -73,6 +83,8 @@ export interface TenantPluginLoaderDeps {
   /** 宿主 tools 服务惰性取用(apply 时点可能未就绪——companion wrap 同款时序;
    * 每次 mount 现取,bootScan 未就绪则跳过,由宿主侧补扫钩子重试)。 */
   readTools(): TenantPluginToolsFace | undefined
+  /** 宿主 agentPresets 服务惰性取用(声明了 dsh.presets 的包必需;缺席即拒载)。 */
+  readAgentPresets(): TenantPluginPresetsFace | undefined
   audit(event: AccessAuditEvent): void
 }
 
@@ -80,6 +92,8 @@ export interface TenantPluginMountResult {
   readonly ok: boolean
   readonly tools?: readonly string[]
   readonly ui?: { readonly rev: string }
+  readonly presets?: readonly string[]
+  readonly skills?: readonly string[]
   readonly error?: string
 }
 
@@ -88,6 +102,8 @@ export interface TenantPluginState {
   readonly tools: readonly string[]
   /** 客户端半边(挂载成功且 manifest 声明 dsh.client 时存在)。 */
   readonly ui?: { readonly rev: string }
+  readonly presets?: readonly string[]
+  readonly skills?: readonly string[]
   readonly error?: string
 }
 
@@ -100,6 +116,8 @@ interface MountRecord {
   /** 客户端半边(路径供 bundle 路由现读;rev 供列表缓存击穿)。 */
   readonly clientHalf: TenantClientHalf | undefined
   readonly http: Map<string, TenantPluginHttpHandler>
+  readonly presets: readonly string[]
+  readonly skills: readonly string[]
   state: TenantPluginState
 }
 
@@ -173,6 +191,7 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
   ): void => {
     mounts.set(key, {
       names: [], disposers: [], layer, ownerUserId, clientHalf: undefined, http: new Map(),
+      presets: [], skills: [],
       state: { mounted: false, tools: [], error: reason },
     })
     auditMount('mount.rejected', pluginId, { reason, dir })
@@ -181,7 +200,13 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
   /** 读 manifest 并校验装载契约(返回错误文案;通过时返回解析结果)。 */
   function readContract(
     dir: string,
-  ): { readonly name: string; readonly entry: string; readonly ui: TenantClientHalf | undefined } | string {
+    ownerUserId: number | undefined,
+  ): {
+    readonly name: string
+    readonly entry: string
+    readonly ui: TenantClientHalf | undefined
+    readonly presets: readonly NormalizedPackPreset[]
+  } | string {
     const manifestPath = join(dir, 'package.json')
     if (!existsSync(manifestPath)) return `缺少 package.json:${dir}`
     let manifest: unknown
@@ -202,7 +227,16 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     if (!/\.(js|mjs)$/u.test(mainField)) return `main 必须指向 .js/.mjs 纯 JS 入口(当前:${mainField};TS 请先编译)`
     const entry = join(dir, mainField)
     if (!existsSync(entry)) return `入口文件不存在:${entry}`
-    return { name: record.name, entry, ui }
+    // 个人预设(T6 扩展,2026-11-30):共享(转内置)层不承载预设——转内置后预设归属
+    // 会变成原作者,语义混乱;个人包保持个人层即可。
+    if (dsh?.presets !== undefined && ownerUserId === undefined) {
+      return '共享(转内置)插件不承载个人预设:请保留个人副本使用预设,或把预设拆成产品级 bundle'
+    }
+    const presets = dsh?.presets === undefined
+      ? { presets: [] as readonly NormalizedPackPreset[] }
+      : readPackPresets(dir, record)
+    if (typeof presets === 'string') return presets
+    return { name: record.name, entry, ui, presets: presets.presets }
   }
 
   /** 装载入口模块并展开 apply/inject(命名导出与 default 导出双兼容)。 */
@@ -225,22 +259,18 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     const layer: TenantPluginLayer = opts.ownerUserId === undefined ? 'shared' : 'personal'
     const key = mountKey(pluginId, layer)
     unmountKey(key)
+    const reject = (reason: string): TenantPluginMountResult => {
+      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, reason)
+      return { ok: false, error: reason }
+    }
     const tools = deps.readTools()
     if (tools === undefined || typeof tools.register !== 'function') {
-      const error = '宿主 tools 服务未就绪,装载器惰性'
-      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, error)
-      return { ok: false, error }
+      return reject('宿主 tools 服务未就绪,装载器惰性')
     }
-    const contract = readContract(opts.dir)
-    if (typeof contract === 'string') {
-      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, contract)
-      return { ok: false, error: contract }
-    }
+    const contract = readContract(opts.dir, opts.ownerUserId)
+    if (typeof contract === 'string') return reject(contract)
     const half = await importHostHalf(contract.entry)
-    if (typeof half === 'string') {
-      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, half)
-      return { ok: false, error: half }
-    }
+    if (typeof half === 'string') return reject(half)
     if (half.inject !== undefined && half.inject !== null) {
       const inject = half.inject as unknown
       const allowedKeys = new Set(['tools', 'http'])
@@ -248,9 +278,7 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
         && inject.every(item => typeof item === 'string' && allowedKeys.has(item))
         && new Set(inject).size === inject.length
       if (!allowed) {
-        const error = `inject 越权:${JSON.stringify(inject)}(个人层仅允许 ['tools'] / ['http'] / ['tools','http'])`
-        failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, error)
-        return { ok: false, error }
+        return reject(`inject 越权:${JSON.stringify(inject)}(个人层仅允许 ['tools'] / ['http'] / ['tools','http'])`)
       }
     }
     // 命名空间分层:个人=user_<账号>_<原名>;共享=shared_<原名>(无账号归属——
@@ -261,6 +289,17 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
       : `user_${namespaceSegment(deps.store.getUserById(opts.ownerUserId)?.account ?? pluginId)}`
     const names: string[] = []
     const disposers: Array<() => void> = []
+    const rollback = (reason: string): TenantPluginMountResult => {
+      for (const dispose of disposers.splice(0).reverse()) {
+        try {
+          dispose()
+        } catch {
+          // 单步回收失败不阻断其余
+        }
+      }
+      for (const name of names) takenNames.delete(name)
+      return reject(reason)
+    }
     const register = (definition: Record<string, unknown>): () => void => {
       const original = definition.name
       if (typeof original !== 'string' || !TOOL_NAME_PATTERN.test(original)) {
@@ -316,24 +355,60 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     try {
       ;(half.apply as (ctx: unknown) => unknown)(restrictedCtx)
     } catch (error) {
-      for (const dispose of disposers.splice(0).reverse()) dispose()
-      for (const name of names) takenNames.delete(name)
-      const reason = `apply 执行失败:${error instanceof Error ? error.message : String(error)}`
-      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, reason)
-      return { ok: false, error: reason }
+      return rollback(`apply 执行失败:${error instanceof Error ? error.message : String(error)}`)
+    }
+    // ── 个人预设(T6 扩展,2026-11-30):声明了 dsh.presets 才注册;失败整体回滚 ──
+    const presetIds: string[] = []
+    const skillNames: string[] = []
+    if (contract.presets.length > 0) {
+      const owner = opts.ownerUserId
+      if (owner === undefined) return rollback('共享层不承载个人预设')
+      const presets = deps.readAgentPresets()
+      if (presets === undefined || typeof presets.register !== 'function') {
+        return rollback('宿主 agentPresets 服务未就绪,无法注册个人预设')
+      }
+      for (const preset of contract.presets) {
+        let disposePreset: () => Promise<void>
+        try {
+          disposePreset = await presets.register(presetDefinitionOf(preset, owner))
+        } catch (error) {
+          return rollback(`预设注册失败(${preset.slug}):${error instanceof Error ? error.message : String(error)}`)
+        }
+        presetIds.push(`user:${owner}:${preset.slug}`)
+        for (const name of skillNamesOf(preset.skillDirs)) {
+          if (!skillNames.includes(name)) skillNames.push(name)
+        }
+        disposers.push(() => {
+          void Promise.resolve(disposePreset()).catch(() => { /* 注销尽力而为 */ })
+        })
+      }
     }
     const ui = contract.ui === undefined ? undefined : { rev: contract.ui.rev }
     const record: MountRecord = {
       names, disposers, layer, ownerUserId: opts.ownerUserId,
       clientHalf: contract.ui, http: httpHandlers,
-      state: { mounted: true, tools: names, ...(ui !== undefined ? { ui } : {}) },
+      presets: presetIds,
+      skills: skillNames,
+      state: {
+        mounted: true,
+        tools: names,
+        ...(ui !== undefined ? { ui } : {}),
+        ...(presetIds.length === 0 ? {} : { presets: presetIds }),
+        ...(skillNames.length === 0 ? {} : { skills: skillNames }),
+      },
     }
     mounts.set(key, record)
     auditMount('mount', pluginId, {
-      dir: opts.dir, tools: names, personal: opts.ownerUserId !== undefined,
+      dir: opts.dir, tools: names, presets: presetIds, personal: opts.ownerUserId !== undefined,
       ...(ui !== undefined ? { ui: ui.rev } : {}),
     })
-    return { ok: true, tools: names, ...(ui !== undefined ? { ui } : {}) }
+    return {
+      ok: true,
+      tools: names,
+      ...(ui !== undefined ? { ui } : {}),
+      ...(presetIds.length === 0 ? {} : { presets: presetIds }),
+      ...(skillNames.length === 0 ? {} : { skills: skillNames }),
+    }
   }
 
   const uiOf = (pluginId: string, layer: TenantPluginLayer = 'personal'): (TenantClientHalf & { readonly layer: TenantPluginLayer }) | undefined => {
