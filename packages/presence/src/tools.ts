@@ -200,9 +200,12 @@ export function registerPresenceTools(
           id: message.id, from: message.fromSessionId, text: message.text, state: message.state, at: message.createdAt,
         })),
         overlapsWithMyWork: snapshot.overlaps,
-        note: snapshot.entries.length === 0
-          ? '当前没有其它会话在花名册里(可能只有你一个会话在工作,或其它会话尚未声明)。'
-          : undefined,
+        // 不能用 `note: x ? '…' : undefined`:宿主对工具返回值做**无损 JSON** 校验,
+        // 显式 undefined 会让整个调用报 `value is not lossless JSON`(2026-11-29
+        // 真容器实证:presence_list 因此永远不可用)。条件字段一律靠展开挂。
+        ...snapshot.entries.length === 0
+          ? { note: '当前没有其它会话在花名册里(可能只有你一个会话在工作,或其它会话尚未声明)。' }
+          : {},
       }
     }),
   })))
@@ -306,7 +309,7 @@ export function registerPresenceTools(
           ...message.replyTo === undefined ? {} : { replyTo: message.replyTo },
           ...message.note === undefined ? {} : { note: message.note },
         })),
-        note: messages.length === 0 ? '没有待处理的消息。' : undefined,
+        ...messages.length === 0 ? { note: '没有待处理的消息。' } : {},
       }
     }),
   })))

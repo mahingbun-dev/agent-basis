@@ -1,0 +1,448 @@
+#!/usr/bin/env node
+/**
+ * 会话间协作（presence）E2E 验证脚本 —— 独立测试容器，绝不碰生产。
+ *
+ * ## 断言口径：数据面而不是模型措辞
+ * 本功能的判定都在**数据面**（SQLite 台账 + access 端点 + 工具执行结果）。模型回合
+ * 的输出是非确定的，用它做断言会得到「今天绿明天红」的假信号。故本脚本把工具**真的**
+ * 跑起来（权限/注册/作用域/投递通道都在这一步被真验证），但断言落在：端点的
+ * status/body、库里与端点回读的事实。模型是否「按纪律先 declare」属提示词工程质量，
+ * 不在 E2E 断言面（SKIP 并写清原因）。
+ *
+ * ## 覆盖
+ *   PRES-001  同账号两个主会话互相出现在花名册
+ *   PRES-002  A 声明主题 → B 声明同主题时收到重叠告警
+ *   PRES-003  A 发消息 → B 收件箱可读 → B 能回复
+ *   PRES-004  主 → 子会话：子会话出现在花名册（subagents 通道可用）
+ *   PRES-005  参谋子会话不出现在花名册（私人旁注纪律）
+ *   PRES-006  第二个账号的会话在 A 的花名册里 0 命中
+ *   PRES-007  跨租户投递被拒（403 或类型化 code，不静默成功）
+ *   PRES-008  别人的/不存在的会话 id → 同一状态码（不泄漏存在性）
+ *   PRES-008b 无 eterna_session cookie → 401
+ *   PRES-009  服务面在场：settings 回生效配置
+ *   PRES-010  重启容器后旧会话仍在花名册（冷会话回填，P3 承诺；--restart）
+ *
+ * ## 明明不做
+ *   - 模型是否「先 declare 再干活」（提示词纪律，非数据面）
+ *   - 被动重叠（tool/call 路径触碰）——需要真实文件操作回合，属独立专题
+ *   - UI 截图（走浏览器，不在本脚本）
+ *
+ * 用法：
+ *   node scripts/verify-presence-e2e.mjs \
+ *     --base http://127.0.0.1:3130 \
+ *     --container eterna-presence-e2e \
+ *     --accounts-file ~/eterna-data/test-presence-e2e/.test-accounts.json \
+ *     [--restart] [--json artifacts/presence-e2e/report.json]
+ *
+ * ## 容器必须与生产同构:两条容易漏的配置
+ * 1. **working_dir 必须是 /data**(= $DSH_HOME)。governance-plugin 读
+ *    `process.cwd()/.eterna/governance.rules.yml`;不设 -w 时 cwd=/ → 它读到
+ *    空/陈旧规则 → presence_* 七工具落 default: ask,而「完全权限」预设 =
+ *    approval never 会把 ask 确定性自动拒,表现为模型调用被
+ *    `the user rejected tool "presence_list"`——看着像工具没注册,其实是治理
+ *    规则没读到。生产 compose 设了 working_dir=/data,测试容器必须一致,
+ *    否则这条 FAIL 是脚手架缺陷而不是产品缺陷。
+ * 2. **规则文件要带 allow-presence 段**:用
+ *    `docker/profile/governance.rules.yml`(仓库基线)或挂到
+ *    `$DSH_HOME/access/governance.rules.yml`(entrypoint 的运维覆盖通道)。
+ *
+ * 参考启动命令(端口 3130/9330,独立卷,绝不碰生产):
+ *   docker run -d --name eterna-presence-e2e -w /data \
+ *     -p 3130:8080 -p 9330:9310 \
+ *     -v $PWD/docker/profile/cordis.patch.yml.template:/repo/docker/profile/cordis.patch.yml.template:ro \
+ *     -v $PWD/tests/fixtures:/fixtures:ro \
+ *     -v ~/eterna-data/test-presence-e2e/e1:/data:rw \
+ *     -e DSH_HOME=/data -e DSH_AGENTS_HOME=/data/agents -e ETERNA_FORM=web \
+ *     -e ETERNA_ACCESS_ADMIN_USER=<admin> -e ETERNA_ACCESS_ADMIN_PASSWORD=<pw> \
+ *     -e ETERNA_TRUSTED_HOST='127.0.0.1:3130 localhost:3130' \
+ *     -e MIMO_API_KEY=<key> -e DEEPSEEK_API_KEY=<key> \
+ *     eterna-agent:presence-e2e4
+ *
+ * 凭据只从 0600 账号文件读入内存，不打印；证据不含明文密钥。
+ */
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  bootTokenFromContainer,
+  bootstrapDshSession,
+  getJson,
+  login,
+  parseArgs,
+  Report,
+  request,
+  rpc,
+  STATUS,
+  verdict,
+} from './rc5-test-client.mjs'
+
+const args = parseArgs(process.argv.slice(2), {
+  base: 'http://127.0.0.1:3130',
+  container: 'eterna-presence-e2e',
+  accountsFile: resolve(process.env.HOME ?? '', 'eterna-data', 'test-presence-e2e', '.test-accounts.json'),
+  json: '',
+  restart: false,
+})
+const BASE = String(args.base)
+const CONTAINER = String(args.container)
+const ACCOUNTS_FILE = String(args.accountsFile)
+
+const report = new Report({
+  suite: 'PRES',
+  env: { base: BASE, container: CONTAINER, restart: Boolean(args.restart) },
+  out: args.json === '' ? undefined : String(args.json),
+})
+
+const PRESENCE_API = '/access/api/presence/'
+
+/* ────────────────────────────── 账号与登录 ────────────────────────────── */
+
+function loadAccounts() {
+  if (!existsSync(ACCOUNTS_FILE)) throw new Error(`测试账号文件不存在: ${ACCOUNTS_FILE}`)
+  const parsed = JSON.parse(readFileSync(ACCOUNTS_FILE, 'utf8'))
+  for (const key of ['admin', 'user_b']) {
+    if (typeof parsed?.[key]?.account !== 'string' || typeof parsed?.[key]?.password !== 'string') {
+      throw new Error(`测试账号文件缺少 ${key}.account/password`)
+    }
+  }
+  return parsed
+}
+
+/** 登录两个账号 + 上游 dsh-auth cookie。 */
+async function loginAll(accounts) {
+  const bootToken = bootTokenFromContainer(CONTAINER)
+  const dshCookie = await bootstrapDshSession(BASE, bootToken)
+  const a = await login(BASE, accounts.admin.account, accounts.admin.password)
+  const b = await login(BASE, accounts.user_b.account, accounts.user_b.password)
+  return { a: `${dshCookie}; ${a.cookie}`, b: `${dshCookie}; ${b.cookie}`, aOnlyEterna: a.cookie }
+}
+
+/* ────────────────────────────── 端点与会话 ────────────────────────────── */
+
+function sleep(ms) {
+  return new Promise(loosen => setTimeout(loosen, ms))
+}
+
+const call = (cookie, method, reqArgs = {}, options = {}) => rpc(BASE, cookie, method, reqArgs, options)
+
+async function createSession(cookie) {
+  for (let i = 0; i < 20; i += 1) {
+    const result = await call(cookie, 'session/create', { request: {} })
+    if (result.ok && typeof result.value?.sessionId === 'string') return result.value.sessionId
+    if (i === 19) throw new Error(`session/create 失败: ${JSON.stringify(result.error ?? result.text).slice(0, 200)}`)
+    await sleep(1000)
+  }
+  throw new Error('unreachable')
+}
+
+async function presenceJson(cookie, action, body) {
+  const response = await request(new URL(`${PRESENCE_API}${action}`, BASE), {
+    method: 'POST',
+    cookie,
+    body,
+    timeoutMs: 30_000,
+  })
+  let parsed
+  try {
+    parsed = JSON.parse(response.text)
+  } catch {
+    parsed = undefined
+  }
+  return { status: response.status, body: parsed, text: response.text }
+}
+
+const snapshot = (cookie, sessionId) => presenceJson(cookie, 'snapshot', { session: sessionId })
+const declare = (cookie, sessionId, topic, paths = []) => presenceJson(cookie, 'declare', { session: sessionId, topic, paths })
+
+/* ────────────────────────────── 读面小工具 ────────────────────────────── */
+
+/** 花名册条目数组（端点响应形状的单一读取点；形状变了只改这里）。 */
+function rosterEntries(body) {
+  return Array.isArray(body?.entries) ? body.entries : []
+}
+
+function rosterHas(body, sessionId) {
+  return rosterEntries(body).some(entry => String(entry.sessionId ?? '') === sessionId)
+}
+
+function overlaps(body) {
+  return Array.isArray(body?.overlaps) ? body.overlaps : []
+}
+
+/** 截断的 shape（证据字符串，不含明文）。 */
+function shape(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  return (text ?? '').slice(0, 300)
+}
+
+/* ────────────────────────────── 用例 ────────────────────────────── */
+
+async function main() {
+  const accounts = loadAccounts()
+  let auth = await loginAll(accounts)
+  const S = {}
+
+  S.a1 = await createSession(auth.a)
+  S.a2 = await createSession(auth.a)
+  S.b1 = await createSession(auth.b)
+
+  await report.run('PRES-001', 'P0', '同账号两个主会话互相出现在花名册', async () => {
+    const snapA1 = await snapshot(auth.a, S.a1)
+    const snapA2 = await snapshot(auth.a, S.a2)
+    return verdict(
+      snapA1.status === 200 && snapA2.status === 200 && rosterHas(snapA1.body, S.a2) && rosterHas(snapA2.body, S.a1),
+      `A1 含 A2=${rosterHas(snapA1.body, S.a2)}；A2 含 A1=${rosterHas(snapA2.body, S.a1)}；status=${snapA1.status}/${snapA2.status}`,
+      `status A1=${snapA1.status} A2=${snapA2.status}；roster A1=${rosterEntries(snapA1.body).length} 条 body=${shape(snapA1.text)}`,
+    )
+  })
+
+  await report.run('PRES-002', 'P0', 'A 声明主题 → B 声明同主题时收到重叠告警', async () => {
+    const first = await declare(auth.a, S.a1, '重构会话投递层', ['packages/presence/src'])
+    const second = await declare(auth.a, S.a2, '重构会话投递层', ['packages/presence/src'])
+    const snap = await snapshot(auth.a, S.a2)
+    return verdict(
+      first.status === 200 && second.status === 200 && overlaps(snap.body).length > 0,
+      `两次声明=${first.status}/${second.status}；重叠=${overlaps(snap.body).length} 条`,
+      `声明 status=${first.status}/${second.status}；重叠=${overlaps(snap.body).length} body=${shape(snap.text)}`,
+    )
+  })
+
+  await report.run('PRES-003', 'P0', 'A 发消息 → B 收件箱可读 → B 能回复', async () => {
+    const outgoing = await presenceJson(auth.a, 'send', { session: S.a1, to: S.a2, text: 'P3 回填已提交，你那边复核一下' })
+    const received = await presenceJson(auth.a, 'inbox', { session: S.a2 })
+    const items = Array.isArray(received.body?.messages) ? received.body.messages : []
+    const messageId = items[0]?.id
+    const reply = typeof messageId === 'string'
+      ? await presenceJson(auth.a, 'reply', { session: S.a2, to: S.a1, text: '收到，我看一下', replyTo: messageId })
+      : { status: 0 }
+    return verdict(
+      outgoing.status === 200 && received.status === 200 && reply.status === 200,
+      `发送=${outgoing.status} 收件箱=${received.status}(${items.length} 条) 回复=${reply.status}`,
+      `发送=${outgoing.status} 收件箱=${received.status}(${items.length} 条) 回复=${reply.status} body=${shape(outgoing.text)}`,
+    )
+  })
+
+  await report.run('PRES-004', 'P1', '主 → 子会话：子会话出现在花名册（subagents 通道可用）', async () => {
+    // 本用例需要模型真的派一个子会话 —— 这是全脚本唯一依赖模型行为的环节。
+    // 因此「模型没派」记 SKIP 不记 FAIL：它证明的是模型的选择，不是本次改动对错。
+    // 反过来一旦子会话起来了而它没进花名册 / 不可投递,就是本功能的真缺陷(FAIL)。
+    const prompt = 'Use the session tools to spawn exactly one subagent session with a simple prompt. Then stop.'
+    const submitted = await call(auth.a, 'session/prompt', {
+      request: {
+        requestId: `pres-e2e-${Date.now()}`,
+        sessionId: S.a1,
+        mode: 'queue',
+        clientTimeZone: 'Asia/Shanghai',
+        content: [{ type: 'text', text: prompt }],
+      },
+    })
+    if (!submitted.ok) {
+      return { status: STATUS.FAIL, detail: `session/prompt 失败: ${shape(submitted.error ?? submitted.text)}` }
+    }
+    const child = await waitForSubsession(auth.a, S.a1, 180_000).catch(() => undefined)
+    if (child === undefined) {
+      return { status: STATUS.SKIP, detail: '模型本轮没有派子会话（非功能缺陷；重跑或手工触发即可验渠道）' }
+    }
+    const snap = await snapshot(auth.a, S.a1)
+    return verdict(
+      rosterHas(snap.body, child),
+      `子会话=${child} 在花名册=True`,
+      `子会话 ${child} 起来了但不在花名册:${shape(snap.text)}`,
+    )
+  })
+
+  await report.run('PRES-005', 'P1', '参谋子会话不出现在花名册（私人旁注纪律）', async () => {
+    if (!serviceHasAdviser()) {
+      return { status: STATUS.SKIP, detail: '本实例 profile 未含 eterna-adviser；纪律回归留给装了参谋的形态' }
+    }
+    const snap = await snapshot(auth.a, S.a1)
+    const adviserish = rosterEntries(snap.body).filter(entry => /--adviser-\d+$/.test(String(entry.sessionId ?? '')))
+    return verdict(adviserish.length === 0, '花名册里参谋条目 0 条', `发现 ${adviserish.length} 条：${adviserish.map(item => item.sessionId).join(',')}`)
+  })
+
+  await report.run('PRES-006', 'P0', '第二个账号的会话在 A 的花名册里 0 命中', async () => {
+    const snap = await snapshot(auth.a, S.a1)
+    const leaked = rosterEntries(snap.body).filter(entry => String(entry.sessionId ?? '') === S.b1)
+    return verdict(leaked.length === 0, '0 命中', `B 的会话泄漏进 A 花名册：${leaked.map(item => item.sessionId).join(',')}`)
+  })
+
+  await report.run('PRES-007', 'P0', '跨租户投递被拒（403 或类型化 code，不静默成功）', async () => {
+    const crossSend = await presenceJson(auth.a, 'send', { session: S.a1, to: S.b1, text: '跨租户探测' })
+    const code = crossSend.body?.code
+    return verdict(
+      crossSend.status === 403 || typeof code === 'string',
+      `status=${crossSend.status}${typeof code === 'string' ? ` code=${code}` : ''}`,
+      `跨租户投递未被拒：status=${crossSend.status} body=${shape(crossSend.text)}`,
+    )
+  })
+
+  await report.run('PRES-008', 'P0', '别人的/不存在的会话 id → 同一状态码（不泄漏存在性）', async () => {
+    const foreign = await snapshot(auth.a, S.b1)
+    const missing = await snapshot(auth.a, 'session-does-not-exist-xyz')
+    return verdict(foreign.status === missing.status && foreign.status === 404, `跨账号=${foreign.status} 不存在=${missing.status}`, `跨账号=${foreign.status} 不存在=${missing.status}（两者必须相同且为 404）`)
+  })
+
+  await report.run('PRES-008b', 'P0', '无 eterna_session cookie → 401', async () => {
+    // 故意不带任何 cookie（request() 在 cookie 为空串时不发 header）。
+    const bare = await request(new URL(`${PRESENCE_API}snapshot`, BASE), {
+      method: 'POST', cookie: '', body: { session: S.a1 },
+    })
+    return verdict(bare.status === 401, `status=${bare.status}`, `未鉴权请求未被拒：${bare.status}`)
+  })
+
+  await report.run('PRES-004b', 'P0', 'presence_* 工具已注册（模型真的调得动）', async () => {
+    // 这条用例是「装配期契约」的唯一可靠探针:端点全绿不代表工具注册了——
+    // 缺 inject 时 cordis 拦截 ctx.tools 访问,apply 静默降级,端点照常工作,
+    // 而模型侧七工具完全不存在。只有让模型真的调一次才能证伪/证实。
+    const created = await createSession(auth.a)
+    const submitted = await call(auth.a, 'session/prompt', {
+      request: {
+        requestId: `pres-tools-${Date.now()}`,
+        sessionId: created,
+        mode: 'queue',
+        clientTimeZone: 'Asia/Shanghai',
+        content: [{ type: 'text', text: 'Call the presence_list tool right now with no arguments. One tool call, then report what it returned and stop.' }],
+      },
+    })
+    if (!submitted.ok) return { status: STATUS.FAIL, detail: `session/prompt 失败: ${shape(submitted.error ?? submitted.text)}` }
+    const outcome = await waitForToolCall(auth.a, created, /presence_/, 180_000)
+    if (outcome === undefined) {
+      return { status: STATUS.FAIL, detail: '模型回合内没有出现任何 presence_* 工具调用（工具可能未注册）' }
+    }
+    if (outcome.isError === true) {
+      return { status: STATUS.FAIL, detail: `presence_* 被调用了但报错: ${shape(outcome.text)}` }
+    }
+    return { status: STATUS.PASS, detail: `工具 ${outcome.name} 调用成功，结果 ${shape(outcome.text)}` }
+  })
+
+  await report.run('PRES-009', 'P1', '服务面在场：settings 回生效配置', async () => {
+    const settings = await presenceJson(auth.a, 'settings', {})
+    return verdict(
+      settings.status === 200 && typeof settings.body?.defaultMode === 'string',
+      `status=200 defaultMode=${String(settings.body?.defaultMode)}`,
+      `status=${settings.status} body=${shape(settings.text)}`,
+    )
+  })
+
+  await report.run('PRES-010', 'P0', '重启容器后旧会话仍在花名册（冷会话回填）', async () => {
+    if (!args.restart) {
+      return { status: STATUS.SKIP, detail: '未传 --restart；活 Agent 全清正是回填要覆盖的场景' }
+    }
+    execFileSync('docker', ['restart', CONTAINER], { stdio: 'inherit', timeout: 180_000 })
+    await waitReady()
+    auth = await loginAll(accounts)
+    // 回填是**异步**的(启动延迟 3s + listSessions 落盘扫描),所以「重启后能看到旧会话」
+    // 是有限时承诺,不是瞬时承诺:在窗口内轮询到即 PASS。窗口给 90s(远大于实测,
+    // 也容得下磁盘慢的机器)。
+    const outcome = await pollRoster(auth.a, S.a2, S.a1, 90_000)
+    return verdict(outcome.found, `重启后 ${outcome.elapsedMs}ms 内花名册重新含 A1`, `90s 内未恢复 A1:${outcome.last}`
+    )
+  })
+
+  // finish() 自己决定退出码;这里不再重复读写(否则二次 finish 会把报告写坏)。
+  report.finish()
+}
+
+/* ────────────────────────────── 辅助 ────────────────────────────── */
+
+/** 本实例是否有 adviser 插件行（读 profile 渲染产物）。 */
+function serviceHasAdviser() {
+  try {
+    const out = execFileSync('docker', ['exec', CONTAINER, 'sh', '-c',
+      'grep -l "eterna-adviser" /data/profiles/*/cordis.patch.yml 2>/dev/null | head -1'],
+    { encoding: 'utf8', timeout: 30_000 })
+    return out.trim() !== ''
+  } catch {
+    return false
+  }
+}
+
+/** 从 session/events 里找 origin=subagent 的会话 id。 */
+async function waitForSubsession(cookie, parentSessionId, timeoutMs) {
+  const t0 = Date.now()
+  for (;;) {
+    const page = await call(cookie, 'session/events', { request: { address: { kind: 'session', sessionId: parentSessionId }, maxMessages: 500 } })
+    const records = Array.isArray(page.value?.records) ? page.value.records : []
+    for (const record of records) {
+      const header = record?.event?.data?.header ?? record?.header
+      if (String(header?.origin ?? '') === 'subagent' && typeof header?.id === 'string' && header.id !== parentSessionId) {
+        return header.id
+      }
+    }
+    if (Date.now() - t0 > timeoutMs) throw new Error(`等不到子会话（${timeoutMs}ms）`)
+    await sleep(2000)
+  }
+}
+
+/** 等容器可服务「完整登录链」:健康探针只说明 web 在,不说明会话密钥/cookie 可用。 */
+/**
+ * 等某会话里出现匹配的工具调用,并返回其工具结果。
+ *
+ * @returns `{ name, isError, text }`;超时返回 undefined(不是抛出——由用例判 FAIL)。
+ */
+async function waitForToolCall(cookie, sessionId, namePattern, timeoutMs) {
+  const t0 = Date.now()
+  for (;;) {
+    const page = await call(cookie, 'session/events', {
+      request: { address: { kind: 'session', sessionId }, maxMessages: 500 },
+    })
+    const records = Array.isArray(page.value?.records) ? page.value.records : []
+    const calls = records.filter(record => String(record.event?.type ?? '') === 'tool/call')
+    const results = records.filter(record => String(record.event?.type ?? '') === 'tool/result')
+    for (const entry of calls) {
+      const name = String(entry.event?.data?.name ?? '')
+      if (!namePattern.test(name)) continue
+      // 找同名 callId 的结果（同一步内成对出现）
+      const callId = entry.event?.data?.callId
+      const result = results.find(item => String(item.event?.data?.message?.source?.callId ?? '') === String(callId))
+      const text = result === undefined ? '' : JSON.stringify(result.event?.data?.message?.content ?? '').slice(0, 400)
+      if (result === undefined) {
+        // 调用发生但结果还没落盘：继续等
+        break
+      }
+      return { name, isError: result.event?.data?.message?.isError === true, text }
+    }
+    if (Date.now() - t0 > timeoutMs) return undefined
+    await sleep(3000)
+  }
+}
+
+async function waitReady() {
+  const t0 = Date.now()
+  for (;;) {
+    try {
+      await getJson(BASE, '/', { timeoutMs: 5000 })
+      return
+    } catch {
+      if (Date.now() - t0 > 180_000) throw new Error('容器重启后未恢复健康')
+      await sleep(2000)
+    }
+  }
+}
+
+/**
+ * 轮询花名册直到出现目标会话(回填是异步预热,给窗口而不是要求瞬时)。
+ *
+ * @returns found/elapsedMs/last(最后一次响应摘要,失败时作证据)。
+ */
+async function pollRoster(cookie, viewerSessionId, targetSessionId, timeoutMs) {
+  const t0 = Date.now()
+  let last = '无响应'
+  for (;;) {
+    const snap = await snapshot(cookie, viewerSessionId)
+    if (snap.status === 200) {
+      last = `200 / ${rosterEntries(snap.body).length} 条`
+      if (rosterHas(snap.body, targetSessionId)) return { found: true, elapsedMs: Date.now() - t0, last }
+    } else {
+      last = `${snap.status} ${shape(snap.text)}`
+    }
+    if (Date.now() - t0 > timeoutMs) return { found: false, elapsedMs: Date.now() - t0, last }
+    await sleep(3000)
+  }
+}
+
+main().catch((error) => {
+  // 只在一个地方收口异常:先记一条 FAIL 再 finish(exitCode 由 finish 决定)。
+  report.add('PRES-999', 'P0', STATUS.FAIL, '脚本异常', error instanceof Error ? error.message : String(error))
+  report.finish()
+})
