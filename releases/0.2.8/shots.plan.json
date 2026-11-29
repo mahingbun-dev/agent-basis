@@ -1,0 +1,131 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "expert",
+      "file": "01-expert.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "技能",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-skills-page]",
+          "timeout": 20000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "技能市场",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-market-entry]",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1000
+        },
+        {
+          "evalJs": "(() => { const sel = document.querySelector('#ea-market-source'); const opt = Array.from(sel.options).find(o => o.textContent.includes('精选')); sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); return sel.value; })()"
+        },
+        {
+          "waitForText": "已显示",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1200
+        }
+      ]
+    },
+    {
+      "id": "installed",
+      "file": "02-installed.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "技能",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-skills-page]",
+          "timeout": 20000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "技能市场",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-market-entry]",
+          "timeout": 30000
+        },
+        {
+          "evalJs": "(() => { const sel = document.querySelector('#ea-market-source'); const opt = Array.from(sel.options).find(o => o.textContent.includes('精选')); sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); return sel.value; })()"
+        },
+        {
+          "waitForText": "已显示",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1000
+        },
+        {
+          "click": {
+            "selector": "[data-eterna-market-install=personal]"
+          }
+        },
+        {
+          "waitForText": "已安装",
+          "timeout": 30000
+        },
+        {
+          "click": {
+            "text": "我的技能",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-skill]",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 800
+        }
+      ]
+    }
+  ]
+}

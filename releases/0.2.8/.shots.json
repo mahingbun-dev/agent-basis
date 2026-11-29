@@ -1,0 +1,15 @@
+{
+  "version": "0.2.8",
+  "form": "base",
+  "capturedAt": "2026-11-29T16:22:42.782Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-expert.webp": "0be0d49fafde738b41172418337a2f20df78ac8eec729e0980abf2e4eae46243",
+    "02-installed.webp": "4a7bab450fdf9ad17b6440225ac1955d56c160caaa364da4ac2bf36cab9b8e56"
+  },
+  "skipped": []
+}
