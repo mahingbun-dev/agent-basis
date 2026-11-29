@@ -1,0 +1,25 @@
+{
+  "ranAt": "2026-11-29T17:29:09.184Z",
+  "base": "local eterna-web profile (port 0)",
+  "checks": [
+    "login",
+    "install+mount(ui.rev)",
+    "http:list/bundle-rewrite/data-plane",
+    "browser-host-load+section+data",
+    "disable-unmount"
+  ],
+  "screenshots": [
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-dark-1440.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-dark-390.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-dark-900.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-light-1440.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-light-390.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/my-plugins-light-900.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-dark-1440.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-dark-390.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-dark-900.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-light-1440.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-light-390.png",
+    "gui-test-screenshots/tenant-ui-plugin-1130/ui-section-light-900.png"
+  ]
+}

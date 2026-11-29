@@ -2,15 +2,16 @@
  * T6 装载器(2026-11-18):个人/共享工具插件的进程内 mount——闭合 user-plugins.ts
  * 头注声明的「一期边界」(P4-T6 只做记账+清单下发,mount 面留后续任务,挂点即本文件)。
  *
- * 装载契约(个人层与共享层统一,仅工具型):
+ * 装载契约(个人层与共享层统一):
  * - 目录含 package.json,`main`(缺省 `index.js`)指向纯 JS 入口(.js/.mjs);
  * - 入口导出 `apply(ctx)`(命名导出或 default 导出对象上皆可)+ 可选 `inject`
- *   (只允许缺省或 `['tools']`,越权即拒载);
- * - manifest 带 `dsh.client`(UI 半边)或 `dsh.bundle.patch`(bundle)→ 拒载:
- *   个人层不承载 UI/服务型,报错指引 admin bundle 安装(P3b)。
+ *   (只允许 `tools` / `http` 子集,越权即拒载);
+ * - manifest 可带 `dsh.client`(UI 半边,2026-11-30 起支持;工件契约见
+ *   tenant-plugin-client.ts)——装载成功后浏览器经 access 的 UI 宿主热加载;
+ * - manifest 带 `dsh.bundle.patch`(bundle)→ 仍拒载:patch/profile 行面不属个人层。
  *
  * 受限 ctx(非沙箱——tenant-realm.md 既定口径「isolate 是服务作用域,不是沙箱」):
- * 插件代码拿到的合成对象只有 `tools.register` 包装面,注册时自动:
+ * 插件代码拿到的合成对象只有 `tools.register` 与 `http.register` 两个包装面,注册时自动:
  * 1. 工具名命名空间 `user_<account>_<原名>`(共享层复用原作者账号段;非法字符转
  *    `_`;撞名拒载不静默——工具目录是全局层,同名注册宿主直接抛错);
  * 2. 附加 `when` 谓词做归属可见性(个人=仅 owner 会话;共享=恒可见;activation
@@ -18,7 +19,7 @@
  * 3. disposer 收进装载器账本,unmount 全量回收——启停/移除即时生效,零重启。
  *
  * 生命周期:mount(读 manifest→校验→动态 import(带 ?t= 破 ESM 缓存)→apply)→
- * stateOf 供 list 路由下发 mounted/tools/error;bootScan 读 DB(个人 enabled 行+
+ * stateOf 供 list 路由下发 mounted/tools/ui/error;bootScan 读 DB(个人 enabled 行+
  * 共享 enabled 行)重启后自动重挂——持久化在账本,不依赖 profile patch/hmr。
  * 单插件装载失败只记 state+审计,绝不炸 boot(宿主插件装载纪律的租户层对应)。
  */
@@ -27,6 +28,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { AccessAuditEvent } from './audit.ts'
 import type { UserStore } from './store.ts'
+import { resolveClientHalf, type TenantClientHalf } from './tenant-plugin-client.ts'
 import { normalizeToolParameters } from './tool-schema.ts'
 
 /** when 谓词的 activation 形态(上游 ToolActivationContext 的结构子集)。 */
@@ -44,6 +46,26 @@ export interface TenantPluginToolsFace {
   ): () => void
 }
 
+/** 数据面请求(宿主已解析身份与归属;插件不得自行解释 user)。 */
+export interface TenantPluginHttpRequest {
+  readonly path: string
+  readonly args: unknown
+  readonly user: { readonly id: number; readonly account: string }
+}
+
+/** 数据面处理函数:返回 JSON 可序列化值;抛错由装载器折成 500 文案。 */
+export type TenantPluginHttpHandler = (request: TenantPluginHttpRequest) => unknown
+
+/** 插件侧 http 注册面(路径为插件内相对子路径,如 `items` / `items/list`)。 */
+export interface TenantPluginHttpFace {
+  register(path: string, handler: TenantPluginHttpHandler): () => void
+}
+
+/** 数据面派发结果(接入层按 code 映射 HTTP 状态)。 */
+export type TenantPluginHttpResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly code: 'tenant/not-found' | 'tenant/denied' | 'tenant/internal'; readonly message: string }
+
 /** 装载器依赖(结构面;store 取窄子集,测试可换假件)。 */
 export interface TenantPluginLoaderDeps {
   readonly store: Pick<UserStore, 'allEnabledUserPlugins' | 'sharedPlugins' | 'getUserById'>
@@ -57,23 +79,35 @@ export interface TenantPluginLoaderDeps {
 export interface TenantPluginMountResult {
   readonly ok: boolean
   readonly tools?: readonly string[]
+  readonly ui?: { readonly rev: string }
   readonly error?: string
 }
 
 export interface TenantPluginState {
   readonly mounted: boolean
   readonly tools: readonly string[]
+  /** 客户端半边(挂载成功且 manifest 声明 dsh.client 时存在)。 */
+  readonly ui?: { readonly rev: string }
   readonly error?: string
 }
 
 interface MountRecord {
   readonly names: string[]
   readonly disposers: Array<() => void>
+  /** 层与归属(数据面鉴权;共享层 ownerUserId 缺省)。 */
+  readonly layer: TenantPluginLayer
+  readonly ownerUserId: number | undefined
+  /** 客户端半边(路径供 bundle 路由现读;rev 供列表缓存击穿)。 */
+  readonly clientHalf: TenantClientHalf | undefined
+  readonly http: Map<string, TenantPluginHttpHandler>
   state: TenantPluginState
 }
 
 /** 工具名合法字符(与宿主保留名检查同口径的宽松子集)。 */
 const TOOL_NAME_PATTERN = /^[\w][\w.-]{0,63}$/u
+
+/** 数据面子路径(相对插件根;禁止 `..`/空段/前导斜杠)。 */
+const HTTP_PATH_PATTERN = /^[\w][\w.-]{0,63}(\/[\w.-]{1,64})*$/u
 
 /** 账号段 → 工具名命名空间段(白名单外字符一律转 `_`)。 */
 function namespaceSegment(account: string): string {
@@ -88,6 +122,15 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
   unmount(pluginId: string, layer?: TenantPluginLayer): void
   bootScan(): Promise<void>
   stateOf(pluginId: string, layer?: TenantPluginLayer): TenantPluginState
+  /** 客户端半边(挂载成功才有;bundle 路由现读文件用)。 */
+  uiOf(pluginId: string, layer?: TenantPluginLayer): (TenantClientHalf & { readonly layer: TenantPluginLayer }) | undefined
+  /** 数据面派发:个人=仅属主;共享=任意登录用户。 */
+  dispatchHttp(
+    pluginId: string,
+    path: string,
+    args: unknown,
+    user: { readonly id: number; readonly account: string },
+  ): Promise<TenantPluginHttpResult>
   dispose(): void
 } {
   // 键 = 层+pluginId:同一插件「个人副本」与「转内置共享副本」互不干扰——
@@ -123,8 +166,22 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     unmountKey(mountKey(pluginId, layer))
   }
 
+  /** 记一条未挂载状态(失败隔离:不炸 boot,原因经 state 下发给 UI/工具)。 */
+  const failMount = (
+    key: string, pluginId: string, dir: string, layer: TenantPluginLayer,
+    ownerUserId: number | undefined, reason: string,
+  ): void => {
+    mounts.set(key, {
+      names: [], disposers: [], layer, ownerUserId, clientHalf: undefined, http: new Map(),
+      state: { mounted: false, tools: [], error: reason },
+    })
+    auditMount('mount.rejected', pluginId, { reason, dir })
+  }
+
   /** 读 manifest 并校验装载契约(返回错误文案;通过时返回解析结果)。 */
-  function readContract(dir: string): { readonly name: string; readonly entry: string } | string {
+  function readContract(
+    dir: string,
+  ): { readonly name: string; readonly entry: string; readonly ui: TenantClientHalf | undefined } | string {
     const manifestPath = join(dir, 'package.json')
     if (!existsSync(manifestPath)) return `缺少 package.json:${dir}`
     let manifest: unknown
@@ -136,15 +193,16 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     if (typeof manifest !== 'object' || manifest === null) return 'package.json 必须是对象'
     const record = manifest as Record<string, unknown>
     if (typeof record.name !== 'string' || record.name === '') return 'package.json 缺少 name'
-    // fail-closed:UI 半边/bundle 不是个人层承载面(诚实边界,指引 P3b admin 路径)
     const dsh = typeof record.dsh === 'object' && record.dsh !== null ? (record.dsh as Record<string, unknown>) : undefined
-    if (dsh?.client !== undefined) return 'manifest 带 dsh.client(UI 插件):个人层仅承载工具型插件;UI 插件请由管理员走 bundle 安装'
-    if (dsh?.bundle !== undefined) return 'manifest 带 dsh.bundle(bundle 插件):个人层仅承载工具型插件;请由管理员走 bundle 安装'
+    // bundle(patch/profile 行面)仍非个人层承载面;UI 半边自 2026-11-30 起支持。
+    if (dsh?.bundle !== undefined) return 'manifest 带 dsh.bundle(bundle 插件):个人层不承载 bundle;请由管理员走 bundle 安装'
+    const ui = resolveClientHalf(dir, record)
+    if (typeof ui === 'string') return ui
     const mainField = typeof record.main === 'string' && record.main !== '' ? record.main : 'index.js'
     if (!/\.(js|mjs)$/u.test(mainField)) return `main 必须指向 .js/.mjs 纯 JS 入口(当前:${mainField};TS 请先编译)`
     const entry = join(dir, mainField)
     if (!existsSync(entry)) return `入口文件不存在:${entry}`
-    return { name: record.name, entry }
+    return { name: record.name, entry, ui }
   }
 
   /** 装载入口模块并展开 apply/inject(命名导出与 default 导出双兼容)。 */
@@ -170,28 +228,28 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     const tools = deps.readTools()
     if (tools === undefined || typeof tools.register !== 'function') {
       const error = '宿主 tools 服务未就绪,装载器惰性'
-      mounts.set(key, { names: [], disposers: [], state: { mounted: false, tools: [], error } })
+      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, error)
       return { ok: false, error }
     }
     const contract = readContract(opts.dir)
     if (typeof contract === 'string') {
-      mounts.set(key, { names: [], disposers: [], state: { mounted: false, tools: [], error: contract } })
-      auditMount('mount.rejected', pluginId, { reason: contract, dir: opts.dir })
+      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, contract)
       return { ok: false, error: contract }
     }
     const half = await importHostHalf(contract.entry)
     if (typeof half === 'string') {
-      mounts.set(key, { names: [], disposers: [], state: { mounted: false, tools: [], error: half } })
-      auditMount('mount.rejected', pluginId, { reason: half, dir: opts.dir })
+      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, half)
       return { ok: false, error: half }
     }
     if (half.inject !== undefined && half.inject !== null) {
       const inject = half.inject as unknown
-      const allowed = Array.isArray(inject) && inject.length <= 1 && (inject.length === 0 || inject[0] === 'tools')
+      const allowedKeys = new Set(['tools', 'http'])
+      const allowed = Array.isArray(inject)
+        && inject.every(item => typeof item === 'string' && allowedKeys.has(item))
+        && new Set(inject).size === inject.length
       if (!allowed) {
-        const error = `inject 越权:${JSON.stringify(inject)}(个人层仅允许 ['tools'])`
-        mounts.set(key, { names: [], disposers: [], state: { mounted: false, tools: [], error } })
-        auditMount('mount.rejected', pluginId, { reason: error, dir: opts.dir })
+        const error = `inject 越权:${JSON.stringify(inject)}(个人层仅允许 ['tools'] / ['http'] / ['tools','http'])`
+        failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, error)
         return { ok: false, error }
       }
     }
@@ -240,22 +298,79 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
       })
       return dispose
     }
-    // 受限 ctx:只有 tools.register 包装面——插件拿不到 webServer/reflect/原始 ctx。
-    const restrictedCtx = { tools: { register } }
+    // 受限 ctx:只有 tools.register 与 http.register 两个包装面——插件拿不到
+    // webServer/reflect/原始 ctx。数据面路径恒挂在 access 的属主守卫下
+    // (/access/api/my-plugins/http),插件不接触原始 HTTP。
+    const httpHandlers = new Map<string, TenantPluginHttpHandler>()
+    const registerHttp = (path: string, handler: TenantPluginHttpHandler): (() => void) => {
+      if (typeof path !== 'string' || !HTTP_PATH_PATTERN.test(path)) {
+        throw new Error(`数据面路径非法:${JSON.stringify(path)}(须为插件内相对子路径,字母数字 ._- 与 /,禁 ..)`)
+      }
+      if (typeof handler !== 'function') throw new Error('数据面 handler 必须是函数')
+      if (httpHandlers.has(path)) throw new Error(`数据面路径重复注册:${path}`)
+      httpHandlers.set(path, handler)
+      return () => { httpHandlers.delete(path) }
+    }
+    const httpFace: TenantPluginHttpFace = { register: registerHttp }
+    const restrictedCtx = { tools: { register }, http: httpFace }
     try {
       ;(half.apply as (ctx: unknown) => unknown)(restrictedCtx)
     } catch (error) {
       for (const dispose of disposers.splice(0).reverse()) dispose()
       for (const name of names) takenNames.delete(name)
       const reason = `apply 执行失败:${error instanceof Error ? error.message : String(error)}`
-      mounts.set(key, { names: [], disposers: [], state: { mounted: false, tools: [], error: reason } })
-      auditMount('mount.rejected', pluginId, { reason, dir: opts.dir })
+      failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, reason)
       return { ok: false, error: reason }
     }
-    const record: MountRecord = { names, disposers, state: { mounted: true, tools: names } }
+    const ui = contract.ui === undefined ? undefined : { rev: contract.ui.rev }
+    const record: MountRecord = {
+      names, disposers, layer, ownerUserId: opts.ownerUserId,
+      clientHalf: contract.ui, http: httpHandlers,
+      state: { mounted: true, tools: names, ...(ui !== undefined ? { ui } : {}) },
+    }
     mounts.set(key, record)
-    auditMount('mount', pluginId, { dir: opts.dir, tools: names, personal: opts.ownerUserId !== undefined })
-    return { ok: true, tools: names }
+    auditMount('mount', pluginId, {
+      dir: opts.dir, tools: names, personal: opts.ownerUserId !== undefined,
+      ...(ui !== undefined ? { ui: ui.rev } : {}),
+    })
+    return { ok: true, tools: names, ...(ui !== undefined ? { ui } : {}) }
+  }
+
+  const uiOf = (pluginId: string, layer: TenantPluginLayer = 'personal'): (TenantClientHalf & { readonly layer: TenantPluginLayer }) | undefined => {
+    const record = mounts.get(mountKey(pluginId, layer))
+    if (record === undefined || record.clientHalf === undefined || !record.state.mounted) return undefined
+    return { ...record.clientHalf, layer: record.layer }
+  }
+
+  /**
+   * 数据面派发。归属口径:调用者是个人行属主 → 个人层;否则只有共享(转内置)
+   * 装载可用。个人行对非属主按"不存在"回 404(不泄露他人插件存在性)。
+   */
+  const dispatchHttp = async (
+    pluginId: string,
+    path: string,
+    args: unknown,
+    user: { readonly id: number; readonly account: string },
+  ): Promise<TenantPluginHttpResult> => {
+    const personal = mounts.get(mountKey(pluginId, 'personal'))
+    const shared = mounts.get(mountKey(pluginId, 'shared'))
+    const personalMine = personal !== undefined && personal.ownerUserId === user.id && personal.state.mounted
+    const chosen = personalMine ? personal : (shared !== undefined && shared.state.mounted ? shared : undefined)
+    if (chosen === undefined) return { ok: false, code: 'tenant/not-found', message: '插件未装载' }
+    if (!personalMine && chosen.layer === 'personal') {
+      return { ok: false, code: 'tenant/not-found', message: '插件未装载' }
+    }
+    const handler = chosen.http.get(path)
+    if (handler === undefined) return { ok: false, code: 'tenant/not-found', message: `接口不存在:${path}` }
+    try {
+      return { ok: true, value: await handler({ path, args, user }) }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'tenant/internal',
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
   }
 
   /** 启动期扫描:个人 enabled 行按 owner mount;共享 enabled 行全局 mount。单插件失败只记状态+审计,不炸 boot;
@@ -282,6 +397,8 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     unmount,
     bootScan,
     stateOf,
+    uiOf,
+    dispatchHttp,
     dispose(): void {
       for (const key of [...mounts.keys()]) unmountKey(key)
     },

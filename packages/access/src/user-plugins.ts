@@ -48,10 +48,16 @@ export interface UserPluginLoader {
   mount(pluginId: string, opts: { readonly dir: string; readonly ownerUserId?: number }): Promise<{
     readonly ok: boolean
     readonly tools?: readonly string[]
+    readonly ui?: { readonly rev: string }
     readonly error?: string
   }>
   unmount(pluginId: string, layer?: 'personal' | 'shared'): void
-  stateOf(pluginId: string, layer?: 'personal' | 'shared'): { readonly mounted: boolean; readonly tools: readonly string[]; readonly error?: string }
+  stateOf(pluginId: string, layer?: 'personal' | 'shared'): {
+    readonly mounted: boolean
+    readonly tools: readonly string[]
+    readonly ui?: { readonly rev: string }
+    readonly error?: string
+  }
 }
 
 function frame(rpcId: string, result: unknown): Response {
@@ -95,7 +101,12 @@ export interface InstallOutcome {
   readonly pluginId?: string
   readonly dir?: string
   readonly error?: string
-  readonly mount?: { readonly ok: boolean; readonly tools?: readonly string[]; readonly error?: string }
+  readonly mount?: {
+    readonly ok: boolean
+    readonly tools?: readonly string[]
+    readonly ui?: { readonly rev: string }
+    readonly error?: string
+  }
 }
 
 /**
@@ -155,6 +166,8 @@ export function registerUserPluginRoutes(
         mounted: state?.mounted ?? false,
         tools: state?.tools ?? [],
         mountError: state?.error,
+        // 客户端半边(2026-11-30):「我的插件」行内「含界面」徽标的数据源。
+        ui: state?.ui !== undefined,
       }
     })
     return okFrame(rpcId, { items })

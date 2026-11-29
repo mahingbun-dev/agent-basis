@@ -155,13 +155,13 @@ sleep 15; grep -icE "skipping|incompatible" /tmp/eterna-web-app.log   # 0 = 装�
 
 ## 6. 创造模式专属须知
 
-- **EternaAgent 部署中 plugin_manager/plugin_market 已裁切(2026-11-09 三方准入红线;2026-11-18 用户裁定不回加)**——上游 `install_bundle` 指令在本部署不可执行。个人工具型插件走 `install_personal_plugin`(进程内即时装载,免审批免重启,仅本人会话可见),契约见 `references/personal-tools.md`(品牌技能 fork)与 `docs/dev/tenant-plugins.md`;最小模板 `packages/brand/skills/cordis-plugin-development/templates/personal-tool/`。
+- **EternaAgent 部署中 plugin_manager/plugin_market 已裁切(2026-11-09 三方准入红线;2026-11-18 用户裁定不回加)**——上游 `install_bundle` 指令在本部署不可执行。个人插件(工具 + 可选 UI 半边)走 `install_personal_plugin`(进程内即时装载,免审批免重启,仅本人会话可见),契约见 `references/personal-tools.md`(品牌技能 fork)与 `docs/dev/tenant-plugins.md`;模板 `packages/brand/skills/dsh-doc/templates/personal-tool/`(纯工具)与 `templates/personal-ui/`(工具 + 数据面 + 设置分区界面)。
 - 全员可用 = 「插件」页「我的插件」标签发起「转内置」(admin 审批/直转),通过后即刻全员生效(共享工具分区可启停)。
-- UI/bundle 型插件不在个人层装载范围,需管理员手工 bundle 安装(上游 installBundle 语义:本地目录 link 进 profile + hmr 热应用;容器缺 pnpm 时不可用,诚实边界见 docs/dev/tenant-plugins.md §4)。
+- **UI 半边(2026-11-30 起)**:manifest 声明 `dsh.client` + `exports["./client"]`;工件是 `window.__ModuleLoader__.load({ id: "__ETERNA_TENANT_MODULE_ID__", factory })` 闭包工厂,浏览器宿主按清单热加载(装/启停即刻装卸,改客户端文件刷新页面即生效);数据面用受限 `ctx.http.register(path, handler)`(挂 `/access/api/my-plugins/http`,按属主鉴权)。`dsh.bundle.patch` 仍不在个人层范围,需管理员手工 bundle 安装。
 - plugin_manager 在上游非裁切部署中安装**需逐次审批**;build-script(pnpm approve-scripts)同审;`compatibility.json` 豁免需显式 accept-risk。
 - 无 HMR 的 profile 改动报 `restart-required`——重启后生效,不是 bug。
 - 自修改/装卸插件是**高危面**:生产 profile 建议禁用 plugin_manager 行(bundles 里 `disabled: true`),只在开发 profile 开放。
-- **一键发布到官方插件市场(2026-11-19)**:agent 工具 `submit_plugin_to_market` 把本人 plugins 根下的工具插件自动送进 [eterna-plugins](https://github.com/mahingbun-dev/eterna-plugins)——bundle 化改写(清单重写/wrapper 入口/insert 补丁行)→ 仓库分支两段 commit(bundle+索引,索引钉 bundle SHA)→ `validate.mjs` 零漂移校验 → push 分支 → 开 PR。**main 有分支保护,永不直推**;CI(validate)绿 → 人工合并 PR → 发现页刷新即可给全员安装。范围边界:仅工具型(UI 型 dsh.client 拒发);TS 源拒发(个人层契约本就要求纯 JS);凭据走 `ETERNA_MARKET_GITHUB_TOKEN`(.env 注入,缺席=发布停在本地 commit 并返回手动 PR 链接)。实现:`packages/access/src/market-publish.ts` + `publish-tool.ts`。
+- **一键发布到官方插件市场(2026-11-19;2026-11-30 起支持 UI 半边)**:agent 工具 `submit_plugin_to_market` 把本人 plugins 根下的插件自动送进 [eterna-plugins](https://github.com/mahingbun-dev/eterna-plugins)——bundle 化改写(清单重写/wrapper 入口/insert 补丁行/UI 工件保留与占位符改写为市场包名)→ 仓库分支两段 commit(bundle+索引,索引钉 bundle SHA)→ `validate.mjs` 零漂移校验 → push 分支 → 开 PR。**main 有分支保护,永不直推**;CI(validate)绿 → 人工合并 PR → 发现页刷新即可给全员安装。范围边界:UI 半边须 `dsh.client.inject` 非空 + 工件含注册键占位符;使用个人数据面 `ctx.http` 的插件拒发(市场 bundle 无该面);TS 源拒发(个人层契约本就要求纯 JS);凭据走 `ETERNA_MARKET_GITHUB_TOKEN`(.env 注入,缺席=发布停在本地 commit 并返回手动 PR 链接)。实现:`packages/access/src/market-publish.ts` + `publish-tool.ts`。
 
 ## 7. Web 插件市场(发现页)现状
 

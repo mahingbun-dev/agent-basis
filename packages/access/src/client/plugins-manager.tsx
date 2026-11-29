@@ -15,6 +15,7 @@ import { api, type PluginRowView } from './api.ts'
 import { ArmedDelete } from './confirm-button.tsx'
 import { PLUGIN_META } from './plugin-meta.tsx'
 import { postRpc } from './rpc.ts'
+import { refreshTenantUi } from './tenant-ui-host.ts'
 import { Switch } from './switch.tsx'
 
 interface SharedPlugin {
@@ -37,6 +38,8 @@ function SharedSection(): React.JSX.Element | null {
     const r = await postRpc('/api/my-plugins/shared/list')
     if (r.ok && typeof r.value === 'object' && r.value !== null) setItems((r.value as { items: SharedPlugin[] }).items)
     setLoaded(true)
+    // 共享(转内置)UI 插件同样受浏览器宿主管理:名单可能随启停变化。
+    refreshTenantUi()
   }, [])
   useEffect(() => { void refresh() }, [refresh])
 
@@ -47,7 +50,10 @@ function SharedSection(): React.JSX.Element | null {
     postRpc(path, { request: { pluginId: item.pluginId } })
       .then(r => {
         if (!r.ok) setNote(r.error?.message ?? '操作失败')
-        else void refresh()
+        else {
+          refreshTenantUi()
+          void refresh()
+        }
       })
       .catch((error: unknown) => { setNote(error instanceof Error ? error.message : '操作失败') })
       .finally(() => { setBusyId('') })

@@ -67,6 +67,9 @@ const BRAND_FILES = [
   'references/personal-tools.md',
   'templates/personal-tool/package.json',
   'templates/personal-tool/index.js',
+  'templates/personal-ui/package.json',
+  'templates/personal-ui/index.js',
+  'templates/personal-ui/lib/client.js',
 ] as const
 
 /** 已被 dsh-doc 取代的 alpha.3 基线 skill 目录。 */

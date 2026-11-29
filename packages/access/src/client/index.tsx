@@ -26,6 +26,7 @@ import { MCP_LOCALES } from './mcp-servers-locales.ts'
 import { SkillsNavIcon, SkillsPage } from './skills-section.tsx'
 import { SKILL_LOCALES } from './skills-locales.ts'
 import { openSettingsSection } from './settings-nav.ts'
+import { startTenantUi, type TenantUiContext } from './tenant-ui-host.ts'
 import { RELEASE_NOTES_SECTION_ID, ReleaseNotesOverlay, ReleaseNotesSection, type ReleaseNotesInjected } from './release-notes.tsx'
 /* React 基础件走 /react 子路径：根入口必须留纯 .ts（服务端 strip-only） */
 import { DecisionLayer } from '@eterna/ui/react'
@@ -162,6 +163,9 @@ const LOCALES: Record<string, Record<string, string>> = {
     'plugins.actionFailed': '操作失败',
     'plugins.mountedTools': '已装载 {count} 个工具',
     'plugins.mountFailed': '装载失败',
+    'plugins.ui': '含界面',
+    'plugins.uiLoaded': '界面已加载',
+    'plugins.uiFailed': '界面加载失败',
     'plugins.scan': '扫描 plugins 目录',
     'plugins.scanEmpty': '未发现待安装的插件目录',
     'notifications.title': '消息与审批',
@@ -302,6 +306,9 @@ const LOCALES: Record<string, Record<string, string>> = {
     'plugins.actionFailed': 'Action failed',
     'plugins.mountedTools': '{count} tools mounted',
     'plugins.mountFailed': 'Mount failed',
+    'plugins.ui': 'With UI',
+    'plugins.uiLoaded': 'UI loaded',
+    'plugins.uiFailed': 'UI failed to load',
     'plugins.scan': 'Scan plugins directory',
     'plugins.scanEmpty': 'No unregistered plugin directories found',
     'notifications.title': 'Notifications & approvals',
@@ -638,8 +645,13 @@ export function apply(ctx: AccessClientContext): () => void {
   // - 「+ 新建会话」常驻可见(上游 hover-only CSS;access 全局样式强制)
   registerModelDrawer(ctx)
 
+  // 个人/共享 UI 插件宿主(2026-11-30):惰性等 loader/modules 服务,再拉清单热加载。
+  // 不写进静态 inject——服务缺席会让本插件整体等待激活(L10 教训)。
+  const disposeTenantUi = startTenantUi(ctx as unknown as TenantUiContext)
+
   const disposeLocaleOriginal = disposeLocale
   return () => {
+    try { disposeTenantUi() } catch { /* 尽力而为 */ }
     try { disposePluginPageRole?.() } catch { /* 尽力而为 */ }
     disposeLocaleOriginal()
   }

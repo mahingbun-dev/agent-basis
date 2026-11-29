@@ -11,7 +11,9 @@
  *
  * 形状事实(全部实核):
  * - 个人插件契约 = tenant-plugins.ts:126-163(入口 .js/.mjs、apply 导出双形态、
- *   受限 ctx 只有 tools.register)——所以本工具不编译,只做清单重写与 wrapper;
+ *   受限 ctx 只有 tools.register/http.register)——所以本工具不编译,只做清单重写与 wrapper;
+ * - UI 半边(dsh.client,2026-11-30 起)随包发布:客户端工件保留原相对路径、注册键/
+ *   业务 id 占位符改写为市场包名;含 ctx.http 的个人数据面拒发(市场无该面);
  * - bundle loader 取模块**默认导出插件实例**(eterna-plugins template/index.js
  *   头注;缺 default = 静默不装载),故 wrapper 恒生成 default 导出;
  * - 兼容闸评 engines.dsh 单独裁决(dsh-app-boot evaluatePluginCompatibility;
@@ -25,6 +27,7 @@
 import { spawn } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { clientExportOf, readClientDeclaration, rewriteClientHalf, TENANT_CLIENT_MODULE_TOKEN } from './tenant-plugin-client.ts'
 import { personalPluginDir } from './user-plugins.ts'
 
 /** 目录/工具名共用口径(与 tenant-plugins.ts TOOL_NAME_PATTERN 一致)。 */
@@ -167,7 +170,8 @@ function walkFiles(root: string, current = '', acc: string[] = []): string[] {
 
 /** 组装 bundle 到临时目录;返回清单与入口改写结果。入口改走 wrapper(零用户代码改动):
  *  wrapper 动态适配「default 导出实例」与「命名 apply 导出」两形态,运行时拒绝
- *  越出 tools 的 inject 面(UI/服务型不在一键发布范围)。 */
+ *  越出 tools 的 inject 面。UI 半边(dsh.client,dsh.client 自 2026-11-30 起可发布)
+ *  的工件保留路径、占位符改写为市场包名;含个人数据面 ctx.http 的插件拒发。 */
 function assembleBundle(
   srcDir: string,
   spec: SourceBundle,
@@ -179,8 +183,31 @@ function assembleBundle(
     throw new Error(`目录含 TypeScript 源 ${tsOffender}:个人层契约要求纯 JS 入口(tenant-plugins.ts 只装载 .js/.mjs)。请先把 TS 编译为 .js 再发布。`)
   }
   const manifestRaw = JSON.parse(readFileSync(join(srcDir, 'package.json'), 'utf8')) as Record<string, unknown>
-  if (manifestRaw.dsh !== null && typeof manifestRaw.dsh === 'object' && (manifestRaw.dsh as Record<string, unknown>).client !== undefined) {
-    throw new Error('插件声明了 dsh.client(UI 半边):UI 型插件不在一键发布范围,请按 eterna-plugins docs/PUBLISHING.md 手工发布(需客户端工件构建)。')
+  // 个人数据面(ctx.http)只存在于 eterna-access 的属主守卫下;市场 bundle 装载后
+  // 没有这个面,发出去必在 apply 阶段炸。fail-closed 拒发(扫描全部 .js 源,防多文件)。
+  // 任一形态的 ctx.http 使用都拒(解构/别名扫描不到就漏到运行时炸,宁严勿宽)。
+  const httpOffender = files.find(rel => /\.(js|mjs)$/u.test(rel) && /\bctx\s*\.\s*http\b/u.test(readFileSync(join(srcDir, rel), 'utf8')))
+  if (httpOffender !== undefined) {
+    throw new Error(`插件使用了个人数据面 ctx.http(${httpOffender}):市场 bundle 没有该面(鉴权在 eterna-access)。请把接口逻辑改走工具,或只发布纯 UI 半边。`)
+  }
+  // UI 半边(可选):清单须带 dsh.client(inject 非空——市场 validate 要求)、
+  // exports["./client"] 指向目录内现存工件,且工件带注册键占位符。
+  const declaration = readClientDeclaration(manifestRaw)
+  if (typeof declaration === 'string') throw new Error(`dsh.client 声明非法:${declaration}`)
+  let clientRel: string | undefined
+  if (declaration !== undefined) {
+    if (declaration.inject.length === 0) {
+      throw new Error('UI 插件(dsh.client)必须声明非空 dsh.client.inject(客户端包清单,市场 validate 强制;最小例:["@deepseek-ai/dsh-client-ui-slots"])')
+    }
+    const exported = clientExportOf(manifestRaw)
+    if (exported === undefined) throw new Error('声明了 dsh.client 但缺 exports["./client"](指向构建好的 window.__ModuleLoader__ 工件)')
+    const abs = resolve(srcDir, exported)
+    if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`exports["./client"] 目标不存在:${exported}(先产出客户端工件再发布)`)
+    const clientCode = readFileSync(abs, 'utf8')
+    if (!clientCode.includes(`"${TENANT_CLIENT_MODULE_TOKEN}"`) && !clientCode.includes(`'${TENANT_CLIENT_MODULE_TOKEN}'`)) {
+      throw new Error(`客户端工件缺注册键占位符 "${TENANT_CLIENT_MODULE_TOKEN}"(须写成 id: "${TENANT_CLIENT_MODULE_TOKEN}",发布时改写为市场包名)`)
+    }
+    clientRel = exported.startsWith('./') ? exported : `./${exported}`
   }
   const mainRaw = typeof manifestRaw.main === 'string' && manifestRaw.main !== '' ? manifestRaw.main : 'index.js'
   if (!/\.(js|mjs)$/u.test(mainRaw)) {
@@ -197,6 +224,9 @@ function assembleBundle(
     if (key.startsWith('@deepseek-ai/')) peers[key] = peers[key] ?? env.dshRange
     else deps[key] = range
   }
+  const clientDecl = declaration === undefined
+    ? undefined
+    : (manifestRaw.dsh as Record<string, unknown>).client as Record<string, unknown>
   const manifest: Record<string, unknown> = {
     name: spec.pkgName,
     version: spec.version,
@@ -204,10 +234,18 @@ function assembleBundle(
     type: 'module',
     // wrapper 入口(见 wrapperSource):bundle loader 取 default 导出实例
     main: './__eterna_entry.js',
-    exports: { '.': './__eterna_entry.js', './package.json': './package.json' },
+    exports: {
+      '.': './__eterna_entry.js',
+      ...(clientRel !== undefined ? { './client': clientRel } : {}),
+      './package.json': './package.json',
+    },
     peerDependencies: peers,
     engines: { dsh: env.dshRange },
-    dsh: { manifestVersion: 1, bundle: { patch: './cordis.patch.yml' } },
+    dsh: {
+      manifestVersion: 1,
+      bundle: { patch: './cordis.patch.yml' },
+      ...(clientDecl !== undefined ? { client: clientDecl } : {}),
+    },
   }
   if (Object.keys(deps).length > 0) manifest.dependencies = deps
 
@@ -220,6 +258,12 @@ function assembleBundle(
     const dest = join(outDir, rel)
     mkdirSync(dirname(dest), { recursive: true })
     cpSync(join(srcDir, rel), dest)
+  }
+  // 客户端工件里的两个占位符 → 市场包名(= 浏览器静态 graph 的模块 id)。个人/共享
+  // 层服务时宿主按 pluginId 改写,同一份工件两处都成立。
+  if (clientRel !== undefined) {
+    const target = join(outDir, clientRel)
+    writeFileSync(target, rewriteClientHalf(readFileSync(target, 'utf8'), { moduleId: spec.pkgName, pluginId: spec.pkgName }))
   }
   // wrapper:入口相对导入原 main;default 缺席时回退命名 apply(个人模板形态)。
   const entryBase = basename(mainRaw)
@@ -237,12 +281,14 @@ function assembleBundle(
 function wrapperSource(entryBase: string, rowId: string): string {
   return `// 由 EternaAgent submit_plugin_to_market 生成:bundle loader 取默认导出实例。
 import * as mod from './${entryBase}'
-const raw = mod.default ?? (typeof mod.apply === 'function' ? { apply: mod.apply } : undefined)
+const raw = mod.default ?? (typeof mod.apply === 'function' ? { apply: mod.apply, inject: mod.inject } : undefined)
 if (raw === undefined) throw new Error('入口缺少 default 导出与 apply 导出(两形态皆无 = 无法装载)')
 const base = typeof raw === 'function' ? { apply: raw } : raw
-const injectKeys = Object.keys(base.inject ?? {}).filter((k) => k !== 'tools')
-if (injectKeys.length > 0) throw new Error('inject 含一键发布不支持的注入面(' + injectKeys.join(', ') + '):UI/服务型插件请按 docs/PUBLISHING.md 手工发布')
-export default { ...base, name: base.name ?? '${rowId}', inject: { ...(base.inject ?? {}), tools: true } }
+const declared = base.inject ?? {}
+const injectList = Array.isArray(declared) ? declared : Object.keys(declared)
+const injectKeys = injectList.filter((k) => k !== 'tools')
+if (injectKeys.length > 0) throw new Error('inject 含一键发布不支持的注入面(' + injectKeys.join(', ') + '):市场 bundle 只承载 tools')
+export default { ...base, name: base.name ?? '${rowId}', inject: { tools: true } }
 `
 }
 
