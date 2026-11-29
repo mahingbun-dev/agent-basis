@@ -4,8 +4,13 @@
  * 只认 we 自己安装的形态:文件必须以 `---` frontmatter 开头,至少含 name
  * (kebab-case)与 description;whenToUse(或 when-to-use)可选。正文原样保留,
  * 编辑保存时以原文回写,因此未知 frontmatter 键不会因 UI 编辑而丢失(本解析器
- * 只读需要的三个键,不回写整个 frontmatter)。多行 YAML(>`/`|`)明确拒绝,
- * 不静默截断——导入上游复杂技能时宁可报错让用户改成单行。
+ * 只读需要的三个键,不回写整个 frontmatter)。
+ *
+ * 多行值(2026-11-30 起):已知键的块标量(`>`/`|` 及 chomping 变体)按 YAML
+ * 语义折叠读取(`>` 空格折行、`|` 保换行);未知键与其它缩进/列表结构跳过不报错
+ * ——SKILL.md 原文落盘,嵌套键交给运行时的完整 YAML 解析。此前"多行一律拒绝"
+ * 挡住了市场精选包这类上游 authored 内容(用户改不了源文件);本收口真正要防的
+ * 是已知键被误读/截断,单行书写格式不是要保的契约。
  *
  * 安全:name 同时是目录名,只允许 `[a-z0-9-]` kebab-case;长度上限防路径放大。
  */
@@ -44,7 +49,7 @@ export function skillNameIssue(name: string): string | undefined {
 
 /**
  * 解析 SKILL.md。必须带 frontmatter;正文可为空但通常应写指令。
- * @throws SkillFormatError 缺少 frontmatter/必填字段/多行 YAML/超长字段。
+ * @throws SkillFormatError 缺少 frontmatter/必填字段/无法解析的行/超长字段。
  */
 export function parseSkillMarkdown(raw: string): ParsedSkillMarkdown {
   const text = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
@@ -62,15 +67,32 @@ export function parseSkillMarkdown(raw: string): ParsedSkillMarkdown {
   for (let index = 1; index < closing; index += 1) {
     const line = lines[index] ?? ''
     if (line.trim() === '' || line.trimStart().startsWith('#')) continue
-    if (/^\s/u.test(line)) {
-      throw new SkillFormatError('frontmatter 不支持缩进/多行 YAML，请把 name/description 写成单行')
-    }
+    // 缩进行 / 列表项:上一行键的嵌套结构(如 metadata:/orchestration: 下的
+    // 子树)。本解析器不读它们——原文会整体落盘,由运行时的完整 YAML 解析。
+    if (/^\s/u.test(line) || /^-\s/u.test(line)) continue
     const colon = line.indexOf(':')
     if (colon <= 0) throw new SkillFormatError(`frontmatter 行无法解析:${line.slice(0, 80)}`)
     const key = line.slice(0, colon).trim()
     const rawValue = line.slice(colon + 1).trim()
-    if (rawValue === '>' || rawValue === '|' || rawValue === '>-' || rawValue === '|-') {
-      throw new SkillFormatError(`frontmatter 字段 ${key} 不支持多行 YAML，请改为单行`)
+    // 块标量(`>`/`|` 及 chomping):已知键按 YAML 语义折叠读取,未知键整块跳过。
+    if (/^[>|][+-]?$/u.test(rawValue)) {
+      const isKnown = key === 'description' || key === 'whenToUse' || key === 'when-to-use'
+      const block: string[] = []
+      let cursor = index + 1
+      for (; cursor < closing; cursor += 1) {
+        const blockLine = lines[cursor] ?? ''
+        if (blockLine.trim() === '') { block.push(''); continue }
+        if (!/^\s/u.test(blockLine)) break
+        block.push(blockLine.trim())
+      }
+      if (isKnown && block.some(part => part !== '')) {
+        const folded = rawValue.startsWith('>')
+          ? block.filter(part => part !== '').join(' ').replace(/\s+/gu, ' ').trim()
+          : block.join('\n')
+        values.set(key, folded)
+      }
+      index = cursor - 1
+      continue
     }
     values.set(key, parseScalar(rawValue))
   }
@@ -110,6 +132,7 @@ export function formatSkillMarkdown(input: SkillFrontmatter & { readonly content
   ]
   return lines.join('\n').replace(/\n+$/u, '\n')
 }
+
 
 /** 新建技能模板(用户点「新建技能」时预填,可直接保存)。 */
 export function newSkillTemplate(name: string): string {
