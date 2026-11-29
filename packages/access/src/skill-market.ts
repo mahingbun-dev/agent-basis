@@ -1,9 +1,14 @@
 /**
  * 技能市场(2026-11-26):管理员维护全局来源,服务端代理浏览/下载,安装复用 SkillStore。
  *
- * 来源两种 kind:
+ * 来源三种 kind:
  * - `skillhub`:SkillHub(skillhub.cn)兼容服务——搜索 `GET <base>/api/v1/search?q=&limit=`、
- *   浏览 `GET <base>/api/v1/showcase/hot?limit=`、下载 `GET <base>/api/v1/download?slug=&namespace=&version=`;
+ *   浏览 `GET <base>/api/v1/showcase/hot?limit=`、下载 `GET <base>/api/v1/download?slug=&namespace=&version=`。
+ *   实测边界(2026-11-29):hot 是热门 TOP-100 榜单(total 恒 100),search 单次封顶 100
+ *   且不认 offset/page——社区全库无法枚举,只能按关键词搜;
+ * - `skillhub-expert`:SkillHub 官方精选技能包(官网目录接口,builtin)——浏览/搜索
+ *   `GET <base>/api/v1/skillsets?page=&pageSize=&keyword=`(真分页,total 全量),
+ *   下载 `GET <base>/api/v1/skillsets/{slug}` 取内联 SKILL.md 原文;
  * - `index`:自建静态索引(JSON)——`{skills:[...]}` / 裸数组 / `skills-market/1` 均接受,
  *   条目可用 `zipUrl` / `downloadUrl` / `markdownUrl` 指定包地址,可选 `sha256` 校验。
  *
@@ -18,7 +23,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path'
 
 /** 市场来源种类。 */
-export type MarketSourceKind = 'skillhub' | 'index'
+export type MarketSourceKind = 'skillhub' | 'skillhub-expert' | 'index'
 
 /** 一个市场来源(admin 维护;builtin 不可删)。 */
 export interface MarketSource {
@@ -69,6 +74,18 @@ export const SKILLHUB_SOURCE: MarketSource = {
   url: 'https://api.skillhub.cn',
   builtin: true,
 }
+
+/** 内置 SkillHub 官方精选来源(恒存在,不可删;官网目录接口,真分页+完整内联内容)。 */
+export const SKILLHUB_EXPERT_SOURCE: MarketSource = {
+  id: 'skillhub-expert',
+  name: 'SkillHub 精选',
+  kind: 'skillhub-expert',
+  url: 'https://api.skillhub.cn',
+  builtin: true,
+}
+
+/** builtin 来源 id(不可删、不可被自定义来源占用)。 */
+const BUILTIN_SOURCE_IDS: ReadonlySet<string> = new Set([SKILLHUB_SOURCE.id, SKILLHUB_EXPERT_SOURCE.id])
 
 /** 市场列表上限(单次返回条目数)。SkillHub 实测硬顶 100 且不认 offset/page
  *  翻页参数(加了原样返回),一次取满后由前端分页揭示(2026-11-29)。 */
@@ -154,12 +171,12 @@ export function normalizeEntry(raw: unknown, source: MarketSource): MarketEntry 
   }
 }
 
-/** 从任意顶部结构里挑出条目数组(skillhub 搜索/展台、index 两种形态)。 */
+/** 从任意顶部结构里挑出条目数组(skillhub 搜索/展台、官方精选 skillSets、index 两种形态)。 */
 export function entriesOf(raw: unknown): readonly unknown[] {
   if (Array.isArray(raw)) return raw
   if (typeof raw !== 'object' || raw === null) return []
   const row = raw as Record<string, unknown>
-  for (const key of ['results', 'skills']) {
+  for (const key of ['results', 'skills', 'skillSets']) {
     const value = row[key]
     if (Array.isArray(value)) return value
   }
@@ -189,9 +206,9 @@ export class SkillMarket {
     }
   }
 
-  /** 来源清单:内置 SkillHub 恒在,其后是管理员添加的自定义来源。 */
+  /** 来源清单:两个内置 SkillHub 恒在,其后是管理员添加的自定义来源。 */
   listSources(): readonly MarketSource[] {
-    return [SKILLHUB_SOURCE, ...this.#readSources()]
+    return [SKILLHUB_SOURCE, SKILLHUB_EXPERT_SOURCE, ...this.#readSources()]
   }
 
   /** 添加自定义来源(名称/URL 校验;重复 URL 拒绝)。 */
@@ -216,25 +233,36 @@ export class SkillMarket {
   /** 删除自定义来源(builtin 拒绝)。 */
   removeSource(id: unknown): void {
     const sourceId = typeof id === 'string' ? id : ''
-    if (sourceId === SKILLHUB_SOURCE.id) throw new SkillMarketError('builtin', '内置来源不可删除')
+    if (BUILTIN_SOURCE_IDS.has(sourceId)) throw new SkillMarketError('builtin', '内置来源不可删除')
     const sources = this.#readSources()
     const next = sources.filter(source => source.id !== sourceId)
     if (next.length === sources.length) throw new SkillMarketError('not-found', '来源不存在')
     this.#writeSources(next)
   }
 
-  /** 浏览/搜索:query 为空走展台(热门),有 query 走搜索。 */
+  /** 浏览/搜索:query 为空走展台/官方目录,有 query 走搜索。 */
   async search(sourceId: unknown, query: unknown, limit: unknown): Promise<readonly MarketEntry[]> {
     const source = this.#sourceOf(sourceId)
     const text = typeof query === 'string' ? query.trim().slice(0, 120) : ''
     const count = typeof limit === 'number' && Number.isFinite(limit)
       ? Math.min(MARKET_SEARCH_MAX, Math.max(1, Math.trunc(limit)))
       : 20
-    const url = source.kind === 'skillhub'
-      ? text === ''
-        ? appendQuery(`${source.url.replace(/\/+$/u, '')}/api/v1/showcase/hot`, { limit: String(count) })
-        : appendQuery(`${source.url.replace(/\/+$/u, '')}/api/v1/search`, { q: text, limit: String(count) })
-      : source.url
+    const base = source.url.replace(/\/+$/u, '')
+    let url: string
+    if (source.kind === 'skillhub-expert') {
+      // 官方精选:count 即 pageSize(page 从 1 起),留空看全量目录,有词按 keyword 过滤。
+      url = appendQuery(`${base}/api/v1/skillsets`, {
+        page: '1',
+        pageSize: String(count),
+        ...(text === '' ? {} : { keyword: text }),
+      })
+    } else if (source.kind === 'skillhub') {
+      url = text === ''
+        ? appendQuery(`${base}/api/v1/showcase/hot`, { limit: String(count) })
+        : appendQuery(`${base}/api/v1/search`, { q: text, limit: String(count) })
+    } else {
+      url = source.url
+    }
     const response = await this.#get(url, FETCH_TIMEOUT_MS)
     const raw = await readJsonCapped(response, 4 * 1024 * 1024)
     const entries: MarketEntry[] = []
@@ -261,6 +289,23 @@ export class SkillMarket {
     let url: string
     let expectedSha: string | undefined
     let declared: 'zip' | 'md' | undefined
+    if (source.kind === 'skillhub-expert') {
+      // 官方精选:详情接口内联完整 SKILL.md(2026-11-29 实测 content 为全文,
+      // 而非列表接口的 2KB 预览;/api/v1/download 对这类 slug 返回 404)。
+      const response = await this.#get(
+        `${source.url.replace(/\/+$/u, '')}/api/v1/skillsets/${encodeURIComponent(slug)}`,
+        FETCH_TIMEOUT_MS,
+      )
+      const raw = await readJsonCapped(response, 4 * 1024 * 1024) as {
+        content?: unknown
+        skillSet?: { content?: unknown }
+      }
+      const content = typeof raw.content === 'string' ? raw.content : raw.skillSet?.content
+      if (typeof content !== 'string' || content.trim() === '') {
+        throw new SkillMarketError('not-found', `来源里没有技能 ${slug} 的内容`)
+      }
+      return { bytes: Buffer.from(content, 'utf8'), kind: 'md' }
+    }
     if (source.kind === 'skillhub') {
       url = appendQuery(`${source.url.replace(/\/+$/u, '')}/api/v1/download`, {
         slug,
@@ -308,7 +353,7 @@ export class SkillMarket {
         const name = typeof item.name === 'string' ? item.name : ''
         const url = typeof item.url === 'string' ? item.url : ''
         if (id === '' || name === '' || url === '') continue
-        if (id === SKILLHUB_SOURCE.id) continue
+        if (BUILTIN_SOURCE_IDS.has(id)) continue
         const kind: MarketSourceKind = item.kind === 'skillhub' ? 'skillhub' : 'index'
         out.push({ id, name, kind, url })
       }

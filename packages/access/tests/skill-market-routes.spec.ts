@@ -125,7 +125,7 @@ describe('技能市场 RPC', () => {
   it('来源:全员可列;普通用户不可增删;admin 增删生效且 builtin 不可删', async () => {
     const list = await call('/api/skills-manage/market/list', userCookie)
     expect(list.ok).toBe(true)
-    expect((list.value?.sources as Array<{ id: string }>).map(source => source.id)).toStrictEqual(['skillhub'])
+    expect((list.value?.sources as Array<{ id: string }>).map(source => source.id)).toStrictEqual(['skillhub', 'skillhub-expert'])
 
     const denied = await call('/api/skills-manage/market/source-add', userCookie, { name: 'x', url: 'https://example.com/a.json' })
     expect(denied.ok).toBe(false)
@@ -137,9 +137,11 @@ describe('技能市场 RPC', () => {
 
     const removed = await call('/api/skills-manage/market/source-remove', adminCookie, { id })
     expect(removed.ok).toBe(true)
-    const removeBuiltin = await call('/api/skills-manage/market/source-remove', adminCookie, { id: 'skillhub' })
-    expect(removeBuiltin.ok).toBe(false)
-    expect(removeBuiltin.error?.message).toMatch(/内置/)
+    for (const builtinId of ['skillhub', 'skillhub-expert']) {
+      const removeBuiltin = await call('/api/skills-manage/market/source-remove', adminCookie, { id: builtinId })
+      expect(removeBuiltin.ok).toBe(false)
+      expect(removeBuiltin.error?.message).toMatch(/内置/)
+    }
   })
 
   it('搜索:全员可用,返回归一化条目', async () => {

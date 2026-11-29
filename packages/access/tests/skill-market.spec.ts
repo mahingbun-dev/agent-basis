@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { zipOf } from './zip-fixture.ts'
 import {
-  MARKET_SEARCH_MAX, SKILLHUB_SOURCE, SkillMarket, SkillMarketError,
+  MARKET_SEARCH_MAX, SKILLHUB_EXPERT_SOURCE, SKILLHUB_SOURCE, SkillMarket, SkillMarketError,
   entriesOf, marketUrlIssue, normalizeEntry, summaryOf,
 } from '../src/skill-market.ts'
 
@@ -69,23 +69,25 @@ describe('URL 与文本护栏', () => {
     expect(normalizeEntry({ name: '没有 slug' }, SKILLHUB_SOURCE)).toBeUndefined()
   })
 
-  it('entriesOf 兼容 results/skills/裸数组', () => {
+  it('entriesOf 兼容 results/skills/skillSets/裸数组', () => {
     expect(entriesOf({ results: [1] })).toStrictEqual([1])
     expect(entriesOf({ skills: [1, 2] })).toStrictEqual([1, 2])
+    expect(entriesOf({ skillSets: [3] })).toStrictEqual([3])
     expect(entriesOf([1])).toStrictEqual([1])
     expect(entriesOf({})).toStrictEqual([])
   })
 })
 
 describe('来源表', () => {
-  it('内置 SkillHub 恒在且不可删;自定义来源增删落盘', () => {
+  it('两个内置 SkillHub 恒在且不可删;自定义来源增删落盘', () => {
     const market = new SkillMarket({ accessDir: tempDir() })
-    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub'])
+    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub', 'skillhub-expert'])
     const added = market.addSource({ name: '团队索引', url: 'https://example.com/skills.json' })
-    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub', added.id])
+    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub', 'skillhub-expert', added.id])
     expect(() => { market.removeSource('skillhub') }).toThrow(SkillMarketError)
+    expect(() => { market.removeSource('skillhub-expert') }).toThrow(SkillMarketError)
     market.removeSource(added.id)
-    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub'])
+    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub', 'skillhub-expert'])
   })
 
   it('名称/URL/重复地址校验', () => {
@@ -103,7 +105,7 @@ describe('来源表', () => {
     market.addSource({ name: 'x', url: 'https://example.com/a.json' })
     // 覆盖写坏 JSON
     writeFileSync(join(dir, 'skill-markets.json'), '{broken')
-    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub'])
+    expect(market.listSources().map(source => source.id)).toStrictEqual(['skillhub', 'skillhub-expert'])
   })
 })
 
@@ -145,6 +147,81 @@ describe('搜索', () => {
     })
     const entries = await market.search('skillhub', 'x', 999)
     expect(entries).toHaveLength(MARKET_SEARCH_MAX)
+  })
+})
+
+describe('官方精选来源(skillhub-expert)', () => {
+  const EXPERT_ITEM = {
+    slug: 'tech-test-automation',
+    displayName: '自动化测试',
+    summary: '从 TDD 到 E2E 的自动化测试工作流',
+    scene: 'tech',
+    content: '---\nname: tech-test-automation\ndescription: 测试包\n---\n\n正文',
+  }
+
+  it('留空走 /api/v1/skillsets 目录(pageSize=count,无 keyword);条目归一无版本', async () => {
+    const calls: string[] = []
+    const market = new SkillMarket({
+      accessDir: tempDir(),
+      fetchImpl: (input) => {
+        calls.push(input as string)
+        return Promise.resolve(jsonResponse({ skillSets: [EXPERT_ITEM], total: 1 }))
+      },
+    })
+    const entries = await market.search(SKILLHUB_EXPERT_SOURCE.id, '', MARKET_SEARCH_MAX)
+    expect(calls[0]).toContain('/api/v1/skillsets?page=1&pageSize=100')
+    expect(calls[0]).not.toContain('keyword')
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toStrictEqual({
+      slug: 'tech-test-automation',
+      name: '自动化测试',
+      summary: '从 TDD 到 E2E 的自动化测试工作流',
+      version: '',
+      sourceId: 'skillhub-expert',
+    })
+  })
+
+  it('有关键词走 keyword 过滤;条目数夹到 count', async () => {
+    const calls: string[] = []
+    const market = new SkillMarket({
+      accessDir: tempDir(),
+      fetchImpl: (input) => {
+        calls.push(input as string)
+        return Promise.resolve(jsonResponse({
+          skillSets: Array.from({ length: 40 }, (_, i) => ({ ...EXPERT_ITEM, slug: `s${i}` })),
+          total: 40,
+        }))
+      },
+    })
+    const entries = await market.search(SKILLHUB_EXPERT_SOURCE.id, '文档', 20)
+    expect(calls[0]).toContain('keyword=')
+    expect(calls[0]).toContain('pageSize=20')
+    expect(entries).toHaveLength(20)
+  })
+
+  it('下载走详情接口取内联 SKILL.md(md,无 sha)', async () => {
+    const calls: string[] = []
+    const market = new SkillMarket({
+      accessDir: tempDir(),
+      fetchImpl: (input) => {
+        calls.push(input as string)
+        return Promise.resolve(jsonResponse(EXPERT_ITEM))
+      },
+    })
+    const download = await market.download(SKILLHUB_EXPERT_SOURCE.id, { slug: 'tech-test-automation' })
+    expect(calls[0]).toContain('/api/v1/skillsets/tech-test-automation')
+    expect(download.kind).toBe('md')
+    expect(download.bytes.toString('utf8')).toContain('name: tech-test-automation')
+    expect(download.sha256).toBeUndefined()
+  })
+
+  it('详情缺内容按 not-found 拒装', async () => {
+    const market = new SkillMarket({
+      accessDir: tempDir(),
+      fetchImpl: () => Promise.resolve(jsonResponse({ slug: 'tech-test-automation', content: '' })),
+    })
+    await expect(market.download(SKILLHUB_EXPERT_SOURCE.id, { slug: 'tech-test-automation' }))
+      .rejects.toMatchObject({ code: 'not-found' })
   })
 })
 
