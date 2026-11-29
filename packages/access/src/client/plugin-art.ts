@@ -19,6 +19,7 @@ export type PluginArtName =
   | 'panel'
   | 'prompt'
   | 'board'
+  | 'expert'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   governance: [
@@ -86,6 +87,14 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
     { tag: 'rect', attrs: { x: 6, y: 7, width: 7, height: 22, rx: 2.5 } },
     { tag: 'rect', attrs: { x: 14.5, y: 7, width: 7, height: 15, rx: 2.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
     { tag: 'rect', attrs: { x: 23, y: 7, width: 7, height: 10, rx: 2.5 } },
+  ],
+  // 领域专家开发助手:访谈卡(问题行+气泡尾)+ 装配节点(加号)。
+  expert: [
+    { tag: 'rect', attrs: { x: 6.5, y: 7, width: 23, height: 14, rx: 3.3 } },
+    { tag: 'path', attrs: { d: 'M12 21v5l5-4' } },
+    { tag: 'path', attrs: { d: 'M12 12.5h12M12 16.5h7' } },
+    { tag: 'circle', attrs: { cx: 26, cy: 27, r: 4.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'path', attrs: { d: 'M26 25v4M24 27h4', stroke: 'var(--et-accent)' } },
   ],
 }
 

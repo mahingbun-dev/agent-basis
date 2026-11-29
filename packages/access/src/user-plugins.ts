@@ -49,6 +49,8 @@ export interface UserPluginLoader {
     readonly ok: boolean
     readonly tools?: readonly string[]
     readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
     readonly error?: string
   }>
   unmount(pluginId: string, layer?: 'personal' | 'shared'): void
@@ -56,6 +58,8 @@ export interface UserPluginLoader {
     readonly mounted: boolean
     readonly tools: readonly string[]
     readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
     readonly error?: string
   }
 }
@@ -105,6 +109,8 @@ export interface InstallOutcome {
     readonly ok: boolean
     readonly tools?: readonly string[]
     readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
     readonly error?: string
   }
 }
@@ -165,6 +171,8 @@ export function registerUserPluginRoutes(
         withinRoot: row.dir.startsWith(resolve(userRoot, 'plugins') + sep),
         mounted: state?.mounted ?? false,
         tools: state?.tools ?? [],
+        ...(state?.presets === undefined ? {} : { presets: state.presets }),
+        ...(state?.skills === undefined ? {} : { skills: state.skills }),
         mountError: state?.error,
         // 客户端半边(2026-11-30):「我的插件」行内「含界面」徽标的数据源。
         ui: state?.ui !== undefined,
@@ -275,7 +283,14 @@ export function registerUserPluginRoutes(
     if (approvalDeps === undefined || !approvalDeps.isAdmin(ctx.userId)) return deniedFrame(rpcId, '仅管理员可查看共享插件')
     const items = store.sharedPlugins().map((row) => {
       const state = loader?.stateOf(row.pluginId, 'shared')
-      return { ...row, mounted: state?.mounted ?? false, tools: state?.tools ?? [], mountError: state?.error }
+      return {
+        ...row,
+        mounted: state?.mounted ?? false,
+        tools: state?.tools ?? [],
+        ...(state?.presets === undefined ? {} : { presets: state.presets }),
+        ...(state?.skills === undefined ? {} : { skills: state.skills }),
+        mountError: state?.error,
+      }
     })
     return okFrame(rpcId, { items })
   })

@@ -67,6 +67,7 @@ describe('T6 装载器:契约 fail-closed', () => {
       store: { allEnabledUserPlugins: () => [], sharedPlugins: () => [], getUserById: () => undefined },
       sessionOwnerOf: () => undefined,
       readTools: () => face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
   }
@@ -127,6 +128,7 @@ describe('T6 装载器:契约 fail-closed', () => {
       store: { allEnabledUserPlugins: () => [], sharedPlugins: () => [], getUserById: () => undefined },
       sessionOwnerOf: () => undefined,
       readTools: () => undefined,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
     const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
@@ -159,6 +161,7 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
       },
       sessionOwnerOf: sessionId => owners.get(sessionId),
       readTools: () => rec.face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
   })
@@ -286,6 +289,7 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
       },
       sessionOwnerOf: () => undefined,
       readTools: () => recorderTools().face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
     await expect(scanLoader.bootScan()).resolves.toBeUndefined()
@@ -353,7 +357,8 @@ describe('装载器:UI 半边与 ctx.http 数据面', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-tpl-ui-'))
     loader = createTenantPluginLoader({
-      store, sessionOwnerOf: () => undefined, readTools: () => recorderTools().face, audit: () => {},
+      store, sessionOwnerOf: () => undefined, readTools: () => recorderTools().face,
+      readAgentPresets: () => undefined, audit: () => {},
     })
   })
   afterEach(() => { loader.dispose(); rmSync(dir, { recursive: true, force: true }) })
