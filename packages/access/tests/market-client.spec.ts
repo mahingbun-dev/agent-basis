@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { marketApi, type MarketSourceView } from '../src/client/market-api.ts'
 import { SKILL_LOCALES } from '../src/client/skills-locales.ts'
 import {
-  MARKET_QUERY_MAX, installLabelKey, installedMessage, installsLabel, marketFailureMessage,
-  marketQueryIssue, marketSummary, sourceOptionLabel, versionLabel,
+  MARKET_PAGE_SIZE, MARKET_QUERY_MAX, installLabelKey, installedMessage, installsLabel, marketFailureMessage,
+  marketQueryIssue, marketShownLabel, marketSummary, nextMarketShown, sourceOptionLabel, versionLabel,
 } from '../src/client/market-model.ts'
 import { SKILL_TABS, installTargetsFor, isScopeTab, originLabelKey } from '../src/client/skills-model.ts'
 
@@ -103,6 +103,16 @@ describe('市场纯逻辑', () => {
     expect(marketQueryIssue('x'.repeat(MARKET_QUERY_MAX + 1))).toBe('skills.market.queryTooLong')
     expect(marketQueryIssue('')).toBeUndefined()
   })
+
+  it('分页揭示:加载更多加一页并夹到总数;进度文案双占位替换', () => {
+    expect(MARKET_PAGE_SIZE).toBeGreaterThan(0)
+    expect(nextMarketShown(MARKET_PAGE_SIZE, 100)).toBe(MARKET_PAGE_SIZE * 2)
+    expect(nextMarketShown(90, 100)).toBe(100)
+    expect(nextMarketShown(100, 100)).toBe(100)
+    expect(nextMarketShown(10, 15)).toBe(15)
+    expect(marketShownLabel('已显示 {shown} / 共 {total}', 20, 100)).toBe('已显示 20 / 共 100')
+    expect(marketShownLabel('Showing {shown} of {total}', 100, 100)).toBe('Showing 100 of 100')
+  })
 })
 
 describe('市场 UI 源码纪律', () => {
@@ -114,6 +124,12 @@ describe('市场 UI 源码纪律', () => {
     expect(page).toContain('isScopeTab(active)')
     for (const token of ['data-eterna-market', 'data-eterna-market-source', 'data-eterna-market-query',
       'data-eterna-market-entry', 'data-eterna-market-install']) {
+      expect(page, token).toContain(token)
+    }
+    // 分页揭示(2026-11-29):一次取满 MARKET_FETCH_LIMIT,列表底「加载更多」;
+    // 丢了这两条,市场又退化成只看得见首屏 20 条。
+    expect(page).toContain('marketApi.search(id, text, MARKET_FETCH_LIMIT)')
+    for (const token of ['data-eterna-market-list', 'data-eterna-market-more', 'data-eterna-market-load-more']) {
       expect(page, token).toContain(token)
     }
     // 卡片动作 ≤2:普通用户单按钮,管理员两按钮(getter 按 installTargetsFor 展开)
@@ -143,5 +159,16 @@ describe('市场 UI 源码纪律', () => {
       expect(source, file).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u)
       expect(source, file).not.toMatch(/--dsw-alias-[a-z-]+/u)
     }
+  })
+
+  it('ea-page 根自带滚动容器(宿主 main 槽 .centerCol 是 overflow:hidden,不代滚)', () => {
+    const styles = readClient('styles.ts')
+    const pageBlock = styles.match(/\[data-eterna-access-root\]\.ea-page \{[^}]*\}/u)
+    expect(pageBlock, '.ea-page 规则块存在').not.toBeNull()
+    for (const token of ['height: 100%;', 'box-sizing: border-box;', 'overflow-y: auto;']) {
+      expect(pageBlock?.[0], token).toContain(token)
+    }
+    // 定高滚动容器里子项 flex:none,否则 flex-shrink 先压缩内容再溢出。
+    expect(styles).toContain('[data-eterna-access-root].ea-page > * { flex: none; }')
   })
 })

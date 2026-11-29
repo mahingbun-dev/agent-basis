@@ -109,6 +109,8 @@ export const SKILL_LOCALES = {
     'skills.market.installOk': '已安装「{name}」，可在「我的技能」里查看。',
     'skills.market.installFailed': '安装失败，请稍后再试。',
     'skills.market.installs': '{count} 次安装',
+    'skills.market.shownCount': '已显示 {shown} / 共 {total}',
+    'skills.market.loadMore': '加载更多',
   },
   en: {
     'section.skills': 'Skills',
@@ -219,5 +221,7 @@ export const SKILL_LOCALES = {
     'skills.market.installOk': 'Installed “{name}”. Find it under My skills.',
     'skills.market.installFailed': 'Install failed. Try again later.',
     'skills.market.installs': '{count} installs',
+    'skills.market.shownCount': 'Showing {shown} of {total}',
+    'skills.market.loadMore': 'Load more',
   },
 } as const

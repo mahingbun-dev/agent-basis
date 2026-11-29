@@ -140,7 +140,8 @@ describe('搜索', () => {
   it('limit 上限夹到 MARKET_SEARCH_MAX', async () => {
     const market = new SkillMarket({
       accessDir: tempDir(),
-      fetchImpl: () => Promise.resolve(jsonResponse({ results: Array.from({ length: 80 }, (_, i) => ({ ...SKILLHUB_ENTRY, slug: `s${i}` })) })),
+      // 造上限 +10 条:夹取真正发生,而不是来源本身就不足上限。
+      fetchImpl: () => Promise.resolve(jsonResponse({ results: Array.from({ length: MARKET_SEARCH_MAX + 10 }, (_, i) => ({ ...SKILLHUB_ENTRY, slug: `s${i}` })) })),
     })
     const entries = await market.search('skillhub', 'x', 999)
     expect(entries).toHaveLength(MARKET_SEARCH_MAX)

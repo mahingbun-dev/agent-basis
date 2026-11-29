@@ -9,7 +9,7 @@
  * 审计只记来源 id / slug / 版本 / 字节数,不记正文;响应 no-store(沿用 frame)。
  */
 import { okFrame, deniedFrame, frame, skillItemOf, type SkillsCaller, type SkillsDeps, type SkillsRegister } from './skills-routes.ts'
-import { SkillMarketError } from './skill-market.ts'
+import { SkillMarketError, MARKET_SEARCH_MAX } from './skill-market.ts'
 import { SkillStoreError, type SkillScope } from './skills-store.ts'
 
 /** 市场错误 → 稳定错误码(前端只消费 message;code 留 E2E/日志用)。 */
@@ -65,7 +65,7 @@ export function registerSkillMarketRoutes(deps: SkillsDeps, register: SkillsRegi
         ok: true,
         detail: { action: 'search', source: textOf(args.sourceId), queryLength: typeof args.query === 'string' ? args.query.trim().length : 0, count: entries.length },
       })
-      return okFrame(rpcId, { entries, limit: 50 })
+      return okFrame(rpcId, { entries, limit: MARKET_SEARCH_MAX })
     } catch (error) {
       return marketFailure(rpcId, error, caller, deps, 'search', { source: textOf(args.sourceId) })
     }
