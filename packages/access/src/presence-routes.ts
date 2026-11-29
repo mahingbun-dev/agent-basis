@@ -47,6 +47,17 @@ export interface PresenceFace {
   }): Promise<unknown>
   reply(sessionId: string, input: { readonly to: string; readonly text: string; readonly replyTo: string }): Promise<unknown>
   ack(sessionId: string, messageId: string): boolean
+  /**
+   * 该账号下可当"视角"的会话 id(花名册页在没有会话上下文时用来挑一个)。
+   *
+   * **为什么需要它**:`main` keyed 页拿不到会话绑定——上游 ui-layout 的
+   * `main` 槽注释写得很明确("The reserved `conversation` key hosts the
+   * Conversation; other keys receive no Session binding"),`PanelInfo` 也只有
+   * `activePanelId`,没有会话 id。而 presence 页是本账号的**全局**视图(它要看的
+   * 恰是别的会话),所以它不需要"当前会话",只需要一个本人会话作视角。
+   * 缺这条时页面永远显示"没有可用的会话上下文"(2026-11-29 真容器实证)。
+   */
+  sessionsFor(account: string): readonly string[]
   /** 当前生效配置(设置分区读面)。 */
   readonly config: {
     readonly enabled: boolean
@@ -124,6 +135,24 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
       const owner = authorizeOwner(deps, user, sessionId)
       if (owner === undefined) return reject(404, '会话不存在或不属于你')
       return json(200, face.roster(sessionId))
+    }
+
+    /**
+     * 全局视角快照(侧栏「会话协作」页用;不需要会话绑定)。
+     *
+     * 与 `snapshot` 的差别只有一点:会话 id **不由客户端提供**,而是取本人最近的
+     * 一个会话当视角。为什么必须这么做:面板是侧栏的**全局**页,上游 `main` keyed
+     * 槽不提供 Session binding(`conversation` 之外的 key 一律无会话),页面拿不到
+     * 当前会话 id。视图语义不受影响:花名册看的本来就是"本人其它会话",视角只决定
+     * `me` 是谁与收件箱读谁——取本人任一主会话都是同一份数据。
+     */
+    if (action === 'overview') {
+      const candidates = face.sessionsFor(user.account)
+      if (candidates.length === 0) {
+        return reject(404, '你还没有任何会话,先在左侧新建一个会话再回来')
+      }
+      const viewer = candidates[0] as string
+      return json(200, { viewer, ...(face.roster(viewer) as Record<string, unknown>) })
     }
 
     if (action === 'inbox') {

@@ -136,6 +136,23 @@ export function fetchSnapshot(sessionId: string, signal?: AbortSignal): Promise<
   return post<PresenceSnapshotView>('snapshot', { session: sessionId }, signal)
 }
 
+/**
+ * 全局视角快照(**不需要会话 id**;侧栏页用)。
+ *
+ * ## 为什么侧栏页必须走这条
+ * `main` keyed 页拿不到会话绑定(上游 ui-layout:`conversation` 之外的 key
+ * 一律无 Session binding,`PanelInfo` 只有 `activePanelId`)。所以页面无法向
+ * `snapshot` 提供会话 id——而它其实也不需要:面板看的是"本人其它会话",
+ * 视角取本人任一主会话都是同一份数据。服务端挑一个视角并连同 `viewer`
+ * 一起返回,页面据此知道自己"是谁"。
+ *
+ * @param signal - 取消信号。
+ * @returns 快照 + `viewer`(服务端选定的视角会话)。
+ */
+export function fetchOverview(signal?: AbortSignal): Promise<PresenceSnapshotView & { readonly viewer?: string }> {
+  return post<PresenceSnapshotView & { readonly viewer?: string }>('overview', {}, signal)
+}
+
 /** 收件箱(可选含已处理历史)。 */
 export function fetchInbox(
   sessionId: string,

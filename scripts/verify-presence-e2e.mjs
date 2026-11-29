@@ -135,20 +135,38 @@ async function createSession(cookie) {
   throw new Error('unreachable')
 }
 
+/**
+ * 发一个 presence 端点请求。
+ *
+ * ## 为什么对 429 退避重试
+ * access 的全局窗口(loginWindow/globalWindow)按 IP 限速,而 E2E 一个脚本要在几十秒内
+ * 打几十个端点。实测后果:连跑两轮后 429 会把**跨租户拒绝 / 不泄漏存在性 / 未鉴权**
+ * 三条安全断言全部染红,看起来像授权失效,其实一条产品逻辑都没跑。这类假失败只
+ * 会在"同 IP 高频"的测试夹具里出现,单测与人工点选都不会遇到。
+ * 故 429 不是判定结果:退避重试,超过预算才算失败(那时 detail 里能看到 429)。
+ */
 async function presenceJson(cookie, action, body) {
-  const response = await request(new URL(`${PRESENCE_API}${action}`, BASE), {
-    method: 'POST',
-    cookie,
-    body,
-    timeoutMs: 30_000,
-  })
-  let parsed
-  try {
-    parsed = JSON.parse(response.text)
-  } catch {
-    parsed = undefined
+  const attempt = async () => {
+    const response = await request(new URL(`${PRESENCE_API}${action}`, BASE), {
+      method: 'POST',
+      cookie,
+      body,
+      timeoutMs: 30_000,
+    })
+    let parsed
+    try {
+      parsed = JSON.parse(response.text)
+    } catch {
+      parsed = undefined
+    }
+    return { status: response.status, body: parsed, text: response.text }
   }
-  return { status: response.status, body: parsed, text: response.text }
+  let last = await attempt()
+  for (let i = 0; i < 8 && last.status === 429; i += 1) {
+    await sleep(5_000)
+    last = await attempt()
+  }
+  return last
 }
 
 const snapshot = (cookie, sessionId) => presenceJson(cookie, 'snapshot', { session: sessionId })
@@ -222,32 +240,45 @@ async function main() {
     )
   })
 
-  await report.run('PRES-004', 'P1', '主 → 子会话：子会话出现在花名册（subagents 通道可用）', async () => {
+  await report.run('PRES-004', 'P1', '主 → 子会话：子会话出现在花名册且可投递（subagents 通道可用）', async () => {
     // 本用例需要模型真的派一个子会话 —— 这是全脚本唯一依赖模型行为的环节。
     // 因此「模型没派」记 SKIP 不记 FAIL：它证明的是模型的选择，不是本次改动对错。
     // 反过来一旦子会话起来了而它没进花名册 / 不可投递,就是本功能的真缺陷(FAIL)。
-    const prompt = 'Use the session tools to spawn exactly one subagent session with a simple prompt. Then stop.'
-    const submitted = await call(auth.a, 'session/prompt', {
-      request: {
-        requestId: `pres-e2e-${Date.now()}`,
-        sessionId: S.a1,
-        mode: 'queue',
-        clientTimeZone: 'Asia/Shanghai',
-        content: [{ type: 'text', text: prompt }],
-      },
-    })
-    if (!submitted.ok) {
-      return { status: STATUS.FAIL, detail: `session/prompt 失败: ${shape(submitted.error ?? submitted.text)}` }
+    //
+    // 模型对"派子会话"这类指令的服从性不稳定(实测:同一提示词,三轮里两轮不派),
+    // 所以给 3 次机会而不是 1 次——否则这条用例的 SKIP 率会高到形同没测。
+    const prompt = 'Spawn one subagent now using the subagent tool, prompt it with "say ok", then stop. Do nothing else.'
+    let child
+    for (let round = 1; round <= 3 && child === undefined; round += 1) {
+      const submitted = await call(auth.a, 'session/prompt', {
+        request: {
+          requestId: `pres-e2e-${Date.now()}-${round}`,
+          sessionId: S.a1,
+          mode: 'queue',
+          clientTimeZone: 'Asia/Shanghai',
+          content: [{ type: 'text', text: prompt }],
+        },
+      })
+      if (!submitted.ok) {
+        return { status: STATUS.FAIL, detail: `session/prompt 失败(第 ${round} 轮): ${shape(submitted.error ?? submitted.text)}` }
+      }
+      child = await waitForSubsession(auth.a, S.a1, 120_000)
     }
-    const child = await waitForSubsession(auth.a, S.a1, 180_000).catch(() => undefined)
     if (child === undefined) {
-      return { status: STATUS.SKIP, detail: '模型本轮没有派子会话（非功能缺陷；重跑或手工触发即可验渠道）' }
+      return { status: STATUS.SKIP, detail: '模型连续 3 轮都没有派子会话（非功能缺陷；手工触发可验渠道）' }
     }
+    // 出现了就断言到底:**在花名册** + **真的能投递**(后者是"主→子通道可用"的实证,
+    // 只验"看得到"会漏掉投递通道挂掉的情况)。
     const snap = await snapshot(auth.a, S.a1)
+    const listed = rosterHas(snap.body, child)
+    if (!listed) {
+      return { status: STATUS.FAIL, detail: `子会话 ${child} 起来了但不在花名册:${shape(snap.text)}` }
+    }
+    const delivered = await presenceJson(auth.a, 'send', { session: S.a1, to: child, text: '父会话:收到请回复一句进度', mode: 'queue' })
     return verdict(
-      rosterHas(snap.body, child),
-      `子会话=${child} 在花名册=True`,
-      `子会话 ${child} 起来了但不在花名册:${shape(snap.text)}`,
+      delivered.status === 200 && (delivered.body?.delivered === true || typeof delivered.body?.channel === 'string'),
+      `子会话=${child} 在花名册=True；投递=${delivered.status} channel=${String(delivered.body?.channel ?? '')}`,
+      `子会话在花名册但投递失败:${delivered.status} ${shape(delivered.text)}`,
     )
   })
 
@@ -283,11 +314,11 @@ async function main() {
   })
 
   await report.run('PRES-008b', 'P0', '无 eterna_session cookie → 401', async () => {
-    // 故意不带任何 cookie（request() 在 cookie 为空串时不发 header）。
-    const bare = await request(new URL(`${PRESENCE_API}snapshot`, BASE), {
-      method: 'POST', cookie: '', body: { session: S.a1 },
-    })
-    return verdict(bare.status === 401, `status=${bare.status}`, `未鉴权请求未被拒：${bare.status}`)
+    // 故意不带任何 cookie（presenceJson 在 cookie 为空串时不发 header）。
+    // 走 presenceJson 而不是裸 request():同一套 429 退避,否则限速会把这条
+    // 安全断言染成"未鉴权被放行"的假失败。
+    const bare = await presenceJson('', 'snapshot', { session: S.a1 })
+    return verdict(bare.status === 401, `status=${bare.status}`, `未鉴权请求未被拒：${bare.status} body=${shape(bare.text)}`)
   })
 
   await report.run('PRES-004b', 'P0', 'presence_* 工具已注册（模型真的调得动）', async () => {
@@ -357,19 +388,29 @@ function serviceHasAdviser() {
   }
 }
 
-/** 从 session/events 里找 origin=subagent 的会话 id。 */
+/**
+ * 等子会话出现,取它的会话 id。
+ *
+ * ## 为什么从 `session/events` 改读花名册
+ * 原实现扫 events 记录的 `header.origin === 'subagent'`,在本内核版本上**恒为空**:
+ * 子会话自己的事件记录不发回父会话的 events 面(`records: 36` 里只有 subagent 工具
+ * 调用,没有子会话头)。于是"模型派了子会话"被判成"模型没派"(SKIP),而子会话其实
+ * 在花名册里(实测 `role= sub`,id 是**裸 uuid**,不带 `session-` 前缀)。
+ *
+ * 花名册是本功能的权威视图(它按父链/树根投影角色),所以直接问它:出现任一
+ * `role=子会话` 条目即认为子会话已起来,并把它的 id 返回给调用方做投递验证。
+ *
+ * @returns 子会话 id;超时返回 undefined(由用例决定 SKIP 还是 FAIL)。
+ */
 async function waitForSubsession(cookie, parentSessionId, timeoutMs) {
   const t0 = Date.now()
   for (;;) {
-    const page = await call(cookie, 'session/events', { request: { address: { kind: 'session', sessionId: parentSessionId }, maxMessages: 500 } })
-    const records = Array.isArray(page.value?.records) ? page.value.records : []
-    for (const record of records) {
-      const header = record?.event?.data?.header ?? record?.header
-      if (String(header?.origin ?? '') === 'subagent' && typeof header?.id === 'string' && header.id !== parentSessionId) {
-        return header.id
-      }
-    }
-    if (Date.now() - t0 > timeoutMs) throw new Error(`等不到子会话（${timeoutMs}ms）`)
+    const snap = await snapshot(cookie, parentSessionId)
+    const child = rosterEntries(snap.body)
+      .map(entry => ({ id: String(entry.sessionId ?? ''), role: String(entry.role ?? '') }))
+      .find(entry => entry.id !== '' && entry.id !== parentSessionId && entry.role === '子会话')
+    if (child !== undefined) return child.id
+    if (Date.now() - t0 > timeoutMs) return undefined
     await sleep(2000)
   }
 }

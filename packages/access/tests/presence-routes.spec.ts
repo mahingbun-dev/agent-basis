@@ -81,6 +81,11 @@ function fakeFace(overrides: Partial<PresenceFace> = {}): { readonly face: Prese
       calls.push(`ack:${sessionId}:${messageId}`)
       return true
     },
+    // 全局视角候选(侧栏页无会话绑定时用;默认给一个,`overview` 用例可覆盖)。
+    sessionsFor: (account: string) => {
+      calls.push(`sessionsFor:${account}`)
+      return ['s-viewer']
+    },
   }
   return { face: { ...base, ...overrides }, calls }
 }
@@ -237,6 +242,32 @@ describe('会话协作端点:参数与动作', () => {
     const { face } = fakeFace()
     const reply = await handlePresenceRequest(deps({ face }), request('nope', {}))
     expect(reply.status).toBe(404)
+  })
+
+  it('overview → 服务端自选视角(侧栏全局页没有会话绑定)', async () => {
+    // 这条用例钉住「页面不需要会话 id」这一契约:上游 main keyed 槽不给会话绑定,
+    // 所以 overview 必须能凭登录身份自己挑视角并把它回报给页面。
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('overview', {}))
+    expect(reply.status).toBe(200)
+    const parsed = JSON.parse(String(reply.body)) as { readonly viewer?: string; readonly me?: string }
+    expect(parsed.viewer).toBe('s-viewer')
+    // 视角被真的用于花名册(而不是只回一个 id 不拉数据)。
+    expect(calls).toContain('roster:s-viewer')
+  })
+
+  it('overview 在该账号一个会话都没有时 → 404 且文案说清怎么办', async () => {
+    const { face } = fakeFace({ sessionsFor: () => [] })
+    const reply = await handlePresenceRequest(deps({ face }), request('overview', {}))
+    expect(reply.status).toBe(404)
+    expect(String(reply.body)).toContain('新建')
+  })
+
+  it('overview 不需要 session 参数(缺参数不该被判成"会话不存在")', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('overview'))
+    expect(reply.status).toBe(200)
+    expect(calls).toContain('sessionsFor:alice')
   })
 })
 

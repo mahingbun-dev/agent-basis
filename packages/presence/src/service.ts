@@ -167,6 +167,36 @@ export class PresenceService {
   }
 
   /**
+   * 该账号下可当"视角"的会话 id(侧栏全局页用;见 access 的 `overview` 动作)。
+   *
+   * ## 为什么排序是"主会话优先 + 新会话优先"
+   * 视角决定三件事:花名册里的 `me`、排除谁、读谁的收件箱。选一个**子会话**当视角
+   * 会让花名册把它的祖先树当成"别人";选主会话则符合直觉("我在主会话里看协作")。
+   * 同一层级内取最近创建的:越新的会话越可能是用户正在用的那个。
+   *
+   * @param account - 账号目录名(由调用方解析好;本方法不猜账号)。
+   * @returns 会话 id(空的 = 该账号当前没有可用于视角的会话)。
+   */
+  sessionsFor(account: string): readonly string[] {
+    const ids: string[] = []
+    for (const sessionId of this.#deps.knownSessions(account)) {
+      const facts = this.#deps.factsOf(sessionId)
+      // 参谋等私人旁注会话不做视角:它们的收件箱与花名册都该是空的(纪律面),
+      // 拿它们当视角会把"私人旁注"变成"协作入口"。
+      if (facts.agentPreset === 'eterna-adviser') continue
+      if (/--adviser-\d+$/.test(sessionId)) continue
+      ids.push(sessionId)
+    }
+    ids.sort((a, b) => {
+      const fa = this.#deps.factsOf(a)
+      const fb = this.#deps.factsOf(b)
+      const rank = (facts: SessionFacts): number => (facts.role === 'main' ? 0 : 1)
+      return rank(fa) - rank(fb) || (fb.createdAt ?? 0) - (fa.createdAt ?? 0)
+    })
+    return ids
+  }
+
+  /**
    * 花名册:同账号可见的会话 + 各自当前声明 + 与**我**的重叠告警 + 我的收件箱。
    *
    * @param viewerSessionId - 查看者会话。

@@ -260,6 +260,63 @@ describe('授权前置(被拒请求不落库)', () => {
   })
 })
 
+describe('全局视角候选(sessionsFor)', () => {
+  it('主会话优先于子会话;同层级内新会话在前', () => {
+    const w = world({
+      accountOf: { 'm-old': 'alice', 's-child': 'alice', 'm-new': 'alice' },
+      sessions: {
+        'm-old': { role: 'main' },
+        's-child': { role: 'sub', parentSessionId: 'm-old', rootSessionId: 'm-old' },
+        'm-new': { role: 'main' },
+      },
+      ledger: true,
+      agents: ['m-old', 's-child', 'm-new'],
+    })
+    try {
+      const ids = w.service.sessionsFor('alice')
+      // 两个主会话在子会话之前;主会话之间按 createdAt 降序(假世界统一 createdAt,
+      // 故顺序由 knownSessions 给出——这条断言只钉「子会话排在主会话之后」这一硬规则)。
+      expect(ids.indexOf('m-old')).toBeLessThan(ids.indexOf('s-child'))
+      expect(ids.indexOf('m-new')).toBeLessThan(ids.indexOf('s-child'))
+      expect(ids).toHaveLength(3)
+    } finally {
+      w.close()
+    }
+  })
+
+  it('参谋会话被排除(私人旁注不得变成协作入口)', () => {
+    const w = world({
+      accountOf: { 'm-1': 'alice', 'm-1--adviser-1': 'alice' },
+      sessions: {
+        'm-1': { role: 'main' },
+        'm-1--adviser-1': { role: 'sub', parentSessionId: 'm-1', agentPreset: 'eterna-adviser' },
+      },
+      ledger: true,
+      agents: ['m-1', 'm-1--adviser-1'],
+    })
+    try {
+      const ids = w.service.sessionsFor('alice')
+      expect(ids).toEqual(['m-1'])
+    } finally {
+      w.close()
+    }
+  })
+
+  it('账号没有会话时给空数组(不是抛错)', () => {
+    const w = world({
+      accountOf: { 'a-1': 'alice' },
+      sessions: { 'a-1': { role: 'main' } },
+      ledger: true,
+      agents: ['a-1'],
+    })
+    try {
+      expect(w.service.sessionsFor('bob')).toEqual([])
+    } finally {
+      w.close()
+    }
+  })
+})
+
 describe('花名册', () => {
   it('只列同账号会话;跨账号不可见', () => {
     const w = world({

@@ -20,6 +20,7 @@ import {
   PresenceApiError,
   ackMessage,
   declareWork,
+  fetchOverview,
   fetchSnapshot,
   replyMessage,
   sendMessage,
@@ -181,11 +182,18 @@ function MessageCard(props: {
 /**
  * 会话协作页。
  *
- * @param props - 宿主标准 props(当前会话 id)。
+ * ## 会话视角从哪来(props 可能为空)
+ * `main` keyed 槽**不提供会话绑定**(上游 ui-layout:`conversation` 之外的 key
+ * 一律无 Session binding;`PanelInfo` 只有 `activePanelId`)。所以本页不依赖
+ * `props.sessionId`:有就用(宿主的会话内嵌场景),没有就走 `overview`——服务端
+ * 挑一个本人的主会话当视角,并把它一起返回。面板看的是"本人其它会话",
+ * 视角只决定 `me`/排除谁/读谁收件箱,任一主会话都是同一份数据。
+ *
+ * @param props - 可选会话 id(来自会话内嵌场景;侧栏全局页没有)。
  * @returns 页面元素。
  */
 export function PresencePage(props: PresencePageProps): ReactElement {
-  const sessionId = props.sessionId ?? ''
+  const [viewer, setViewer] = useState(props.sessionId ?? '')
   const [snapshot, setSnapshot] = useState<PresenceSnapshotView | undefined>(undefined)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -195,29 +203,35 @@ export function PresencePage(props: PresencePageProps): ReactElement {
   const abortRef = useRef<AbortController | undefined>(undefined)
 
   const load = useCallback(async () => {
-    if (sessionId === '') return
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     try {
-      const next = await fetchSnapshot(sessionId, controller.signal)
-      setSnapshot(next)
+      // 有会话 id 就按会话拉;没有则走全局视角(服务端挑一个本人主会话)。
+      if (props.sessionId !== undefined && props.sessionId !== '') {
+        const next = await fetchSnapshot(props.sessionId, controller.signal)
+        setViewer(props.sessionId)
+        setSnapshot(next)
+      } else {
+        const next = await fetchOverview(controller.signal)
+        if (next.viewer !== undefined && next.viewer !== '') setViewer(next.viewer)
+        setSnapshot(next)
+      }
       setError('')
     } catch (error_) {
       const message = errorMessageOf(error_)
       if (message !== '') setError(message)
     }
-  }, [sessionId])
+  }, [props.sessionId])
 
   useEffect(() => {
-    if (sessionId === '') return () => {}
     void load()
     const timer = setInterval(() => { void load() }, REFRESH_MS)
     return () => {
       clearInterval(timer)
       abortRef.current?.abort()
     }
-  }, [sessionId, load])
+  }, [load])
 
   /** 统一的动作包装(防重复点击 + 动作后刷新)。 */
   const run = useCallback(async (action: () => Promise<unknown>) => {
@@ -234,12 +248,15 @@ export function PresencePage(props: PresencePageProps): ReactElement {
     }
   }, [busy, load])
 
-  if (sessionId === '') {
+  if (viewer === '') {
+    // 走全局视角时 viewer 由服务端返回;这里为空只可能是「账号下一个会话都没有」。
     return (
       <div data-eterna-presence="page">
         <div data-empty>
-          没有可用的会话上下文
-          <span data-why>本页需要在会话内打开（会话 id 由宿主提供）。</span>
+          {error === '' ? '还没有可查看的会话' : error}
+          <span data-why>
+            {error === '' ? '先在左侧新建一个会话,再回到本页查看协作花名册。' : '点右上角刷新重试;持续失败请检查部署。'}
+          </span>
         </div>
       </div>
     )
@@ -307,7 +324,7 @@ export function PresencePage(props: PresencePageProps): ReactElement {
               onClick={() => {
                 const paths = declarePaths.split(',').map(path => path.trim()).filter(path => path !== '')
                 void run(async () => {
-                  await declareWork(sessionId, {
+                  await declareWork(viewer, {
                     topic: declareTopic.trim(),
                     ...paths.length === 0 ? {} : { paths },
                   })
@@ -351,7 +368,7 @@ export function PresencePage(props: PresencePageProps): ReactElement {
                   disabled={busy}
                   onClick={() => {
                     void run(async () => {
-                      await replyOrSend(sessionId, overlap.withSessionId)
+                      await replyOrSend(viewer, overlap.withSessionId)
                     })
                   }}
                 >问一句</button>
@@ -379,7 +396,7 @@ export function PresencePage(props: PresencePageProps): ReactElement {
                 entry={entry}
                 onMessage={(target) => {
                   // 「发消息」按钮把目标会话填进回复框语义:用 send 端点发一句默认询问。
-                  void run(async () => { await replyOrSend(sessionId, target) })
+                  void run(async () => { await replyOrSend(viewer, target) })
                 }}
               />
             ))}
@@ -406,11 +423,11 @@ export function PresencePage(props: PresencePageProps): ReactElement {
                 busy={busy}
                 onReply={(target, text) => {
                   void run(async () => {
-                    await replyMessage(sessionId, { to: target.fromSessionId, text, replyTo: target.id })
+                    await replyMessage(viewer, { to: target.fromSessionId, text, replyTo: target.id })
                   })
                 }}
                 onAck={(target) => {
-                  void run(async () => { await ackMessage(sessionId, target.id) })
+                  void run(async () => { await ackMessage(viewer, target.id) })
                 }}
               />
             ))}
