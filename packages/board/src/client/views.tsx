@@ -84,9 +84,9 @@ function TaskCard(props: {
       >
         <span data-card-title data-drag-label="">{task.title}</span>
         <span data-card-meta>
-          {who === '' ? null : (
-            <span data-assignee><span className="eb-avatar">{who.slice(0, 1)}</span>{who}</span>
-          )}
+          {who === '' ? null : who === '我'
+            ? <span data-assignee aria-label="负责人:我"><span className="eb-avatar">我</span></span>
+            : <span data-assignee><span className="eb-avatar">{who.slice(0, 1)}</span>{who}</span>}
           {cardChips(task, actions.now)}
         </span>
       </div>
