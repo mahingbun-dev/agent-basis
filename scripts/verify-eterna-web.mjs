@@ -59,7 +59,7 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-23 /clear:command-clear 为组内嵌套行(顶层 `- ` 行口径不变),常量不动。
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
-const EXPECTED_HOST_ENTRIES = 232
+const EXPECTED_HOST_ENTRIES = 233
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
@@ -160,6 +160,10 @@ const HOST_KEPT_ROWS = [
   // observe/src/signals.ts 参数属性触发 strip-only 语法错，行静默不激活、client 半边
   // 不进花名册）。本行断言 enabled+active，正是这类缺口的回归面。
   'eterna-session-eval',
+  // 会话协作（2026-11-27 P1 生产挂载：花名册/收件箱/重叠告警 + presence_* 七工具；
+  // @eterna/presence 单面插件，Host 半边零路由，HTTP 面由 access 登记）。同
+  // session-eval 的理由列入：缺链时该行静默不激活，必须断言 enabled+active。
+  'eterna-presence',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -255,7 +259,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-web: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
@@ -482,7 +486,7 @@ pass(`template overrides: ${EXPECTED_TEMPLATE_OVERRIDES - unknownOverrides.lengt
     ? 'all override ids present & settled'
     : unknownOverrides.map((row) => `${row.id}@line ${row.line}`).join('; '))
 
-// 3h. host entry count（T11 交付口径：web 229）。
+// 3h. host entry count(T11 交付口径 229;2026-11-30 presence 双面插件 +1=233)。
 pass(`host entry count = ${EXPECTED_HOST_ENTRIES}`, snapshot.entries.length === EXPECTED_HOST_ENTRIES,
   `live=${snapshot.entries.length}, expected=${EXPECTED_HOST_ENTRIES}`)
 
