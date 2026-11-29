@@ -201,8 +201,8 @@ export function renderLoginPage(): string {
   </section>
   <section class="login-panel">
     <div class="card narrow login-card"><h2>登录</h2>
-<label>账号</label><input id="account" autocomplete="username">
-<label>密码</label><div class="field"><input id="password" type="password" autocomplete="current-password"><button type="button" class="eye-btn" id="pwEye" aria-label="切换密码可见性" title="显示/隐藏密码"><svg viewBox="0 0 24 24" class="ic-eye"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg><svg viewBox="0 0 24 24" class="ic-eye-off" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button></div>
+<label for="account">账号</label><input id="account" autocomplete="username">
+<label for="password">密码</label><div class="field"><input id="password" type="password" autocomplete="current-password"><button type="button" class="eye-btn" id="pwEye" aria-label="切换密码可见性" title="显示/隐藏密码"><svg viewBox="0 0 24 24" class="ic-eye"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg><svg viewBox="0 0 24 24" class="ic-eye-off" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button></div>
 <button id="go">登录</button><p class="err" id="msg" role="alert" aria-live="polite"></p></div>
   </section>
 </div>`
@@ -254,18 +254,28 @@ export const BADGE_SCRIPT = `
 
   // 租户引导:session/create 的拒绝帧默认只有手动点击路径会弹 toast(客户端自带),
   // 自动引导(首屏连他人工作区被拒)是静默重试——这里补一条可见的引导条(30s 去重)。
-  // 落座兜底(2026-11-11 E2E 重写):空会话输入框([aria-label="选择工作区"])在场即调度,
-  // 1.2s/3.5s/7s 三次点击自己工作区头行的「+ 新建会话」按钮(上游 Rows.tsx aria=
-  // 在“{name}”中新建会话——走 startSession→openWorkspace,上游复用已开通 blank 会话;
-  // 旧实现点 treeitem 工作区行=仅折叠/展开,永不落座)。9s 仍空转 → 一次性 reload:
-  // 上游 navigation connectBlank 的僵尸 inflight attempt 会静默吞掉后续一切点击,
-  // 客户端无解,重载后 restoreSelection 沿已建会话(dsh.sessions.current)直接落座;
-  // sessionStorage 旗标防循环,落座成功即清。
+  // 落座兜底(2026-11-11 E2E 重写;2026-11-30 判定修正——见 composerInert 注):空会话
+  // 输入框不可用即调度,1.2s/3.5s/7s 三次点击自己工作区头行的「+ 新建会话」按钮
+  // (上游 Rows.tsx aria=在“{name}”中新建会话——走 startSession→openWorkspace,上游复用
+  // 已开通 blank 会话;旧实现点 treeitem 工作区行=仅折叠/展开,永不落座)。9s 仍空转 →
+  // 一次性 reload:上游 navigation connectBlank 的僵尸 inflight attempt 会静默吞掉后续
+  // 一切点击,客户端无解,重载后 restoreSelection 沿已建会话(dsh.sessions.current)直接
+  // 落座;sessionStorage 旗标防循环,落座成功即清。
+  //
+  // 判定修正(2026-11-30,移动端基线 13 台设备实证):旧判定查 [aria-label="选择工作区"]。
+  // rc.5 下首屏 hero 的工作区选择器**即使已落座**也保留该 aria-label(按钮文本显示当前
+  // 工作区名)——旧判定恒真,导致每次落在新会话首屏:1.2/3.5/7s 各一次无谓的程序化点击
+  // (每次导航都会收起用户刚打开的侧栏抽屉)+ 9s 一次性整页 reload(头 9 秒的草稿/菜单
+  // 全部丢失)。改为查 composer 卡内是否真有编辑器:未落座态(整卡是工作区选择器)无
+  // 编辑器 → 兜底照常;已落座(有编辑器)→ 全部跳过。上游无 data-composer-card 的极端
+  // 场景(卡缺席)按未落座处理,兜底语义不变。
   var lastGuide=0
   var seatTries=0
   var RELOAD_FLAG='eternaSeatReload'
   function composerInert(){
-    return !!document.querySelector('[aria-label="选择工作区"]')
+    var card=document.querySelector('[data-composer-card]')
+    if(!card)return true
+    return !card.querySelector('textarea,[contenteditable="true"]')
   }
   function recoverSeat(){
     if(seatTries>=3||!meAccount||!composerInert())return

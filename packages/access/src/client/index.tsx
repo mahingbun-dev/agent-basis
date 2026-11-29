@@ -350,9 +350,9 @@ interface AccessClientContext {
     getTheme(): { readonly preference: string }
     setTheme(id: string): void
   }
-  /** 主面板切换(「使用统计」跳转既有用量面板)。 */
+  /** 主面板切换(「使用统计」跳转既有用量面板;rc.5 ILayout 真名 selectPanel)。 */
   readonly layout: {
-    selectMainPanel(key: string): void
+    selectPanel(key: string | null): void
   }
   /** P1-T5:目录数据面(listDirectory/createDirectory → /api/directoryPicker/*,守卫钳根)。 */
   readonly uiWorkspace?: {
@@ -391,7 +391,7 @@ export function apply(ctx: AccessClientContext): () => void {
         getTheme: () => ctx.theme.getTheme(),
         setTheme: (id: string) => { ctx.theme.setTheme(id) },
         openUsage: () => {
-          ctx.layout.selectMainPanel(USAGE_PANEL_ID)
+          ctx.layout.selectPanel(USAGE_PANEL_ID)
           return true
         },
       }),

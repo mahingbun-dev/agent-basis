@@ -170,7 +170,7 @@ export function apply(ctx: MemoryClientContext): () => void {
       locale: NS,
       inject: () => ({
         t,
-        openPanel: (): void => { ctx.layout.selectMainPanel(PANEL_MAIN_KEY) },
+        openPanel: (): void => { ctx.layout.selectPanel(PANEL_MAIN_KEY) },
       }),
     },
     MemorySourcesTailEntry,

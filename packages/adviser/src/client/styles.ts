@@ -283,7 +283,11 @@ const CSS = `
 
 /** 注入参谋面板样式;返回撤销函数。 */
 export function injectAdviserStyles(): () => void {
-  const disposeTokens = injectDesignTokens()
+  // bridge:true 是硬契约(2026-11-30 契约化):无参调用会把共享令牌节点
+  // (#eterna-ui-tokens)的内容换成独立页令牌,disposer 还会把它整个删掉——
+  // 若本包先于其它包物化,暖玉桥接与 [data-eterna-ui] 基础件全产品丢失。
+  // 本包只需令牌,不需要落 body 标识(标识由任一 bridge 调用方落一次)。
+  const disposeTokens = injectDesignTokens({ bridge: true })
   const style = document.createElement('style')
   style.dataset.eternaAdviser = ''
   style.textContent = CSS

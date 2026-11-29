@@ -431,7 +431,7 @@ interface ClientContext {
   /** M-C4 公告行:Conversation 事件累计器注册(memory sources 同款结构子集)。 */
   readonly uiConversation?: { readonly events: { register(definition: unknown): () => void } }
   /** M-C4 公告行「查看详情」跳转(memory sources 同款结构子集)。 */
-  readonly layout?: { readonly selectMainPanel: (key: string) => void }
+  readonly layout?: { readonly selectPanel: (key: string | null) => void }
 }
 
 function injectCompactionStyles(doc: Document = document): void {
@@ -466,7 +466,7 @@ export function apply(ctx: ClientContext): () => void {
       locale: NS,
       inject: () => ({
         t,
-        ...(ctx.layout !== undefined ? { openPanel: (): void => { ctx.layout!.selectMainPanel(PANEL_MAIN_KEY) } } : {}),
+        ...(ctx.layout !== undefined ? { openPanel: (): void => { ctx.layout!.selectPanel(PANEL_MAIN_KEY) } } : {}),
       }),
     }, CompactionAnnouncementTailEntry))
   }

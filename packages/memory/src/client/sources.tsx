@@ -13,7 +13,7 @@
  * 只在 completed Turn 的动作行前渲染,语义=「本回合用到 N 条记忆」;历史会话
  * 回放天然复现):owner.turn.data.get('memory-sources') 取累计值,无数据返回
  * null 不挂载(deliverables selectProducedFiles 同款闸);点击展开条目
- * (title+summary)并可跳转基座面板(layout.selectMainPanel)。
+ * (title+summary)并可跳转基座面板(layout.selectPanel)。
  *
  * UI 纪律(AGENTS.md):--et-* 令牌、@eterna/ui/icons、文案中文、无字面色值。
  */
@@ -180,7 +180,7 @@ export const memorySourcesDefinition = {
 export interface MemorySourcesTailProps {
   readonly turn: TurnLocationLike
   readonly t?: (key: string) => string
-  /** 跳转基座面板(apply 注入 layout.selectMainPanel);缺席=仅展开不跳转。 */
+  /** 跳转基座面板(apply 注入 layout.selectPanel);缺席=仅展开不跳转。 */
   readonly openPanel?: () => void
 }
 

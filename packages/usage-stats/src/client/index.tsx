@@ -220,7 +220,7 @@ export function UsageStatsPage(props: UsageStatsPageProps): React.JSX.Element {
 interface ClientContext {
   readonly slots: { inject(slot: string, contribute: () => (() => void) | Generator<() => void>): () => void; register(options: Record<string, unknown>, component: unknown): () => void }
   readonly locale: { register(ns: string, dictionaries: Record<string, Record<string, string>>): () => void; bind(ns: string): (key: string) => string }
-  readonly layout: { selectMainPanel(key: string): void }
+  readonly layout: { selectPanel(key: string): void }
   readonly connection: { rpc: { call(channel: string, endpoint: string, payload: unknown): Promise<{ ok: boolean; value?: unknown; error?: { code?: string; message?: string } }> } }
 }
 

@@ -137,7 +137,7 @@ export interface CompactionAnnouncementTailProps {
     readonly data: { get(key: string): unknown }
   }
   readonly t?: (key: string) => string
-  /** 跳转基座面板(apply 注入 layout.selectMainPanel);缺席=仅展开。 */
+  /** 跳转基座面板(apply 注入 layout.selectPanel);缺席=仅展开。 */
   readonly openPanel?: () => void
 }
 
