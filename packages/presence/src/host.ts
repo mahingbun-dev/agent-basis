@@ -184,6 +184,21 @@ export function asHostAgent(value: unknown): HostAgent | undefined {
   return value as HostAgent
 }
 
+/**
+ * 把 `sessionController.resolveAgent` 的产物收窄成可用句柄。
+ *
+ * 上游 `ApiSessionAgentResult = { agent } | { error }`(dsh-api-session-controller
+ * agent.d.ts:59)——**直接把结果对象当 Agent 用恒为 undefined**,冷恢复臂因此整体
+ * 失效(2026-11-30 真容器实证;adviser host.ts 的 `resolved?.agent` 是在库先例)。
+ * 这里同时兼容 `{agent}` 包装与直给 Agent 两种形态。
+ */
+export function asResolvedAgent(value: unknown): HostAgent | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.agent === 'object' && candidate.agent !== null) return asHostAgent(candidate.agent)
+  return asHostAgent(value)
+}
+
 /** 造一条 UserMessage(inject/followup/steer 的入参形态;不新增事件类型)。 */
 export function agentMessage(input: {
   readonly id: string

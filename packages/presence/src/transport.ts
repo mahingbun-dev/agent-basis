@@ -26,6 +26,7 @@ import type { DeliveryMode, MessageState, PresenceMessage, PresenceRole } from '
 import {
   agentMessage,
   asHostAgent,
+  asResolvedAgent,
   type HostAgent,
   type PresencePorts,
   type SessionFacts,
@@ -147,7 +148,8 @@ export async function deliver(
         const sessionController = ports.sessionController()
         if (sessionController === undefined) throw new Error('sessionController 未就绪,无法恢复发送方')
         const resolved = await sessionController.resolveAgent(message.fromSessionId)
-        sender = asHostAgent(resolved)
+        // resolveAgent 产物是 {agent}|{error} 包装(见 asResolvedAgent 注),不能直接用。
+        sender = asResolvedAgent(resolved)
       }
       if (sender === undefined) throw new Error('调用方 Agent 不可用(同树投递需要活的发送方)')
       const content = [{ type: 'text' as const, text: renderBody(message, attempt.fromRole) }]
@@ -167,7 +169,9 @@ export async function deliver(
     const controller = ports.sessionController()
     if (controller === undefined) throw new Error('sessionController 未就绪,无法恢复冷会话')
     const resolved = await controller.resolveAgent(message.toSessionId)
-    const agent = asHostAgent(resolved)
+    // resolveAgent 产物是 {agent}|{error} 包装(见 asResolvedAgent 注):此前直接
+    // asHostAgent(resolved) 恒 undefined,冷主会话目标从未真正送达(第 6 号真缺陷)。
+    const agent = asResolvedAgent(resolved)
     if (agent === undefined) throw new Error('冷会话恢复未产出可用 Agent')
     sendToAgent(agent, message, attempt.fromRole)
     return settle(store, message, 'cold-resume', at)

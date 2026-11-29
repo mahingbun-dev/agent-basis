@@ -133,7 +133,13 @@ describe('deliver(假端口)', () => {
         listDescendants: async () => [],
       }),
       sessionQuery: () => undefined,
-      sessionController: () => ({ resolveAgent: async () => options.resolveAgent }),
+      // 上游 resolveAgent 返回 { agent } | { error } 包装(ApiSessionAgentResult),
+      // 不是直给 Agent——夹具必须与真形状一致,否则测不到「解包缺失」这类缺陷。
+      sessionController: () => ({
+        resolveAgent: async () => (options.resolveAgent === undefined
+          ? { error: { message: 'session 不可恢复(假控制器)' } }
+          : { agent: options.resolveAgent }),
+      }),
       accessLedger: () => undefined,
       log: () => {},
       now: () => T0,
