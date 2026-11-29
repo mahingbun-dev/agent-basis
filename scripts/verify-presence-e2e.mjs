@@ -398,7 +398,13 @@ function serviceHasAdviser() {
  * 在花名册里(实测 `role= sub`,id 是**裸 uuid**,不带 `session-` 前缀)。
  *
  * 花名册是本功能的权威视图(它按父链/树根投影角色),所以直接问它:出现任一
- * `role=子会话` 条目即认为子会话已起来,并把它的 id 返回给调用方做投递验证。
+ * 子会话条目即认为子会话已起来,并把它的 id 返回给调用方做投递验证。
+ *
+ * ## 角色枚举有两种形态,必须都用
+ * `role` 在 **HTTP 视图**里是机器枚举 `'sub'`/`'main'`,在**工具返回值**(给模型看的)
+ * 里才本地化成 `'子会话'`/`'主会话'`。原实现只认中文,于是脚本在子会话真的起来、
+ * 真的在花名册里之后仍然判"模型没派"——PRES-004 连续多轮假 SKIP 就是这么来的
+ * (2026-11-29 实证:`role:"sub"` 4 条摆在花名册里)。
  *
  * @returns 子会话 id;超时返回 undefined(由用例决定 SKIP 还是 FAIL)。
  */
@@ -408,7 +414,7 @@ async function waitForSubsession(cookie, parentSessionId, timeoutMs) {
     const snap = await snapshot(cookie, parentSessionId)
     const child = rosterEntries(snap.body)
       .map(entry => ({ id: String(entry.sessionId ?? ''), role: String(entry.role ?? '') }))
-      .find(entry => entry.id !== '' && entry.id !== parentSessionId && entry.role === '子会话')
+      .find(entry => entry.id !== '' && entry.id !== parentSessionId && (entry.role === 'sub' || entry.role === '子会话'))
     if (child !== undefined) return child.id
     if (Date.now() - t0 > timeoutMs) return undefined
     await sleep(2000)

@@ -5,7 +5,11 @@
  * | 目标形态 | 通道 | 为什么 |
  * |---|---|---|
  * | 同树后可继续子会话 | `subagents.sendMessage` | 上游包办**冷恢复 + 授权**;自己实现 resume 会产出「会话起来了但没有正确 preset」的错配(adviser host.ts 头注同一结论) |
- * | 活 Agent(任意) | `agent.followup / steer / inject` | 内核原生入箱面,消息带 `agent-message` 持久署名 |
+ *
+ * 同树通道的**发送方**也可能不在线(HTTP 面从冷视角发送、系统补投):此时先用
+ * `resolveAgent` 把发送方恢复成活句柄再交给上游——它的 sender 契约只要求
+ * 「exact live root or resident continuable Agent」,恢复产物满足;恢复不出则留
+ * pending 待发送方自然上线,不谎报已送达。 * | 活 Agent(任意) | `agent.followup / steer / inject` | 内核原生入箱面,消息带 `agent-message` 持久署名 |
  * | 冷主会话 | `sessionController.resolveAgent` → 再走活 Agent 通道 | 唯一正确的冷恢复入口(上游自带并发去重);解析不出就 `target-offline`,**不自造 resume** |
  *
  * ## 为什么 inject 在子会话通道上直接拒而不是静默降级
@@ -133,10 +137,22 @@ export async function deliver(
     if (choice.kind === 'subagents') {
       const subagents = ports.subagents()
       if (subagents === undefined) throw new Error('subagents 服务未就绪')
-      if (caller === undefined) throw new Error('调用方 Agent 不可用(同树投递需要活的发送方)')
+      // 上游 sender 契约:「exact live root or resident continuable Agent」。
+      // 工具面调用时发送方必然活着(工具在它的回合里执行);但 **HTTP 面从冷视角
+      // 发送**(2026-11-30 真容器实证:冷主会话 → 自己的子会话恒"调用方 Agent
+      // 不可用")与系统补投走的都是 caller=undefined 的路。此时用与冷目标同款的
+      // 恢复阶梯把发送方解析成活句柄——resolveAgent 是唯一正确的恢复入口。
+      let sender = caller
+      if (sender === undefined) {
+        const sessionController = ports.sessionController()
+        if (sessionController === undefined) throw new Error('sessionController 未就绪,无法恢复发送方')
+        const resolved = await sessionController.resolveAgent(message.fromSessionId)
+        sender = asHostAgent(resolved)
+      }
+      if (sender === undefined) throw new Error('调用方 Agent 不可用(同树投递需要活的发送方)')
       const content = [{ type: 'text' as const, text: renderBody(message, attempt.fromRole) }]
-      const controller = new AbortController()
-      await subagents.sendMessage(caller, message.toSessionId, content, { signal: controller.signal })
+      const signal = new AbortController().signal
+      await subagents.sendMessage(sender, message.toSessionId, content, { signal })
       return settle(store, message, 'subagents', at)
     }
 

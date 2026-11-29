@@ -81,6 +81,7 @@ describe('deliver(假端口)', () => {
     readonly mode: DeliveryMode
     readonly inject?: boolean
     readonly agentStatus?: string
+    /** 目标冷恢复(b)与发送方恢复(a)共用的假 resolveAgent,按 id 分流。 */
     readonly resolveAgent?: HostAgent | undefined
     readonly sendMessageThrows?: boolean
   }): {
@@ -233,6 +234,61 @@ describe('deliver(假端口)', () => {
       expect(outcome.channel).toBe('unreachable')
       expect(h.store.messageById('m-1')?.state).toBe('pending')
       expect(h.store.messageById('m-1')?.note).toContain('不在运行')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('同树子会话 + 活发送方 → subagents 通道送达(上游做冷恢复+授权)', async () => {
+    const h = setup({ mode: 'queue', agentStatus: 'offline' })
+    try {
+      // 发送方 'a' 活着(工具面调用时必然如此:工具在它的回合里执行)。
+      const sender: HostAgent = { id: 'a', followup() {} }
+      const outcome = await deliver(h.store, h.ports, sender, { message: h.message, fromRole: 'main' }, {
+        facts: facts({ role: 'sub', sessionId: 'b', activity: 'offline', live: false }),
+        sameTree: true,
+        continuable: true,
+      })
+      expect(outcome.delivered).toBe(true)
+      expect(outcome.channel).toBe('subagents')
+      expect(h.sent.map(item => item.kind)).toEqual(['subagents'])
+      expect(h.store.messageById('m-1')?.state).toBe('delivered')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('同树子会话 + 冷发送方 → 先经 resolveAgent 恢复发送方再投(HTTP 面冷视角实证的修复)', async () => {
+    // 2026-11-30 真容器实证:HTTP 面从冷主会话向自己的子会话发送,恒"调用方
+    // Agent 不可用"。修复 = sender 缺席时走与冷目标同款的 resolveAgent 阶梯。
+    const h = setup({ mode: 'queue', agentStatus: 'offline', resolveAgent: { id: 'a', followup() {} } })
+    try {
+      const outcome = await deliver(h.store, h.ports, undefined, { message: h.message, fromRole: 'main' }, {
+        facts: facts({ role: 'sub', sessionId: 'b', activity: 'offline', live: false }),
+        sameTree: true,
+        continuable: true,
+      })
+      expect(outcome.delivered).toBe(true)
+      expect(outcome.channel).toBe('subagents')
+      expect(h.sent.map(item => item.kind)).toEqual(['subagents'])
+      expect(h.store.messageById('m-1')?.state).toBe('delivered')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('同树子会话 + 冷发送方且恢复不出 → 留 pending(不谎报已送达)', async () => {
+    const h = setup({ mode: 'queue', agentStatus: 'offline', resolveAgent: undefined })
+    try {
+      const outcome = await deliver(h.store, h.ports, undefined, { message: h.message, fromRole: 'main' }, {
+        facts: facts({ role: 'sub', sessionId: 'b', activity: 'offline', live: false }),
+        sameTree: true,
+        continuable: true,
+      })
+      expect(outcome.delivered).toBe(false)
+      expect(h.sent).toEqual([])
+      expect(h.store.messageById('m-1')?.state).toBe('pending')
+      expect(h.store.messageById('m-1')?.note).toContain('调用方')
     } finally {
       h.close()
     }
