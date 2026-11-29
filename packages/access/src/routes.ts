@@ -97,10 +97,19 @@ export interface AccessDeps {
    * `presence-routes.ts`(adviser/session-eval 同纪律;铁律 T2)。
    */
   readonly presence?: (() => PresenceFaceShape | undefined) | undefined
+  /**
+   * 任务看板服务面(2026-11-30;反射键 'eternaBoard' 的结构面)。
+   * 每次请求现读,插件未装载返回 undefined → 端点 503(fail-closed)。
+   * access 为 Tier1,**不 import @eterna/board**——结构面声明在 board-routes.ts。
+   */
+  readonly board?: (() => BoardFaceShape | undefined) | undefined
 }
 
 /** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
 export type PresenceFaceShape = import('./presence-routes.ts').PresenceFace
+
+/** 任务看板服务面的结构面(定义在 board-routes.ts)。 */
+export type BoardFaceShape = import('./board-routes.ts').BoardFace
 
 /**
  * 参谋服务面(结构子集;`packages/adviser/src/service.ts` 的 AdviserService 签名)。
@@ -227,6 +236,10 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // [presence] 纪律段,presence_* 七工具不再注册;access 的 /access/api/presence/*
   // 因服务面缺席回 503 fail-closed(不是 500)。
   { id: 'eterna-presence', label: '会话协作' },
+  // 任务看板(2026-11-30):停用后侧栏「任务」入口与三视图整块消失,主会话不再
+  // 收到 [board] 纪律段,board_* 八工具不再注册;access 的 /access/api/board/*
+  // 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-board', label: '任务' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {

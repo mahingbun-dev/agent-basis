@@ -657,6 +657,16 @@
     # 零自注册路由（T2），HTTP 面全部由 access 登记。
     - id: eterna-presence
       name: '@eterna/presence'
+
+    # ── 任务看板挂载（2026-11-30，57 号）──────────────────────────────────
+    # @eterna/board 双面插件（Host 半边服务面 + 浏览器半边侧栏「任务」页与设置
+    # 分区「任务看板」）。前置：profile node_modules symlink @eterna/board +
+    # lib/client.js 已构建（verify-eterna-*.mjs 物化 / entrypoint 第 3 步全量清单）；
+    # 缺链即整行静默 disable（三视图不出现，board_* 八工具不注册，access 的
+    # /access/api/board/* 恒 503 fail-closed）。零自注册路由（T2），HTTP 面
+    # 全部由 access 登记；个人库落 workspace，共享池 cwd 基且 ACL 在 BoardService。
+    - id: eterna-board
+      name: '@eterna/board'
     # ── eterna-adviser preset（参谋组合：只读工具面 + 独立压缩组）────────────
     # ⚠ 必须在 profile 里定义：profile 的 patch 只 insert 插件行，不加载包内
     # bundle patch —— 只加挂载行时 create 报 `Unknown agent preset: eterna-adviser`

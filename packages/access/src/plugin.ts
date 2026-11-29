@@ -31,6 +31,7 @@ import {
   type AccessDeps, type AdviserFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
 import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
+import { handleBoardRequest, BOARD_ROUTE_PREFIX, type BoardFace } from './board-routes.ts'
 import { loadOrCreateSecret, SessionService } from './session.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
@@ -161,9 +162,11 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
         ? await handleAdviserRequest(deps, request)
         : pathname.startsWith(PRESENCE_ROUTE_PREFIX)
           ? await handlePresenceRequest(deps, request)
-          : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
-            ? await handleSessionEvalRequest(deps, request)
-            : handleAccessRequest(deps, request)
+          : pathname.startsWith(BOARD_ROUTE_PREFIX)
+            ? handleBoardRequest(deps, request)
+            : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
+              ? await handleSessionEvalRequest(deps, request)
+              : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       for (const [name, value] of reply.headers) res.setHeader(name, value)
       if (reply.body === undefined) res.end()
@@ -381,6 +384,15 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           if (raw === undefined) return undefined
           return typeof raw.roster === 'function' && typeof raw.sendMessage === 'function'
             ? raw as unknown as PresenceFace
+            : undefined
+        },
+        // 任务看板服务面(2026-11-30):反射键 'eternaBoard' 现读(插件未装载 → 503)。
+        // 只认 snapshot/quickAdd 两个方法做结构校验(fail-closed;access 不 import board)。
+        board: (): BoardFace | undefined => {
+          const raw = ctx.reflect.get('eternaBoard', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.snapshot === 'function' && typeof raw.quickAdd === 'function'
+            ? raw as unknown as BoardFace
             : undefined
         },
         // B14:登出即摘除个人 MCP live scope(50 §3.4.3 生命周期接线;失败由
@@ -643,6 +655,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             store.recordSession(sessionId, ownerId, workspaceId)
           },
           userIdByAccount: (account: string) => store.userIdByAccount(account),
+          // A3(2026-11-30):站内通知窄写面——任务看板的到期/逾期提醒落在这里
+          // (通知中心在设置分区,产品不新建第二套 toast/通知系统)。
+          notify: (userId: number, kind: string, message: string): void => {
+            store.notificationInsert(userId, kind, message)
+          },
         }))
       }
       // 历史首屏窗口钳制(2026-11-24):上游客户端把每次历史请求写死在 500 条消息 /
