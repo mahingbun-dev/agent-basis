@@ -26,8 +26,9 @@ import {
 } from './skills-model.ts'
 import { marketApi, type MarketEntryView, type MarketSourceView } from './market-api.ts'
 import {
-  MARKET_QUERY_MAX, installedMessage, installLabelKey, installsLabel, marketFailureMessage,
-  marketQueryIssue, marketSummary, sourceOptionLabel, versionLabel,
+  MARKET_FETCH_LIMIT, MARKET_PAGE_SIZE, MARKET_QUERY_MAX, installedMessage, installLabelKey, installsLabel,
+  marketFailureMessage, marketQueryIssue, marketShownLabel, marketSummary, nextMarketShown,
+  sourceOptionLabel, versionLabel,
 } from './market-model.ts'
 
 export interface SkillsPageProps {
@@ -434,6 +435,8 @@ function SkillsPanel(props: {
  *
  * 来源由管理员维护(内置 SkillHub 恒在);浏览/搜索全员;安装默认个人,
  * 管理员可另选共享。安装成功只提示,切换回「我的技能」时列表自动重取。
+ * 列表揭示(2026-11-29):上游不支持翻页,一次取满 MARKET_FETCH_LIMIT,
+ * 前端按 MARKET_PAGE_SIZE 分批揭示,列表底「加载更多」。
  */
 function MarketPanel(props: {
   readonly role: SkillSectionRole
@@ -444,6 +447,8 @@ function MarketPanel(props: {
   const [sourceId, setSourceId] = useState('skillhub')
   const [query, setQuery] = useState('')
   const [entries, setEntries] = useState<readonly MarketEntryView[] | null>(null)
+  // 当前揭示到第几张(每次新搜索重置为首屏)。
+  const [shown, setShown] = useState(MARKET_PAGE_SIZE)
   // 结果列表整块换 key:宿主对 slot 子树的既有 DOM 偶发不随替换清理(实测残留首屏卡片),
   // 显式 remount 比依赖同名 key 的 diff 更可靠。
   const [listSeq, setListSeq] = useState(0)
@@ -464,9 +469,10 @@ function MarketPanel(props: {
     setBusy(true)
     setMessage(null)
     try {
-      const result = await marketApi.search(id, text)
+      const result = await marketApi.search(id, text, MARKET_FETCH_LIMIT)
       if (result.ok && result.value !== undefined) {
         setEntries(result.value.entries)
+        setShown(MARKET_PAGE_SIZE)
         setListSeq(previous => previous + 1)
       } else {
         setEntries([])
@@ -646,37 +652,50 @@ function MarketPanel(props: {
       ? <p className="ea-hint">{busy ? t('skills.market.loading') : t('skills.market.loading')}</p>
       : entries.length === 0
         ? <p className="ea-hint">{t('skills.market.empty')}</p>
-        : <ul className="ea-cards" key={`market-${listSeq}`} data-eterna-market-list>
-          {entries.map(entry => <li key={`${entry.sourceId}/${entry.slug}`} className="ea-pcard ea-act"
-            data-eterna-market-entry={entry.slug}>
-            <div className="ea-phead">
-              <span className="ea-picon" aria-hidden="true"><Icon name="knowledge" size={20} /></span>
-              <div className="ea-pmain">
-                <div className="ea-ptitle-row">
-                  <span className="ea-ptitle">{entry.name}</span>
-                  <span className="ea-pill neutral">{sourceName(entry.sourceId)}</span>
-                  {entry.version !== '' && <span className="ea-pill neutral">v{versionLabel(entry.version)}</span>}
+        : <>
+          <ul className="ea-cards" key={`market-${listSeq}`} data-eterna-market-list>
+            {entries.slice(0, shown).map(entry => <li key={`${entry.sourceId}/${entry.slug}`} className="ea-pcard ea-act"
+              data-eterna-market-entry={entry.slug}>
+              <div className="ea-phead">
+                <span className="ea-picon" aria-hidden="true"><Icon name="knowledge" size={20} /></span>
+                <div className="ea-pmain">
+                  <div className="ea-ptitle-row">
+                    <span className="ea-ptitle">{entry.name}</span>
+                    <span className="ea-pill neutral">{sourceName(entry.sourceId)}</span>
+                    {entry.version !== '' && <span className="ea-pill neutral">v{versionLabel(entry.version)}</span>}
+                  </div>
+                  <span className="ea-pdesc ea-market-summary">{marketSummary(entry.summary)}</span>
+                  <span className="ea-skill-meta">
+                    <code>/{entry.slug}</code>
+                    {installsLabel(entry.installs, t('skills.market.installs')) !== '' && <>
+                      <span>·</span>
+                      <span>{installsLabel(entry.installs, t('skills.market.installs'))}</span>
+                    </>}
+                  </span>
                 </div>
-                <span className="ea-pdesc ea-market-summary">{marketSummary(entry.summary)}</span>
-                <span className="ea-skill-meta">
-                  <code>/{entry.slug}</code>
-                  {installsLabel(entry.installs, t('skills.market.installs')) !== '' && <>
-                    <span>·</span>
-                    <span>{installsLabel(entry.installs, t('skills.market.installs'))}</span>
-                  </>}
-                </span>
+                <div className="ea-pend">
+                  {targets.map(scope => <button key={scope} type="button"
+                    className="ea-btn ghost"
+                    disabled={busy || installing !== null}
+                    data-eterna-market-install={scope}
+                    onClick={() => { void install(entry, scope) }}>
+                    {installing === `${entry.slug}:${scope}` ? t('skills.market.installing') : t(installLabelKey(scope))}
+                  </button>)}
+                </div>
               </div>
-              <div className="ea-pend">
-                {targets.map(scope => <button key={scope} type="button"
-                  className="ea-btn ghost"
-                  disabled={busy || installing !== null}
-                  data-eterna-market-install={scope}
-                  onClick={() => { void install(entry, scope) }}>
-                  {installing === `${entry.slug}:${scope}` ? t('skills.market.installing') : t(installLabelKey(scope))}
-                </button>)}
-              </div>
-            </div>
-          </li>)}
-        </ul>}
+            </li>)}
+          </ul>
+          {/* 分页揭示:上游不支持翻页,一次取满后前端分批;见底再收,不空转。 */}
+          {entries.length > MARKET_PAGE_SIZE && <div className="ea-market-more" data-eterna-market-more>
+            <span className="ea-row-meta">
+              {marketShownLabel(t('skills.market.shownCount'), Math.min(shown, entries.length), entries.length)}
+            </span>
+            {shown < entries.length && <button type="button" className="ea-btn ghost" disabled={busy}
+              data-eterna-market-load-more
+              onClick={() => { setShown(previous => nextMarketShown(previous, entries.length)) }}>
+              {t('skills.market.loadMore')}
+            </button>}
+          </div>}
+        </>}
   </div>
 }

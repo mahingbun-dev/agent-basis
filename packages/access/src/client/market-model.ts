@@ -11,6 +11,22 @@ import type { SkillScopeValue } from './skills-api.ts'
 /** 搜索词上限(服务端截断到 120,前端先挡)。 */
 export const MARKET_QUERY_MAX = 120
 
+/** 单次拉取条数(= 服务端 MARKET_SEARCH_MAX;上游 SkillHub 不认 offset/page
+ *  翻页参数,无法真翻页,一次取满后由前端「加载更多」分批揭示,2026-11-29)。 */
+export const MARKET_FETCH_LIMIT = 100
+/** 首屏与每次「加载更多」的揭示条数。 */
+export const MARKET_PAGE_SIZE = 20
+
+/** 「加载更多」后的揭示数:加一页并夹到总数。 */
+export function nextMarketShown(shown: number, total: number): number {
+  return Math.min(shown + MARKET_PAGE_SIZE, total)
+}
+
+/** 揭示进度文案:`已显示 {shown} / 共 {total}`。 */
+export function marketShownLabel(template: string, shown: number, total: number): string {
+  return template.replace('{shown}', String(shown)).replace('{total}', String(total))
+}
+
 /** 查询校验:超长 → 文案键;空串合法(浏览展台)。 */
 export function marketQueryIssue(query: string): 'skills.market.queryTooLong' | undefined {
   return query.length > MARKET_QUERY_MAX ? 'skills.market.queryTooLong' : undefined

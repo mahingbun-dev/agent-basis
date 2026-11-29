@@ -70,8 +70,9 @@ export const SKILLHUB_SOURCE: MarketSource = {
   builtin: true,
 }
 
-/** 市场列表上限(单次返回条目数)。 */
-export const MARKET_SEARCH_MAX = 50
+/** 市场列表上限(单次返回条目数)。SkillHub 实测硬顶 100 且不认 offset/page
+ *  翻页参数(加了原样返回),一次取满后由前端分页揭示(2026-11-29)。 */
+export const MARKET_SEARCH_MAX = 100
 /** 摘要展示上限(字符)。 */
 const SUMMARY_MAX = 200
 /** 下载超时(ms)。 */

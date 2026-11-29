@@ -1045,13 +1045,26 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 [data-eterna-access-root] .ea-chips .ea-tag { max-width: 100%; overflow-wrap: anywhere; }
 /* ===== 左侧入口整页(技能 / MCP 服务器):大标题 + 页签 + 卡片 =====
    与用量统计/工坊页同族:根自带页边距,不依赖宿主 shell 的 padding;
-   断点只用 1100/640(gutter 24/16),与 v4 §6 一致。 */
+   断点只用 1100/640(gutter 24/16),与 v4 §6 一致。
+   滚动职责在根:宿主 main 槽的 .centerCol 是 overflow:hidden(AppFrame
+   不代滚),占位页必须自带滚动容器,否则内容超高被裁掉且滚动无效
+   (2026-11-29 用户报障「技能市场无法滚动」)。height:100% + border-box
+   落在根元素自身,与 prompt-studio 根同款:全局 * 规则不含根,漏
+   border-box 会把 100% 宽 + 96px 横向 padding 推出宿主右缘。 */
 [data-eterna-access-root].ea-page {
   display: flex;
   flex-direction: column;
   gap: var(--et-space-4);
   padding: 48px 48px 96px;
+  height: 100%;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
+/* 定高滚动容器里 flex 子项默认 flex-shrink:1 会先被压缩再溢出:
+   全部 flex:none 保持自然高度,由根滚动。 */
+[data-eterna-access-root].ea-page > * { flex: none; }
 [data-eterna-access-root].ea-page .ea-page-head { display: flex; flex-direction: column; gap: var(--et-space-2); }
 [data-eterna-access-root].ea-page .ea-page-title {
   margin: 0;
@@ -1099,6 +1112,14 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 [data-eterna-access-root] .ea-market-url { color: var(--et-muted); font-size: var(--et-text-meta); overflow-wrap: anywhere; max-width: 100%; }
 [data-eterna-access-root] .ea-market-add { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); margin-top: var(--et-space-2); }
 [data-eterna-access-root] .ea-market-add .ea-input { flex: 1 1 180px; min-width: 0; width: auto; }
+/* 分页揭示行:进度居左、按钮跟排;列表尾随,不另起遮罩。 */
+[data-eterna-access-root] .ea-market-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--et-space-3);
+}
 @media (max-width: 640px) {
   [data-eterna-access-root] .ea-market-controls { flex-direction: column; align-items: stretch; }
   [data-eterna-access-root] .ea-row select.ea-market-source { width: 100%; max-width: none; }
