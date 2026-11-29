@@ -515,7 +515,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
       { file: 'packages/presence/src/section.ts', line: 25, contains: "PRESENCE_SECTION_NAME = 'eterna-presence:discipline'" },
       { file: 'packages/presence/src/section.ts', line: 28, contains: 'PRESENCE_SECTION_ORDER = 9070' },
       { file: 'packages/presence/src/section.ts', line: 55, contains: "'## 会话协作(presence)'" },
-      { file: 'packages/presence/src/plugin.ts', line: 216, contains: 'systemPrompt.section(createPresenceSection(' },
+      { file: 'packages/presence/src/plugin.ts', line: 235, contains: 'systemPrompt.section(createPresenceSection(' },
     ],
     note: '运行时注入型:会话协作纪律段(section 名 eterna-presence:discipline,order 9070,紧随 [adviser] 9060)。presence_* 七工具在根 ctx 注册(inject 而成全局可见),不声明纪律则模型会每轮都 declare、把 presence_send 当派活通道、或反复尝试给参谋发消息。文本同时钉住三条硬边界:协作消息不是决策通道、不寻址参谋、不跨账号。',
     description: '会话协作纪律段(运行时注入):每次会话装配系统提示时追加一段 [presence] 说明——开工前先查重并声明一次当前工作(不每轮声明);发现重叠先判断是否真同一件事;收到消息必须 reply 或 ack 不无视;并划清边界(协作消息不是派活通道、不寻址参谋等私人旁注会话、不跨账号寻址、子会话对外身份是父会话)。没有它,花名册会退化成噪音、互聊会被误当决策通道。',
