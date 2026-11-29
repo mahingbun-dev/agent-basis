@@ -167,6 +167,12 @@ const SHARED = `
   --et-container-panel: 1600px;
   --et-gutter: 24px;
 
+  /* 移动端运行时变量（56 号 §8.6；默认零值，@eterna/mobile/env.ts 按设备写值）：
+     --et-kb-overlap = 软键盘遮挡高度（iOS 布局视口不随键盘收缩的整帧收缩量）；
+     --et-frame-width = 上游帧实测宽度（平板分屏等流式布局参考）。 */
+  --et-kb-overlap: 0px;
+  --et-frame-width: 0px;
+
   /* 四级暖调柔影（浅色基准值；桥接块内会按主题覆盖为深色值）。
      必须放 SHARED：否则只用桥接模式时取不到，阴影会退回浏览器默认/深色值。 */
   --et-shadow-r1: 0 1px 2px rgba(38, 42, 36, 0.05), 0 2px 6px rgba(38, 42, 36, 0.04);
