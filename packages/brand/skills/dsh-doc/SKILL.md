@@ -7,14 +7,15 @@ description: Use when a task needs facts about EternaAgent itself, such as how a
 
 <!-- EternaAgent 适配段(2026-11-18;上游 re-diff 重放时保留本段并重放替换): -->
 <!-- EternaAgent 不提供 plugin_manager/plugin_market 工具(三方准入红线,工具行维持裁切)。 -->
-<!-- 个人工具型插件走 install_personal_plugin 即时装载(免重启,仅本人会话可见); -->
-<!-- 全员可用走「我的插件」转内置(admin 审批);UI/bundle 型需管理员手工 bundle 安装。 -->
+<!-- 个人插件(工具 + 可选 UI 半边)走 install_personal_plugin 即时装载(免重启,仅本人会话可见); -->
+<!-- UI 半边(dsh.client,2026-11-30 起)由「我的插件」宿主热加载,数据面走受限 ctx.http; -->
+<!-- 全员可用走「我的插件」转内置(admin 审批);bundle 型需管理员手工 bundle 安装。 -->
 <!-- 其余上游散文(segment 下方的 installation flow、references)仍适用于 bundle 形态的 -->
 <!-- 设计参考;其中所有 install_bundle 指令在本部署中不可执行,替换为上述两条路径。 -->
 <!-- 本 skill 是品牌化 fork(基线 dsh-v0.2.2-rc.5 dsh-doc):源文件位于 EternaAgent 仓库 -->
 <!-- packages/brand/skills/dsh-doc;部署时经 @eterna/creation-skills(=packages/brand)装载。 -->
 
-**EternaAgent 安装路径(本部署唯一有效)**:工具型插件作者到工作区 `plugins/<目录名>/`(契约见 `references/personal-tools.md`,最小模板 `templates/personal-tool/`),然后调用 `install_personal_plugin`(`dir`=目录名)——进程内即时装载,免审批免重启,仅本人会话可见,装完即用;全局可用让用户在设置弹窗「我的插件」发起转内置(管理员审批后即刻全员生效)。上游 `plugin_manager` 在 EternaAgent 已裁切,不要调用。
+**EternaAgent 安装路径(本部署唯一有效)**:插件作者到工作区 `plugins/<目录名>/`(契约见 `references/personal-tools.md`;纯工具模板 `templates/personal-tool/`,带界面模板 `templates/personal-ui/`),然后调用 `install_personal_plugin`(`dir`=目录名)——进程内即时装载,免审批免重启,仅本人会话可见,装完即用;UI 半边随清单热加载,数据面走 `ctx.http`(属主鉴权);全局可用让用户在设置弹窗「我的插件」发起转内置(管理员审批后即刻全员生效)。上游 `plugin_manager` 在 EternaAgent 已裁切,不要调用。
 
 Answer questions about EternaAgent from the documentation and source of the installed version, not from memory, and extend EternaAgent through bundles installed in the current profile.
 
@@ -48,7 +49,8 @@ The files below live in this skill's base directory, which the `skill` tool repo
 | Loader patch dialect | `references/composition-reference.md` |
 | Installable plugin packages, one table per package group | `references/packages.md` |
 | Write an EternaAgent tool definition, skill, or multi-step workflow | `references/tool-design.md` |
-| EternaAgent 个人工具插件契约(本部署增量) | `references/personal-tools.md` |
+| 个人插件契约(工具 + UI 半边 + 数据面,本部署增量) | `references/personal-tools.md` |
 | UI plugin template | `templates/decoration/package.json`, `templates/decoration/cordis.patch.yml`, `templates/decoration/index.js`, `templates/decoration/client.js`, `templates/decoration/locale`, `templates/decoration/docs/DETAIL.md`, `templates/decoration/docs/preview.svg`, `templates/decoration/icon.svg` |
 | MCP bundle template | `templates/mcp/package.json`, `templates/mcp/cordis.patch.yml`, `templates/mcp/locale`, `templates/mcp/docs/DETAIL.md`, `templates/mcp/docs/preview.svg`, `templates/mcp/icon.svg` |
 | 个人工具插件模板(本部署增量) | `templates/personal-tool/package.json`, `templates/personal-tool/index.js` |
+| 个人 UI 插件模板(本部署增量) | `templates/personal-ui/package.json`, `templates/personal-ui/index.js`, `templates/personal-ui/lib/client.js` |

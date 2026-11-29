@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { clientIp, parseAvatarDataUrl, type AccessReply, type AccessRequest } from '../src/http.ts'
-import { handleAccessRequest, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
+import { handleAccessRequest, handleTenantPluginHttpRequest, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
@@ -497,5 +497,135 @@ describe('T1.2 生产挂载 id 三处交叉钉住(ps-v2)', () => {
     expect(pkg.dsh?.client?.platform).toBe('web')
     // 融合后不再以 bundle 安装(避免与 baked row 双 Loader source)
     expect(pkg.dsh?.bundle).toBeUndefined()
+  })
+})
+
+// ── 个人/共享 UI 插件接入端点(2026-11-30)────────────────────────────────────
+
+describe('access 路由:个人 UI 插件清单/工件/数据面', () => {
+  let dir: string
+  let store: UserStore
+  let deps: AccessDeps
+  let cookie: string
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'eterna-access-tenant-ui-'))
+    store = new UserStore(join(dir, 'users.db'))
+    store.createUserWithSuffix({ account: 'Mr.Ma', password: 'Test-only-pass-9', role: 'admin' })
+    const session = new SessionService(Buffer.from('test-secret-test-secret-test-s'))
+    const base: AccessDeps = {
+      store,
+      session,
+      loginWindow: new SlidingWindow(5, 60_000),
+      globalWindow: new SlidingWindow(300, 60_000),
+      audit: () => {},
+      bridgeHome: () => 'http://app.local/?token=bridge-token',
+      dataDir: dir,
+      provisionWorkspace: async () => {},
+    }
+    deps = base
+    const loginReply = handleAccessRequest(deps, {
+      method: 'POST', pathname: '/login', cookie: undefined, origin: undefined,
+      host: 'localhost:3210', xff: undefined, contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({ account: 'Mr.Ma', password: 'Test-only-pass-9' })),
+    })
+    cookie = loginReply.headers.find(([name]) => name === 'set-cookie')?.[1] ?? ''
+    expect(cookie).not.toBe('')
+  })
+  afterEach(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const get = (pathname: string, query?: string, withCookie = true): AccessReply => handleAccessRequest(deps, {
+    method: 'GET', pathname, query, cookie: withCookie ? cookie : undefined, origin: undefined,
+    host: 'localhost:3210', xff: undefined, contentType: undefined, body: undefined,
+  })
+
+  it('GET 清单:未登录 401;装配面缺席=空表;装配后下行条目', () => {
+    expect(get('/access/api/my-plugins/ui', undefined, false).status).toBe(401)
+    const empty = get('/access/api/my-plugins/ui')
+    expect(empty.status).toBe(200)
+    expect(JSON.parse(empty.body as string)).toEqual({ items: [] })
+
+    deps = {
+      ...deps,
+      tenantPlugins: {
+        list: () => [{
+          pluginId: 'user:Mr.Ma:ui', moduleId: 'eterna-tenant/user:Mr.Ma:ui', label: 'ui',
+          rev: 'abcdefabcdef', url: '/access/api/my-plugins/client.js?plugin=x&rev=y', shared: false,
+        }],
+        bundle: () => ({ ok: false, status: 404 }),
+        http: async () => ({ ok: true, value: null }),
+      },
+    }
+    const listed = get('/access/api/my-plugins/ui')
+    expect(listed.status).toBe(200)
+    expect((JSON.parse(listed.body as string) as { items: unknown[] }).items).toHaveLength(1)
+    expect(listed.headers).toContainEqual(['cache-control', 'no-store'])
+  })
+
+  it('GET 客户端工件:未登录 401 / 缺参 400 / 归属失败 404 / 成功带 nosniff+no-store', () => {
+    expect(get('/access/api/my-plugins/client.js', 'plugin=x', false).status).toBe(401)
+    expect(get('/access/api/my-plugins/client.js', undefined).status).toBe(400)
+    const noFace = get('/access/api/my-plugins/client.js', 'plugin=x')
+    expect(noFace.status).toBe(404)
+
+    deps = {
+      ...deps,
+      tenantPlugins: {
+        list: () => [],
+        bundle: (pluginId: string) => (pluginId === 'user:Mr.Ma:ok'
+          ? { ok: true, body: 'window.__ModuleLoader__.load({ id: "x", factory: () => ({}) })' }
+          : { ok: false, status: 404 }),
+        http: async () => ({ ok: true, value: null }),
+      },
+    }
+    expect(get('/access/api/my-plugins/client.js', 'plugin=nope').status).toBe(404)
+    const ok = get('/access/api/my-plugins/client.js', 'plugin=user%3AMr.Ma%3Aok')
+    expect(ok.status).toBe(200)
+    expect(ok.headers).toContainEqual(['content-type', 'text/javascript; charset=utf-8'])
+    expect(ok.headers).toContainEqual(['cache-control', 'no-store'])
+    expect(ok.headers).toContainEqual(['x-content-type-options', 'nosniff'])
+    expect(ok.headers).toContainEqual(['cross-origin-resource-policy', 'same-origin'])
+    expect(ok.body).toContain('__ModuleLoader__')
+  })
+
+  it('POST 数据面:同源/登录/参数校验与结果映射', async () => {
+    const post = (body: unknown, origin: string | undefined = 'http://localhost:3210'): Promise<AccessReply> =>
+      handleTenantPluginHttpRequest(deps, {
+        method: 'POST', pathname: '/access/api/my-plugins/http', cookie, origin,
+        host: 'localhost:3210', xff: undefined, contentType: 'application/json',
+        body: Buffer.from(JSON.stringify(body)),
+      })
+
+    // 跨源拒绝(CSRF 闸)
+    expect((await post({ plugin: 'p', path: 'items' }, 'http://evil.example')).status).toBe(403)
+    // 功能缺席
+    expect((await post({ plugin: 'p', path: 'items' })).status).toBe(404)
+
+    deps = {
+      ...deps,
+      tenantPlugins: {
+        list: () => [],
+        bundle: () => ({ ok: false, status: 404 }),
+        http: async (_pluginId, path) => (path === 'boom'
+          ? { ok: false, code: 'tenant/internal', message: 'kaboom' }
+          : path === 'denied'
+            ? { ok: false, code: 'tenant/denied', message: 'no' }
+            : path === 'missing'
+              ? { ok: false, code: 'tenant/not-found', message: '插件未装载' }
+              : { ok: true, value: { echo: path } }),
+      },
+    }
+    expect((await post({ plugin: 'p' })).status).toBe(400)
+    const ok = await post({ plugin: 'p', path: 'items' })
+    expect(ok.status).toBe(200)
+    expect(JSON.parse(ok.body as string)).toEqual({ ok: true, value: { echo: 'items' } })
+    expect((await post({ plugin: 'p', path: 'missing' })).status).toBe(404)
+    expect((await post({ plugin: 'p', path: 'denied' })).status).toBe(403)
+    const boom = await post({ plugin: 'p', path: 'boom' })
+    expect(boom.status).toBe(500)
+    expect(JSON.parse(boom.body as string)).toMatchObject({ ok: false, error: 'kaboom' })
   })
 })

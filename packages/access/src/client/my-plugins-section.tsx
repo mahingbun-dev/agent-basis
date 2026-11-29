@@ -8,6 +8,7 @@ import type { PluginTabProps, PluginTabUpdate } from '@deepseek-ai/dsh-client-ui
 import { ArmedDelete } from './confirm-button.tsx'
 import type { Translate } from './i18n.ts'
 import { postRpc } from './rpc.ts'
+import { refreshTenantUi, tenantUiStatus } from './tenant-ui-host.ts'
 
 interface MyPlugin {
   pluginId: string
@@ -19,6 +20,8 @@ interface MyPlugin {
   mounted: boolean
   tools: string[]
   mountError?: string
+  /** 客户端半边(装载成功且 manifest 声明 dsh.client)。 */
+  ui?: boolean
 }
 
 interface ScanItem {
@@ -68,6 +71,7 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     if (r.ok && typeof r.value === 'object' && r.value !== null) {
       setItems((r.value as { items: MyPlugin[] }).items)
     }
+    refreshTenantUi()
   }, [])
   useEffect(() => { void refresh() }, [refresh])
 
@@ -77,7 +81,11 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     try {
       const r = await postRpc(path, { request: body })
       if (!r.ok) setMessage(r.error?.message ?? t('plugins.actionFailed'))
-      else await refresh()
+      else {
+        await refresh()
+        // UI 半边随装/启停/移除即时装卸(浏览器宿主按清单对账;幂等)。
+        refreshTenantUi()
+      }
     } finally { setBusy(false) }
   }
 
@@ -92,7 +100,15 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
   }
 
   // 装载状态徽标文案(T6 装载器):已启用=已装载 n 个工具/装载失败(+原因);
-  // 已停用=未装载;转内置标记独立追加。
+  // 已停用=未装载;转内置标记独立追加。UI 半边(2026-11-30)按浏览器实际加载态
+  // 追加「含界面/界面已加载/界面加载失败」——服务端只知有没有工件,加载真值在页面。
+  const uiMeta = (item: MyPlugin): string => {
+    if (item.ui !== true) return ''
+    const status = tenantUiStatus().find(row => row.pluginId === item.pluginId)
+    if (status?.state === 'error') return ` · ${t('plugins.uiFailed')}`
+    if (status?.state === 'loaded') return ` · ${t('plugins.uiLoaded')}`
+    return ` · ${t('plugins.ui')}`
+  }
   const mountMeta = (item: MyPlugin): string => {
     if (!item.enabled) return t('plugins.disabled')
     if (item.mountError !== undefined && item.mountError !== '') return `${t('plugins.mountFailed')}(${item.mountError})`
@@ -108,8 +124,8 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
       {items.length === 0 && <p className="ea-hint">{t('plugins.empty')}</p>}
       {items.map(item => <div key={item.pluginId} className="ea-row" data-eterna-plugin-row={item.pluginId}>
         <span className="ea-row-title">{item.pluginId}</span>
-        <span className="ea-row-meta" data-eterna-plugin-mount={item.enabled ? (item.mounted ? 'mounted' : item.mountError !== undefined && item.mountError !== '' ? 'failed' : 'recorded') : 'disabled'}>
-          {mountMeta(item)}{item.promoted ? ` · ${t('plugins.promoted')}` : ''}
+        <span className="ea-row-meta" data-eterna-plugin-mount={item.enabled ? (item.mounted ? 'mounted' : item.mountError !== undefined && item.mountError !== '' ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
+          {mountMeta(item)}{item.promoted ? ` · ${t('plugins.promoted')}` : ''}{uiMeta(item)}
         </span>
         <span className="ea-row-actions">
           <button type="button" className="ea-btn ghost" disabled={busy}

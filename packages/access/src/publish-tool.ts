@@ -18,9 +18,10 @@ export function defineSubmitPluginToMarketTool(deps: { readonly tenantDeps: Tena
   return {
     name: SUBMIT_PLUGIN_TO_MARKET_TOOL_NAME,
     description:
-      '把你开发在个人 plugins 目录下的工具型插件一键发布到 EternaAgent 官方插件仓库(自动完成:bundle 化改写 → 仓库分支 commit → 零漂移校验 → push → 开 PR)。' +
+      '把你开发在个人 plugins 目录下的插件一键发布到 EternaAgent 官方插件仓库(自动完成:bundle 化改写 → 仓库分支 commit → 零漂移校验 → push → 开 PR)。' +
       'plugin 是你的 plugins 目录下的子目录名。发布要求:纯 JS 入口(export function apply 或 default 导出实例,且用 ctx.tools.register 注册工具);' +
-      'UI 型插件不支持。PR 合并后,管理员在「插件 → 发现」刷新索引即可安装给全员。' +
+      'UI 半边(dsh.client)随包发布:须带 exports["./client"] 工件、非空 dsh.client.inject,且工件里用注册键占位符 "__ETERNA_TENANT_MODULE_ID__";' +
+      '使用个人数据面 ctx.http 的插件不发(市场无该面)。PR 合并后,管理员在「插件 → 发现」刷新索引即可安装给全员。' +
       '版本缺省自动递增;首次发布 0.1.0。',
     parameters: {
       type: 'object',

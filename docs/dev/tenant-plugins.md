@@ -28,11 +28,15 @@
 | `package.json` 存在且可解析 | 缺少/解析失败 |
 | `main` 指向 `.js`/`.mjs` 且文件存在(CJS/ESM 皆可;TS 拒) | 「main 必须指向纯 JS 入口」 |
 | 入口导出 `apply(ctx)`(命名或 default 对象) | 「入口缺少 apply(ctx) 导出」 |
-| `inject` 缺省或 `['tools']` | 「inject 越权」 |
-| manifest 无 `dsh.client` / `dsh.bundle.patch` | 指引管理员 bundle 安装(UI/bundle 非个人层承载面) |
+| `inject` 缺省或 `['tools']` / `['http']` / `['tools','http']` | 「inject 越权」 |
+| `dsh.bundle.patch` | 指引管理员 bundle 安装(bundle 非个人层承载面) |
+| `dsh.client`(UI 半边,2026-11-30 起支持) | `platform:"web"` + `exports["./client"]` 指向目录内现存工件 + 工件含注册键占位符 `"__ETERNA_TENANT_MODULE_ID__"`;不全即拒载 |
 | 工具名 `^[\w][\w.-]{0,63}$` + 全局不撞名(装载后名) | 「工具名非法 / 撞名」 |
+| `ctx.http.register(path, handler)` 路径 | `^[\w][\w.-]{0,63}(/[\w.-]{1,64})*$`;重复注册/非法路径拒载 |
 
-- **受限 ctx**:插件拿到的合成对象只有 `tools.register` 包装面——自动 ①工具名命名空间分层——个人 `user_<账号>_<原名>`、共享 `shared_<原名>`(同 pluginId 双副本不撞名);②`when` 谓词归属可见性(个人=仅 owner 会话,`agent.session.id ?? agent.id` 双取径,拿不到会话 id/谓词抛错=不可见 fail-closed;共享=恒可见);③disposer 收管,unmount 全量回收、名字释放。
+- **受限 ctx**:插件拿到的合成对象只有 `tools.register` 与 `http.register` 两个包装面——自动 ①工具名命名空间分层——个人 `user_<账号>_<原名>`、共享 `shared_<原名>`(同 pluginId 双副本不撞名);②`when` 谓词归属可见性(个人=仅 owner 会话,`agent.session.id ?? agent.id` 双取径,拿不到会话 id/谓词抛错=不可见 fail-closed;共享=恒可见);③disposer 收管,unmount 全量回收、名字释放。
+- **UI 半边**:装载成功即记 `state.ui.rev`;浏览器宿主(`client/tenant-ui-host.ts`)按清单热加载——`modules.invalidate(id)` → 执行自注册工件 → `loader.create({name:id})`(上游动态包运行器同款;不进 boot graph,client-hmr 的全量 graph 因此不会覆盖它)。工件 id/业务 id 由服务端按请求改写:个人/共享 = `eterna-tenant/<pluginId>`,市场发布 = 包名。
+- **数据面**:`ctx.http.register('items', handler)` → `POST /access/api/my-plugins/http`(body `{plugin,path,args}`;同源 + 登录 + 属主判定,个人=仅属主、共享=登录用户;`no-store`)。handler 只拿 `{ path, args, user }`,异常折 500 文案(不泄露堆栈)。
 - **重装=原子替换**:先 unmount 旧挂载,`import(pathToFileURL(entry)?t=<ts>)` 破 ESM 缓存。
 - **tools 未就绪**:apply 时点可能未就绪(companion wrap 同款时序),装载器 tools 面惰性取用;bootScan 跳过,由首个 `tools/pre-execute`(companion 身份监听内 `ensureBootScan()`)补扫。
 - **失败隔离**:单插件装载失败只记 `stateOf` 错误+审计,绝不炸 boot。
@@ -49,7 +53,9 @@
 
 ## 4. 边界(诚实声明)
 
-1. 个人/共享层仅承载**工具型**插件;UI 型走管理员 bundle 安装(P3b,本批未做——需容器 pnpm 预检,`installBundle('link:')` 热应用;上游 install_bundle 语义已考证:本地目录=link 进 profile + `dsh.profile.bundles` + hmr reconcileProfile,`application: applied`);PTC/TS 运行时产物不在装载范围。
+1. 个人/共享层自 2026-11-30 起承载**工具 + UI 半边 + 数据面**插件;`dsh.bundle.patch` 仍不承载(走管理员 bundle 安装);PTC/TS 运行时产物不在装载范围。
+   - UI 工件契约:`exports["./client"]` + `platform:"web"` + 注册键占位符;模板 `packages/brand/skills/dsh-doc/templates/personal-ui/`。
+   - 市场发布支持 UI 半边(工件保留、占位符改写为市场包名);**使用 `ctx.http` 的插件拒发**——市场 bundle 没有 access 的属主守卫数据面。
 2. 受限 ctx 非沙箱( tenant-realm.md 既定口径):防线=契约校验+归属可见性+审计+转内置人审。
 3. 装载器在 access 插件 apply 内创建(偏离隔离计划「独立 tenant-plugins 包」的命名,理由:access 已 inject tools+持有 store/tenantRoot,免新增装载行/FOROM 漂移;原计划的挂点名即本文件)。
 4. `shared_plugins` 表:拷贝制(与个人行解耦,原作者删除不影响共享存续——隔离计划 §T7-B 既定)。

@@ -97,10 +97,30 @@ export interface AccessDeps {
    * `presence-routes.ts`(adviser/session-eval 同纪律;铁律 T2)。
    */
   readonly presence?: (() => PresenceFaceShape | undefined) | undefined
+  /**
+   * 个人/共享 UI 插件接入面(2026-11-30):清单 + 客户端工件 + 插件数据面派发。
+   * 归属鉴权在本文件完成(会话 → 用户),插件只拿已解析身份;未装配=功能缺席。
+   */
+  readonly tenantPlugins?: TenantPluginUiAccess | undefined
 }
 
 /** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
 export type PresenceFaceShape = import('./presence-routes.ts').PresenceFace
+
+/** 个人插件数据派发结果(定义在 tenant-plugins.ts,此处只引类型避免循环 import)。 */
+export type TenantPluginHttpDispatch = import('./tenant-plugins.ts').TenantPluginHttpResult
+
+/** 个人/共享 UI 插件接入面(实现见 tenant-plugin-ui.ts + plugin.ts 装配)。 */
+export interface TenantPluginUiAccess {
+  list(userId: number): import('./tenant-plugin-ui.ts').TenantUiItem[]
+  bundle(pluginId: string, userId: number): import('./tenant-plugin-ui.ts').TenantUiBundle
+  http(
+    pluginId: string,
+    path: string,
+    args: unknown,
+    user: { readonly id: number; readonly account: string },
+  ): Promise<TenantPluginHttpDispatch>
+}
 
 /**
  * 参谋服务面(结构子集;`packages/adviser/src/service.ts` 的 AdviserService 签名)。
@@ -281,6 +301,32 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname === '/access/api/release-notes' && method === 'GET') return handleReleaseNotesView(deps, req)
   if (req.pathname === '/access/api/release-notes/seen' && method === 'POST') return handleReleaseNotesSeen(deps, req, ip)
   if (req.pathname.startsWith(RELEASE_ASSET_PREFIX) && method === 'GET') return handleReleaseNotesAsset(deps, req)
+  // 个人/共享 UI 插件(2026-11-30):清单 + 客户端工件。数据面是异步(post body→插件
+  // handler),走 handleTenantPluginHttpRequest 独立入口(createNodeHandler 分流)。
+  if (req.pathname === TENANT_PLUGIN_UI_ROUTE && method === 'GET') {
+    const user = requireUser(deps, req)
+    if (user === undefined) return errorReply(401, '未登录')
+    return jsonResponse(200, { items: deps.tenantPlugins?.list(user.id) ?? [] }, [['cache-control', 'no-store']])
+  }
+  if (req.pathname === TENANT_PLUGIN_BUNDLE_ROUTE && method === 'GET') {
+    const user = requireUser(deps, req)
+    if (user === undefined) return errorReply(401, '未登录')
+    const pluginId = new URLSearchParams(req.query ?? '').get('plugin') ?? ''
+    if (pluginId === '') return errorReply(400, '缺少 plugin 参数')
+    if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
+    const bundle = deps.tenantPlugins.bundle(pluginId, user.id)
+    if (!bundle.ok) return errorReply(bundle.status, bundle.status === 403 ? '无权访问' : 'not found')
+    return {
+      status: 200,
+      headers: [
+        ['content-type', 'text/javascript; charset=utf-8'],
+        ['cache-control', 'no-store'],
+        ['x-content-type-options', 'nosniff'],
+        ['cross-origin-resource-policy', 'same-origin'],
+      ],
+      body: bundle.body,
+    }
+  }
   // 参谋面板的异步端点不在这里:handleAccessRequest 是纯同步契约(既有 20+ 测试
   // 直取 reply.status),故参谋面走独立入口 handleAdviserRequest(见下),
   // 由 createNodeHandler 在同步路由之前分流。
@@ -289,6 +335,46 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
 
 /** 参谋端点是否属于本路由面(createNodeHandler 用它决定走异步入口)。 */
 export const ADVISER_ROUTE_PREFIX = '/access/api/adviser/'
+
+/** 个人/共享 UI 插件清单(浏览器宿主拉取;同源 cookie 鉴权)。 */
+export const TENANT_PLUGIN_UI_ROUTE = '/access/api/my-plugins/ui'
+
+/** 个人/共享 UI 插件客户端工件(script src;同源 cookie 鉴权 + 属主判定)。 */
+export const TENANT_PLUGIN_BUNDLE_ROUTE = '/access/api/my-plugins/client.js'
+
+/** 个人插件数据面(异步入口;body {plugin,path,args})。 */
+export const TENANT_PLUGIN_HTTP_ROUTE = '/access/api/my-plugins/http'
+
+/**
+ * 个人/共享插件数据面入口(2026-11-30)。
+ *
+ * 与 handleAccessRequest 分离的原因:插件 handler 可 async,而前者是既有 20+
+ * 测试直接取 `.status` 的同步纯函数(adviser 同款边界)。身份/归属全部在这里
+ * 解析——插件 handler 只拿到已确认的 user,不得自行解释请求身份。
+ * @param deps - access 依赖面。
+ * @param req - 已解析请求。
+ * @returns 应答(handler 异常折成 500;永不 reject)。
+ */
+export async function handleTenantPluginHttpRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const method = req.method.toUpperCase()
+  if (method !== 'POST') return methodNotAllowed()
+  const ip = clientIp(req.xff)
+  if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) return errorReply(403, '跨源请求被拒绝')
+  if (!deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
+  const body = parseJsonBody(req.body)
+  const pluginId = typeof body?.plugin === 'string' ? body.plugin : ''
+  const path = typeof body?.path === 'string' ? body.path : ''
+  if (pluginId === '' || path === '') return errorReply(400, '缺少 plugin/path 参数')
+  const result = await deps.tenantPlugins.http(pluginId, path, body?.args, { id: user.id, account: user.account })
+  if (result.ok) {
+    return jsonResponse(200, { ok: true, value: result.value === undefined ? null : result.value }, [['cache-control', 'no-store']])
+  }
+  const status = result.code === 'tenant/not-found' ? 404 : result.code === 'tenant/denied' ? 403 : 500
+  return jsonResponse(status, { ok: false, error: result.message }, [['cache-control', 'no-store']])
+}
 
 /** 评测端点前缀(createNodeHandler 用它决定走异步入口). */
 export const SESSION_EVAL_ROUTE_PREFIX = '/access/api/session-eval/'
