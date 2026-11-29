@@ -102,13 +102,13 @@ function topbar({ title = '', back = false, right = true, backTo = 'home', extra
 
 /** 右栏默认内容:空会话下打开右栏时上游展示的导引页。 */
 function rightGuide() {
-  const card = (glyph, title, hint) => `<button type="button" class="m-guide-card"><span class="m-guide-icon">${glyph}</span><span><strong>${title}</strong><small>${hint}</small></span></button>`
+  const card = (glyph, title, hint, go = null) => `<button type="button" class="m-guide-card"${go === null ? '' : ` data-go="${go}"`}><span class="m-guide-icon">${glyph}</span><span><strong>${title}</strong><small>${hint}</small></span></button>`
   return `<div class="m-rp-head">${iconBtn('收起右侧栏', ic('panel-right', 22), 'data-toggle="right"')}<span class="m-rp-title">开始</span></div>
 <div class="m-rp-body"><div class="m-guide">
-${card(ic('folder', 22), '工作区文件', '浏览会话工作区的文件')}
-${card(up('terminal', 22), '新建终端', '在会话工作区运行命令')}
+${card(ic('folder', 22), '工作区文件', '浏览会话工作区的文件', 'files-pane')}
+${card(up('terminal', 22), '新建终端', '在会话工作区运行命令', 'terminal-pane')}
 ${card(ic('globe', 22), '浏览器', '浏览网页')}
-${card(ic('comment', 22), '参谋', '开一个独立上下文的辅助对话')}
+${card(ic('comment', 22), '参谋', '开一个独立上下文的辅助对话', 'adviser-empty')}
 ${card(ic('more', 22), '更多工具', '')}
 </div></div>`
 }

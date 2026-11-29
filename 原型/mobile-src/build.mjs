@@ -94,7 +94,7 @@ const PROTO_RUNTIME = `
     if (host.hasAttribute('data-close')) {
       const app = host.closest('.m-app');
       if (app !== null) { app.dataset.sidebar = 'closed'; app.dataset.right = 'none'; }
-      host.closest('.m-sheet, .m-modal')?.setAttribute('hidden', '');
+      host.closest('.m-sheet-layer, .m-modal, .m-sheet')?.setAttribute('hidden', '');
       return;
     }
     const what = host.getAttribute('data-toggle');

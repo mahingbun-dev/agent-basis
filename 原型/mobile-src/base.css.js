@@ -76,7 +76,7 @@ export const SCREEN_CSS = `
 .m-account{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:var(--et-space-3);min-height:var(--et-tap-min);padding:0 var(--et-space-2);border-radius:var(--et-radius-md);text-align:left}
 .m-account small{display:block;font-size:var(--et-text-meta);color:var(--et-muted)}
 .m-avatar{flex:none;width:32px;height:32px;display:grid;place-items:center;border-radius:var(--et-radius-pill);background:var(--et-surface-3);font-weight:600;font-size:var(--et-text-caption)}
-.m-role{flex:none;padding:0 var(--et-space-2);border-radius:var(--et-radius-pill);background:var(--et-surface-3);color:var(--et-fg-2);font-size:var(--et-text-micro);line-height:22px}
+.m-role{flex:none;padding:0 var(--et-space-3);border-radius:var(--et-radius-pill);background:var(--et-surface-3);color:var(--et-fg-2);font-size:var(--et-text-meta);line-height:24px}
 .m-pin{flex:none;color:var(--et-muted)}
 
 /* ─── 首屏 ─── */
@@ -134,10 +134,11 @@ export const SCREEN_CSS = `
 .m-thread.is-bottom{justify-content:flex-end;overflow:hidden}
 .m-sources{display:flex;flex-wrap:wrap;align-items:center;gap:var(--et-space-2);font-size:var(--et-text-meta);color:var(--et-muted)}
 .m-sources .m-chip{min-height:32px;font-size:var(--et-text-meta)}
-.m-banner{flex:none;display:flex;align-items:center;gap:var(--et-space-2);min-height:var(--et-tap-min);padding:var(--et-space-2) var(--et-space-2) var(--et-space-2) var(--et-space-4);background:var(--et-warn-soft);color:var(--et-warn);font-size:var(--et-text-caption)}
+.m-banner{flex:none;display:flex;align-items:center;gap:var(--et-space-2);min-height:var(--et-tap-min);padding:var(--et-space-2) var(--et-space-2) var(--et-space-2) var(--et-space-4);background:var(--et-warn-soft);color:color-mix(in oklab,var(--et-warn) 62%,var(--et-fg));font-size:var(--et-text-caption)}
 .m-banner > span{flex:1 1 auto;min-width:0}
+.m-banner strong{flex:none;white-space:nowrap}
 .m-banner strong{font-weight:600}
-.m-banner .m-chip{min-height:36px;background:transparent;border-color:color-mix(in oklab,var(--et-warn) 30%,transparent);color:var(--et-warn)}
+.m-banner .m-chip{min-height:var(--et-tap-min);background:transparent;border-color:color-mix(in oklab,var(--et-warn) 30%,transparent);color:color-mix(in oklab,var(--et-warn) 62%,var(--et-fg))}
 .m-toast{position:absolute;top:60px;left:50%;z-index:1500;transform:translateX(-50%);display:flex;align-items:center;gap:var(--et-space-2);max-width:calc(100% - 24px);min-height:var(--et-tap-min);padding:var(--et-space-1) var(--et-space-1) var(--et-space-1) var(--et-space-4);
   border-radius:var(--et-radius-lg);background:var(--et-surface);border:1px solid var(--et-border-soft);box-shadow:var(--et-shadow-r3);font-size:var(--et-text-caption);white-space:nowrap}
 .m-toast > span{min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -301,6 +302,28 @@ export const SCREEN_CSS = `
 .m-kb-suggest{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;height:44px;flex:none}
 .m-kb-suggest span{display:grid;place-items:center;min-height:44px;font-size:15px}
 .m-kb-suggest span:first-child{justify-content:start;padding-left:var(--et-space-3);color:var(--et-muted);font-size:var(--et-text-caption)}
+
+/* ─── 工作台看板 / 统计 / 终端 / 文档 ─── */
+.m-wb-state{flex:none;display:flex;align-items:center;gap:var(--et-space-2);min-height:36px;padding:0 var(--et-space-4);font-size:var(--et-text-caption);color:var(--et-muted)}
+.m-dot-ok{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--et-success)}
+.m-dot-warn{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--et-danger)}
+.m-wb-desc{flex:none;padding:0 var(--et-space-4) var(--et-space-2);font-size:var(--et-text-caption);color:var(--et-muted)}
+.m-kanban{flex:1 1 0;min-height:0;display:flex;gap:var(--et-space-3);overflow-x:auto;padding:var(--et-space-2) var(--et-space-4) var(--et-space-4);scrollbar-width:none;overscroll-behavior-x:contain}
+.m-kanban::-webkit-scrollbar{display:none}
+.m-kcol{flex:none;width:250px;display:flex;flex-direction:column;gap:var(--et-space-2);min-height:0}
+.m-kcol-head{display:flex;align-items:center;gap:var(--et-space-2);min-height:40px;font-weight:var(--et-weight-emphasis)}
+.m-ticket{display:flex;flex-direction:column;gap:var(--et-space-1);padding:var(--et-space-3) var(--et-space-4);border:1px solid var(--et-border-soft);border-radius:var(--et-radius-md);background:var(--et-surface)}
+.m-ticket strong{font-size:var(--et-text-caption);font-weight:var(--et-weight-emphasis)}
+.m-stats{flex:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:var(--et-space-3);padding:0 var(--et-space-4)}
+.m-stat{display:flex;flex-direction:column;gap:var(--et-space-1);padding:var(--et-space-4);border:1px solid var(--et-border-soft);border-radius:var(--et-radius-lg);background:var(--et-surface)}
+.m-dist{height:8px;border-radius:999px;background:var(--et-surface-3);overflow:hidden}
+.m-dist i{display:block;height:100%;border-radius:999px;background:var(--et-accent-fill)}
+.m-term{flex:1 1 auto;min-height:0;margin:0 var(--et-space-4);border:1px solid var(--et-border-soft);border-radius:var(--et-radius-md);background:var(--et-surface-2);overflow:auto}
+.m-term pre{margin:0;padding:var(--et-space-4);font-family:var(--et-font-mono);font-size:14px;line-height:1.6}
+.m-md{margin:0;padding:0;font-family:var(--et-font-body);font-size:14px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}
+.m-range{width:100%;height:44px;accent-color:var(--et-accent-fill);background:transparent}
+.m-banner.is-danger{background:var(--et-danger-soft);color:color-mix(in oklab,var(--et-danger) 62%,var(--et-fg))}
+.m-banner.is-danger .m-chip{border-color:color-mix(in oklab,var(--et-danger) 30%,transparent);color:color-mix(in oklab,var(--et-danger) 62%,var(--et-fg));background:transparent}
 
 /* ─── 触屏纪律:悬停只在支持悬停的设备下生效 ─── */
 @media (hover:hover) and (pointer:fine) {

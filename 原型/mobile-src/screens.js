@@ -5,6 +5,8 @@
  * locales、设置分区与行标签、面板清单);演示数据(工作区名、会话标题、数字)是样例。
  */
 
+import { extraScreens } from './screens-extra.cjs'
+
 const PHONE = { width: 390, height: 844 }
 const SMALL = { width: 320, height: 568 }
 const LARGE = { width: 430, height: 932 }
@@ -21,8 +23,8 @@ function build(b) {
   function sidebar(active = '会话') {
     /** 'up:' 前缀 = 上游壳自带图形;其余走 @eterna/ui 图标集。 */
     const panels = [
-      ['插件', 'up:plugin', null], ['基座面板', 'gauge', 'panel-base'], ['提示词工坊', 'prompt', null],
-      ['循环轨迹', 'trace', null], ['用量统计', 'chart', null], ['知识库', 'knowledge', null], ['更多', 'more', null],
+      ['插件', 'up:plugin', 'plugins-installed'], ['基座面板', 'gauge', 'panel-base'], ['提示词工坊', 'prompt', 'prompt-studio'],
+      ['循环轨迹', 'trace', 'trace'], ['用量统计', 'chart', 'usage-stats'], ['知识库', 'knowledge', 'knowledge'], ['更多', 'more', null],
     ]
     const panelIcon = (spec, size) => spec.startsWith('up:') ? up(spec.slice(3), size) : ic(spec, size)
     const panelRows = panels.map(([label, icon, go]) =>
@@ -158,7 +160,7 @@ ${chip('01 右侧栏参谋')}${chip('02 只读不改动')}${chip('03 点头才�
   screens.push({
     id: 'composer-expanded', label: '05 输入卡展开', group: '会话',
     html: frame(`${app({
-      main: `${topbar({ title: '周报草稿：Q4 复盘' })}<div class="m-thread"><div class="m-msg-user">把上季度报表里的成本项拆出来，按部门归一下。</div></div><div class="m-composer-wrap">${composer({ attachments: true, suggest: true, active: true })}</div>`,
+      main: `${topbar({ title: '周报草稿：Q4 复盘' })}<div class="m-composer-wrap" style="padding-top:var(--et-space-4)">${composer({ attachments: true, suggest: true, active: true })}</div>`,
       side: sidebar(), sidebar: 'closed', navHidden: true,
     })}${keyboard()}`, { title: '输入卡展开', attrs: 'data-keyboard="on"' }),
   })
@@ -270,11 +272,12 @@ ${stepsCollapsed}
 <div class="m-sheet-head"><h2>面板</h2>${iconBtn('关闭', ic('close', 22), 'data-go="home"')}</div>
 <div class="m-sheet-body"><div class="m-panel-grid">
 <button type="button" class="m-panel-tile" data-go="panel-base">${ic('gauge', 24)}<strong>基座面板</strong><small>服务清单、操作指引、记忆裁决</small></button>
-<button type="button" class="m-panel-tile">${ic('prompt', 24)}<strong>提示词工坊</strong><small>提示词版本、对比、回滚</small></button>
-<button type="button" class="m-panel-tile">${ic('trace', 24)}<strong>循环轨迹</strong><small>一轮对话的事件账本</small></button>
-<button type="button" class="m-panel-tile">${ic('chart', 24)}<strong>用量统计</strong><small>Token、缓存命中率、按模型分布</small></button>
-<button type="button" class="m-panel-tile">${ic('knowledge', 24)}<strong>知识库</strong><small>文档、提案审批、检索问答</small></button>
-<button type="button" class="m-panel-tile">${up('plugin', 24)}<strong>插件</strong><small>已安装、发现、我的插件</small></button>
+<button type="button" class="m-panel-tile" data-go="workbench">${ic('kanban', 24)}<strong>工作台</strong><small>看板、信息流、日志、评测（仅 super）</small></button>
+<button type="button" class="m-panel-tile" data-go="prompt-studio">${ic('prompt', 24)}<strong>提示词工坊</strong><small>提示词版本、对比、回滚</small></button>
+<button type="button" class="m-panel-tile" data-go="trace">${ic('trace', 24)}<strong>循环轨迹</strong><small>一轮对话的事件账本</small></button>
+<button type="button" class="m-panel-tile" data-go="usage-stats">${ic('chart', 24)}<strong>用量统计</strong><small>Token、缓存命中率、按模型分布</small></button>
+<button type="button" class="m-panel-tile" data-go="knowledge">${ic('knowledge', 24)}<strong>知识库</strong><small>文档、提案审批、检索问答</small></button>
+<button type="button" class="m-panel-tile" data-go="plugins-installed">${up('plugin', 24)}<strong>插件</strong><small>已安装、发现、我的插件</small></button>
 </div></div></div></div>`
   screens.push({
     id: 'panels', label: '11 面板列表', group: '导航',
@@ -310,10 +313,11 @@ ${stepsCollapsed}
 
   /* 12/13 设置 */
   const SETTINGS_TABS = ['通用设置', '模型', 'Agent 预设', '账号', '用户管理', 'MCP 服务器', '消息与审批', '上下文压缩', '审批队列', '记忆', '更新记录', '流程启动条']
+  const TAB_GO = { '通用设置': 'settings', '模型': 'settings-model', 'Agent 预设': 'settings-preset', '账号': 'settings-account', '用户管理': 'settings-users', 'MCP 服务器': 'settings-mcp', '消息与审批': 'settings-approvals', '上下文压缩': 'settings-compaction', '审批队列': 'settings-queue', '记忆': 'settings-memory', '更新记录': 'settings-updates', '流程启动条': 'settings-chips' }
   function settingsShell(activeTab, body) {
     const modal = `<div class="m-modal" role="dialog" aria-modal="true" aria-label="设置">
 <div class="m-modal-head"><h2 class="m-display">设置</h2>${chip('打开配置文件')}${iconBtn('关闭设置', ic('close', 22), 'data-go="home"')}</div>
-<div class="m-tabs" role="tablist" aria-label="设置分区">${SETTINGS_TABS.map((label) => `<button type="button" role="tab" class="m-tab" aria-selected="${label === activeTab}"${label === '通用设置' ? ' data-go="settings"' : label === '账号' ? ' data-go="settings-account"' : ''}>${label}</button>`).join('')}</div>
+<div class="m-tabs" role="tablist" aria-label="设置分区">${SETTINGS_TABS.map((label) => `<button type="button" role="tab" class="m-tab" aria-selected="${label === activeTab}" data-go="${TAB_GO[label]}">${label}</button>`).join('')}</div>
 <h2 class="m-section-title">${activeTab}</h2>
 <div class="m-rows">${body}</div>
 </div>`
@@ -400,7 +404,9 @@ ${stepsCollapsed}
     }), { title: '参谋' }),
   })
 
-  /* 16-19 平板 */
+  screens.push(...extraScreens(b, { composer, threadHead, sidebar, chip, settingsShell }))
+
+  /* 平板 */
   screens.push({
     id: 'tablet-768', label: '17 平板竖屏 768 · 图标栏', group: '平板', width: 768, height: 1024,
     html: frame(app({
