@@ -555,6 +555,32 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
       note: '不可经工作室修改(运行时注入型拒写);basis 独立进程每次装配重扫目录,文件改动下一次 run/会话即生效,进行中 turn 的 system prompt 沿用装配时快照。',
     },
   },
+  // ── 运行时层第 9 条(2026-11-30;任务看板纪律)────────────────────────────
+  {
+    id: 'runtime.board.discipline',
+    layer: 'runtime',
+    kind: 'runtime-injection',
+    source: '@eterna/board',
+    anchors: [
+      { file: 'packages/board/src/section.ts', line: 16, contains: "BOARD_SECTION_NAME = 'eterna-board:discipline'" },
+      { file: 'packages/board/src/section.ts', line: 19, contains: 'BOARD_SECTION_ORDER = 9080' },
+      { file: 'packages/board/src/section.ts', line: 24, contains: "'## 任务看板(board_*)'" },
+      { file: 'packages/board/src/plugin.ts', line: 156, contains: 'systemPrompt.section(createBoardSection())' },
+    ],
+    note: '运行时注入型:任务看板纪律段(section 名 eterna-board:discipline,order 9080,紧随 [presence] 9070)。board_* 八工具在根 ctx 注册(inject 而成全局可见)。文本钉住四条边界:用户的任务不是模型步骤清单(步骤用 todo_write)、回答"今天有什么"前先 board_list 现读、只做日期级要如实告知、拿不准日期不替用户填。',
+    description: '任务看板纪律段(运行时注入):每次会话装配系统提示时追加一段 [board] 说明——用户说"记一下/提醒我/排一下/共享给某人"时用 board_capture 把原话落成任务或日程;改单条用 board_update、拖列改期用 board_move、批量填空闲日用 board_schedule;并划清边界(不把执行步骤写进看板、只做日期级、不猜日期、成员管理只有所有者能做)。没有它,模型会把用户任务写进自己的 todo 清单,或反过来把步骤清单塞进看板。',
+    risks: [
+      '文本是行为约束不是建议:删掉「不是步骤清单」会让模型把 todo_write 的内容同步进用户看板,污染用户数据。',
+      '纪律只覆盖提示词面:代码层 BoardService 另有 ACL 硬拒(非成员 404、只读 403),提示词删除不会导致越权,但会导致反复失败重试。',
+      '文本随工具名变化:board_* 改名必须同步本段,否则模型会调用不存在的工具。',
+    ],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'runtime-rebuilt',
+      note: '静态文本:改后新会话立即用新文;进行中会话沿用装配时快照。不可经工作室修改(运行时注入型拒写)。',
+    },
+  },
   // ── meta 层:工作室 AI 能力自管的元提示词(T3.1,计划书 §4「吃自己的狗粮」)────
   // AI 润色/审核调用时现读本层条目当前值作 system 消息——元提示词改后经 R3 审批
   // 写回,下次 AI 调用即用新文;永不进入任何会话的系统提示组装(回放按无映射段跳过)。
