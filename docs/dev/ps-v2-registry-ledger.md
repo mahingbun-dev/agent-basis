@@ -53,7 +53,7 @@
 | runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:60,62 | exempt | runtime-rebuilt |
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
 | runtime.basis.skills-catalog | 运行时层 | 运行时注入型 | @basis/skills | packages/skills/src/plugin.ts:23,79,82 | exempt | runtime-rebuilt |
-| runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:216 | exempt | runtime-rebuilt |
+| runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
 | meta.studio.ai-review | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/review.md:1-34 | exempt | not-composed-anywhere |
 
