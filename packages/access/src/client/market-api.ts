@@ -7,11 +7,11 @@
 import { postRpc, type RpcResult } from './rpc.ts'
 import type { SkillItemView, SkillScopeValue } from './skills-api.ts'
 
-/** 市场来源视图(内置 SkillHub builtin=true,不可删)。 */
+/** 市场来源视图(内置 SkillHub / SkillHub 精选 builtin=true,不可删)。 */
 export interface MarketSourceView {
   readonly id: string
   readonly name: string
-  readonly kind: 'skillhub' | 'index'
+  readonly kind: 'skillhub' | 'skillhub-expert' | 'index'
   readonly url: string
   readonly builtin: boolean
 }
