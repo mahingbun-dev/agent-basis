@@ -92,14 +92,23 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
   const [busy, setBusy] = useState(false)
   const textRef = useRef<HTMLInputElement>(null)
 
+  /**
+   * 快照请求序号:切换看板时旧请求可能后到,直接 setState 会把页面刷回上一个
+   * 看板(harness 实测:快速切换后界面混着两个看板的任务)。只认最新一次。
+   */
+  const seqRef = useRef(0)
+
   /** 拉快照。 */
   const refresh = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    const seq = seqRef.current + 1
+    seqRef.current = seq
     try {
       const next = await fetchSnapshot({
         board: boardId,
         from: now,
         to: ymd(addDays(parseYmd(now) ?? new Date(), WINDOW_DAYS)),
       }, signal)
+      if (seq !== seqRef.current) return
       setSnapshot(next)
       setError('')
     } catch (caught) {

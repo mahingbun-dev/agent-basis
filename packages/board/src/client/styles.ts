@@ -397,9 +397,14 @@ ${PAGE} [data-empty] {
 }
 `
 
-/** 注入令牌与样式(幂等;返回 disposer)。 */
-export function injectBoardStyles(): () => void {
-  const disposeTokens = injectDesignTokens({ bridge: true })
+/**
+ * 注入令牌与样式(幂等;返回 disposer)。
+ *
+ * @param options.bridge - true(默认)= 应用内,经 DSH 桥接跟随产品壳深浅主题;
+ *   false = 独立验收页/本地 harness,由页面自己切 `data-eterna-theme`。
+ */
+export function injectBoardStyles(options: { readonly bridge?: boolean } = {}): () => void {
+  const disposeTokens = injectDesignTokens({ bridge: options.bridge ?? true })
   const id = 'eterna-board-styles'
   const existing = document.getElementById(id)
   if (existing !== null) {
