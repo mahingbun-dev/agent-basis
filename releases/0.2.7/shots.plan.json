@@ -1,0 +1,51 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "market",
+      "file": "01-market.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "技能", "exact": true } },
+        { "waitFor": "[data-eterna-skills-page]", "timeout": 20000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "技能市场", "exact": true } },
+        { "waitFor": "[data-eterna-market-entry]", "timeout": 30000 },
+        { "waitMs": 1200 },
+        {
+          "evalJs": "(() => { const el = document.querySelector('[data-eterna-skills-page]'); if (el) el.scrollTop = 420; return el?.scrollTop; })()"
+        },
+        { "waitMs": 800 }
+      ]
+    },
+    {
+      "id": "market-more",
+      "file": "02-market-more.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "技能", "exact": true } },
+        { "waitFor": "[data-eterna-skills-page]", "timeout": 20000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "技能市场", "exact": true } },
+        { "waitFor": "[data-eterna-market-entry]", "timeout": 30000 },
+        { "waitMs": 1200 },
+        {
+          "evalJs": "(() => { const el = document.querySelector('[data-eterna-skills-page]'); if (el) el.scrollTop = el.scrollHeight; return el?.scrollTop; })()"
+        },
+        { "click": { "text": "加载更多", "exact": true } },
+        { "waitForText": "已显示 40 / 共 100", "timeout": 15000 },
+        {
+          "evalJs": "(() => { const el = document.querySelector('[data-eterna-skills-page]'); if (el) el.scrollTop = el.scrollHeight; return el?.scrollTop; })()"
+        },
+        { "waitMs": 800 }
+      ]
+    }
+  ]
+}
