@@ -1,0 +1,16 @@
+{
+  "version": "0.2.11",
+  "form": "base",
+  "capturedAt": "2026-11-30T09:47:55.736Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-release-notes.webp": "790c31818d3b104fdc4898222b375cc1879b264ac4106508425b21373b29a955",
+    "02-promote.webp": "38bfdb472b6845b20e7f2ac37b358db46d3ae6d4145a3ba5255b23c5acd38cf2",
+    "03-safe-copy.webp": "df417a1b77c96c161e6758b01c0375d8896ce6541c39a6f630e6c7d421aa871f"
+  },
+  "skipped": []
+}
