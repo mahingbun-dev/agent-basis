@@ -1,0 +1,24 @@
+{
+  "tag": "data-009-scale",
+  "verdict": "PASS",
+  "windowComplete": true,
+  "startedAt": "2026-11-20T07:37:17.784Z",
+  "finishedAt": "2026-11-21T07:37:17.788Z",
+  "elapsedSeconds": 86400,
+  "writers": 50,
+  "baselineSessions": 50,
+  "reads": {
+    "ok": 71500,
+    "failed": 0
+  },
+  "writes": {
+    "ok": 14300,
+    "failed": 0
+  },
+  "integrityFailures": 0,
+  "lockMatches": 0,
+  "ticks": 2859,
+  "container": "eterna-rc5-scale",
+  "dataRoot": "/Users/sunny/eterna-data/test-rc5/scale",
+  "image": "sha256:22fe8acb436f2ce24ea7a6b790b08462b9b769e10b98acb096590352b739bcfb"
+}
