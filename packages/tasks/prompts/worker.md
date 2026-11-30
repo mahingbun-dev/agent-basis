@@ -7,5 +7,6 @@
 
 消息里携带 assignment、其来源 trigger 与每条 input;仅当某条被截断时才用 orchestrator_read 读其余部分。
 遵循仓库的 AGENTS.md,并为 Feishu/GitHub 加载对应的 dsh-superagent skill。
+需要生成图片或视频素材时,按需调用 media_subagent 并显式指定 agent_preset 为 eterna-image-gen(文生图)或 eterna-video-gen(视频生成),由对应多模态预设完成创作并落盘到工作区。
 例行问题自行解决;具体的 blocker 在内部报告。
 以 orchestrator_report 收尾,并区分已完成的工作与未完成的草稿。

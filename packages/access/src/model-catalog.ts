@@ -1,19 +1,48 @@
 /**
- * 模型目录能力标签富化(2026-11-13,模型能力 tag 对齐 ZCode 参考样式):
- * - 上游 sessionController.modelCatalog 的 serialized 模型本就带 badge
- *   {text: LocalizedText, tone}(dsh session-controller types.ts ModelCatalogModel),
- *   但只有官方 listing 适配器会打;本部署唯一承载 llm-pi-ai 从不打 badge——
- *   能力真值在其配置行:模型行 `input` / 路由级 `defaultInput`(modality 词表仅
- *   `text|image`,pi-ai catalog.ts MODALITY_GATE),设置页「输入类型〔视觉〕」即前者。
- * - 本模块从 configEditor 行清单提取「视觉」索引,再不可变富化 catalog 响应:
- *   只补缺(不动 provider 自带 badge)、不动 failures/default/routableProviders;
- *   索引缺席/配置缺席=纯透传退化,不炸宿主。
- * - 消费方:tenant.ts /api/session/modelCatalog 专路(守卫语义与通用循环一致);
- *   客户端渲染面 model-menu.tsx + 上游 ui-model-selection(触发器/菜单同 RPC 自动亮)。
+ * 模型目录能力标签富化与按预设过滤(2026-11-13 起;2026-11-30 扩展多模态能力标签与预设过滤):
+ * - 上游 sessionController.modelCatalog 的 serialized 模型自带 badge
+ *   {text: LocalizedText, tone}(dsh session-controller types.ts ModelCatalogModel)。
+ *   本部署 llm-pi-ai 承载行不自带 badge,由本模块提取「视觉」索引补缺;
+ *   多模态适配器 `opendesign-media` 自带「图片生成」/「视频生成」badge,同时本模块
+ *   也提供同源常量与模型能力分类(`image-gen` / `video-gen` / `chat`),确保即使在
+ *   不带 badge 的纯目录或客户端过滤中口径一致。
+ * - 按预设过滤规则(用户需求 2026-11-30):
+ *   1) 文生图预设(`eterna-image-gen`):仅保留带「图片生成」能力的模型,过滤非多模态模型;
+ *   2) 视频生成预设(`eterna-video-gen`):仅保留带「视频生成」能力的模型,过滤非多模态模型;
+ *   3) 其它普通对话预设:隐藏纯生成模型(「图片生成」/「视频生成」),保留对话与视觉模型。
+ * - 消费方:
+ *   - 服务端:tenant.ts `/api/session/modelCatalog` 专路(支持按 sessionId/agentPreset 过滤)
+ *     与 `/api/session/selectModel` 校验(防绕过 UI 误选不兼容模型);
+ *   - 客户端:model-menu.tsx 按会话当前预设过滤并呈现「图片生成」/「视频生成」/「视觉」标签。
  */
 
 /** llm-pi-ai 承载行 id(llm-doctor PI_AI_ENTRY_ID 同值;access 不依赖该包,防漂移注释)。 */
 const PI_AI_ENTRY_ID = 'llm-pi-ai'
+
+/** 多模态生成预设与适配器路由常量(与 @eterna/imagegen 同源的人工副本;access 不依赖 @eterna/imagegen)。 */
+export const IMAGE_GEN_PRESET_ID = 'eterna-image-gen'
+export const VIDEO_GEN_PRESET_ID = 'eterna-video-gen'
+export const MEDIA_PROVIDER_ID = 'opendesign-media'
+
+/** OpenDesign 网关图片生成模型 id 集合(2026-11-30 GET /v1/models 实测 9 项)。 */
+export const IMAGE_GEN_MODEL_IDS: ReadonlySet<string> = new Set([
+  'nano-banana-2',
+  'nano-banana-2-lite',
+  'seedream-5.5',
+  'seedream-5.0-pro',
+  'seedream-5.0-flash',
+  'seedream-5.0',
+  'gpt-image-2',
+  'gpt-image-2.6-flare',
+  'gpt-image-2.6-sunburst',
+])
+
+/** OpenDesign 网关视频生成模型 id 集合(2026-11-30 GET /v1/models 实测 3 项)。 */
+export const VIDEO_GEN_MODEL_IDS: ReadonlySet<string> = new Set([
+  'doubao-seedance-2-5-260628',
+  'doubao-seedance-2-5-flash-261115',
+  'wan-2.7',
+])
 
 /** 上游 LlmModelBadge 同构(text 键对齐内置 locale 'zh'|'en',locale-settings.ts LOCALE_IDS)。 */
 export interface CatalogBadge {
@@ -23,6 +52,15 @@ export interface CatalogBadge {
 
 /** 视觉 badge 常量(neutral=ZCode 参考图的灰 chip 语义)。 */
 export const VISION_BADGE: CatalogBadge = { text: { en: 'Vision', zh: '视觉' }, tone: 'neutral' }
+
+/** 图片生成 badge 常量(info=强调色 chip 语义)。 */
+export const IMAGE_GEN_BADGE: CatalogBadge = { text: { en: 'Image Gen', zh: '图片生成' }, tone: 'info' }
+
+/** 视频生成 badge 常量(warning=高亮警示色 chip 语义,与「图片生成」区分)。 */
+export const VIDEO_GEN_BADGE: CatalogBadge = { text: { en: 'Video Gen', zh: '视频生成' }, tone: 'warning' }
+
+/** 模型能力类别(对话 / 图片生成 / 视频生成)。 */
+export type ModelCapabilityKind = 'chat' | 'image-gen' | 'video-gen'
 
 /** catalog 值形状(tenant 富化面的结构子集;字段均 defensive 可选)。 */
 export interface CatalogModelShape {
@@ -61,6 +99,88 @@ function readConfigurationRows(configuration: unknown): readonly ConfigEditorRow
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 提取 badge 文本中的 zh/en 字面用于分类识别。 */
+function badgeTextCandidates(badge: unknown): string[] {
+  if (!isRecord(badge)) return []
+  const text = badge.text
+  if (typeof text === 'string') return [text]
+  if (!isRecord(text)) return []
+  return Object.values(text).filter((v): v is string => typeof v === 'string')
+}
+
+/**
+ * 判定单个模型的能力类别:
+ * 优先认 badge 文案(支持外部适配器自定义多模态模型),次认已知多模态模型 id 集合。
+ */
+export function classifyModelCapability(model: { readonly id?: unknown; readonly badge?: unknown }): ModelCapabilityKind {
+  const texts = badgeTextCandidates(model.badge)
+  if (texts.some(t => t === '图片生成' || t.toLowerCase() === 'image gen')) return 'image-gen'
+  if (texts.some(t => t === '视频生成' || t.toLowerCase() === 'video gen')) return 'video-gen'
+  if (typeof model.id === 'string') {
+    if (IMAGE_GEN_MODEL_IDS.has(model.id)) return 'image-gen'
+    if (VIDEO_GEN_MODEL_IDS.has(model.id)) return 'video-gen'
+  }
+  return 'chat'
+}
+
+/** 判定某预设要求的模型能力类别(文生图→image-gen;视频生成→video-gen;其它→chat)。 */
+export function requiredCapabilityForPreset(agentPreset: string | null | undefined): ModelCapabilityKind {
+  if (agentPreset === IMAGE_GEN_PRESET_ID) return 'image-gen'
+  if (agentPreset === VIDEO_GEN_PRESET_ID) return 'video-gen'
+  return 'chat'
+}
+
+/**
+ * 判断某(provider, model, badge?)在指定预设下是否允许选用。
+ */
+export function isModelAllowedForPreset(
+  agentPreset: string | null | undefined,
+  model: { readonly provider?: string; readonly id?: string; readonly badge?: unknown },
+): boolean {
+  const required = requiredCapabilityForPreset(agentPreset)
+  const actual = classifyModelCapability(model)
+  return actual === required
+}
+
+/**
+ * 按预设过滤模型目录(不可变):
+ * - 文生图预设只保留「图片生成」模型并剔除空供应商分组;
+ * - 视频生成预设只保留「视频生成」模型并剔除空供应商分组;
+ * - 普通对话预设隐藏纯生成模型(「图片生成」/「视频生成」),保留对话/视觉模型。
+ */
+export function filterModelCatalogForPreset<T extends CatalogValueShape>(
+  catalog: T,
+  agentPreset: string | null | undefined,
+): T {
+  if (!Array.isArray(catalog.groups)) return catalog
+  const required = requiredCapabilityForPreset(agentPreset)
+  const sourceGroups = catalog.groups as readonly unknown[]
+  const nextGroups: unknown[] = []
+  let changed = false
+  for (const group of sourceGroups) {
+    if (!isRecord(group) || !Array.isArray(group.models)) {
+      nextGroups.push(group)
+      continue
+    }
+    const sourceModels = group.models as readonly unknown[]
+    const filteredModels = sourceModels.filter((model) => {
+      if (!isRecord(model)) return false
+      return classifyModelCapability(model) === required
+    })
+    if (filteredModels.length === 0) {
+      changed = true
+      continue
+    }
+    if (filteredModels.length !== sourceModels.length) {
+      changed = true
+      nextGroups.push({ ...group, models: filteredModels })
+    } else {
+      nextGroups.push(group)
+    }
+  }
+  return changed ? { ...catalog, groups: nextGroups } : catalog
 }
 
 /**
@@ -112,27 +232,28 @@ export function visionIndexFromConfigEditor(configuration: unknown): Map<string,
 }
 
 /**
- * 不可变富化:groups[].models[] 命中索引且原无 badge 才附加视觉 badge。
+ * 不可变富化:
+ * 1) 对已知图片/视频生成模型且原无 badge 时补「图片生成」/「视频生成」badge;
+ * 2) 对命中 visionIndex 且原无 badge 的对话模型附加「视觉」badge。
  * 只浅拷贝被触路径(failures/default/routableProviders 与未触组引用原样),
- * 输入对象永不变异;catalog 缺 groups(畸形/上游契约漂移)原引用返回=纯透传。
- * 「是否被触」用逐位引用比对判定(不用闭包写标志位:静态分析视 closure 内
- * 赋值不可达,oxlint no-unnecessary-condition 会误判恒 false)。
+ * 输入对象永不变异;catalog 缺 groups 原引用返回=纯透传。
  */
 export function enrichModelCatalog<T extends CatalogValueShape>(
   catalog: T,
   visionIndex: ReadonlyMap<string, ReadonlySet<string>>,
 ): T {
-  if (!Array.isArray(catalog.groups) || visionIndex.size === 0) return catalog
+  if (!Array.isArray(catalog.groups)) return catalog
   const sourceGroups = catalog.groups as readonly unknown[]
   const nextGroups = sourceGroups.map((group) => {
     if (!isRecord(group) || typeof group.id !== 'string' || !Array.isArray(group.models)) return group
-    const ids = visionIndex.get(group.id)
-    if (ids === undefined || ids.size === 0) return group
+    const visionIds = visionIndex.get(group.id)
     const sourceModels = group.models as readonly unknown[]
     const nextModels = sourceModels.map((model) => {
-      const hit = isRecord(model) && typeof model.id === 'string'
-        && model.badge === undefined && ids.has(model.id)
-      return hit ? { ...model, badge: VISION_BADGE } : model
+      if (!isRecord(model) || typeof model.id !== 'string' || model.badge !== undefined) return model
+      if (IMAGE_GEN_MODEL_IDS.has(model.id)) return { ...model, badge: IMAGE_GEN_BADGE }
+      if (VIDEO_GEN_MODEL_IDS.has(model.id)) return { ...model, badge: VIDEO_GEN_BADGE }
+      if (visionIds !== undefined && visionIds.has(model.id)) return { ...model, badge: VISION_BADGE }
+      return model
     })
     const groupTouched = nextModels.some((model, at) => model !== sourceModels[at])
     return groupTouched ? { ...group, models: nextModels } : group

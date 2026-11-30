@@ -100,4 +100,9 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
     desc: '访谈式创建领域专家插件包:预设+工具+技能+MCP 一键装入个人插件列表;停用后个人预设随之取消。',
     Artwork: artworkFor('expert'),
   },
+  'eterna-imagegen': {
+    title: '多模态生成',
+    desc: '文生图与视频生成双预设、多模态模型目录（「图片生成」/「视频生成」标签）与按需委派能力。',
+    Artwork: artworkFor('media'),
+  },
 }

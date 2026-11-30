@@ -271,6 +271,9 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 预设从 roster 隐藏、select/mount 回退部署默认预设,存量会话恢复时自动切到
   // 标准模式,不再因预设定义缺席而恢复失败(见 preset-guard.ts)。
   { id: 'eterna-domain-expert', label: '领域专家开发助手' },
+  // 多模态生成插件(文生图 + 视频生成,2026-11-30):停用=连带取消文生图/视频生成两个
+  // 预设与多模态模型适配器(entrypoint family 展开 + preset-guard 运行期隐藏与回退)。
+  { id: 'eterna-imagegen', label: '多模态生成' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {

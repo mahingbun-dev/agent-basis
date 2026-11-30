@@ -118,6 +118,20 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
     expect(bash!.config.timeoutMs).toBe(5000)
     expect(bash!.config.maxTimeoutMs).toBe(5000)
   })
+
+  it('worker 挂载 tool-media-subagent，允许按需选用文生图与视频生成预设且禁止递归嵌套', () => {
+    const plugins = presetConfig(WORKER_PRESET_ID).plugins as Array<Record<string, unknown>>
+    const mediaSubagent = plugins.find(plugin => plugin.id === 'tool-media-subagent') as
+      { name?: unknown; config?: Record<string, unknown> } | undefined
+    expect(mediaSubagent, 'worker tool-media-subagent 行存在').toBeDefined()
+    expect(mediaSubagent!.name).toBe('@deepseek-ai/dsh-tool-subagent')
+    expect(mediaSubagent!.config).toEqual({
+      provider: 'spawn',
+      toolName: 'media_subagent',
+      allowedAgentPresets: ['eterna-image-gen', 'eterna-video-gen'],
+      maxDepth: 1,
+    })
+  })
 })
 
 describe('R22 restatement:super 模板/开发档 profile ≡ 包源(40 号 S-3 纪律 2;2026-11-21 接线)', () => {

@@ -183,15 +183,18 @@ export const DEFAULT_ENTRY_ID = 'preset.standard.persona'
 const UPGRADE_OVERWRITE_RISK = 'profile/pack 升级合并可能覆盖本地编辑——preset 层 6 条托管键自 2026-11-18 起由 entrypoint 渲染门控按基线快照自动移植(docker/profile/migrate-prompt-edits.mjs);其余条目仍以版本库可回滚兜底'
 
 /**
- * 全部存量条目(20 条:preset×7、domain×4、runtime×7、meta×2——2026-11-30 增
- * preset.domain-expert-builder.persona;meta 层为
+ * 全部存量条目(24 条:preset×9、domain×4、runtime×9、meta×2——2026-11-30 增
+ * preset.domain-expert-builder.persona 与多模态双预设
+ * preset.image-gen.persona / preset.video-gen.persona;meta 层为
  * T3.1 新增的元提示词登记;runtime.memory.search-prefix 为 M-M1 T5 新增,
  * 19 §3-T5;runtime.agent-loop 为 rc.5 B13 新增,v1 agent-loop 注入登记)。
  * 行号锚 2026-11-20 按 rc.5 容器模板重测（B13：模板 = 生产渲染源）;
  * 2026-11-23 随 command-clear 挂载(模板插行,standard 侧各 +4)重测:
  * persona×2 = :401-402(standard 块标量 >-)/:207-208(cordis 块标量 >-);
  * agent-instructions = :228/:420(maxBytes: 65536);
- * plan-mode section = :262-273/:465-476(| 多段字面块)。
+ * plan-mode section = :262-273/:465-476(| 多段字面块);
+ * 2026-11-30 多模态预设插入块后重测:domain-expert-builder persona = :852,
+ * image-gen persona = :930,video-gen persona = :947。
  * time-context 两行仍在 live patch 里,但按 2026-11-11
  * 用户裁定不登记(见文件头「注册表不变量」),不再是注册表条目。
  */
@@ -339,6 +342,49 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     effect: {
       radius: 'immediate-new-session',
       note: '文件真值 + !!js 读取:改 persona.md 后新会话立即用新文;进行中会话沿用开启时快照。',
+    },
+  },
+  // ── preset 层:多模态生成双预设的人格(imagegen,2026-11-30)──────────────────
+  {
+    id: 'preset.image-gen.persona',
+    layer: 'preset',
+    kind: 'patch-value',
+    source: '@deepseek-ai/dsh-persona',
+    // 整文件值(同 preset.domain-expert-builder.persona 先例):persona 文本只在
+    // packages/imagegen/persona-image.md 维护,四个 profile patch 用 !!js 读取;
+    // 不带 yaml 定位 ⇒ 不入 migrate-prompt-edits 的托管 6 键(该脚本只认
+    // yaml.file=WEB_PATCH 的 StructuredLocator 条目)。
+    anchors: [
+      { file: 'packages/imagegen/persona-image.md', line: 1, contains: '# 文生图专家（eterna-image-gen）' },
+      { file: WEB_PATCH, line: 930, contains: 'prefix: !!js' },
+    ],
+    note: '文生图预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-image.md 读取):persona-image.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
+    description: '「文生图」预设的人格前缀:定位为专注图像生成的多模态助手,按文字描述出图、产物保存到工作区 .eterna/images/;只影响选择了该预设的会话。',
+    risks: [UPGRADE_OVERWRITE_RISK, '人格是行为约束:改写若删掉「产物写入 .eterna/images/」或「先确认再替换已有文件」两条,生成结果会落到错误位置或静默覆盖。'],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'immediate-new-session',
+      note: '文件真值 + !!js 读取:改 persona-image.md 后新会话立即用新文;进行中会话沿用开启时快照。',
+    },
+  },
+  {
+    id: 'preset.video-gen.persona',
+    layer: 'preset',
+    kind: 'patch-value',
+    source: '@deepseek-ai/dsh-persona',
+    anchors: [
+      { file: 'packages/imagegen/persona-video.md', line: 1, contains: '# 视频生成专家（eterna-video-gen）' },
+      { file: WEB_PATCH, line: 947, contains: 'prefix: !!js' },
+    ],
+    note: '视频生成预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-video.md 读取):persona-video.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
+    description: '「视频生成」预设的人格前缀:定位为专注视频生成的多模态助手,按分镜/主体/动作/镜头描述出片、产物保存到工作区 .eterna/videos/;只影响选择了该预设的会话。',
+    risks: [UPGRADE_OVERWRITE_RISK, '人格是行为约束:改写若删掉「产物写入 .eterna/videos/」或「时长/画幅不明先问清」两条,生成结果会落到错误位置或按默认参数白跑一次昂贵请求。'],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'immediate-new-session',
+      note: '文件真值 + !!js 读取:改 persona-video.md 后新会话立即用新文;进行中会话沿用开启时快照。',
     },
   },
   // ── 领域层:两 pack 的 system-prompt.personaPrefix(>- 块标量)+ persona.md 全文 ──
@@ -727,6 +773,24 @@ export const PROMPT_TEMPLATE_REGISTRATIONS: readonly PromptTemplateRegistration[
   {
     yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-domain-expert-builder', 'persona'], configKey: 'prefix' },
     note: 'super 模板 preset-domain-expert-builder persona prefix = base 模板同键同文镜像(真值条目 preset.domain-expert-builder.persona,registry yaml 锚定 packages/domain-expert/persona.md);super 侧不立双条目',
+  },
+  {
+    // 同 directory-picker 归属口径(insert 块内行归前一个顶层行);base 侧真值条目
+    // preset.image-gen.persona 锚定 packages/imagegen/persona-image.md。
+    yaml: { file: WEB_PATCH, rowId: 'directory-picker', pluginPath: ['preset-image-gen', 'persona'], configKey: 'prefix' },
+    note: 'base 模板 preset-image-gen persona prefix = 整文件条目 preset.image-gen.persona 的 !!js 读取点;insert 块内行的扫描归属=前一个顶层行(directory-picker),真值仍以 persona-image.md 为准',
+  },
+  {
+    yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-image-gen', 'persona'], configKey: 'prefix' },
+    note: 'super 模板 preset-image-gen persona prefix = base 模板同键同文镜像(真值条目 preset.image-gen.persona,registry yaml 锚定 packages/imagegen/persona-image.md);super 侧不立双条目',
+  },
+  {
+    yaml: { file: WEB_PATCH, rowId: 'directory-picker', pluginPath: ['preset-video-gen', 'persona'], configKey: 'prefix' },
+    note: 'base 模板 preset-video-gen persona prefix = 整文件条目 preset.video-gen.persona 的 !!js 读取点;insert 块内行的扫描归属=前一个顶层行(directory-picker),真值仍以 persona-video.md 为准',
+  },
+  {
+    yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-video-gen', 'persona'], configKey: 'prefix' },
+    note: 'super 模板 preset-video-gen persona prefix = base 模板同键同文镜像(真值条目 preset.video-gen.persona,registry yaml 锚定 packages/imagegen/persona-video.md);super 侧不立双条目',
   },
   {
     yaml: { file: ACP_PATCH, rowId: 'system-prompt', configKey: 'personaPrefix' },

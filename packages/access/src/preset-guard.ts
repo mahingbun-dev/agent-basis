@@ -26,6 +26,18 @@ export const DOMAIN_EXPERT_PRESET_ID = 'eterna-domain-expert-builder'
 /** 领域专家开发助手的宿主插件 id(恒灵插件页签停用清单用)。 */
 export const DOMAIN_EXPERT_PLUGIN_ID = 'eterna-domain-expert'
 
+/** 多模态生成插件(文生图 + 视频生成)的宿主插件 id 与两个产品预设 id(与 @eterna/imagegen 同源)。 */
+export const IMAGEGEN_PLUGIN_ID = 'eterna-imagegen'
+export const IMAGE_GEN_PRESET_ID = 'eterna-image-gen'
+export const VIDEO_GEN_PRESET_ID = 'eterna-video-gen'
+
+/** 产品预设 → 归属恒灵插件映射(插件停用/删除后,预设视为取消并回退标准模式)。 */
+export const MANAGED_PRESET_OWNERS: Readonly<Record<string, string>> = {
+  [DOMAIN_EXPERT_PRESET_ID]: DOMAIN_EXPERT_PLUGIN_ID,
+  [IMAGE_GEN_PRESET_ID]: IMAGEGEN_PLUGIN_ID,
+  [VIDEO_GEN_PRESET_ID]: IMAGEGEN_PLUGIN_ID,
+}
+
 interface Principal {
   readonly kind?: string
   readonly userId?: number
@@ -51,6 +63,16 @@ export function domainExpertPresetUnavailable(
   store: Pick<UserStore, 'isPluginDisabled' | 'isPluginRemoved'>,
 ): boolean {
   return store.isPluginDisabled(DOMAIN_EXPERT_PLUGIN_ID) || store.isPluginRemoved(DOMAIN_EXPERT_PLUGIN_ID)
+}
+
+/** 任意由可停用恒灵插件承载的产品预设是否不可用(停用/删除)。 */
+export function managedPresetUnavailable(
+  presetId: string,
+  store: Pick<UserStore, 'isPluginDisabled' | 'isPluginRemoved'>,
+): boolean {
+  const ownerPlugin = MANAGED_PRESET_OWNERS[presetId]
+  if (ownerPlugin === undefined) return false
+  return store.isPluginDisabled(ownerPlugin) || store.isPluginRemoved(ownerPlugin)
 }
 
 type AnyFn = (...args: unknown[]) => unknown
@@ -264,10 +286,10 @@ export function installPresetGuard(face: unknown, deps: PresetGuardDeps): () => 
       if (deps.presetUnavailable?.(presetId) === true) {
         return mountFallback(deps, original, args, presetId, 'plugin-disabled')
       }
-      // 定义已缺席(重启后预设行被裁剪/部署回退)但停用旗标不在:仅对领域专家预设
+      // 定义已缺席(重启后预设行被裁剪/部署回退)但停用旗标不在:对受管产品预设
       // 兜底,保证「存量会话默认切到标准模式」,不再因 not-found 恢复失败。
       return Promise.resolve(original(...args)).catch((error: unknown) => {
-        if (presetId === DOMAIN_EXPERT_PRESET_ID && isPresetNotFound(error)) {
+        if (MANAGED_PRESET_OWNERS[presetId] !== undefined && isPresetNotFound(error)) {
           return mountFallback(deps, original, args, presetId, 'not-found')
         }
         throw error

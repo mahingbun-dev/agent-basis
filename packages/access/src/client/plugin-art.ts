@@ -20,6 +20,7 @@ export type PluginArtName =
   | 'prompt'
   | 'board'
   | 'expert'
+  | 'media'
   | 'plugin'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
@@ -96,6 +97,13 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M12 12.5h12M12 16.5h7' } },
     { tag: 'circle', attrs: { cx: 26, cy: 27, r: 4.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
     { tag: 'path', attrs: { d: 'M26 25v4M24 27h4', stroke: 'var(--et-accent)' } },
+  ],
+
+  // 多模态生成(文生图 + 视频生成):画框 + 山景轮廓 + 强调色再生角标。
+  media: [
+    { tag: 'rect', attrs: { x: 6.5, y: 7.5, width: 23, height: 21, rx: 3.3 } },
+    { tag: 'path', attrs: { d: 'M8.5 24l6-6.5 4.2 4.3 3.3-3.5 5.5 5.7' } },
+    { tag: 'circle', attrs: { cx: 22.5, cy: 13.5, r: 2.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
   ],
 
   /* 个人插件(「我的插件」卡片,2026-11-30):拼图块 = 可插拔件,

@@ -45,6 +45,8 @@ const ETerna_WEB_TOOLS: readonly string[] = [
   'create_worktree', // ← 上游 workspace 工作树(working_directory 刻意不列,见规则文件尾注)
   'presence_list', 'presence_declare', 'presence_check', 'presence_send', 'presence_inbox', 'presence_ack', 'presence_reply', // ← @eterna/presence 会话协作七工具(根 ctx 注册;allow-presence 规则与它对账,2026-11-30)
   'board_capture', 'board_list', 'board_update', 'board_move', 'board_schedule', 'board_event_create', 'board_boards', 'board_share', // ← @eterna/board 任务看板八工具(根 ctx 注册;allow-board 规则与它对账,2026-11-30)
+  'media_subagent', // ← @deepseek-ai/dsh-tool-subagent 的 media_subagent 行(super worker 按需委派文生图/视频生成;allow-delegation 与它对账,2026-11-30)
+  'image_generate', 'video_generate', // ← @eterna/imagegen 多模态生成两工具(allow-multimodal-gen 与它对账,2026-11-30)
 ]
 
 describe('容器默认治理规则集(docker/profile/governance.rules.yml)', () => {

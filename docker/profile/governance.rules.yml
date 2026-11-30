@@ -71,8 +71,12 @@ rules:
     reason: 技能调用与目标管理不触碰治理红线
   - id: allow-delegation
     effect: allow
-    tools: ['subagent', 'subagent_fork', 'list_subagent_models', 'workflow', 'cordis_inspect_list', 'cordis_inspect_query']
-    reason: 委派/编排面(standard 预设下 workflow 系已 disabled,glob 落空无害)
+    tools: ['subagent', 'subagent_fork', 'list_subagent_models', 'media_subagent', 'workflow', 'cordis_inspect_list', 'cordis_inspect_query']
+    reason: 委派/编排面(standard 预设下 workflow 系已 disabled,glob 落空无害;media_subagent 为 superagent worker 按需委派文生图/视频生成子代理)
+  - id: allow-multimodal-gen
+    effect: allow
+    tools: ['image_generate', 'video_generate']
+    reason: 多模态生成(@eterna/imagegen 文生图/视频生成工具;出站目标走 OpenDesign/配置端点,产物仅写入当前会话工作区 .eterna/{images,videos}/)
   - id: allow-readonly-meta
     effect: allow
     tools: ['list_agents']

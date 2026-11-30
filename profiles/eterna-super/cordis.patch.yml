@@ -724,6 +724,19 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
+          # ── 多模态子代理委派（2026-11-30）──────────────────────────────────
+          # 允许 SuperAgent worker 按需选用文生图(eterna-image-gen)或视频生成
+          # (eterna-video-gen)预设启动单层子代理;子会话由 @eterna/imagegen 自动
+          # 对齐到对应多模态模型,无需继承父 worker 的文本模型。
+          - id: tool-media-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: media_subagent
+              allowedAgentPresets:
+                - eterna-image-gen
+                - eterna-video-gen
+              maxDepth: 1
           # ── 压缩组(28 号 §3 YAML 原文照搬;行序保留,见文件头)──────────────────
           - id: compaction
             name: cordis:group
@@ -1091,3 +1104,44 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+    # ── 多模态生成（文生图 / 视频生成，2026-11-30）──────────────────────────────
+    # @eterna/imagegen：注册 opendesign-media 多模态适配器（9 图片「图片生成」+
+    # 3 视频「视频生成」）、image_generate/video_generate 工具、设置分区与预设选模。
+    # 双预设 eterna-image-gen / eterna-video-gen 仅展示对应能力标签的多模态模型。
+    # 前置：profile node_modules symlink @eterna/imagegen（entrypoint 第 3 步清单）。
+    - id: eterna-imagegen
+      name: '@eterna/imagegen'
+    - id: preset-image-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-image-gen
+        name: 文生图
+        description: "专注文生图与图像创作:仅展示带「图片生成」标签的多模态图片模型,产物保存至工作区 .eterna/images/。"
+        order: 94
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-image.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+    - id: preset-video-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-video-gen
+        name: 视频生成
+        description: "专注视频生成与分镜创作:仅展示带「视频生成」标签的多模态视频模型,产物保存至工作区 .eterna/videos/。"
+        order: 95
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-video.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true

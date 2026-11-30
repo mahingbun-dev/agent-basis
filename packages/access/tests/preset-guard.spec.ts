@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { DOMAIN_EXPERT_PRESET_ID, installPresetGuard, type PresetGuardDeps } from '../src/preset-guard.ts'
+import {
+  DOMAIN_EXPERT_PRESET_ID,
+  IMAGE_GEN_PRESET_ID,
+  IMAGEGEN_PLUGIN_ID,
+  VIDEO_GEN_PRESET_ID,
+  installPresetGuard,
+  managedPresetUnavailable,
+  type PresetGuardDeps,
+} from '../src/preset-guard.ts'
 
 type Principal = { kind?: string; userId?: number }
 
@@ -187,5 +195,23 @@ describe('preset guard: 停用回退(mount 面,存量会话恢复)', () => {
     const result = await face.mount({ session: { id: 's7' } }, DOMAIN_EXPERT_PRESET_ID) as { id?: string }
     expect(result.id).toBe(DOMAIN_EXPERT_PRESET_ID)
     expect(face.mounts).toEqual([{ ctx: { session: { id: 's7' } }, id: DOMAIN_EXPERT_PRESET_ID }])
+  })
+
+  it('eterna-imagegen 停用时两个多模态预设均不可用且 mount 缺定义时回退默认', async () => {
+    const fakeStore = {
+      isPluginDisabled: (id: string): boolean => id === IMAGEGEN_PLUGIN_ID,
+      isPluginRemoved: (): boolean => false,
+    }
+    expect(managedPresetUnavailable(IMAGE_GEN_PRESET_ID, fakeStore)).toBe(true)
+    expect(managedPresetUnavailable(VIDEO_GEN_PRESET_ID, fakeStore)).toBe(true)
+    expect(managedPresetUnavailable('standard', fakeStore)).toBe(false)
+
+    const face = faceOf(undefined)
+    installPresetGuard(face, depsOf())
+    // faceOf 的 definitions 不含 IMAGE_GEN_PRESET_ID/VIDEO_GEN_PRESET_ID，模拟重启裁剪后 mount 抛 not-found
+    const imgFallback = await face.mount({ session: { id: 's7' } }, IMAGE_GEN_PRESET_ID) as { id?: string }
+    const vidFallback = await face.mount({ session: { id: 's7' } }, VIDEO_GEN_PRESET_ID) as { id?: string }
+    expect(imgFallback.id).toBe('standard')
+    expect(vidFallback.id).toBe('standard')
   })
 })

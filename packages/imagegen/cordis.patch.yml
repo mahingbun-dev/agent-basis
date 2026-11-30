@@ -1,0 +1,47 @@
+# @eterna/imagegen bundle patch:多模态生成插件(Host + 浏览器双面)+ 文生图/视频生成两个 Agent 预设。
+#
+# ⚠ 本部署不把 @eterna/* 包放进 dsh.profile.bundles(见 profiles/*/cordis.patch.yml 头注),
+# 因此本文件是**同源副本**:真正的装配行在四个 profile patch 里逐字复述
+# (profiles/eterna-web、profiles/eterna-super、docker/profile/cordis*.patch.yml.template)。
+# persona 文本用 !!js 从包内 persona-image.md / persona-video.md 读取,保证单一事实源。
+- insert:
+    - id: eterna-imagegen
+      name: '@eterna/imagegen'
+
+- insert:
+    - id: preset-image-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-image-gen
+        name: 文生图
+        description: "专注文生图与图像创作:仅展示带「图片生成」标签的多模态图片模型,产物保存至工作区 .eterna/images/。"
+        order: 94
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-image.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+
+- insert:
+    - id: preset-video-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-video-gen
+        name: 视频生成
+        description: "专注视频生成与分镜创作:仅展示带「视频生成」标签的多模态视频模型,产物保存至工作区 .eterna/videos/。"
+        order: 95
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-video.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
