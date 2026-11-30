@@ -393,8 +393,11 @@ ${PAGE} [data-empty] {
 /* 动效预算:常驻循环 0 处;reduced-motion 去掉位移 */
 @media (prefers-reduced-motion: reduce) {
   ${PAGE} *, ${PAGE} *::before { transition-duration: 120ms !important; animation: none !important; }
-  ${PAGE}   $ {PAGE}
-  @media (hover: hover) and (pointer: fine) { [data-card]:hover {PAGE} }   @media (hover: hover) and (pointer: fine) { [data-row]:hover { transform: none; } }
+  /* 悬停位移在降动效下归零。按 56 号 §8 关进 hover 门控:触屏没有悬停态,
+     但卡片/行的 :active 可达路径不受影响。 */
+  @media (hover: hover) and (pointer: fine) {
+    ${PAGE} [data-card]:hover, ${PAGE} [data-row]:hover { transform: none; }
+  }
 }
 `
 
