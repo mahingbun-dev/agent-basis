@@ -209,6 +209,11 @@ export function registerUserPluginRoutes(
   const list = (rpcId: string, ctx: GuardContextLike): Response => {
     const rows = store.userPluginsOfOwner(ctx.userId)
     const userRoot = userRootFor(deps.tenantRoot, ctx.account)
+    // 转内置待审态(2026-11-30 用户要求:提交后卡片即时呈现「审批中」,不再给
+    // 第二次点击的机会):审批流里 plugin-promote 的 pending pluginId 集合。
+    const pendingPromotes = new Set(approvalDeps?.flow.listPending()
+      .filter(a => a.type === 'plugin-promote')
+      .map(a => (a.payload as { pluginId?: string } | null)?.pluginId ?? '') ?? [])
     const items = rows.map((row) => {
       const state = loader?.stateOf(row.pluginId)
       const description = manifestDescription(row.dir)
@@ -227,6 +232,7 @@ export function registerUserPluginRoutes(
         mountError: state?.error,
         // 客户端半边(2026-11-30):「我的插件」行内「含界面」徽标的数据源。
         ui: state?.ui !== undefined,
+        ...(pendingPromotes.has(row.pluginId) ? { promotePending: true } : {}),
       }
     })
     return okFrame(rpcId, { items })

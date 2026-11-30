@@ -32,6 +32,8 @@ interface MyPlugin {
   mountError?: string
   /** 客户端半边(装载成功且 manifest 声明 dsh.client)。 */
   ui?: boolean
+  /** 转内置申请审批中(2026-11-30):审批流 pending;卡片呈现待审态并收起入口。 */
+  promotePending?: boolean
 }
 
 interface ScanItem {
@@ -73,7 +75,9 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
   const [scanned, setScanned] = useState<ScanItem[] | undefined>(undefined)
   const [name, setName] = useState('')
   const [dirName, setDirName] = useState('')
-  const [message, setMessage] = useState('')
+  // 操作回执带成败两态(与 ManageTab 的 note 同构):转内置提交成功也要说话,
+  // 否则用户以为没点上、再点一次(2026-11-30 用户要求)。
+  const [message, setMessage] = useState<{ ok: boolean; text: string }>({ ok: false, text: '' })
   const [busy, setBusy] = useState(false)
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -87,10 +91,10 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
 
   const action = async (path: string, body: Record<string, unknown>): Promise<void> => {
     setBusy(true)
-    setMessage('')
+    setMessage({ ok: false, text: '' })
     try {
       const r = await postRpc(path, { request: body })
-      if (!r.ok) setMessage(r.error?.message ?? t('plugins.actionFailed'))
+      if (!r.ok) setMessage({ ok: false, text: r.error?.message ?? t('plugins.actionFailed') })
       else {
         await refresh()
         // UI 半边随装/启停/移除即时装卸(浏览器宿主按清单对账;幂等)。
@@ -99,13 +103,28 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     } finally { setBusy(false) }
   }
 
+  // 转内置申请:成功即回执「进入审批流程」;卡片随 refresh 呈现待审态并收起入口。
+  const promote = async (item: MyPlugin): Promise<void> => {
+    setBusy(true)
+    setMessage({ ok: false, text: '' })
+    try {
+      const r = await postRpc('/api/my-plugins/promote-request', { request: { pluginId: item.pluginId } })
+      if (!r.ok) setMessage({ ok: false, text: r.error?.message ?? t('plugins.actionFailed') })
+      else {
+        setMessage({ ok: true, text: t('plugins.promoteSubmitted') })
+        await refresh()
+        refreshTenantUi()
+      }
+    } finally { setBusy(false) }
+  }
+
   const scan = async (): Promise<void> => {
     setBusy(true)
-    setMessage('')
+    setMessage({ ok: false, text: '' })
     try {
       const r = await postRpc('/api/my-plugins/scan')
       if (r.ok && typeof r.value === 'object' && r.value !== null) setScanned((r.value as { items: ScanItem[] }).items)
-      else setMessage(r.error?.message ?? t('plugins.actionFailed'))
+      else setMessage({ ok: false, text: r.error?.message ?? t('plugins.actionFailed') })
     } finally { setBusy(false) }
   }
 
@@ -133,7 +152,8 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     const failed = item.mountError !== undefined && item.mountError !== ''
     const uiState = item.ui === true ? tenantUiStatus().find(row => row.pluginId === item.pluginId)?.state : undefined
     const promoted = item.promoted
-    return <li className={promoted ? 'ea-pcard ea-act' : 'ea-pcard'} key={item.pluginId} data-eterna-plugin-row={item.pluginId} data-eterna-plugin-promoted={promoted ? 'true' : undefined}>
+    const pending = item.promotePending === true
+    return <li className={promoted ? 'ea-pcard ea-act' : 'ea-pcard'} key={item.pluginId} data-eterna-plugin-row={item.pluginId} data-eterna-plugin-promoted={promoted ? 'true' : undefined} data-eterna-plugin-promote-pending={pending ? 'true' : undefined}>
       <div className="ea-phead">
         <span className="ea-picon" aria-hidden="true"><PluginArt name="plugin" size={36} /></span>
         <div className="ea-pmain">
@@ -147,21 +167,23 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
             {promoted
               ? <span className="ea-pill neutral">{t('plugins.promoted')}</span>
               : <>
+                {pending && <span className="ea-pill neutral" data-eterna-plugin-pending-pill>{t('plugins.promotePending')}</span>}
                 {!item.enabled && <span className="ea-pill neutral">{t('plugins.pillDisabled')}</span>}
                 {item.enabled && failed && <span className="ea-pill warn">{t('plugins.mountFailed')}</span>}
                 {item.ui === true && <span className="ea-pill neutral">{uiState === 'loaded' ? t('plugins.uiLoaded') : uiState === 'error' ? t('plugins.uiFailed') : t('plugins.ui')}</span>}
               </>}
           </div>
           <span className="ea-pdesc">{promoted ? t('plugins.promotedDesc') : descriptionOf(item)}</span>
-          <span className="ea-skill-meta" data-eterna-plugin-mount={promoted ? 'promoted' : item.enabled ? (item.mounted ? 'mounted' : failed ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
-            <span>{promoted ? t('plugins.promotedHint') : mountMeta(item)}</span>
+          <span className="ea-skill-meta" data-eterna-plugin-mount={promoted ? 'promoted' : pending ? 'promote-pending' : item.enabled ? (item.mounted ? 'mounted' : failed ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
+            <span>{promoted ? t('plugins.promotedHint') : pending ? t('plugins.promotePendingHint') : mountMeta(item)}</span>
             {/* 转内置是低频的团队动作:收进元信息行做三级文字动作,卡片行尾只留
                 开关与两击删除(与「恒灵插件」卡片同构,v4「动作 ≤2」)。
-                已转内置的行不再给入口——共享版已在「恒灵插件」接管。 */}
-            {!promoted && <>
+                已转内置的行不再给入口——共享版已在「恒灵插件」接管;
+                待审批的行同样收起入口——已有请求在途,重复提交只会撞去重拒绝。 */}
+            {!promoted && !pending && <>
               <span>·</span>
               <button type="button" className="ea-textbtn" disabled={busy}
-                onClick={() => { void action('/api/my-plugins/promote-request', { pluginId: item.pluginId }) }}>
+                onClick={() => { void promote(item) }}>
                 {t('plugins.promote')}</button>
             </>}
           </span>
@@ -187,7 +209,7 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
 
   return <div data-eterna-access-root data-eterna-my-plugins>
     <p className="ea-lead">{t('plugins.hint')}</p>
-    {message !== '' && <p className="ea-error" role="alert">{message}</p>}
+    {message.text !== '' && <p className={message.ok ? 'ea-ok' : 'ea-error'} role={message.ok ? 'status' : 'alert'}>{message.text}</p>}
     <section className="ea-group">
       <div className="ea-group-head">
         <h3 className="ea-group-title">{t('plugins.groupInstalled')}</h3>
