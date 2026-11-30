@@ -54,6 +54,8 @@ export type IconName =
   | 'panel-left'
   | 'panel-right'
   | 'users'
+  /* App 下载页(56 号 §11.2):侧栏「移动端」入口。 */
+  | 'smartphone'
 
 export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   /* 基座面板:半环仪表 + 指针,表达「观测/控制台」而非通用齿轮。 */
@@ -223,6 +225,11 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M3.5 19.5c0-3.1 2.5-5.2 5.5-5.2s5.5 2.1 5.5 5.2' } },
     { tag: 'path', attrs: { d: 'M15.5 6.1a3.2 3.2 0 0 1 0 6.1' } },
     { tag: 'path', attrs: { d: 'M17 14.6c2.1.4 3.5 2.1 3.5 4.4' } },
+  ],
+  /* 手机机身 + 底部 Home 指示条。24 网格、1.6 描边,与既有图标同档。 */
+  smartphone: [
+    { tag: 'rect', attrs: { x: 6.5, y: 2.5, width: 11, height: 19, rx: 2.6 } },
+    { tag: 'line', attrs: { x1: 10, y1: 18.6, x2: 14, y2: 18.6 } },
   ],
   /* 工作台侧栏入口(38 号 T3;原型 03 内联 SVG 落库提案)。 */
   kanban: [

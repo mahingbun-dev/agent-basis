@@ -40,18 +40,32 @@ ETERNA_APP_SERVER_URL=https://your.host:3210 npm run config:check
 # Android(需要 JDK 17–21 与 Android SDK)
 export JAVA_HOME=<jdk21>
 export ANDROID_HOME=$HOME/Library/Android/sdk
-npm run build:android        # → android/app/build/outputs/apk/debug/app-debug.apk
+npm run build:android         # 联调包 → android/app/build/outputs/apk/debug/app-debug.apk
+npm run build:android:release # 可分发包 → android/app/build/outputs/apk/release/app-release.apk
 
 # iOS(需要完整 Xcode + iOS 运行时)
 npm run build:ios            # → build/Build/Products/Debug-iphonesimulator/App.app
 ```
 
-### 本机实测踩到的三个坑
+### 可分发包与联调包
+
+**两者的差别只在内嵌 `capacitor.config.json` 的一行 `server.url`**，文件大小与外观都一样，
+极易发错。`build:android:release` 先跑 `config:check --release`，明文、回环与模拟器专用
+地址（`10.0.2.2` 等）一律拦下——发错的后果是用户装完白屏且无法自救（内部分发无 OTA）。
+
+release 签名读 `.secrets/eterna-android-signing/{eterna-release.jks,pass.txt}`（主仓库根的
+`.secrets/`，gitignored）。口令以**文件**形式交给 Gradle，不进命令行。缺密钥时 release 变体
+退回无签名，CI 不受影响。**该密钥是内部分发的根信任：丢失后已装设备无法覆盖升级**（签名
+不同只能卸载重装），需单独备份。
+
+### 本机实测踩到的坑
 
 1. **JDK 必须是 17–21**。Android Studio 自带的 JBR 是 JDK 25（class file 69），Gradle 8.14.3 的
    Groovy 不支持，报 `Unsupported class file major version 69`。装 Temurin 21 后通过。
-2. **`~/.gradle` 目录必须存在**。首次构建时该目录不存在会让 Gradle wrapper 在锁文件时抛
-   `IOException: Operation not supported`（错误的报错信息，实际是父目录缺失）。
+2. **`GRADLE_USER_HOME` 不能指向不支持文件锁的文件系统**。若指向 SMB/NFS 网络卷，
+   `GradleWrapperMain` 会在启动时抛 `IOException: Operation not supported`
+   （`FileChannel.tryLock` 的 `UnixFileDispatcherImpl.lock0`）——看起来像磁盘问题，实为网络卷。
+   处置：`export GRADLE_USER_HOME=$HOME/.gradle`。
 3. **iOS 首次构建的 SPM 解析会长时间卡在 `Resolve Package Graph`**（网络下包慢）。预热办法：
 
    ```bash
@@ -76,8 +90,9 @@ npm run build:ios            # → build/Build/Products/Debug-iphonesimulator/Ap
 | `allowMixedContent` | `false` | 生产全 https；本地联调改 `ETERNA_APP_ALLOW_CLEARTEXT=1` |
 
 服务器地址、App ID、显示名都可由环境变量覆盖，见 `scripts/check-config.mjs`。
-校验只拦「打进安装包就白屏且现场无法自救」的错误（非 https、带路径、内嵌凭据），
-不做网络探活——构建机可达性与安装后可达性不是一回事，构建期探活会造出假绿。
+校验只拦「打进安装包就白屏且现场无法自救」的错误（非 https、带路径、内嵌凭据；
+`--release` 另拦明文与回环/模拟器地址），**不做网络探活**——构建机可达性与安装后可达性
+不是一回事，构建期探活会造出假绿。
 
 ## 与 Web 层的接缝
 
@@ -96,8 +111,23 @@ npm run build:ios            # → build/Build/Products/Debug-iphonesimulator/Ap
 
 | 项 | 状态 |
 | --- | --- |
-| Android Debug APK 构建 | ✅ 实测通过（4.5 MB） |
-| iOS 模拟器构建 | 见下 |
+| Android Debug APK 构建 | ✅ 实测通过（4.5 MB，联调地址） |
+| Android 签名 Release APK | ✅ 实测通过（3.2 MB，v2 签名，生产 https） |
+| iOS 模拟器构建 | ✅ 见下；**可装机 IPA 尚缺开发者证书** |
 | 图标与启动图 | ✅ `npx capacitor-assets` 生成（iOS 1024²，Android 全档） |
-| 真机 / 模拟器启动验收 | 待真机（键盘、安全区、返回键需实机验证） |
+| 模拟器启动渲染 | ✅ v4 登录页完整渲染（Android medium_phone / iOS 18 Pro） |
+| 真机验收 | 待真机（键盘、安全区、返回键需实机验证） |
 | 推送通知 | 未实现（56 号列为待决定的后续项） |
+
+### 分发状态（2026-11-30）
+
+- **Android**：可分发。`app-release.apk` 已签名、指向生产 https，侧载安装即可
+  （设置里需允许「安装未知来源应用」）。
+- **iOS**：**不可分发**。现有 `App.app` 是 `-sdk iphonesimulator` + `adhoc,linker-signed`，
+  只能跑模拟器。本机只有 `Developer ID Application: Local Dev`（macOS 开发证书），
+  无 Apple Development 证书、无 provisioning profile。产出可装机 IPA 需：Apple Developer
+  Program 账号 → Apple Development 证书 → 含目标设备 UDID 的 profile →
+  `xcodebuild -sdk iphoneos archive` → 导出 IPA。
+- **生产源可达性**：服务器 IPv4 完全正常（`302 → /login`，证书链验证通过）。构建时测到的
+  TLS 失败是本机 clash TUN 代理的 IPv6 路径问题，不是服务端缺陷；若用户终端也在代理
+  环境，需为 `eternity-electricity.cn` 配直连或强制 IPv4。

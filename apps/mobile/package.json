@@ -9,7 +9,9 @@
     "assets": "capacitor-assets generate --iconBackgroundColor '#f4f2ec' --splashBackgroundColor '#f4f2ec'",
     "sync": "npm run config:check && cap sync",
     "build:android": "npm run config:check && cap sync android && cd android && ./gradlew assembleDebug",
+    "build:android:release": "npm run config:check -- --release && cap sync android && cd android && ./gradlew assembleRelease",
     "build:ios": "node scripts/build-ios.mjs",
+    "build:ios:ipa": "node scripts/build-ios.mjs --device",
     "run:android": "npm run config:check && cap run android",
     "run:ios": "npm run config:check && cap run ios",
     "spm:mirror": "node scripts/spm-mirror.mjs serve"

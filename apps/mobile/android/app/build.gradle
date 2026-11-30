@@ -1,5 +1,36 @@
 apply plugin: 'com.android.application'
 
+// ── release 签名 ────────────────────────────────────────────────────────────
+// 凭据纪律:密钥与口令只放在 .secrets/(gitignore),绝不写进本文件、镜像或日志。
+// 口令经「文件」传入 Gradle,不经过命令行参数,避免出现在进程列表里。
+//
+// 查找顺序(先到先用):
+//   1. 环境变量 ETERNA_ANDROID_KEYSTORE 指向 .jks(同目录下需有 pass.txt)
+//   2. 主仓库根的 .secrets/eterna-android-signing/{eterna-release.jks,pass.txt}
+//      —— 主仓库根由 git 的 common dir 推导,因此在任何 worktree 里构建都能找到
+//      (本工程常驻 feat 分支的 worktree,.secrets/ 只存在于主工作树)。
+// 两处都没有时 release 变体退回无签名构建,CI 与本地调试不受影响。
+def signingDir = null
+if (System.getenv('ETERNA_ANDROID_KEYSTORE')) {
+    signingDir = new File(System.getenv('ETERNA_ANDROID_KEYSTORE')).getParentFile()
+} else {
+    try {
+        def commonDir = providers.exec {
+            commandLine 'git', 'rev-parse', '--path-format=absolute', '--git-common-dir'
+        }.standardOutput.asText.get().trim()
+        if (commonDir) {
+            def candidate = new File(new File(commonDir).getParentFile(), '.secrets/eterna-android-signing')
+            if (candidate.isDirectory()) signingDir = candidate
+        }
+    } catch (Exception ignored) {
+        // 无 git 环境(如源码 tarball 构建):跳过,退回无签名
+    }
+}
+
+def keystoreFile = signingDir ? new File(signingDir, 'eterna-release.jks') : null
+def passwordFile = signingDir ? new File(signingDir, 'pass.txt') : null
+def hasSigning = keystoreFile?.isFile() && passwordFile?.isFile()
+
 android {
     namespace = "cn.eternity.electricity.eterna"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -16,10 +47,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    if (hasSigning) {
+        signingConfigs {
+            release {
+                storeFile keystoreFile
+                storePassword passwordFile.text.trim()
+                keyAlias 'eterna'
+                keyPassword passwordFile.text.trim()
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (hasSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

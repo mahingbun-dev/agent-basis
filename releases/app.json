@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "release": {
+    "versionName": "1.0",
+    "versionCode": 1,
+    "builtAt": "2026-11-30",
+    "productVersion": "0.2.9",
+    "notes": [
+      "首个内测版：会话、工作台、知识库、插件与设置全功能可用。",
+      "底部导航（会话 / 面板 / 参谋 / 设置）适配手机拇指区。",
+      "安全区、软键盘、44px 命中区与 hover 门控按移动端重做。"
+    ],
+    "android": {
+      "file": "henling-1.0.apk",
+      "contentType": "application/vnd.android.package-archive",
+      "size": 3388073,
+      "sha256": "4a3ac6c8f51dec7a8a3b3df5231c516b53d26eaa7e18e35e35640886fe37aeac",
+      "signed": true,
+      "installNote": "直接安装。首次需在系统提示里允许「安装未知来源应用」。"
+    },
+    "ios": {
+      "file": "henling-1.0-unsigned.ipa",
+      "contentType": "application/x-itunes-ipa",
+      "size": 527018,
+      "sha256": "9757b079fcfe8c416dc20257d993a5c7f9b5c3fff88b8516495b85ca3c689942",
+      "signed": false,
+      "installNote": "未签名，需用 Sideloadly 或 AltStore 以你自己的 Apple ID 签名后安装，7 天到期需重签。"
+    }
+  }
+}

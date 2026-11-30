@@ -1,7 +1,9 @@
 /**
- * @eterna/mobile 浏览器半边(56 号 §10):底部导航 + 环境探测 + 返回仲裁。
+ * @eterna/mobile 浏览器半边(56 号 §10 / §11.2):底部导航 + 环境探测 + 返回仲裁
+ * + App 下载页。
  *
- * 注册面:shell.bottom(上游空闲席位,运行时实测零占用)。其余全是副作用注入
+ * 注册面:shell.bottom(上游空闲席位,运行时实测零占用)与 sidebar.panellist +
+ * main keyed(下载页,与 prompt-studio / board 同款配方)。其余全是副作用注入
  * (样式/探测/仲裁),随插件 fiber 自撤——组件树零残留。
  *
  * 注入清单与 package.json dsh.client.inject 一致;服务缺席(layout/sidebarRight/
@@ -9,13 +11,18 @@
  * 不该因单服务竞态把会话主流程拖垮(adviser 同款纪律)。
  */
 import { installBackArbiter } from './back.ts'
+import { DownloadPage } from './download-page.tsx'
 import { observeDevice, observeKeyboard } from './env.ts'
 import { NS, en, zh } from './locales.ts'
 import { MobileNav, NAV_SLOT, createNavInjected } from './nav.tsx'
+import { DownloadNavIcon } from './nav-icons.tsx'
 import { injectMobileStyles } from './styles.ts'
 import type { MobileClientContext } from './client-types.ts'
 
 export const inject = ['slots', 'locale', 'layout', 'sidebarRight']
+
+/** 下载页的面板 id（main keyed 槽 key 与 sidebar.panellist 条目 id 必须同值）。 */
+export const APP_DOWNLOAD_PANEL_ID = 'eterna-mobile-app'
 
 export function apply(ctx: MobileClientContext): () => void {
   const disposeStyles = injectMobileStyles()
@@ -29,6 +36,22 @@ export function apply(ctx: MobileClientContext): () => void {
     MobileNav,
   ))
 
+  // App 下载页:侧栏入口 + main keyed 页（key 与 id 同值,点击 layout.selectPanel(id) 切换）。
+  // 数据面走同源 fetch /access/api/mobile-app/*（路由在 access）——本包不做服务端。
+  const disposeEntry = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist',
+    id: APP_DOWNLOAD_PANEL_ID,
+    order: 29,
+    locale: NS,
+    label: () => t('app.entry'),
+  }, DownloadNavIcon))
+
+  const disposePage = ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main',
+    key: APP_DOWNLOAD_PANEL_ID,
+    inject: () => ({}),
+  }, DownloadPage))
+
   // 环境探测:设备形态(html data-eterna-device + --et-frame-width)与软键盘
   // (html data-eterna-keyboard + --et-kb-overlap)。供本包样式与后续自研面级联。
   const disposeDevice = observeDevice()
@@ -41,6 +64,8 @@ export function apply(ctx: MobileClientContext): () => void {
     disposeBack()
     disposeKeyboard()
     disposeDevice()
+    disposePage()
+    disposeEntry()
     disposeNav()
     disposeLocale()
     disposeStyles()
