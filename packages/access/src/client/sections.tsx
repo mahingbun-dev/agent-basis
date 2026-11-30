@@ -126,6 +126,9 @@ export function CompanionCard(props: { readonly t: Translate }): React.JSX.Eleme
         : <button type="button" className="ea-btn" disabled={busy} onClick={() => { void generate() }}>{t('companion.generate')}</button>}
       {view !== null && <a href={view.guideUrl} target="_blank" rel="noopener noreferrer" style={{
         fontSize: 'var(--et-text-caption)', color: 'var(--et-accent)', textDecoration: 'none',
+        // 行内链接默认只有文字高(22px),触屏上够不到 44。加高自身而非加伪元素:
+        // 链接内就是文本,伪元素会盖住可点文字。加高不改变横向布局。
+        display: 'inline-flex', alignItems: 'center', minHeight: 44,
       }}>{t('companion.guide')}</a>}
     </div>
     <p className={msg.ok ? 'ea-ok' : 'ea-err'}>{msg.text}</p>
@@ -313,10 +316,12 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
 
   return <div data-eterna-access-root data-eterna-settings-section="users">
     <p className="ea-lead">{t('users.lead')}</p>
+    {/* 不写行内 flex:1:它会覆盖 .ea-input 的 `flex:1 1 160px`,使输入框失去
+        160px 的换行基准,三个控件挤在一行(320 宽实测各 42px)。让 class 决定。 */}
     <div className="ea-row" style={{ margin: '0 0 6px' }}>
-      <input className="ea-input" placeholder={t('users.account')} value={account} onChange={event => { setAccount(event.target.value) }} style={{ flex: 1 }} />
-      <input className="ea-input" type="password" placeholder={t('users.password')} value={password} onChange={event => { setPassword(event.target.value) }} style={{ flex: 1 }} />
-      <select className="ea-input" value={role} aria-label={t('users.role')} onChange={event => { setRole(event.target.value as UserRole) }} style={{ width: 110 }}>
+      <input className="ea-input" placeholder={t('users.account')} value={account} onChange={event => { setAccount(event.target.value) }} />
+      <input className="ea-input" type="password" placeholder={t('users.password')} value={password} onChange={event => { setPassword(event.target.value) }} />
+      <select className="ea-input" value={role} aria-label={t('users.role')} onChange={event => { setRole(event.target.value as UserRole) }} style={{ width: 110, flex: '0 0 auto' }}>
         <option value="user">{t('users.roleUser')}</option>
         <option value="approver">{t('users.roleApprover')}</option>
         <option value="admin">{t('users.roleAdmin')}</option>

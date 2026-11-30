@@ -55,9 +55,9 @@ export const CHIPS_SETTINGS_CSS = `
   background: transparent; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
   transition: background var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-panel='chipcfg-btn']:hover:not(:disabled), [data-eterna-panel='chipcfg-op']:hover:not(:disabled) { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='chipcfg-btn']:hover:not(:disabled), [data-eterna-panel='chipcfg-op']:hover:not(:disabled) { background: var(--et-surface-2); } }
 [data-eterna-panel='chipcfg-save'] { color: var(--et-accent-on); background: var(--et-accent-fill); border-color: var(--et-accent-fill); }
-[data-eterna-panel='chipcfg-save']:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='chipcfg-save']:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-eterna-panel='chipcfg-save']:disabled { opacity: 0.45; cursor: default; }
 [data-eterna-panel='chipcfg-danger'][data-armed] { color: var(--et-danger); border-color: var(--et-danger); }
 [data-eterna-panel='chipcfg-danger']:disabled { opacity: 0.45; cursor: default; }
@@ -159,8 +159,11 @@ const CSS = `
   padding-bottom: var(--et-space-3); border-bottom: 1px solid var(--et-border-soft);
 }
 [data-eterna-panel='section-icon'] { display: inline-flex; flex: none; color: var(--et-fg-2); }
+/* min-width:0 + 截断:标题在窄容器里按内容宽占位,会把 actions(flex:none)顶出
+   分区头右缘(800 宽实测内部溢出 5–6px,刷新按钮被裁)。 */
 [data-eterna-panel='section-title'] {
-  margin: 0; font-size: var(--et-text-h3); line-height: var(--et-leading-snug); font-weight: var(--et-weight-display);
+  margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--et-text-h3); line-height: var(--et-leading-snug); font-weight: var(--et-weight-display);
   letter-spacing: var(--et-tracking-display); color: var(--et-fg);
 }
 [data-eterna-panel='section-count'] {
@@ -185,10 +188,12 @@ const CSS = `
 }
 /* 纵向 flex(待审行卡)里的 ghost 钮不被 stretch 成整行宽 */
 [data-eterna-panel='mem-pending-row'] > [data-eterna-panel='mem-pending-detail-toggle'] { align-self: flex-start; }
-[data-eterna-panel='refresh']:hover:not(:disabled),
-[data-eterna-panel='portrait-correct']:hover:not(:disabled),
-[data-eterna-panel='checkpoint-toggle']:hover:not(:disabled),
-[data-eterna-panel='mem-pending-detail-toggle']:hover:not(:disabled) { border-color: var(--et-fg-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-panel='refresh']:hover:not(:disabled),
+  [data-eterna-panel='portrait-correct']:hover:not(:disabled),
+  [data-eterna-panel='checkpoint-toggle']:hover:not(:disabled),
+  [data-eterna-panel='mem-pending-detail-toggle']:hover:not(:disabled) { border-color: var(--et-fg-2); color: var(--et-fg); }
+}
 [data-eterna-panel='refresh']:disabled,
 [data-eterna-panel='checkpoint-toggle']:disabled { opacity: 0.6; cursor: default; }
 
@@ -201,7 +206,7 @@ const CSS = `
   border: 0; border-radius: var(--et-radius-sm);
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-panel='mem-approve']:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='mem-approve']:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-eterna-panel='mem-approve']:disabled { opacity: 0.6; cursor: default; }
 
 /* —— 文字链钮(显示全文;::after 扩大命中区) —— */
@@ -210,7 +215,7 @@ const CSS = `
   color: var(--et-accent); background: none; border: 0;
 }
 [data-eterna-panel='mem-expand']::after { content: ""; position: absolute; inset: -10px -8px; }
-[data-eterna-panel='mem-expand']:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='mem-expand']:hover { text-decoration: underline; text-underline-offset: 3px; } }
 
 /* —— 统一 focus 光圈 —— */
 [data-eterna-panel='refresh']:focus-visible,
@@ -308,7 +313,7 @@ const CSS = `
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
   transition: border-color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-panel='mem-pending-actions'] button.eterna-panel-danger:hover:not(:disabled) { border-color: var(--et-danger); color: var(--et-danger); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='mem-pending-actions'] button.eterna-panel-danger:hover:not(:disabled) { border-color: var(--et-danger); color: var(--et-danger); } }
 /* 臂起态 = danger-soft 底 + danger 字色加粗(access ea-del.ea-armed 同款):--et-danger
    经 DSH 桥接是字色级红(#f25a5a/#ec1313),实心填充压白字对比度仅 ~2.6:1,不可读。 */
 [data-eterna-panel='mem-pending-actions'] button.eterna-panel-danger.is-armed {
@@ -427,7 +432,7 @@ const CSS = `
   border: 0; border-radius: var(--et-radius-sm);
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-panel='prompt-copy']:hover { background: color-mix(in oklab, var(--et-accent), transparent 82%); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='prompt-copy']:hover { background: color-mix(in oklab, var(--et-accent), transparent 82%); } }
 [data-eterna-panel='prompt-text'] { margin: 0; font-size: var(--et-text-caption); line-height: var(--et-leading-snug); color: var(--et-fg-2); overflow-wrap: anywhere; }
 [data-eterna-panel='prompt-note'] { margin: 0; font-size: var(--et-text-caption); line-height: var(--et-leading-snug); color: var(--et-danger); }
 
@@ -489,18 +494,19 @@ const CSS = `
   transition: background var(--et-motion-fast) var(--et-ease);
 }
 [data-eterna-panel='chip']::after { content: ""; position: absolute; inset: -5px -4px; }
-[data-eterna-panel='chip']:hover:not(:disabled) { background: color-mix(in oklab, var(--et-accent), transparent 82%); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-panel='chip']:hover:not(:disabled) { background: color-mix(in oklab, var(--et-accent), transparent 82%); } }
 [data-eterna-panel='chip']:disabled { opacity: 0.45; cursor: default; }
-@container (max-width: 680px) {
-  /* 条内容宽 < 680px 时 label(约 217px)+ 4 chips(约 470px)+ 间距(约 40px)
-     放不下一行:先牺牲说明文字换单行,chips 保持一眼可点(1080 窗条内容宽
-     实测 634px → 隐藏;1440 窗 716px → 显示且单行)。label 的完整语义仍在
-     toolbar 的 aria-label 里。 */
+/* 680 归并到 640 阶梯:条内容宽 <640 才牺牲 label。原先 640–680 区间仍会把
+   label 藏掉(实测 1080 窗条内容宽 634px 已低于 680),归并后 640–680 保留 label,
+   与「先牺牲说明文字、保留 chips 可点」的原意一致且落回唯一断点集。 */
+@container (max-width: 640px) {
   [data-eterna-panel='chips-label'] { display: none; }
 }
 
 /* —— 容器断点(面板嵌在宿主窄列时按容器宽度降级;不依赖视口) —— */
-@container eterna-panel (max-width: 900px) {
+/* 900 归并到 1100:portrait-grid/domain-meta 属于「两栏放不下」级别的降级,
+   放在最宽档先降,语义与阶梯一致(56 号 §8:面板内只用容器查询 + 合法阶梯值)。 */
+@container eterna-panel (max-width: 1100px) {
   [data-eterna-panel='portrait-grid'] { grid-template-columns: 1fr; }
   [data-eterna-panel='domain-meta'] { margin-left: 0; }
 }

@@ -48,6 +48,10 @@ const CSS = `
   font-size: var(--et-text-caption);
   line-height: var(--et-leading-body);
   overflow-y: auto;
+  /* 容器查询宿主:参谋常驻右栏(300–420px 窄列),视口宽度无法反映真实可用宽度。
+     本面无 position:fixed 后代,inline-size containment 不改变任何浮层定位。 */
+  container-type: inline-size;
+  container-name: eterna-adviser;
 }
 [data-eterna-adviser='panel'] h2 {
   display: flex;
@@ -106,9 +110,11 @@ const CSS = `
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-row:hover {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-row:hover {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+  }
 }
 .et-adviser-row:focus-visible {
   outline: none;
@@ -225,10 +231,12 @@ const CSS = `
   box-shadow: var(--et-shadow-raised);
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-selection-action:hover {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
-  color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-selection-action:hover {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+    color: var(--et-accent);
+  }
 }
 .et-adviser-selection-action:focus-visible {
   outline: none;
@@ -251,9 +259,11 @@ const CSS = `
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-button:hover:not(:disabled) {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-button:hover:not(:disabled) {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+  }
 }
 .et-adviser-button:focus-visible {
   outline: none;
@@ -268,11 +278,14 @@ const CSS = `
   background: var(--et-accent-fill);
   color: var(--et-accent-on);
 }
-.et-adviser-button--primary:hover:not(:disabled) {
-  background: var(--et-accent-fill-hover);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-button--primary:hover:not(:disabled) {
+    background: var(--et-accent-fill-hover);
+  }
 }
 
-@media (max-width: 640px) {
+/* 容器查询(56 号 §8:面板内降级以内容宽度为准,不用视口断点)。 */
+@container eterna-adviser (max-width: 640px) {
   [data-eterna-adviser='panel'] { padding: var(--et-space-4); }
 }
 

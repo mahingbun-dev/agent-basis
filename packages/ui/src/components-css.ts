@@ -51,25 +51,27 @@ export const COMPONENT_CSS = `
   background: var(--et-accent-fill); color: var(--et-accent-on); border-color: transparent;
   box-shadow: var(--et-shadow-r1);
 }
-[data-eterna-ui] .et-btn--primary:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .et-btn--primary:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 
 /* 次要：1px 结构边框，与卡片同族 */
 [data-eterna-ui] .et-btn--secondary {
   background: var(--et-surface); border-color: var(--et-border); color: var(--et-fg);
 }
-[data-eterna-ui] .et-btn--secondary:hover:not(:disabled) { background: var(--et-surface-2); border-color: var(--et-border); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .et-btn--secondary:hover:not(:disabled) { background: var(--et-surface-2); border-color: var(--et-border); } }
 
 /* 幽灵：出现在行内/工具条，不抢任何强调预算 */
 [data-eterna-ui] .et-btn--ghost { color: var(--et-muted); padding: 0 var(--et-space-3); }
-[data-eterna-ui] .et-btn--ghost:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .et-btn--ghost:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); } }
 
 /* 破坏：不填红底，只在危险语义下用 30% 描边 + danger 字（两击确认由调用方保证） */
 [data-eterna-ui] .et-btn--danger {
   background: transparent; border-color: color-mix(in oklab, var(--et-danger), transparent 70%);
   color: var(--et-danger);
 }
-[data-eterna-ui] .et-btn--danger:hover:not(:disabled) {
-  background: var(--et-danger-soft); border-color: color-mix(in oklab, var(--et-danger), transparent 45%);
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-ui] .et-btn--danger:hover:not(:disabled) {
+    background: var(--et-danger-soft); border-color: color-mix(in oklab, var(--et-danger), transparent 45%);
+  }
 }
 /* 已确认态：唯一允许的实心语义底（danger 底 + 白字） */
 [data-eterna-ui] .et-btn--danger[data-armed='true'] {
@@ -152,7 +154,7 @@ export const COMPONENT_CSS = `
   line-height: var(--et-leading-body);
   transition: box-shadow var(--et-motion-base) var(--et-ease), transform var(--et-motion-base) var(--et-ease), background-color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-ui] .et-row:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-2px); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .et-row:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-2px); } }
 
 /* ── 徽标 ─────────────────────────────────────────────────────────
    pill / 高 28 / 内距 6×12 / 11–12px；状态色必须配文字（调用方保证） */
@@ -285,7 +287,12 @@ export const COMPONENT_CSS = `
   [data-eterna-ui] .et-btn, [data-eterna-ui] .et-row, [data-eterna-ui] .et-ring-arc {
     transition-duration: 120ms !important;
   }
-  [data-eterna-ui] .et-btn:active:not(:disabled), [data-eterna-ui] .et-row:hover { transform: none; }
+  [data-eterna-ui] .et-btn:active:not(:disabled) { transform: none; }
+  /* 悬停位移在降动效下归零。不能与上一条并列写:上条的 :active 属于触屏可达路径,
+     并列后会被一起关进 hover 媒体查询,触屏按压态反而失效(56 号 §8)。 */
+  @media (hover: hover) and (pointer: fine) {
+    [data-eterna-ui] .et-row:hover { transform: none; }
+  }
   [data-eterna-ui] .et-dot[data-state='running'] { animation: none; }
 }
 `

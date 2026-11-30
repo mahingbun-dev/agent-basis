@@ -31,9 +31,9 @@ body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:ce
 .topbar .brand svg{width:20px;height:20px;color:var(--accent);flex:none}
 .topbar .who{display:flex;align-items:center;gap:var(--et-space-3);font-size:var(--et-text-caption);color:var(--text)}
 .topbar a.navlink{color:var(--accent);text-decoration:none;font-size:var(--et-text-caption);padding:var(--et-space-2) var(--et-space-3);border-radius:var(--et-radius-sm)}
-.topbar a.navlink:hover{background:var(--et-accent-soft)}
+@media (hover: hover) and (pointer: fine) { .topbar a.navlink:hover{background:var(--et-accent-soft)} }
 .topbar button{width:auto;margin:0;padding:var(--et-space-2) var(--et-space-3);font-size:var(--et-text-caption);background:none;color:var(--danger);border-radius:var(--et-radius-sm);font-weight:var(--et-weight-body)}
-.topbar button:hover{background:var(--et-danger-soft)}
+@media (hover: hover) and (pointer: fine) { .topbar button:hover{background:var(--et-danger-soft)} }
 main{flex:1;display:flex;align-items:center;justify-content:center;width:100%;padding:var(--et-space-8) var(--et-space-4)}
 .login-body .topbar{display:none}
 main.login-main{padding:0;align-items:stretch;justify-content:flex-start}
@@ -85,45 +85,45 @@ label{display:block;font-size:var(--et-text-meta);color:var(--dim);margin:var(--
 .eye-btn{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:36px;height:36px;min-width:0;margin:0;padding:0;border-radius:var(--et-radius-sm);
   display:inline-flex;align-items:center;justify-content:center;background:none;border:0;border-radius:var(--et-radius-sm);
   color:var(--dim);cursor:pointer}
-.eye-btn:hover{color:var(--text);background:var(--surface-2)}
+@media (hover: hover) and (pointer: fine) { .eye-btn:hover{color:var(--text);background:var(--surface-2)} }
 .eye-btn:focus-visible{outline:none;box-shadow:var(--et-focus-ring)}
 .eye-btn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 input,select{width:100%;height:40px;padding:0 var(--et-space-3);border:1px solid var(--border);border-radius:var(--et-radius-sm);
   font-family:var(--et-font-body);font-size:var(--et-text-body);font-weight:var(--et-weight-body);
   background:var(--et-surface-3);color:var(--text);transition:border-color var(--et-motion-fast) var(--et-ease),box-shadow var(--et-motion-fast) var(--et-ease)}
 input::placeholder{color:var(--et-meta)}
-input:hover,select:hover{border-color:var(--et-fg-2)}
+@media (hover: hover) and (pointer: fine) { input:hover,select:hover{border-color:var(--et-fg-2)} }
 input:focus-visible,select:focus-visible{outline:none;border-color:var(--accent);box-shadow:var(--et-focus-ring)}
 input[type=file]{height:auto;padding:var(--et-space-2);color:var(--dim)}
 button{margin-top:var(--et-space-4);width:auto;min-width:120px;height:40px;padding:0 var(--et-space-5);border:0;border-radius:var(--et-radius-md);
   background:var(--et-accent-fill);color:var(--et-accent-on);font-family:var(--et-font-body);font-size:var(--et-text-body);font-weight:var(--et-weight-emphasis);
   display:inline-flex;align-items:center;justify-content:center;
   cursor:pointer;transition:background-color var(--et-motion-fast) var(--et-ease),opacity var(--et-motion-fast) var(--et-ease)}
-button:hover{background:var(--et-accent-fill-hover)}
+@media (hover: hover) and (pointer: fine) { button:hover{background:var(--et-accent-fill-hover)} }
 button:focus-visible{outline:none;box-shadow:var(--et-focus-ring)}
 button:disabled{opacity:.5;cursor:not-allowed}
 .card.narrow button:not(.eye-btn){width:100%}
 button.ghost{background:transparent;color:var(--text);border:1px solid var(--border);width:auto;margin:0;padding:0 var(--et-space-3);font-weight:var(--et-weight-body);white-space:nowrap}
-button.ghost:hover{background:var(--surface-2);border-color:var(--et-fg-2)}
+@media (hover: hover) and (pointer: fine) { button.ghost:hover{background:var(--surface-2);border-color:var(--et-fg-2)} }
 .err{color:var(--danger);font-size:var(--et-text-caption);min-height:20px;margin:var(--et-space-3) 0 0;white-space:pre-wrap}
 .ok{color:var(--ok);font-size:var(--et-text-caption);min-height:20px;margin:var(--et-space-1) 0 0}
 table{width:100%;border-collapse:collapse;font-size:var(--et-text-caption);margin-top:var(--et-space-2)}
 th,td{padding:var(--et-space-3) var(--et-space-3);border-bottom:1px solid var(--et-border-soft);text-align:left;vertical-align:middle}
 th{color:var(--dim);font-weight:var(--et-weight-emphasis);background:var(--surface-2);white-space:nowrap}
-tbody tr:hover{background:var(--surface-2)}
+@media (hover: hover) and (pointer: fine) { tbody tr:hover{background:var(--surface-2)} }
 .avatar{width:26px;height:26px;border-radius:50%;background:var(--et-accent-fill);color:var(--et-accent-on);
   display:inline-flex;align-items:center;justify-content:center;font-size:var(--et-text-caption);font-weight:var(--et-weight-display);overflow:hidden;flex:none}
 .avatar img{width:100%;height:100%;border-radius:50%;object-fit:cover}
 .tag{font-size:var(--et-text-meta);line-height:20px;padding:2px var(--et-space-3);border-radius:var(--et-radius-pill);background:var(--accent-soft);color:var(--accent)}
 .tag.red{background:var(--et-danger-soft);color:var(--danger)}
 .danger{color:var(--danger);cursor:pointer;background:none;border:0;padding:0;width:auto;margin:0;font-size:var(--et-text-caption);min-height:40px}
-.danger:hover{text-decoration:underline}
+@media (hover: hover) and (pointer: fine) { .danger:hover{text-decoration:underline} }
 .muted{color:var(--dim);font-size:var(--et-text-meta)}
 .row{display:flex;gap:var(--et-space-2);align-items:center}
 .shell{display:flex;flex:1;width:min(1200px,96vw);margin:0 auto;gap:var(--et-space-5);padding:var(--et-space-6) var(--et-space-4);align-items:flex-start}
 .menu{width:190px;flex:none;display:flex;flex-direction:column;gap:var(--et-space-1);position:sticky;top:76px}
 .menuitem{display:flex;align-items:center;gap:var(--et-space-3);min-height:40px;padding:0 var(--et-space-3);border-radius:var(--et-radius-sm);color:var(--dim);text-decoration:none;font-size:var(--et-text-body);transition:background var(--et-motion-fast) var(--et-ease),color var(--et-motion-fast) var(--et-ease)}
-.menuitem:hover{background:var(--surface-2);color:var(--text)}
+@media (hover: hover) and (pointer: fine) { .menuitem:hover{background:var(--surface-2);color:var(--text)} }
 .menuitem.active{background:var(--accent-soft);color:var(--accent);font-weight:var(--et-weight-emphasis)}
 .menuitem .ic{width:18px;text-align:center}
 .content{flex:1;min-width:0}

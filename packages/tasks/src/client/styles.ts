@@ -81,11 +81,11 @@ export const CSS = `
   background: var(--et-surface-2); color: var(--et-fg-2);
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
 }
-[data-eterna-tasks-settings] .ett-btn:hover:not(:disabled) { border-color: var(--et-fg-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-tasks-settings] .ett-btn:hover:not(:disabled) { border-color: var(--et-fg-2); color: var(--et-fg); } }
 [data-eterna-tasks-settings] .ett-btn-primary { border-color: var(--et-accent-fill); background: var(--et-accent-fill); color: var(--et-accent-on); }
-[data-eterna-tasks-settings] .ett-btn-primary:hover:not(:disabled) { background: var(--et-accent-fill-hover); border-color: var(--et-accent-fill-hover); color: var(--et-accent-on); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-tasks-settings] .ett-btn-primary:hover:not(:disabled) { background: var(--et-accent-fill-hover); border-color: var(--et-accent-fill-hover); color: var(--et-accent-on); } }
 [data-eterna-tasks-settings] .ett-btn-quiet { border-color: transparent; background: none; color: var(--et-muted); padding: 4px 6px; }
-[data-eterna-tasks-settings] .ett-btn-quiet:hover:not(:disabled) { color: var(--et-danger); border-color: transparent; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-tasks-settings] .ett-btn-quiet:hover:not(:disabled) { color: var(--et-danger); border-color: transparent; } }
 [data-eterna-tasks-settings] .ett-kv { display: grid; grid-template-columns: max-content 1fr; gap: var(--et-space-1) var(--et-space-3); font-size: var(--et-text-micro); }
 [data-eterna-tasks-settings] .ett-kv dt { color: var(--et-muted); }
 [data-eterna-tasks-settings] .ett-kv dd { margin: 0; color: var(--et-fg-2); overflow-wrap: anywhere; }
@@ -106,6 +106,7 @@ export const CSS = `
 [data-eterna-tasks-settings] .ett-feedback[data-eterna-tasks-tone='error'] { color: var(--et-danger); }
 [data-eterna-tasks-settings] .ett-feedback[data-eterna-tasks-tone='warn'] { color: var(--et-warn); }
 [data-eterna-tasks-settings] .ett-locked { display: grid; gap: var(--et-space-2); padding: var(--et-space-4); border: 1px dashed var(--et-border); border-radius: var(--et-radius-lg); color: var(--et-muted); }
+/* 设置分区宽度跟随设置弹窗(近乎满视口),故这里用视口断点而非容器查询 */
 @media (max-width: 760px) {
   [data-eterna-tasks-settings] .ett-grid { grid-template-columns: 1fr; }
   [data-eterna-tasks-settings] .ett-footer { flex-direction: column; align-items: stretch; }

@@ -8,7 +8,18 @@ const CSS = `
 [data-eterna-access-root] { width: 100%; font-family: var(--et-font-body); font-size: var(--et-text-body); font-weight: var(--et-weight-body); line-height: var(--et-leading-body); color: var(--et-fg); max-width: none; }
 [data-eterna-access-root], [data-eterna-access-root] *, [data-eterna-access-root] *::before, [data-eterna-access-root] *::after { box-sizing: border-box; }
 [data-eterna-access-root] * { min-width: 0; overflow-wrap: anywhere; }
-[data-eterna-access-root] .ea-lead { margin: 0 0 16px; color: var(--et-muted); font-size: var(--et-text-caption); }
+/* overflow-wrap 必须显式给:该段是纯中文长句(含全角括号与分号),浏览器按标点找
+   断行点,库里若整句不含可断标点就会溢出容器(390 宽实测 5px)。 */
+/* 设置分区根:普通 div 不参与 flex 收缩,内部宽表(用户管理)会把根撑出
+   设置弹窗内容区(390 宽实测 scrollWidth 多 5px)。根上 min-width:0 让它可收缩,
+   容器查询在窄档把内边距与表格字号收一档,把 5px 真正消掉——单纯 overflow:hidden
+   只是把溢出藏起来,scrollWidth 仍是超的,宽表也失去自身的横向滚动条。 */
+[data-eterna-access-root][data-eterna-settings-section] { min-width: 0; container-type: inline-size; container-name: ea-section; }
+@container ea-section (max-width: 640px) {
+  [data-eterna-access-root] .ea-table-wrap { margin-inline: 0; }
+  [data-eterna-access-root] .ea-row { flex-wrap: wrap; }
+}
+[data-eterna-access-root] .ea-lead { margin: 0 0 16px; color: var(--et-muted); font-size: var(--et-text-caption); overflow-wrap: anywhere; }
 [data-eterna-access-root] .ea-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--et-space-4); }
 /* v4 §6:设置卡片 = lg(22) + r1 阴影 + space-5 内距(卡片是最外层容器,圆弧最大) */
 [data-eterna-access-root] .ea-card { border: 1px solid var(--et-border-soft); border-radius: var(--et-radius-lg); padding: var(--et-space-5);
@@ -52,9 +63,11 @@ const CSS = `
   background: color-mix(in oklab, var(--et-fg) 24%, transparent);
   background-clip: content-box;
 }
-[data-shortcut-modal="settings"] > [class$="_options"]::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in oklab, var(--et-fg) 40%, transparent);
-  background-clip: content-box;
+@media (hover: hover) and (pointer: fine) {
+  [data-shortcut-modal="settings"] > [class$="_options"]::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--et-fg) 40%, transparent);
+    background-clip: content-box;
+  }
 }
 [data-eterna-access-root] .ea-card h3 { margin: 0 0 var(--et-space-2); font-size: var(--et-text-body); font-weight: var(--et-weight-display); letter-spacing: 0; }
 [data-eterna-access-root] label.ea-label { display: block; font-size: var(--et-text-meta); color: var(--et-fg-2); margin: var(--et-space-3) 0 var(--et-space-1); }
@@ -66,7 +79,13 @@ const CSS = `
   background: var(--et-surface-3); color: var(--et-fg);
   transition: border-color var(--et-motion-fast) var(--et-ease), box-shadow var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-access-root] input.ea-input:hover, [data-eterna-access-root] select.ea-input:hover { border-color: var(--et-fg-2); }
+/* 粗指针下自研表单控件加高到 44(56 号 §3 最小命中):40px 是桌面鼠标档,
+   触屏上差 4px。表单控件不能用 ::after 外扩(会挡住输入区),只能加高。 */
+@media (pointer: coarse) {
+  [data-eterna-access-root] input.ea-input,
+  [data-eterna-access-root] select.ea-input { min-height: 44px; }
+}
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] input.ea-input:hover, [data-eterna-access-root] select.ea-input:hover { border-color: var(--et-fg-2); } }
 [data-eterna-access-root] input.ea-input:focus-visible, [data-eterna-access-root] select.ea-input:focus-visible {
   outline: none; border-color: var(--et-accent); box-shadow: var(--et-focus-ring);
 }
@@ -75,8 +94,11 @@ const CSS = `
   margin-right: 10px; padding: 6px 10px; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
   background: var(--et-surface-2); color: var(--et-fg); font: inherit; font-size: var(--et-text-meta); cursor: pointer;
 }
-[data-eterna-access-root] input[type=file].ea-input::file-selector-button:hover { border-color: var(--et-fg-2); }
-[data-eterna-access-root] .ea-btn { margin: 0; padding: 0 var(--et-space-4); height: 40px; min-height: 40px;
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] input[type=file].ea-input::file-selector-button:hover { border-color: var(--et-fg-2); } }
+/* white-space:nowrap + min-width:0:按钮在 flex 行里被压窄时,长标签(如「添加用户」)
+   会溢出自身盒(实测 scrollWidth 68 > clientWidth 62),把外层 .ea-row 撑出 5px。
+   文字不换行是按钮既定形态,故改为收缩+裁切,并给 title 保留完整语义。 */
+[data-eterna-access-root] .ea-btn { margin: 0; padding: 0 var(--et-space-4); height: 40px; min-height: 40px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   border: 1px solid transparent; border-radius: var(--et-radius-md);
   font-family: var(--et-font-body); font-size: var(--et-text-body); font-weight: var(--et-weight-emphasis);
   display: inline-flex; align-items: center; justify-content: center; gap: var(--et-space-2);
@@ -86,13 +108,13 @@ const CSS = `
   transition: background-color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease),
               transform var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-access-root] .ea-btn:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-btn:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-eterna-access-root] .ea-btn:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 [data-eterna-access-root] .ea-btn:disabled { opacity: .5; cursor: not-allowed; }
 [data-eterna-access-root] .ea-btn.ghost { background: transparent; color: var(--et-fg); border: 1px solid var(--et-border); }
-[data-eterna-access-root] .ea-btn.ghost:hover:not(:disabled) { background: var(--et-surface-2); border-color: var(--et-fg-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-btn.ghost:hover:not(:disabled) { background: var(--et-surface-2); border-color: var(--et-fg-2); } }
 [data-eterna-access-root] .ea-btn-danger { background: transparent; color: var(--et-danger); border-color: color-mix(in oklab, var(--et-danger), transparent 70%); }
-[data-eterna-access-root] .ea-btn-danger:hover:not(:disabled) { background: var(--et-danger-soft); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-btn-danger:hover:not(:disabled) { background: var(--et-danger-soft); } }
 [data-eterna-access-root] .ea-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 [data-eterna-access-root] .ea-row.between { justify-content: space-between; }
 [data-eterna-access-root] .ea-row .ea-input { flex: 1 1 160px; }
@@ -113,7 +135,7 @@ const CSS = `
 [data-eterna-access-root] .ea-tag.brand { color: var(--et-accent); background: var(--et-accent-soft); }
 [data-eterna-access-root] .ea-tag.red { color: var(--et-danger); background: var(--et-danger-soft); }
 [data-eterna-access-root] .ea-dangerclick { color: var(--et-danger); cursor: pointer; background: none; border: 0; padding: 4px 8px; margin-left: -8px; font-size: var(--et-text-caption); min-height: 40px; }
-[data-eterna-access-root] .ea-dangerclick:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-dangerclick:hover { text-decoration: underline; text-underline-offset: 3px; } }
 [data-eterna-access-root] .ea-dangerclick:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 
 /* —— 设置分区列表(我的插件/消息与审批/审批队列) —— */
@@ -136,7 +158,7 @@ const CSS = `
 [data-eterna-access-root] .ea-cards { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--et-border-soft); }
 [data-eterna-access-root] .ea-pcard { border-radius: var(--et-radius-md); margin: 0; min-width: 0; border-bottom: 1px solid var(--et-border-soft); }
 [data-eterna-access-root] .ea-pcard:last-child { border-bottom: 0; }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   [data-eterna-access-root] .ea-pcard.ea-act:hover { background: var(--et-surface-2); }
   [data-eterna-access-root] .ea-pcard.ea-act:active { background: color-mix(in oklab, var(--et-surface-2), var(--et-fg) 4%); }
 }
@@ -163,7 +185,7 @@ const CSS = `
   outline: none; box-shadow: var(--et-focus-ring); border-radius: var(--et-radius-sm); }
 [data-eterna-access-root] .ea-del { min-height: 36px; padding: 0 10px; border: 0; border-radius: var(--et-radius-sm);
   background: none; color: var(--et-muted); font-size: var(--et-text-caption); cursor: pointer; }
-[data-eterna-access-root] .ea-del:hover { color: var(--et-danger); background: var(--et-danger-soft); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-del:hover { color: var(--et-danger); background: var(--et-danger-soft); } }
 [data-eterna-access-root] .ea-del.ea-armed { background: var(--et-danger-soft); color: var(--et-danger); font-weight: var(--et-weight-display); }
 [data-eterna-access-root] .ea-pill { display: inline-flex; align-items: center; border-radius: var(--et-radius-pill); padding: 2px 10px;
   font-size: var(--et-text-meta); line-height: var(--et-leading-snug); font-weight: var(--et-weight-emphasis); white-space: nowrap; }
@@ -209,12 +231,14 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   box-shadow: none;
 }
 
-/* 工作区行「+ 新建会话」常驻(2026-11-12 用户反馈:hover-only 发现性差=「不见了」;
-   上游 Rows.tsx 的 rowActions 由 CSS hover 显隐,access 全局样式强制可见) */
-[data-row-key^="workspace:"] button[aria-label*="新建会话"] {
-  opacity: 1 !important;
-  visibility: visible !important;
-  pointer-events: auto !important;
+@media (hover: hover) and (pointer: fine) {
+  /* 工作区行「+ 新建会话」常驻(2026-11-12 用户反馈:hover-only 发现性差=「不见了」;
+     上游 Rows.tsx 的 rowActions 由 CSS hover 显隐,access 全局样式强制可见) */
+  [data-row-key^="workspace:"] button[aria-label*="新建会话"] {
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+  }
 }
 
 /* 思考强度滑杆(2026-11-12,ZCode composer-thought-slider 同构):
@@ -301,7 +325,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 .ea-model-search {
   transition: border-color var(--et-motion-fast) var(--et-ease), box-shadow var(--et-motion-fast) var(--et-ease);
 }
-.ea-model-search:hover { border-color: var(--et-fg-2); }
+@media (hover: hover) and (pointer: fine) { .ea-model-search:hover { border-color: var(--et-fg-2); } }
 .ea-model-search:focus-within {
   border-color: var(--et-accent);
   box-shadow: var(--et-focus-ring);
@@ -333,7 +357,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   color: var(--et-muted);
   cursor: pointer;
 }
-.ea-model-search-clear:hover { background: var(--et-surface); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { .ea-model-search-clear:hover { background: var(--et-surface); color: var(--et-fg); } }
 .ea-model-search-clear:focus-visible {
   outline: none;
   box-shadow: var(--et-focus-ring);
@@ -387,12 +411,14 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   white-space: nowrap;
   transition: color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-.ea-bias-reset:hover:not(:disabled) { color: var(--et-fg); border-color: var(--et-border); }
+@media (hover: hover) and (pointer: fine) { .ea-bias-reset:hover:not(:disabled) { color: var(--et-fg); border-color: var(--et-border); } }
 .ea-bias-reset:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 .ea-bias-reset:disabled { opacity: 0.6; cursor: default; }
 .ea-bias-reset-armed { color: var(--et-danger); border-color: var(--et-danger); }
-/* armed 态必须压过 :hover(首击后鼠标仍停在按钮上,否则红色确认态被 hover 色盖掉) */
-.ea-bias-reset-armed:hover:not(:disabled) { color: var(--et-danger); border-color: var(--et-danger); }
+@media (hover: hover) and (pointer: fine) {
+  /* armed 态必须压过 :hover(首击后鼠标仍停在按钮上,否则红色确认态被 hover 色盖掉) */
+  .ea-bias-reset-armed:hover:not(:disabled) { color: var(--et-danger); border-color: var(--et-danger); }
+}
 .ea-bias-error { font-size: var(--et-text-meta); color: var(--et-danger); min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   .ea-bias-reset { transition: none; }
@@ -428,7 +454,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: background-color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-account-root] .ea-account-trigger:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-account-root] .ea-account-trigger:hover { background: var(--et-surface-2); } }
 [data-eterna-account-root][data-wide="false"] { flex: none; justify-content: center; }
 [data-eterna-account-root][data-wide="false"] .ea-account-trigger {
   flex: none;
@@ -464,7 +490,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: background-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-account-root] .ea-account-gear:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-account-root] .ea-account-gear:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-eterna-account-root] .ea-account-avatar {
   flex: none;
   display: inline-flex;
@@ -554,7 +580,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   color: var(--et-muted);
   cursor: pointer;
 }
-.ea-account-menu .ea-account-copy:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-copy:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 .ea-account-menu .ea-account-copy:focus-visible,
 .ea-account-menu .ea-account-item:focus-visible,
 .ea-account-menu .ea-account-subitem:focus-visible,
@@ -588,14 +614,14 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: background-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-.ea-account-menu .ea-account-item:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-item:hover { background: var(--et-surface-2); } }
 .ea-account-menu .ea-account-item > svg { flex: none; color: var(--et-muted); }
 .ea-account-menu .ea-account-item > span { min-width: 0; flex: 1; }
 .ea-account-menu .ea-account-chev { margin-left: auto; transition: transform var(--et-motion-fast) var(--et-ease); }
 .ea-account-menu .ea-account-item[aria-expanded="true"] .ea-account-chev { transform: rotate(90deg); }
 .ea-account-menu .ea-account-item--danger { color: var(--et-danger); }
 .ea-account-menu .ea-account-item--danger > svg { color: var(--et-danger); }
-.ea-account-menu .ea-account-item--danger:hover { background: var(--et-danger-soft); color: var(--et-danger); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-item--danger:hover { background: var(--et-danger-soft); color: var(--et-danger); } }
 .ea-account-menu .ea-account-sub { display: grid; gap: 2px; margin: 2px 0 4px 30px; }
 .ea-account-menu .ea-account-subitem {
   min-height: 34px;
@@ -614,7 +640,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   text-align: left;
   cursor: pointer;
 }
-.ea-account-menu .ea-account-subitem:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-subitem:hover { background: var(--et-surface-2); } }
 .ea-account-menu .ea-account-subitem > span { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ea-account-menu .ea-account-subitem > svg { flex: none; color: var(--et-accent); }
 .ea-account-menu .ea-account-subitem[aria-checked="true"] { color: var(--et-fg); font-weight: var(--et-weight-emphasis); }
@@ -635,13 +661,13 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   font-weight: var(--et-weight-emphasis);
   cursor: pointer;
 }
-.ea-account-menu .ea-account-btn:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-btn:hover { background: var(--et-surface-2); } }
 .ea-account-menu .ea-account-btn--danger {
   border-color: var(--et-danger);
   background: transparent;
   color: var(--et-danger);
 }
-.ea-account-menu .ea-account-btn--danger:hover { background: var(--et-danger-soft); }
+@media (hover: hover) and (pointer: fine) { .ea-account-menu .ea-account-btn--danger:hover { background: var(--et-danger-soft); } }
 .ea-account-menu .ea-account-btn:disabled { opacity: 0.6; cursor: default; }
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-account-root] .ea-account-trigger,
@@ -721,7 +747,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: border-color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-ui] .eq-option:hover { border-color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .eq-option:hover { border-color: var(--et-accent); } }
 [data-eterna-ui] .eq-option:focus-within { box-shadow: var(--et-focus-ring); }
 [data-eterna-ui] .eq-option-on {
   border-color: var(--et-accent);
@@ -771,7 +797,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-.ea-think-feedback .ea-think-btn:hover:not(:disabled) { color: var(--et-fg); border-color: var(--et-border); }
+@media (hover: hover) and (pointer: fine) { .ea-think-feedback .ea-think-btn:hover:not(:disabled) { color: var(--et-fg); border-color: var(--et-border); } }
 .ea-think-feedback .ea-think-btn:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 .ea-think-feedback .ea-think-btn:disabled { opacity: 0.6; cursor: default; }
 .ea-think-feedback .ea-think-btn[data-done='true'] { color: var(--et-success); border-color: var(--et-success); }
@@ -806,7 +832,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   cursor: pointer;
   transition: color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-access-root] .ea-mcp-tab:hover { color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-mcp-tab:hover { color: var(--et-fg); } }
 [data-eterna-access-root] .ea-mcp-tab[data-active="true"] {
   color: var(--et-fg);
   border-bottom-color: var(--et-fg);
@@ -969,7 +995,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   color: var(--et-muted); background: transparent; border: 0; cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-release-notes] .ern-close:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-release-notes] .ern-close:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-eterna-release-notes] .ern-dialog button:focus-visible {
   outline: none;
   box-shadow: var(--et-focus-ring);
@@ -1113,7 +1139,7 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   font: inherit;
   transition: border-color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-release-notes] .ern-end-card:hover { border-color: var(--et-border); background: var(--et-surface); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-release-notes] .ern-end-card:hover { border-color: var(--et-border); background: var(--et-surface); } }
 [data-eterna-release-notes] .ern-end-card-title { display: flex; align-items: center; gap: var(--et-space-2); font-size: var(--et-text-caption); font-weight: var(--et-weight-display); }
 [data-eterna-release-notes] .ern-end-card-title svg { color: var(--et-accent); flex: 0 0 auto; }
 [data-eterna-release-notes] .ern-end-card-note { font-size: var(--et-text-micro); color: var(--et-muted); line-height: 1.5; }
@@ -1145,11 +1171,11 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   transition: background var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
 [data-eterna-release-notes] .ern-btn--ghost { color: var(--et-muted); background: transparent; border: 0; }
-[data-eterna-release-notes] .ern-btn--ghost:hover { color: var(--et-fg); background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-release-notes] .ern-btn--ghost:hover { color: var(--et-fg); background: var(--et-surface-2); } }
 [data-eterna-release-notes] .ern-btn--outline { border: 1px solid var(--et-border); color: var(--et-fg-2); background: var(--et-surface); }
-[data-eterna-release-notes] .ern-btn--outline:hover:not(:disabled) { border-color: var(--et-muted); background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-release-notes] .ern-btn--outline:hover:not(:disabled) { border-color: var(--et-muted); background: var(--et-surface-2); } }
 [data-eterna-release-notes] .ern-btn--primary { background: var(--et-accent-fill); color: var(--et-accent-on); border: 1px solid transparent; }
-[data-eterna-release-notes] .ern-btn--primary:hover { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-release-notes] .ern-btn--primary:hover { background: var(--et-accent-fill-hover); } }
 [data-eterna-release-notes] .ern-btn:disabled { opacity: 0.4; cursor: default; }
 
 [data-eterna-release-notes] .ern-toast {
@@ -1172,7 +1198,9 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
 
-@media (max-width: 860px) {
+/* 860 越阶(现行阶梯只有 1100/760/640)→ 归并到 760。原注释的记录点本就是 760px
+   实测裁切,860 只是留的余量;归并后同一档内行为不变。 */
+@media (max-width: 760px) {
   /* 单列窄窗改为常规流:网格行在「高度由 aspect-ratio 决定」的图片上会取到不定高,
      行按可用空间压缩、图注溢出到下方文字上(2026-11-24 760px 实测)。block 流里
      图片高度由自身比例自然撑开,超长内容走 slide 纵向滚动。 */

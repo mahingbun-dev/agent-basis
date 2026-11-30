@@ -153,6 +153,7 @@ const CSS_SETTINGS = `
 [data-eterna-memory-settings] .em-empty { padding: var(--et-space-5) 0; color: var(--et-muted); }
 [data-eterna-memory-settings] .em-head { display: flex; align-items: center; gap: 8px; margin: 0 0 var(--et-space-3); }
 [data-eterna-memory-settings] .em-head h3 { margin: 0; font-size: var(--et-text-lead); font-weight: var(--et-weight-display); }
+/* 设置分区宽度跟随设置弹窗(近乎满视口),故这里用视口断点而非容器查询 */
 @media (max-width: 760px) { [data-eterna-memory-settings] .em-cards { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 640px) { [data-eterna-memory-settings] .em-cards { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { [data-eterna-memory-settings] * { animation: none !important; transition: none !important; } }

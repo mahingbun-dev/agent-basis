@@ -37,6 +37,7 @@ const ANCHORS: readonly { readonly pkg: string; readonly needle: string; readonl
   { pkg: 'dsh-client-ui-sidebar-right', needle: 'data-sidebar-right-toggle', why: '右栏收起钮(返回仲裁)' },
   { pkg: 'dsh-client-ui-sidebar-right', needle: 'data-sidebar-right-expand', why: '开右栏钮 44 命中区' },
   { pkg: 'dsh-client-ui-conversation', needle: 'data-composer-card', why: '落座判定(access BADGE 同锚)' },
+  { pkg: 'dsh-client-ui-conversation', needle: 'data-composer-seat', why: 'composer 座位(命中区外扩的共同祖先;卡内与 hero 区都覆盖)' },
   { pkg: 'dsh-client-ui-settings-general', needle: 'settings.open', why: '设置入口命令' },
   { pkg: 'dsh-client-ui-sidebar', needle: 'data-shortcut-modal', why: '模态锚(返回仲裁第一层;抽屉对话框)' },
   { pkg: 'dsh-client-ui-settings-general', needle: 'sidebar.settings', why: '设置触发钮席位(底部导航「设置」的齿轮路径)' },
