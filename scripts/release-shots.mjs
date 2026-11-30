@@ -19,7 +19,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -143,7 +143,10 @@ function log(message) {
 }
 
 // ── 1. 隔离实例的 profile 物化(与 entrypoint 第 2/3/4 步同口径)──────────
-const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'adviser']
+// 与 docker/entrypoint.sh 第 3 步 ETERNA_PKGS 同源:新包落进容器清单时必须同步这里,
+// 否则发布截图跑在缺插件的隔离实例上,新功能页直接没有入口(2026-11-30 加 board /
+// presence / domain-expert / session-eval / knowledge-admin 时补齐)。
+const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert']
 const SUPER_PACKAGES = ['tasks', 'channels', 'interact', 'workbench', 'toolkit']
 
 function materializeProfile() {
@@ -344,6 +347,18 @@ async function runStep(page, step, origin) {
   if (step.evalJs !== undefined) {
     const result = await page.evaluate(step.evalJs)
     console.log(`[eval] ${JSON.stringify(result)}`)
+    return
+  }
+  if (step.seedPlugin !== undefined) {
+    // 个人插件目录预置(截图需要「我的插件」有真实条目):把模板复制到隔离实例的
+    // <home>/workspaces/<user>/plugins/<name>。模板在仓库内,目标在 home 内,
+    // 都在本脚本自己的隔离面里——不碰生产工作区。
+    const source = join(repoRoot, step.seedPlugin.template)
+    const target = join(home, 'workspaces', SHOTS_USER, 'plugins', step.seedPlugin.name)
+    rmSync(target, { recursive: true, force: true })
+    mkdirSync(dirname(target), { recursive: true })
+    cpSync(source, target, { recursive: true })
+    console.log(`[seedPlugin] ${target.replace(home, '<home>')}`)
     return
   }
   if (step.expectAbsent !== undefined) {

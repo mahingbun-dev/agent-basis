@@ -1,0 +1,103 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "presence",
+      "file": "01-presence.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        {
+          "evalJs": "(async () => { const call = async (method, args) => { const r = await fetch('/api/' + method, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method, payload: { args } }) }); return await r.json() }; const a = await call('session/create', { request: {} }); const b = await call('session/create', { request: {} }); const idOf = v => v?.result?.value?.sessionId ?? v?.result?.value?.id ?? null; const first = idOf(a); const second = idOf(b); const declare = await fetch('/access/api/presence/declare', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session: first, topic: '任务看板:拖拽与日历视图联调', paths: ['packages/board/src/client'] }) }); return JSON.stringify({ first, second, declareStatus: declare.status }) })()"
+        },
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "会话协作", "exact": true } },
+        { "waitFor": "[data-eterna-presence=\"page\"]", "timeout": 20000 },
+        { "waitForText": "个会话", "timeout": 20000 },
+        { "waitMs": 1200 },
+        { "click": { "text": "声明当前工作", "exact": true } },
+        { "waitMs": 600 },
+        { "fill": { "selector": "[aria-label=\"工作主题\"]", "text": "会话协作:收件箱补投重放" } },
+        { "fill": { "selector": "[aria-label=\"涉及路径\"]", "text": "packages/presence/src" } },
+        { "click": { "text": "保存声明", "exact": true } },
+        { "waitMs": 2000 }
+      ]
+    },
+    {
+      "id": "board",
+      "file": "02-board.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "任务", "exact": true } },
+        { "waitFor": "[data-eterna-board=\"page\"]", "timeout": 20000 },
+        { "waitMs": 1200 },
+        { "fill": { "selector": "[aria-label=\"一句话添加任务或日程\"]", "text": "明天下午三点 交周报 重要" } },
+        { "click": { "text": "添加", "exact": true } },
+        { "waitMs": 1200 },
+        { "fill": { "selector": "[aria-label=\"一句话添加任务或日程\"]", "text": "周五 安全评审 重要" } },
+        { "click": { "text": "添加", "exact": true } },
+        { "waitMs": 1200 },
+        { "fill": { "selector": "[aria-label=\"一句话添加任务或日程\"]", "text": "日程:下周三 产品发布评审" } },
+        { "click": { "text": "添加", "exact": true } },
+        { "waitMs": 1200 },
+        {
+          "evalJs": "(async () => { const snap = await fetch('/access/api/board/snapshot', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) }).then(r => r.json()); const task = (snap?.tasks ?? []).find(t => t.title === '安全评审'); if (task === undefined) return 'no-task'; const moved = await fetch('/access/api/board/task-move', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: task.id, status: 'doing' }) }).then(r => r.json()); return JSON.stringify({ moved: moved?.ok ?? moved }) })()"
+        },
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "任务", "exact": true } },
+        { "waitFor": "[data-eterna-board=\"page\"]", "timeout": 20000 },
+        { "waitMs": 1800 }
+      ]
+    },
+    {
+      "id": "expert",
+      "file": "03-expert.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "role": "button", "name": "偏好设置" } },
+        { "waitMs": 1500 },
+        { "click": { "text": "Agent 预设", "exact": true } },
+        { "waitFor": "[data-agent-preset-id]", "timeout": 20000 },
+        { "waitMs": 1200 },
+        {
+          "evalJs": "(() => { const card = document.querySelector('[data-agent-preset-id=\"eterna-domain-expert-builder\"]'); if (card === null) return 'missing'; card.scrollIntoView({ block: 'center' }); return card.textContent.slice(0, 80) })()"
+        },
+        { "waitMs": 1200 }
+      ]
+    },
+    {
+      "id": "plugins",
+      "file": "04-plugins.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "seedPlugin": { "name": "hello-ui", "template": "packages/brand/skills/dsh-doc/templates/personal-ui" } },
+        {
+          "evalJs": "(async () => { const r = await fetch('/api/my-plugins/install', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/install', payload: { args: { request: { name: 'hello-ui', dir: 'hello-ui' } } } }) }); const b = await r.json(); return JSON.stringify({ status: r.status, ok: b?.result?.ok ?? false, error: b?.result?.error ?? null }) })()"
+        },
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "closeReleaseNotes": true },
+        { "click": { "text": "插件", "exact": true } },
+        { "waitMs": 1500 },
+        { "click": { "role": "tab", "name": "我的插件" } },
+        { "waitFor": "[data-eterna-my-plugins]", "timeout": 20000 },
+        { "waitForText": "已装载", "timeout": 20000 },
+        { "waitMs": 1200 }
+      ]
+    }
+  ]
+}
