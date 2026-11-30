@@ -27,7 +27,8 @@
  * 与 app.json 登记的 contentType 一致,由发布脚本决定。
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, errorReply, jsonResponse } from './http.ts'
@@ -66,6 +67,10 @@ interface ReleaseManifest {
  *   1. `ETERNA_APP_RELEASE_DIR`(测试与特殊部署可覆盖)
  *   2. `<cwd>/releases/app`(本地开发:仓库根就是 cwd)
  *   3. `/repo/releases/app`(容器)
+ *   4. 从本模块位置向上找 `releases/app`——本地隔离实例(release-shots / 验证脚本)
+ *      的 cwd 是临时 DSH_HOME、又没有 `/repo`,前三条全落空,下载页就报 404。
+ *      模块自身永远在仓库树里(远端起: cwd=/data、代码在 /repo;本地起:
+ *      cwd=tmp、代码在仓库),顺着它找是唯一不依赖部署形态的锚点。
  * 都找不到返回 undefined —— 端点回 404 而不是 500(缺包是合法的部署形态)。
  */
 function resolveAppDir(): string | undefined {
@@ -73,11 +78,34 @@ function resolveAppDir(): string | undefined {
     process.env.ETERNA_APP_RELEASE_DIR,
     join(process.cwd(), 'releases', 'app'),
     '/repo/releases/app',
+    ...moduleAnchoredAppDirs(),
   ].filter((v): v is string => typeof v === 'string' && v !== '')
   for (const dir of candidates) {
     if (existsSync(dir)) return resolve(dir)
   }
   return undefined
+}
+
+/**
+ * 从本文件位置向上最多找 8 层,收集所有 `releases/app`。
+ * `packages/access/src/mobile-app-routes.ts` → `packages/access` → `packages` → 仓库根,
+ * 所以仓库根的 `<root>/releases/app` 一定在其中(源码直跑与打包副本都成立)。
+ */
+function moduleAnchoredAppDirs(): string[] {
+  const found: string[] = []
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url))
+    for (let depth = 0; depth < 8; depth += 1) {
+      const candidate = join(dir, 'releases', 'app')
+      if (existsSync(candidate)) found.push(candidate)
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  } catch {
+    // import.meta.url 不可用(极端打包形态)→ 闭嘴,交给其它候选。
+  }
+  return found
 }
 
 function resolveManifestPath(appDir: string): string | undefined {

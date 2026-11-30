@@ -1,0 +1,17 @@
+{
+  "version": "0.2.10",
+  "form": "base",
+  "capturedAt": "2026-11-30T07:44:10.981Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-mobile-app.webp": "f958a565facb0b947d176f9f28a2dc0d16596fdccc27490d059a3812acf48cc0",
+    "03-board-parse.webp": "beb12c1e18e2ff9d139d4bfe942e12b4ac1c21306dff0529bce72c0a5ac0ebad",
+    "04-board-repeat.webp": "5fab29fca9d443f96a841e4df7b5ac6427a3500293227f7c0bc8f133ffdf0521",
+    "02-plugins.webp": "ac6134e781b16d286a9b5757fc88e07dba3eb6f4d5f0f652e34a242405585510"
+  },
+  "skipped": []
+}

@@ -146,7 +146,7 @@ function log(message) {
 // 与 docker/entrypoint.sh 第 3 步 ETERNA_PKGS 同源:新包落进容器清单时必须同步这里,
 // 否则发布截图跑在缺插件的隔离实例上,新功能页直接没有入口(2026-11-30 加 board /
 // presence / domain-expert / session-eval / knowledge-admin 时补齐)。
-const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert']
+const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile']
 const SUPER_PACKAGES = ['tasks', 'channels', 'interact', 'workbench', 'toolkit']
 
 function materializeProfile() {
@@ -336,12 +336,24 @@ async function runStep(page, step, origin) {
     return
   }
   if (step.closeReleaseNotes !== undefined) {
-    // 首屏弹出版本说明(55 号)会挡住壳层操作;先按 × 关掉(任一关闭都记已读)。
-    const close = page.locator('[data-eterna-release-notes] .ern-close').first()
-    if (await close.count() > 0 && await close.isVisible()) {
-      await close.click()
-      await page.waitForTimeout(400)
+    // 首屏弹出版本说明(55 号)会挡住壳层操作。实测两个坑(2026-11-30):
+    //   ① `.ern-close` 位于 y=0 被视口顶边压住,elementFromPoint 命中的是它内部的
+    //      SVG 而不是按钮,visibility/可点判定时好时坏;
+    //   ② 即便点中,overlay 在退场期间仍吞掉紧随的第一次点击(隔离实例上「任务」
+    //      被吞,主区停在会话,四个场景全挂)。
+    // 改为优先点「以后再看」(底栏实心按钮,不受顶边影响),并等弹层从 DOM 真正消失。
+    const skip = page.getByRole('button', { name: '以后再看' }).first()
+    if (await skip.count() > 0) {
+      await skip.click({ timeout: 8000 }).catch(() => {})
+    } else {
+      const close = page.locator('[data-eterna-release-notes] .ern-close').first()
+      if (await close.count() > 0) await close.click({ timeout: 8000, force: true }).catch(() => {})
     }
+    await page.waitForFunction(
+      () => document.querySelector('[data-eterna-release-notes]') === null,
+      { timeout: 8000 },
+    ).catch(() => {})
+    await page.waitForTimeout(700)
     return
   }
   if (step.evalJs !== undefined) {
