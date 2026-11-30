@@ -289,11 +289,135 @@
 命令：`npm run build:android:release`（= `config:check --release` → `cap sync android` →
 `./gradlew assembleRelease`）。
 
-**iOS 侧仍缺可分发产物**：现有 `App.app` 用 `-sdk iphonesimulator` 构建、`adhoc,linker-signed`
-签名，只能跑模拟器。本机 `security find-identity -v -p codesigning` 只有
-`Developer ID Application: Local Dev`（macOS 本地开发证书），没有 Apple Development 证书，
-`~/Library/MobileDevice/Provisioning Profiles/` 为空。要产出可装机 IPA 需：Apple Developer
-Program 账号 → Apple Development 证书 + 含目标设备 UDID 的 provisioning profile →
-`xcodebuild -sdk iphoneos -archivePath ... archive` → 导出 IPA。
+### 11.2 iOS 未签名包 + 产品内下载页（2026-11-30）
 
-未做（56 号 §12 的待决定项，均不阻塞分发）：推送通知、保持登录、生物锁、系统分享。
+#### 一、未签名 IPA 的构建配方
+
+目标不是「能装机」（iOS 内核拒绝未签名二进制），而是**先把包体做对**：arm64 device 架构、
+`Payload/App.app/` 结构合法、可被 Sideloadly / AltStore 识别并重签名。这样等开发者账号
+到位时只需补签名，不用改构建链。
+
+`apps/mobile/scripts/build-ios.mjs` 新增 device 档（`--device` 或 `ETERNA_IOS_SDK=iphoneos`）：
+
+```bash
+npm run build:ios:ipa     # = check-config --release → xcodebuild -sdk iphoneos -configuration Release → 打 ipa
+```
+
+关键参数——iOS 的签名校验在**编译期**就会因为找不到证书而中断，必须显式关掉六项：
+
+```
+CODE_SIGNING_ALLOWED=NO  CODE_SIGNING_REQUIRED=NO  CODE_SIGN_IDENTITY=
+CODE_SIGNING_ENTITLEMENTS=  CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO  EXPANDED_CODE_SIGN_IDENTITY=
+```
+
+打包：`mkdir Payload && cp -R App.app Payload/ && zip -qry out.ipa Payload`。
+`-y` 必须加——App.app 里有 framework 符号链接，普通 `zip -r` 会解引用，
+解包后签名校验必失败。
+
+构建后脚本**自校验两条**：① `file` 输出必须是 `Mach-O 64-bit executable arm64`，
+出现 x86_64 说明命中了模拟器 slice；② `codesign -dv` 必须报 `not signed at all`
+（若这里显示某种 adhoc 签名，说明 `CODE_SIGNING_ALLOWED=NO` 没生效，包会被误当可分发）。
+
+实测产物（2026-11-30）：
+
+| 项 | 值 |
+| --- | --- |
+| 文件 | `releases/app/henling-1.0-unsigned.ipa` |
+| 大小 | 527018 字节 |
+| SHA-256 | `9757b079fcfe8c416dc20257d993a5c7f9b5c3fff88b8516495b85ca3c689942` |
+| 架构 | `Mach-O 64-bit executable arm64` |
+| 签名 | `code object is not signed at all` |
+| 结构 | `unzip -l` 含 `Payload/App.app/App` |
+
+签名路线与操作步骤见 [`docs/mobile-app-signing.md`](../../docs/mobile-app-signing.md)。
+本机限制（实测）：`security find-identity -v -p codesigning` 只有
+`Developer ID Application: Local Dev`（macOS 本地证书），`~/Library/MobileDevice/Provisioning Profiles/`
+为空——两条都缺，所以本机无法产出真正可装机的 IPA。
+
+#### 二、下载页架构（插件形态）
+
+用户要求「产品网页里有下载页，以后发版只改这里；包管理、包、页面本身都是恒灵插件」。
+分三层，各守一条铁律：
+
+```
+releases/app.json + releases/app/*.apk|*.ipa     ← 唯一真源（版本号/体积/指纹/说明）
+        ↓ 读
+packages/access/src/mobile-app-routes.ts         ← 数据面（T2：路由面独占 access）
+        ↓ 同源 fetch
+packages/mobile/src/client/download-page.tsx     ← UI（main keyed 槽 + 侧栏入口）
+```
+
+**为什么 UI 放 `packages/mobile`**：该包已在 `BASE_MOUNT_PACKAGES`、两份 cordis patch 模板、
+两个 verify 脚本里全部登记完毕。下载页是同一件事的用户面（「我要用手机」→「先装 App」），
+放进这个包**新增登记项为零**；新建包要动 15 处（模板 ×2、profile ×2、entrypoint 符号链接、
+verify ×2、`TOGGLEABLE_PLUGINS`、plugin-meta、tiers.yml）。
+
+**为什么路由不在 `packages/mobile`**：`packctl tenant-scan` 的 `ROUTE_API_PATTERN` 会把
+插件自注册的 `webServer.register` 判为 `tenant/route-escapes-gate`。UI 在插件包、数据面在
+access，是本仓库所有自研面的统一切法（board / presence / usage-stats 同款）。
+
+**为什么不用 `/api/*`**：`/api` 前缀由 client-connection 注册，先过 `connection.admit`，
+且守卫只接管 POST 精确路由。下载要的是 GET + 登录 cookie 判定，放 `/access/api/*`
+（`webServer.register({kind:'prefix'})` + handler 内 `requireUser`）才是正位——
+与 release-notes 的资产路由同款。
+
+**三层白名单**（缺一不发字节）：
+1. 文件名里不含 `/`、`\`、`\0`；
+2. 文件名必须**精确等于** `app.json` 里 `android.file` 或 `ios.file`；
+3. `resolve()` 后仍在 `releases/app/` 内（防符号链接与编码归一化）。
+
+失败一律 404，不区分「文件存在但未登记」与「文件不存在」——不泄漏本机文件布局。
+
+**content-type 踩过的坑**：`application/octet-stream` 在 mime-db 里是
+`compressible: true`，上游 webserver 的 gzip 中间件会把 `content-length` 删掉
+（E2E 实测 `content-length: null`，20 条断言里挂 1 条）。改用
+`application/x-itunes-ipa`（mime-db 里没有 → 视为不可压），`content-length` 得以保留。
+`application/vnd.android.package-archive` 本身是 `compressible: false`，无此问题。
+两个值都登记在 `app.json` 的 `contentType` 字段，路由直接取，不在代码里写死。
+
+#### 三、发版流程
+
+```bash
+# 1) 改版本号（唯一手改点；Android 构建真源）
+#    apps/mobile/android/app/build.gradle → versionName / versionCode
+# 2) 出包
+cd apps/mobile && npm run build:android:release && npm run build:ios:ipa && cd -
+# 3) 发布（实算 size/sha256，重写 releases/app.json，旧版文件保留供回滚）
+node scripts/publish-mobile-app.mjs --notes="本版更新第一行|第二行"
+# 4) 提交（含二进制；.gitattributes 已设 releases/app/* -text）
+git add releases/
+```
+
+`publish-mobile-app.mjs` 的**发错包闸门**：解出 APK 内嵌的 `assets/capacitor.config.json`，
+断言 `server.url` 是 https 且非联调地址。这是唯一能挡住「把 `10.0.2.2` 联调包发出去」的
+检查——两者差别只有一行 json。反向测试三类全拦（`10.0.2.2` 明文、`localhost`、非 https）。
+
+#### 四、验证结果（隔离实例，2026-11-30）
+
+本地隔离实例（`DSH_HOME=/tmp/appdl-home`，端口 3237，不碰运行中的 `eterna-agent`）：
+
+| 脚本 | 结果 |
+| --- | --- |
+| `scripts/verify-mobile-app-download.mjs` | **20/20** — 未登录双端点 401、view 三字段与真源一致、双包下载 content-type/content-length/字节 sha256/content-disposition、三类非法路径全拒 |
+| `scripts/shots-mobile-app-page.mjs` | **49/49** — 3 视口（1440/900/390，`innerWidth` 实测等于目标值）× 2 主题，每组合断言：页面挂载、标题、版本号、两平台卡、下载链接=2、未签名提示、无横向溢出 |
+
+390 视口两卡堆成单列（实测 Android 225px / iOS 305px，纵向排列），
+1440/900 并排且等高（305/305）。
+
+截图脚本踩过的三个坑，均已修并留断言防回归：
+
+1. **CDP `setDeviceMetricsOverride` 被 Playwright 覆盖**：context 建时指定了 `viewport`，
+   Playwright 自己持有 device metrics，手工 CDP 覆盖下一次动作就失效——截图静默变成 900 宽。
+   改为 `page.setViewportSize()`，CDP 只补触控与 UA（不影响布局宽度），并加 `innerWidth`
+   真值断言：覆盖失败时脚本会红，而不是产出错误宽度的图。
+2. **点 `span` 不生效**：侧栏条目是 `<button aria-label="移动端"><span>移动端</span></button>`，
+   点内层 span 时选中态不切换。必须 `getByRole('button', { name: '移动端' })`。
+3. **切视口后槽位残留**：桌面 → 390 → 桌面这条路径上，上游会把侧栏/主区留在旧形态，
+   条目点不动（实测连续两轮 0 个下载链接）。每轮整页 `goto` + 重关公告最稳。
+
+#### 五、未做
+
+- **iOS 签名**（用户自行申请开发者账号；流程见 `docs/mobile-app-signing.md`）
+- **真机验收**（本机无 iOS 设备）
+- 自动更新检查（App 加载远端 Web，前端随产品更新，只有壳本身需重装）
+- 推送通知、保持登录、生物锁、系统分享（56 号 §12 待决定项，均不阻塞分发）

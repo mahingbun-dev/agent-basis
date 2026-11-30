@@ -110,6 +110,79 @@ html body{-webkit-tap-highlight-color:transparent}
 [data-composer-seat] button::after,
 [data-composer-seat] [role="button"]::after { content: ''; position: absolute; inset: -8px -6px; }
 
+/* ── App 下载页(56 号 §11.2;main keyed 槽占位页)────────────────────
+   根元素必须自带滚动容器:宿主 .centerCol 是 overflow:hidden 且不代滚
+   (2026-11-29 技能市场「无法滚动」报障的同一条教训)。五条与 access 的
+   .ea-page 同构,外加子项 flex:none 防止定高容器里先压缩再溢出。 */
+.et-m-page{display:flex;flex-direction:column;gap:var(--et-space-6);
+  height:100%;box-sizing:border-box;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;
+  padding:48px 48px 96px}
+.et-m-page > *{flex:none}
+.et-m-page-head{display:flex;flex-direction:column;gap:var(--et-space-2)}
+.et-m-page-title{margin:0;font-size:var(--et-text-h2);line-height:var(--et-leading-tight);
+  font-weight:var(--et-weight-display);letter-spacing:var(--et-tracking-display);font-family:var(--et-font-display)}
+.et-m-page-desc{margin:0;max-width:62ch;color:var(--et-muted);
+  font-size:var(--et-text-caption);line-height:var(--et-leading-body)}
+
+.et-m-hint{margin:0;color:var(--et-muted);font-size:var(--et-text-caption)}
+.et-m-hint-error{color:var(--et-danger)}
+
+.et-m-verbar{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--et-space-3);
+  padding:var(--et-space-3) var(--et-space-4);border:1px solid var(--et-border-soft);
+  border-radius:var(--et-radius-md);background:var(--et-surface)}
+.et-m-ver{font-family:var(--et-font-display);font-size:var(--et-text-h3);font-weight:var(--et-weight-display)}
+.et-m-meta{color:var(--et-muted);font-size:var(--et-text-meta)}
+
+.et-m-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:var(--et-space-4)}
+.et-m-card{display:flex;flex-direction:column;gap:var(--et-space-3);
+  padding:var(--et-space-5);border:1px solid var(--et-border-soft);
+  border-radius:var(--et-radius-lg);background:var(--et-surface);
+  /* 并排时两卡等高（网格 stretch + 自身撑满），否则 Android 卡会短一截 */
+  height:100%;box-sizing:border-box}
+.et-m-card-head{display:flex;align-items:center;gap:var(--et-space-2)}
+.et-m-card-title{margin:0;font-size:var(--et-text-h3);font-weight:var(--et-weight-emphasis)}
+
+.et-m-badge{padding:2px var(--et-space-2);border-radius:var(--et-radius-pill);
+  font-size:var(--et-text-meta);font-weight:var(--et-weight-emphasis)}
+.et-m-badge-ok{background:color-mix(in oklab, var(--et-success), transparent 88%);color:var(--et-success)}
+.et-m-badge-warn{background:var(--et-warn-soft);color:var(--et-warn)}
+
+.et-m-facts{display:flex;flex-wrap:wrap;gap:var(--et-space-3);margin:0}
+.et-m-facts > div{display:flex;flex-direction:column;gap:2px}
+.et-m-facts dt{color:var(--et-muted);font-size:var(--et-text-meta)}
+.et-m-facts dd{margin:0;font-size:var(--et-text-caption)}
+.et-m-facts code{font-family:var(--et-font-mono);font-size:var(--et-text-meta)}
+
+.et-m-download{display:inline-flex;align-items:center;justify-content:center;
+  min-height:44px;padding:0 var(--et-space-6);border-radius:var(--et-radius-pill);
+  background:var(--et-accent);color:var(--et-accent-on);text-decoration:none;
+  font-size:var(--et-text-body);font-weight:var(--et-weight-emphasis)}
+.et-m-install-note{margin:0;color:var(--et-muted);font-size:var(--et-text-meta);line-height:var(--et-leading-body)}
+
+.et-m-ios-note{display:flex;flex-direction:column;gap:var(--et-space-2);
+  padding:var(--et-space-3);border-radius:var(--et-radius-md);background:var(--et-warn-soft)}
+.et-m-disclosure{align-self:flex-start;min-height:44px;padding:0;border:0;background:none;
+  color:var(--et-warn);font-size:var(--et-text-caption);font-weight:var(--et-weight-emphasis);cursor:pointer}
+.et-m-steps{margin:0;padding-left:var(--et-space-5);display:flex;flex-direction:column;gap:var(--et-space-1);
+  color:var(--et-fg);font-size:var(--et-text-meta);line-height:var(--et-leading-body)}
+.et-m-steps code{font-family:var(--et-font-mono)}
+
+.et-m-notes{display:flex;flex-direction:column;gap:var(--et-space-2)}
+.et-m-notes-title{margin:0;font-size:var(--et-text-h3);font-weight:var(--et-weight-emphasis)}
+.et-m-notes-list{margin:0;padding-left:var(--et-space-5);display:flex;flex-direction:column;gap:var(--et-space-1);
+  color:var(--et-fg);font-size:var(--et-text-caption);line-height:var(--et-leading-body)}
+
+/* 断点只允许 1100 / 760 / 640（v4 铁律） */
+@media (max-width:1100px){ .et-m-page{padding:32px 24px 72px} }
+@media (max-width:760px){ .et-m-cards{grid-template-columns:1fr} }
+@media (max-width:640px){ .et-m-page{padding:24px 16px 64px} }
+
+/* 触屏下 :hover 一律不启用（hover 门控纪律） */
+@media (hover: hover) and (pointer: fine){
+  .et-m-download:hover{background:var(--et-accent-hover)}
+  .et-m-disclosure:hover{text-decoration:underline}
+}
+
 /* ── 悬停门控:本包自身样式不含 :hover;共享基础件的门控随 ui 包下发 ── */
 @media (prefers-reduced-motion: reduce) {
   .et-m-nav, .et-m-nav-item { transition: none !important; animation: none !important; }

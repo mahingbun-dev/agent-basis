@@ -15,6 +15,9 @@ import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
+import {
+  MOBILE_APP_DOWNLOAD_PREFIX, MOBILE_APP_VIEW_PATH, handleMobileAppDownload, handleMobileAppView,
+} from './mobile-app-routes.ts'
 import { isReleaseSeenVia, type ReleaseCatalog } from './release-notes.ts'
 import { SessionService } from './session.ts'
 import {
@@ -322,6 +325,12 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname === '/access/api/release-notes' && method === 'GET') return handleReleaseNotesView(deps, req)
   if (req.pathname === '/access/api/release-notes/seen' && method === 'POST') return handleReleaseNotesSeen(deps, req, ip)
   if (req.pathname.startsWith(RELEASE_ASSET_PREFIX) && method === 'GET') return handleReleaseNotesAsset(deps, req)
+  // App 安装包(2026-11-30):版本视图 + 包体。登录可见——内部分发不做按账号差异化,
+  // 登录只是闸门。产品页是 packages/mobile 侧栏「移动端」;真源 releases/app.json。
+  if (req.pathname === MOBILE_APP_VIEW_PATH && method === 'GET') return handleMobileAppView(deps, req, requireUser)
+  if (req.pathname.startsWith(MOBILE_APP_DOWNLOAD_PREFIX) && method === 'GET') {
+    return handleMobileAppDownload(deps, req, requireUser)
+  }
   // 个人/共享 UI 插件(2026-11-30):清单 + 客户端工件。数据面是异步(post body→插件
   // handler),走 handleTenantPluginHttpRequest 独立入口(createNodeHandler 分流)。
   if (req.pathname === TENANT_PLUGIN_UI_ROUTE && method === 'GET') {

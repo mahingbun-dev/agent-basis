@@ -1,0 +1,5 @@
+# 安装包是二进制产物，禁止任何换行/编码转换——一经转换 sha256 就变，
+# releases/app.json 登记的指纹随即失效，下载页的校验值也就没意义了。
+releases/app/* -text -diff
+*.apk -text -diff
+*.ipa -text -diff
