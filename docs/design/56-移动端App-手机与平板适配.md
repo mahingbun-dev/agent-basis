@@ -237,9 +237,63 @@
    （`CapConfig.java:286`），显式 `false` 会把 debug 包的远程调试也关掉。
 
 **网络边界（实测结论，非缺陷）**：Android 模拟器的 WebView TLS 栈访问生产源
-`https://eternity-electricity.cn:3210` 报 `ERR_CONNECTION_CLOSED`，同机 curl 也出现
-`TLS unexpected eof`（TCP 可连、模拟器与 iOS 均正常）。把包改为指向本地实例
-（`http://10.0.2.2:3237`，`ETERNA_APP_ALLOW_CLEARTEXT=1` 仅联调）后登录页完整渲染，
-证明壳链路本身无问题。**真机验收时需确认生产源在该网络下可达**。
+`https://eternity-electricity.cn:3210` 报 `ERR_CONNECTION_RESET`，同机 curl 也出现
+`TLS unexpected eof`。逐层取证把范围钉死在本机网络环境：
+
+| 探测 | 结果 |
+| --- | --- |
+| 服务器 IPv4 明文 HTTP（宿主 `curl -4` ×5） | 全部 `302 → /login`，TLS 13ms |
+| 服务器 IPv4 TLS（`openssl s_client`，1.2/1.3、ALPN h2） | 握手成功，证书链到 `Certum Trusted Network CA`，`Verify return code: 0` |
+| 服务器 IPv6 明文 HTTP（TLS 与明文都试） | TCP `nc -z` 可连，但**任何字节都无响应**（EOF） |
+| 真实 Chrome（playwright，默认双栈） | `ERR_CONNECTION_CLOSED` |
+| 真实 Chrome（`--host-resolver-rules` 强制 IPv4） | **200**，落到 `/login` |
+| 本机 IPv6 访问 `www.baidu.com` | 200（本机 IPv6 本身能用） |
+| 模拟器（仅 link-local `fe80::`，无全局 IPv6） | 明文 HTTP 到 3210 得到 nginx `400`（TCP 通） |
+| 模拟器 TLS 到任意站点（含 `www.baidu.com:443`） | 全部无响应 |
+| 宿主路由表 | `128.0/1 → 198.18.0.1 (utun7)`、`default → utun4` = clash TUN 接管全流量 |
+
+结论：**服务器侧没有问题**，故障在本机 clash TUN 代理链路——它接管了模拟器 NAT 出网流量，
+且该域名的 IPv6 路径在代理后不转发数据。把包改为指向本地实例（`http://10.0.2.2:3237`，
+`ETERNA_APP_ALLOW_CLEARTEXT=1` 仅联调）后**登录页 v4 完整渲染**（宣纸底、`恒灵` 母题、
+登录卡、品牌三行），证明壳、WebView、安全区与状态栏配置全部正常。
+
+**真机验收时需确认生产源在该网络下可达**；若用户终端也在同一代理环境，需为
+`eternity-electricity.cn` 配置直连或走 IPv4。
+
+### 11.1 Android 正式签名与 release 包（2026-11-30 补齐）
+
+可分发产物与联调产物是**两个不同的包**，差别只在内嵌 `capacitor.config.json` 的一行
+`server.url`，肉眼与文件大小都看不出。为此加了两道闸：
+
+- `scripts/check-config.mjs --release`：禁止明文、禁止回环与模拟器专用地址
+  （`localhost` / `127.0.0.1` / `10.0.2.2` / `10.0.3.2` / `*.local`）、禁止非 https。
+  反向测试 5 条全部拦下（10.0.2.2 明文、公网明文、localhost、`nas.local`、debug 下公网明文），
+  正向 2 条放行（生产 https、debug 下模拟器明文）。
+- `android/app/build.gradle`：release 变体接 `.secrets/eterna-android-signing/` 的密钥。
+  主仓库根由 `git rev-parse --git-common-dir` 推导，所以在任何 worktree 里构建都能找到
+  （本工程常驻 `agent-basis-mobile` worktree，`.secrets/` 只在主工作树）。口令经**文件**
+  传给 Gradle，不进命令行，因此不出现在进程列表。缺密钥时 release 退回无签名，CI 不受影响。
+
+签名密钥：RSA 4096 / PKCS12 / 有效期 10000 天 / 别名 `eterna`，落在
+`.secrets/eterna-android-signing/{eterna-release.jks,pass.txt}`，目录 700、文件 600，
+`.secrets/` 已被根 `.gitignore` 忽略。**此密钥是内部分发的根信任，丢失后已装设备无法覆盖升级**
+（签名不同必须卸载重装），需单独备份。
+
+实测产物（2026-11-30）：
+
+| 产物 | 大小 | 签名 | `server.url` |
+| --- | --- | --- | --- |
+| `android/app/build/outputs/apk/release/app-release.apk` | 3.2 MB | v2 方案，`CN=Eterna, OU=Internal`，SHA-256 `e06e98c0…4f4f` | `https://eternity-electricity.cn:3210` |
+| `android/app/build/outputs/apk/debug/app-debug.apk` | 4.5 MB | `CN=Android Debug` | `http://10.0.2.2:3237`（联调，**不可分发**） |
+
+命令：`npm run build:android:release`（= `config:check --release` → `cap sync android` →
+`./gradlew assembleRelease`）。
+
+**iOS 侧仍缺可分发产物**：现有 `App.app` 用 `-sdk iphonesimulator` 构建、`adhoc,linker-signed`
+签名，只能跑模拟器。本机 `security find-identity -v -p codesigning` 只有
+`Developer ID Application: Local Dev`（macOS 本地开发证书），没有 Apple Development 证书，
+`~/Library/MobileDevice/Provisioning Profiles/` 为空。要产出可装机 IPA 需：Apple Developer
+Program 账号 → Apple Development 证书 + 含目标设备 UDID 的 provisioning profile →
+`xcodebuild -sdk iphoneos -archivePath ... archive` → 导出 IPA。
 
 未做（56 号 §12 的待决定项，均不阻塞分发）：推送通知、保持登录、生物锁、系统分享。

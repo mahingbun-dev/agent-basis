@@ -8,7 +8,10 @@
  * 检查项:
  *  1. url 可解析且是 https(除非显式允许明文,且仅限内网/回环主机);
  *  2. appId 符合反向域名形态(改掉默认值时必须显式);
- *  3. webDir 存在(缺了 cap sync 会静默生成空目录)。
+ *  3. webDir 存在(缺了 cap sync 会静默生成空目录);
+ *  4. --release:禁止明文、禁止回环/模拟器专用主机(10.0.2.2 等)。
+ *     这条是防「把联调包当正式包发出去」的唯一闸门——看板上两者的差别只有
+ *     内嵌 JSON 里的一行 url,肉眼与文件大小都看不出来。
  *
  * 不做网络探测:构建机到生产源的可达性与安装后的可达性是两件事
  * (内网 DNS / 反代 / 证书链),构建期探活会产生假绿。
@@ -21,6 +24,7 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
 
+const RELEASE = process.argv.includes('--release')
 const ALLOW_CLEARTEXT = process.env.ETERNA_APP_ALLOW_CLEARTEXT === '1'
 const URL_RAW = process.env.ETERNA_APP_SERVER_URL ?? 'https://eternity-electricity.cn:3210'
 const APP_ID = process.env.ETERNA_APP_ID ?? 'cn.eternity.electricity.eterna'
@@ -55,6 +59,20 @@ if (parsed !== null) {
   }
   if (parsed.username !== '' || parsed.password !== '') {
     errors.push('服务器地址不得内嵌用户名/密码(凭据只入 .secrets/ 与 .env,不进构建产物)。')
+  }
+
+  if (RELEASE) {
+    // 正式包的两条硬约束。10.0.2.2 是 Android 模拟器指向宿主回环的别名,
+    // 在真机上解析不到任何东西——这样的包发出去必然是白屏。
+    const host = parsed.hostname
+    const devOnly = host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+      || host === '10.0.2.2' || host === '10.0.3.2' || /\.local$/u.test(host)
+    if (devOnly) {
+      errors.push(`release 包不得指向联调地址(当前主机 ${host})。请在真机不可达的地址之外指定生产源。`)
+    }
+    if (parsed.protocol !== 'https:') {
+      errors.push(`release 包必须是 https(当前 ${parsed.protocol}//)。`)
+    }
   }
 }
 
