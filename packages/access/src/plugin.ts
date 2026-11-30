@@ -38,6 +38,7 @@ import { createStreamBridgeHandler } from './stream.ts'
 import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { registerAttachmentPathRoute } from './attachment-paths.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -740,6 +741,13 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
         ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
       }, ctx.connection))
+      disposers.push(registerAttachmentPathRoute({
+        sessionOwner: (sessionId: string) => store.sessionOwner(sessionId),
+        resolveUser: (cookie: string | undefined) => session.resolveUser(cookie),
+        passwordVersion: (userId: number) => store.getPasswordVersion(userId),
+        service: (key: string) => ctx.reflect.get(key, false) as Record<string, unknown> | undefined,
+        audit: (action, detail) => { audit({ kind: 'access.tenant', detail: { action, ...detail } }) },
+      }, ctx.connection.fetch))
       // ── 租户产物服务(2026-11-30):domain-expert 等 Tier1 插件经进程内服务面消费
       // 「会话 → 用户根/插件根 / 安装个人插件 / 我的插件列表」,不 import access 内部
       // 模块(铁律 T2 的服务面口径;presence 的 eternaPresence 同款)。

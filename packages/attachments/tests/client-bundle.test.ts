@@ -43,20 +43,36 @@ describe('模块装载冒烟(vm)', () => {
       __ModuleLoader__: { load: (registration: never) => { registrations.push(registration) } },
     }
     // 伪 document:apply 内的样式注入(injectDesignTokens/injectAttachStyles)
-    // 只需要 querySelector(首次装载恒 null)/createElement/head.append 三个面。
+    // 只需要 querySelector(首次装载恒 null)/createElement/head.append 三个面;
+    // 附件卡委托与观察器还要 addEventListener/removeEventListener/body。
     const documentStub = {
       querySelector: (): null => null,
+      querySelectorAll: (): [] => [],
       createElement: (): { id?: string; textContent: string; setAttribute: () => void; remove: () => void } =>
         ({ textContent: '', setAttribute: () => {}, remove: () => {} }),
       head: { append: (el: { id?: string }) => { void el } },
+      body: { nodeType: 1, setAttribute: () => {}, getAttribute: () => null },
+      addEventListener: () => {},
+      removeEventListener: () => {},
     }
     const requireStub = (specifier: string): unknown => {
-      if (specifier === 'react' || specifier === 'react/jsx-runtime') {
+      if (specifier === 'react' || specifier === 'react/jsx-runtime'
+        || specifier === 'react-dom' || specifier === 'react-dom/client') {
         return nodeRequire(specifier)
       }
+      // 基线外部模块:ui-primitives 只被 notice.tsx 用来渲染 Toast,装载冒烟
+      // 不需要真组件,给一个恒返回 null 的占位即可(真实渲染在浏览器里验证)。
+      if (specifier === '@deepseek-ai/dsh-client-ui-primitives') return { Toast: () => null }
       throw new Error(`unexpected require: ${specifier}`)
     }
-    vm.runInNewContext(code, { window: sandboxWindow, require: requireStub, document: documentStub })
+    // MutationObserver 在 apply 里被构造(card-affordance),给它一个空实现。
+    const MutationObserverStub = class { observe(): void {}; disconnect(): void {} }
+    vm.runInNewContext(code, {
+      window: sandboxWindow,
+      require: requireStub,
+      document: documentStub,
+      MutationObserver: MutationObserverStub,
+    })
     expect(registrations).toHaveLength(1)
     expect(registrations[0]?.id).toBe('@eterna/attachments')
     return registrations[0]!.factory(requireStub)
@@ -64,7 +80,7 @@ describe('模块装载冒烟(vm)', () => {
 
   it('导出面:inject 声明 + apply 可装载撤销', () => {
     const exports = loadBundle()
-    expect(exports.inject).toEqual(['slots', 'locale', 'conversation'])
+    expect(exports.inject).toEqual(['slots', 'locale', 'conversation', 'sidebarRight'])
     expect(typeof exports.apply).toBe('function')
 
     // 伪服务面:locale 字典注册 + slots 注入/注册面捕获。
@@ -74,7 +90,8 @@ describe('模块装载冒烟(vm)', () => {
     const ctx = {
       locale: {
         register: (ns: string, dicts: Record<string, unknown>) => { dictionaries[ns] = dicts; return () => {} },
-        bind: (ns: string) => (key: string) => `${ns}:${key}`,
+        bind: (ns: string) => (key: string, params?: Record<string, unknown>) =>
+          (params === undefined ? `${ns}:${key}` : `${ns}:${key}:${JSON.stringify(params)}`),
       },
       slots: {
         inject: (slot: string, contribute: () => unknown) => {
@@ -88,16 +105,21 @@ describe('模块装载冒烟(vm)', () => {
         },
       },
       conversation: { createDrafts: () => [] },
+      sidebarRight: { openResource: () => {} },
     }
     const apply = exports.apply as (ctx: unknown) => () => void
     const dispose = apply(ctx)
     expect(typeof dispose).toBe('function')
     expect(dictionaries.eternaAttachments).toBeDefined()
-    expect(injections.map(i => i.slot)).toEqual(['conversation.input.left'])
-    // 注册面:官方席位 + list 槽必备 id + 组件为 AttachButton。
-    expect(registrations).toHaveLength(1)
+    // 两个席位:工具行按钮 + 提示宿主(shell.overlay)。
+    expect(injections.map(i => i.slot)).toEqual(['conversation.input.left', 'shell.overlay'])
+    // 注册面:官方席位 + list 槽必备 id + 组件为 AttachButton / 提示宿主。
+    expect(registrations).toHaveLength(2)
     expect(registrations[0]?.options.name).toBe('conversation.input.left')
     expect(registrations[0]?.options.id).toBe('eterna-attachments-trigger')
     expect(typeof registrations[0]?.component).toBe('function')
+    expect(registrations[1]?.options.name).toBe('shell.overlay')
+    expect(registrations[1]?.options.id).toBe('eternaAttachments.notice')
+    expect(typeof registrations[1]?.component).toBe('function')
   })
 })
