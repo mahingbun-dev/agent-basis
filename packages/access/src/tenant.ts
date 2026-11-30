@@ -22,6 +22,7 @@ import {
   enrichModelCatalog,
   filterModelCatalogForPreset,
   isModelAllowedForPreset,
+  presetFromProjections,
   visionIndexFromConfigEditor,
 } from './model-catalog.ts'
 import type { CatalogValueShape } from './model-catalog.ts'
@@ -508,12 +509,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
         if (model !== undefined) {
           let activePreset: string | undefined
           try {
-            const proj = await callService(sc, 'projections', { sessionId }, signal) as {
-              readonly projections?: { readonly agentPreset?: unknown }
-              readonly agentPreset?: unknown
-            } | undefined
-            const rawPreset = proj?.projections?.agentPreset ?? proj?.agentPreset
-            if (typeof rawPreset === 'string' && rawPreset !== '') activePreset = rawPreset
+            const proj = await callService(sc, 'projections', { sessionId }, signal)
+            activePreset = presetFromProjections(proj)
           } catch { /* 读取投影失败不阻断合法切换 */ }
           if (!isModelAllowedForPreset(activePreset, { ...(provider === undefined ? {} : { provider }), id: model })) {
             const hint = activePreset === IMAGE_GEN_PRESET_ID
@@ -573,12 +570,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     let filterPreset = reqPreset
     if (filterPreset === undefined && reqSessionId !== undefined) {
       try {
-        const proj = await callService(sc, 'projections', { sessionId: reqSessionId }, signal) as {
-          readonly projections?: { readonly agentPreset?: unknown }
-          readonly agentPreset?: unknown
-        } | undefined
-        const rawPreset = proj?.projections?.agentPreset ?? proj?.agentPreset
-        if (typeof rawPreset === 'string' && rawPreset !== '') filterPreset = rawPreset
+        const proj = await callService(sc, 'projections', { sessionId: reqSessionId }, signal)
+        filterPreset = presetFromProjections(proj)
       } catch { /* 读取失败退回普通对话视图 */ }
     }
     // 过滤恒开(2026-11-30 部署实测补漏):原先只在「带 sessionId 或 agentPreset」时

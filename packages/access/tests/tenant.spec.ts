@@ -108,10 +108,18 @@ describe('tenant 守卫', () => {
           calls.push({ service: 'sessionController', method: 'selectModel', params: [request] })
           return { selected: true }
         },
+        // 上游真形状(dsh-api-session-controller lib/index.js 的 projections():
+        // { kind:'sequenced', asOfSeq, values:{agentPreset} } | null)。夹具曾照抄
+        // 我们自己的错读法写成 { projections:{ agentPreset } },于是「文生图/视频生成
+        // 预设下选生成模型恒被拒」在单测里恒绿、在生产恒红。
         projections: (request: unknown) => {
           const sid = (request as { sessionId?: string } | undefined)?.sessionId
           const preset = sid === undefined ? undefined : sessionPresets.get(sid)
-          return { projections: preset === undefined ? {} : { agentPreset: preset } }
+          return {
+            kind: 'sequenced',
+            asOfSeq: 1,
+            values: preset === undefined ? {} : { agentPreset: preset },
+          }
         },
       },
       configEditor: {
@@ -402,6 +410,38 @@ describe('tenant 守卫', () => {
     })
     expect(JSON.stringify(badStdSel.result)).toContain('tenant/denied')
     expect(JSON.stringify(badStdSel.result)).toContain('纯图片/视频生成模型')
+  })
+
+  // 回归(2026-11-30 生产实测):文生图/视频生成预设下**选任何生成模型都被拒**,
+  // 红字「纯图片/视频生成模型仅可在…使用」。根因是守卫读会话预设投影时按
+  // `{ projections: { agentPreset } }` 取值,而上游 SessionProjectionsValue 是
+  // `{ kind, asOfSeq, values: { agentPreset } }` —— 恒读不到 ⇒ activePreset 恒
+  // undefined ⇒ 按普通对话口径拒绝。原夹具照抄错形状,单测因此恒绿。
+  it('会话预设解析走上游真投影形状:文生图/视频预设选本族模型均放行', async () => {
+    store.recordSession('s-shape-img', aliceId, null)
+    store.recordSession('s-shape-vid', aliceId, null)
+    sessionPresets.set('s-shape-img', 'eterna-image-gen')
+    sessionPresets.set('s-shape-vid', 'eterna-video-gen')
+    // 夹具必须真的把值放在 values 下(与上游 lib/index.js projections() 同构)
+    const raw = await call('/api/session/projections', 'alice', { request: { sessionId: 's-shape-img' } })
+    expect((raw.result?.result as { value: unknown }).value)
+      .toMatchObject({ kind: 'sequenced', values: { agentPreset: 'eterna-image-gen' } })
+
+    const img = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-shape-img', provider: 'opendesign-media', model: 'nano-banana-2' },
+    })
+    expect(img.result?.result).toMatchObject({ ok: true, value: { selected: true } })
+    const vid = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-shape-vid', provider: 'opendesign-media', model: 'wan-2.7' },
+    })
+    expect(vid.result?.result).toMatchObject({ ok: true, value: { selected: true } })
+
+    // 跨族仍拒(守卫没有因为「读不到预设」而退化成全放行)
+    const cross = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-shape-img', provider: 'opendesign-media', model: 'wan-2.7' },
+    })
+    expect(JSON.stringify(cross.result)).toContain('tenant/denied')
+    expect(JSON.stringify(cross.result)).toContain('文生图')
   })
 
   it('T2.5 迁移:存量 workspace 幂等划归首个 admin', () => {

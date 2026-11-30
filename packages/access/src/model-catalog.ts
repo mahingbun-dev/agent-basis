@@ -125,6 +125,26 @@ export function classifyModelCapability(model: { readonly id?: unknown; readonly
   return 'chat'
 }
 
+/**
+ * 从 `sessionController.projections` 的返回值里读会话预设 id。
+ *
+ * 上游真形状(2026-11-30 读 dsh-api-session-controller lib/index.js:1924 与
+ * types.d.ts SessionProjectionsValue 实证)是:
+ * - 活会话/冷会话: `{ kind: 'sequenced', asOfSeq, values: { agentPreset?: string | null } }`
+ * - 需迁移:       `{ kind: 'migration-required', values: {...} }`
+ * - 会话不存在:   `null`
+ * 预设**在 `values` 下面**,不是 `projections` 下面。本仓库原先把返回面误写成
+ * `{ projections: { agentPreset } }`(上下游都没有这一层),于是恒读不到 →
+ * 文生图/视频生成预设下选任何生成模型都被按「普通对话」拒绝(红字提示);
+ * 测试夹具照抄了同一个错形状,所以单测没兜住。
+ */
+export function presetFromProjections(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined
+  const values = isRecord(value.values) ? value.values : undefined
+  const raw = values?.['agentPreset']
+  return typeof raw === 'string' && raw !== '' ? raw : undefined
+}
+
 /** 判定某预设要求的模型能力类别(文生图→image-gen;视频生成→video-gen;其它→chat)。 */
 export function requiredCapabilityForPreset(agentPreset: string | null | undefined): ModelCapabilityKind {
   if (agentPreset === IMAGE_GEN_PRESET_ID) return 'image-gen'

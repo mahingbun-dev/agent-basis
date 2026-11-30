@@ -13,6 +13,7 @@ import {
   enrichModelCatalog,
   filterModelCatalogForPreset,
   isModelAllowedForPreset,
+  presetFromProjections,
   visionIndexFromConfigEditor,
 } from '../src/model-catalog.ts'
 
@@ -175,5 +176,30 @@ describe('多模态能力分类与按预设过滤', () => {
     expect(isModelAllowedForPreset('standard', { id: 'gpt-5.4' })).toBe(true)
     expect(isModelAllowedForPreset('standard', { id: 'nano-banana-2' })).toBe(false)
     expect(isModelAllowedForPreset(undefined, { id: 'wan-2.7' })).toBe(false)
+  })
+})
+
+describe('presetFromProjections', () => {
+  it('按上游 SessionProjectionsValue 真形状读 values.agentPreset', () => {
+    // 活会话 / 冷会话:sequenced + values
+    expect(presetFromProjections({ kind: 'sequenced', asOfSeq: 7, values: { agentPreset: IMAGE_GEN_PRESET_ID } }))
+      .toBe(IMAGE_GEN_PRESET_ID)
+    // 需迁移分支同样把值放在 values 下
+    expect(presetFromProjections({ kind: 'migration-required', values: { agentPreset: VIDEO_GEN_PRESET_ID } }))
+      .toBe(VIDEO_GEN_PRESET_ID)
+  })
+
+  it('空/畸形/缺席一律 undefined,且不认「错层级」的包裹形状', () => {
+    expect(presetFromProjections(null)).toBeUndefined()
+    expect(presetFromProjections(undefined)).toBeUndefined()
+    expect(presetFromProjections({ kind: 'sequenced', asOfSeq: 3, values: {} })).toBeUndefined()
+    // agentPreset 投影的 state 可为 null(未选预设)
+    expect(presetFromProjections({ kind: 'sequenced', asOfSeq: 3, values: { agentPreset: null } })).toBeUndefined()
+    expect(presetFromProjections({ kind: 'sequenced', asOfSeq: 3, values: { agentPreset: '' } })).toBeUndefined()
+    expect(presetFromProjections({ values: 'junk' })).toBeUndefined()
+    // 回归锚点:这层包裹是上下游都不存在的错形状——曾导致文生图/视频生成
+    // 预设下选任何生成模型都被按普通对话拒绝(红字提示)。
+    expect(presetFromProjections({ projections: { agentPreset: IMAGE_GEN_PRESET_ID } })).toBeUndefined()
+    expect(presetFromProjections({ agentPreset: IMAGE_GEN_PRESET_ID })).toBeUndefined()
   })
 })
