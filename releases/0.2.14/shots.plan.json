@@ -1,0 +1,128 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "shared-tools",
+      "file": "01-shared-tools.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "seedPlugin": {
+            "name": "weekly-report",
+            "template": "releases/0.2.14/fixtures/weekly-report"
+          }
+        },
+        {
+          "evalJs": "(async () => {\n  const post = async (method, args) => {\n    const response = await fetch('/api/' + method, {\n      method: 'POST',\n      credentials: 'same-origin',\n      headers: { 'content-type': 'application/json' },\n      body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method, payload: { args } }),\n    })\n    return await response.json()\n  }\n  const installed = await post('my-plugins/install', { request: { name: 'weekly-report', dir: 'weekly-report' } })\n  if (installed?.result?.ok !== true) return JSON.stringify({ step: 'install', err: installed?.result?.error ?? null })\n  const list = await post('my-plugins/list', {})\n  const items = list?.result?.value?.items ?? []\n  const hit = items.find(item => (item.pluginId ?? '').includes('weekly-report'))\n  if (hit === undefined) return JSON.stringify({ step: 'list', ids: items.map(item => item.pluginId) })\n  const promoted = await post('my-plugins/promote-direct', { request: { pluginId: hit.pluginId } })\n  return JSON.stringify({ step: 'promote', ok: promoted?.result?.ok ?? false, err: promoted?.result?.error ?? null })\n})()\n"
+        },
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"插件\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "click": {
+            "text": "恒灵插件",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-shared-plugins]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "把聊天里的进展整理成周报",
+          "timeout": 20000
+        },
+        {
+          "evalJs": "(() => {\n  const row = [...document.querySelectorAll('[data-eterna-shared-plugins] li')]\n    .find(node => (node.textContent || '').includes('weekly-report'))\n  if (row === undefined) return JSON.stringify({ found: false })\n  row.scrollIntoView({ block: 'center' })\n  return JSON.stringify({ found: true, text: (row.innerText || '').replace(/\\n/g, ' | ') })\n})()\n"
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    },
+    {
+      "id": "shared-disabled",
+      "file": "02-shared-disabled.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "evalJs": "(async () => {\n  const post = async (method, args) => {\n    const response = await fetch('/api/' + method, {\n      method: 'POST',\n      credentials: 'same-origin',\n      headers: { 'content-type': 'application/json' },\n      body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method, payload: { args } }),\n    })\n    return await response.json()\n  }\n  const list = await post('my-plugins/shared/list', {})\n  const items = list?.result?.value?.items ?? []\n  const hit = items.find(item => (item.pluginId ?? '').includes('weekly-report'))\n  if (hit === undefined) return JSON.stringify({ step: 'list', ids: items.map(item => item.pluginId) })\n  if (hit.enabled !== true) return JSON.stringify({ step: 'already-disabled', pluginId: hit.pluginId })\n  const disabled = await post('my-plugins/shared/disable', { request: { pluginId: hit.pluginId } })\n  return JSON.stringify({ step: 'disable', ok: disabled?.result?.ok ?? false, err: disabled?.result?.error ?? null })\n})()\n"
+        },
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"插件\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "click": {
+            "text": "恒灵插件",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-shared-plugins]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "把聊天里的进展整理成周报",
+          "timeout": 20000
+        },
+        {
+          "evalJs": "(() => {\n  const row = [...document.querySelectorAll('[data-eterna-shared-plugins] li')]\n    .find(node => (node.textContent || '').includes('weekly-report'))\n  if (row === undefined) return JSON.stringify({ found: false })\n  row.scrollIntoView({ block: 'center' })\n  return JSON.stringify({ found: true, text: (row.innerText || '').replace(/\\n/g, ' | ') })\n})()\n"
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    }
+  ]
+}

@@ -113,7 +113,7 @@ describe('T6:装载器接入后的端点即时语义', () => {
   /** 最小工具插件夹具(ESM;apply 内注册 greet)。 */
   function writePlugin(dirPath: string): void {
     mkdirSync(dirPath, { recursive: true })
-    writeFileSync(join(dirPath, 'package.json'), JSON.stringify({ name: 'fixture-hello', version: '0.0.0', type: 'module', main: 'index.js' }))
+    writeFileSync(join(dirPath, 'package.json'), JSON.stringify({ name: 'fixture-hello', version: '0.0.0', type: 'module', main: 'index.js', description: '问候示例插件' }))
     writeFileSync(join(dirPath, 'index.js'), [
       'export function apply(ctx) {',
       '  ctx.tools.register({ name: "greet", description: "fixture", parameters: {},',
@@ -231,8 +231,11 @@ describe('T6:装载器接入后的端点即时语义', () => {
     expect(store.sharedPlugins()[0]?.pluginId).toBe('user:alice:hello')
     expect(store.sharedPlugins()[0]?.enabled).toBe(true)
     const sharedList = await call('/api/my-plugins/shared/list', 'alice', {})
-    const shared = (sharedList.result as { value?: { items?: Array<{ mounted: boolean; tools: string[] }> } }).value?.items?.[0]
+    type SharedItem = { mounted: boolean; tools: string[]; description?: string }
+    const shared = (sharedList.result as { value?: { items?: SharedItem[] } }).value?.items?.[0]
     expect(shared?.mounted).toBe(true)
+    // 共享卡片说明行数据源:manifest description 随副本带到共享层(2026-11-30)
+    expect(shared?.description).toBe('问候示例插件')
     // 共享层命名空间 = shared_(无账号归属;与个人副本工具名区分)
     expect(shared?.tools).toEqual(['shared_greet'])
     // 转内置后个人行退场(共享接管),个人副本不残留挂载

@@ -1,0 +1,15 @@
+{
+  "version": "0.2.14",
+  "form": "base",
+  "capturedAt": "2026-11-30T14:11:48.689Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-shared-tools.webp": "3ffe229762e5eb0b107f83468ecc2ddc4f8da9059daa1d0da7e237fde009ffdd",
+    "02-shared-disabled.webp": "b10ee53e3879cf71d7bb99451ed8f71ff8325bdfce4f5fc46a2a3f64a26df562"
+  },
+  "skipped": []
+}
