@@ -1,0 +1,146 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "preset-list",
+      "file": "01-preset-list.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "evalJs": "(async () => {\n  const sleep = ms => new Promise(r => setTimeout(r, ms));\n  const root = () => document.querySelector('[data-eterna-release-notes]');\n  const skipBtn = () => {\n    const r = root();\n    if (r === null) return null;\n    return [...r.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '以后再看') ?? null;\n  };\n  for (let attempt = 0; attempt < 3; attempt++) {\n    // 等弹窗真正出现在 DOM（容器先挂、内容后渲染，按钮才是可点判据）\n    for (let i = 0; i < 15 && root() === null; i++) await sleep(400);\n    if (root() === null) return JSON.stringify({ state: 'no-popup', attempt });\n    for (let i = 0; i < 15 && skipBtn() === null; i++) await sleep(300);\n    const btn = skipBtn();\n    if (btn === null) return JSON.stringify({ state: 'no-skip-button', attempt });\n    try { btn.click(); } catch {}\n    await sleep(700);\n    for (let i = 0; i < 20 && root() !== null; i++) await sleep(300);\n    if (root() === null) return JSON.stringify({ state: 'closed', attempt });\n  }\n  return JSON.stringify({ state: 'still-present' });\n})()"
+        },
+        {
+          "evalJs": "(async () => {\n        const sleep = ms => new Promise(r => setTimeout(r, ms));\n        const ok = () => [...document.querySelectorAll('button')].some(n => /选择模型/.test(n.getAttribute('aria-label')||''));\n        for (let i = 0; i < 60 && !ok(); i++) await sleep(300);\n        return ok() ? 'composer-ready' : 'composer-missing';\n      })()"
+        },
+        {
+          "waitMs": 400
+        },
+        {
+          "click": {
+            "text": "标准模式",
+            "exact": true
+          },
+          "timeout": 12000
+        },
+        {
+          "waitForText": "专注文生图与图像创作",
+          "timeout": 12000
+        },
+        {
+          "waitMs": 700
+        }
+      ]
+    },
+    {
+      "id": "model-menu",
+      "file": "02-model-menu.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "evalJs": "(async () => {\n  const sleep = ms => new Promise(r => setTimeout(r, ms));\n  const root = () => document.querySelector('[data-eterna-release-notes]');\n  const skipBtn = () => {\n    const r = root();\n    if (r === null) return null;\n    return [...r.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '以后再看') ?? null;\n  };\n  for (let attempt = 0; attempt < 3; attempt++) {\n    // 等弹窗真正出现在 DOM（容器先挂、内容后渲染，按钮才是可点判据）\n    for (let i = 0; i < 15 && root() === null; i++) await sleep(400);\n    if (root() === null) return JSON.stringify({ state: 'no-popup', attempt });\n    for (let i = 0; i < 15 && skipBtn() === null; i++) await sleep(300);\n    const btn = skipBtn();\n    if (btn === null) return JSON.stringify({ state: 'no-skip-button', attempt });\n    try { btn.click(); } catch {}\n    await sleep(700);\n    for (let i = 0; i < 20 && root() !== null; i++) await sleep(300);\n    if (root() === null) return JSON.stringify({ state: 'closed', attempt });\n  }\n  return JSON.stringify({ state: 'still-present' });\n})()"
+        },
+        {
+          "evalJs": "(async () => {\n        const sleep = ms => new Promise(r => setTimeout(r, ms));\n        const ok = () => [...document.querySelectorAll('button')].some(n => /选择模型/.test(n.getAttribute('aria-label')||''));\n        for (let i = 0; i < 60 && !ok(); i++) await sleep(300);\n        return ok() ? 'composer-ready' : 'composer-missing';\n      })()"
+        },
+        {
+          "waitMs": 400
+        },
+        {
+          "click": {
+            "text": "标准模式",
+            "exact": true
+          },
+          "timeout": 12000
+        },
+        {
+          "waitForText": "专注文生图与图像创作",
+          "timeout": 12000
+        },
+        {
+          "click": {
+            "text": "文生图",
+            "exact": true
+          },
+          "timeout": 12000
+        },
+        {
+          "evalJs": "(async () => {\n          const sleep = ms => new Promise(r => setTimeout(r, ms));\n          for (let i = 0; i < 30; i++) {\n            await sleep(300);\n            const btn = [...document.querySelectorAll('button')].find(n => /选择模型.*当前/.test(n.getAttribute('aria-label')||''));\n            if (btn !== undefined) return btn.getAttribute('aria-label');\n          }\n          return 'model-not-switched';\n        })()"
+        },
+        {
+          "click": {
+            "selector": "button[aria-label^=\"选择模型\"]"
+          },
+          "timeout": 12000
+        },
+        {
+          "evalJs": "(async () => {\n          const sleep = ms => new Promise(r => setTimeout(r, ms));\n          for (let i = 0; i < 30; i++) {\n            await sleep(300);\n            const m = document.querySelector('[data-eterna-model-menu-root]');\n            if (m !== null && (m.innerText||'').includes('图片生成模型')) return JSON.stringify({ open: true, text: (m.innerText||'').slice(0, 120) });\n          }\n          return 'menu-not-ready';\n        })()"
+        },
+        {
+          "waitMs": 800
+        }
+      ]
+    },
+    {
+      "id": "settings-section",
+      "file": "03-settings-section.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "evalJs": "(async () => {\n  const sleep = ms => new Promise(r => setTimeout(r, ms));\n  const root = () => document.querySelector('[data-eterna-release-notes]');\n  const skipBtn = () => {\n    const r = root();\n    if (r === null) return null;\n    return [...r.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '以后再看') ?? null;\n  };\n  for (let attempt = 0; attempt < 3; attempt++) {\n    // 等弹窗真正出现在 DOM（容器先挂、内容后渲染，按钮才是可点判据）\n    for (let i = 0; i < 15 && root() === null; i++) await sleep(400);\n    if (root() === null) return JSON.stringify({ state: 'no-popup', attempt });\n    for (let i = 0; i < 15 && skipBtn() === null; i++) await sleep(300);\n    const btn = skipBtn();\n    if (btn === null) return JSON.stringify({ state: 'no-skip-button', attempt });\n    try { btn.click(); } catch {}\n    await sleep(700);\n    for (let i = 0; i < 20 && root() !== null; i++) await sleep(300);\n    if (root() === null) return JSON.stringify({ state: 'closed', attempt });\n  }\n  return JSON.stringify({ state: 'still-present' });\n})()"
+        },
+        {
+          "evalJs": "(async () => {\n        const sleep = ms => new Promise(r => setTimeout(r, ms));\n        const ok = () => [...document.querySelectorAll('button')].some(n => /选择模型/.test(n.getAttribute('aria-label')||''));\n        for (let i = 0; i < 60 && !ok(); i++) await sleep(300);\n        return ok() ? 'composer-ready' : 'composer-missing';\n      })()"
+        },
+        {
+          "waitMs": 400
+        },
+        {
+          "click": {
+            "selector": "button[aria-label=\"偏好设置\"]"
+          },
+          "timeout": 12000
+        },
+        {
+          "waitForText": "多模态生成",
+          "timeout": 12000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const hit=[...document.querySelectorAll('button, [role=tab], a, li')].find(n=>(n.innerText||'').trim()==='多模态生成'); if(!hit) return 'not-found'; hit.scrollIntoView({block:'center'}); hit.click(); return 'clicked' })()"
+        },
+        {
+          "waitMs": 1600
+        },
+        {
+          "evalJs": "(() => { const r=document.querySelector('[data-eig-root]'); if(r===null) return 'no-section'; r.scrollIntoView({block:'start'}); return 'ok' })()"
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    }
+  ]
+}

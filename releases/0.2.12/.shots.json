@@ -1,0 +1,16 @@
+{
+  "version": "0.2.12",
+  "form": "base",
+  "capturedAt": "2026-11-30T13:33:19.835Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-preset-list.webp": "e497dbb3fb68daa2a3af818c54cd0fd6d9c853a600c3e9f944f34f68830c56fc",
+    "02-model-menu.webp": "2cbb49b954e50269000148921e790f6758453aab48e0cbcbabd8496d2dc5ddc5",
+    "03-settings-section.webp": "dfd577f160482e8c7cbbb882486b93c541456577a595bf1b971e89ef4d62e786"
+  },
+  "skipped": []
+}
