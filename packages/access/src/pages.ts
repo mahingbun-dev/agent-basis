@@ -31,9 +31,9 @@ body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:ce
 .topbar .brand svg{width:20px;height:20px;color:var(--accent);flex:none}
 .topbar .who{display:flex;align-items:center;gap:var(--et-space-3);font-size:var(--et-text-caption);color:var(--text)}
 .topbar a.navlink{color:var(--accent);text-decoration:none;font-size:var(--et-text-caption);padding:var(--et-space-2) var(--et-space-3);border-radius:var(--et-radius-sm)}
-.topbar a.navlink:hover{background:var(--et-accent-soft)}
+@media (hover: hover) and (pointer: fine) { .topbar a.navlink:hover{background:var(--et-accent-soft)} }
 .topbar button{width:auto;margin:0;padding:var(--et-space-2) var(--et-space-3);font-size:var(--et-text-caption);background:none;color:var(--danger);border-radius:var(--et-radius-sm);font-weight:var(--et-weight-body)}
-.topbar button:hover{background:var(--et-danger-soft)}
+@media (hover: hover) and (pointer: fine) { .topbar button:hover{background:var(--et-danger-soft)} }
 main{flex:1;display:flex;align-items:center;justify-content:center;width:100%;padding:var(--et-space-8) var(--et-space-4)}
 .login-body .topbar{display:none}
 main.login-main{padding:0;align-items:stretch;justify-content:flex-start}
@@ -85,45 +85,45 @@ label{display:block;font-size:var(--et-text-meta);color:var(--dim);margin:var(--
 .eye-btn{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:36px;height:36px;min-width:0;margin:0;padding:0;border-radius:var(--et-radius-sm);
   display:inline-flex;align-items:center;justify-content:center;background:none;border:0;border-radius:var(--et-radius-sm);
   color:var(--dim);cursor:pointer}
-.eye-btn:hover{color:var(--text);background:var(--surface-2)}
+@media (hover: hover) and (pointer: fine) { .eye-btn:hover{color:var(--text);background:var(--surface-2)} }
 .eye-btn:focus-visible{outline:none;box-shadow:var(--et-focus-ring)}
 .eye-btn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 input,select{width:100%;height:40px;padding:0 var(--et-space-3);border:1px solid var(--border);border-radius:var(--et-radius-sm);
   font-family:var(--et-font-body);font-size:var(--et-text-body);font-weight:var(--et-weight-body);
   background:var(--et-surface-3);color:var(--text);transition:border-color var(--et-motion-fast) var(--et-ease),box-shadow var(--et-motion-fast) var(--et-ease)}
 input::placeholder{color:var(--et-meta)}
-input:hover,select:hover{border-color:var(--et-fg-2)}
+@media (hover: hover) and (pointer: fine) { input:hover,select:hover{border-color:var(--et-fg-2)} }
 input:focus-visible,select:focus-visible{outline:none;border-color:var(--accent);box-shadow:var(--et-focus-ring)}
 input[type=file]{height:auto;padding:var(--et-space-2);color:var(--dim)}
 button{margin-top:var(--et-space-4);width:auto;min-width:120px;height:40px;padding:0 var(--et-space-5);border:0;border-radius:var(--et-radius-md);
   background:var(--et-accent-fill);color:var(--et-accent-on);font-family:var(--et-font-body);font-size:var(--et-text-body);font-weight:var(--et-weight-emphasis);
   display:inline-flex;align-items:center;justify-content:center;
   cursor:pointer;transition:background-color var(--et-motion-fast) var(--et-ease),opacity var(--et-motion-fast) var(--et-ease)}
-button:hover{background:var(--et-accent-fill-hover)}
+@media (hover: hover) and (pointer: fine) { button:hover{background:var(--et-accent-fill-hover)} }
 button:focus-visible{outline:none;box-shadow:var(--et-focus-ring)}
 button:disabled{opacity:.5;cursor:not-allowed}
 .card.narrow button:not(.eye-btn){width:100%}
 button.ghost{background:transparent;color:var(--text);border:1px solid var(--border);width:auto;margin:0;padding:0 var(--et-space-3);font-weight:var(--et-weight-body);white-space:nowrap}
-button.ghost:hover{background:var(--surface-2);border-color:var(--et-fg-2)}
+@media (hover: hover) and (pointer: fine) { button.ghost:hover{background:var(--surface-2);border-color:var(--et-fg-2)} }
 .err{color:var(--danger);font-size:var(--et-text-caption);min-height:20px;margin:var(--et-space-3) 0 0;white-space:pre-wrap}
 .ok{color:var(--ok);font-size:var(--et-text-caption);min-height:20px;margin:var(--et-space-1) 0 0}
 table{width:100%;border-collapse:collapse;font-size:var(--et-text-caption);margin-top:var(--et-space-2)}
 th,td{padding:var(--et-space-3) var(--et-space-3);border-bottom:1px solid var(--et-border-soft);text-align:left;vertical-align:middle}
 th{color:var(--dim);font-weight:var(--et-weight-emphasis);background:var(--surface-2);white-space:nowrap}
-tbody tr:hover{background:var(--surface-2)}
+@media (hover: hover) and (pointer: fine) { tbody tr:hover{background:var(--surface-2)} }
 .avatar{width:26px;height:26px;border-radius:50%;background:var(--et-accent-fill);color:var(--et-accent-on);
   display:inline-flex;align-items:center;justify-content:center;font-size:var(--et-text-caption);font-weight:var(--et-weight-display);overflow:hidden;flex:none}
 .avatar img{width:100%;height:100%;border-radius:50%;object-fit:cover}
 .tag{font-size:var(--et-text-meta);line-height:20px;padding:2px var(--et-space-3);border-radius:var(--et-radius-pill);background:var(--accent-soft);color:var(--accent)}
 .tag.red{background:var(--et-danger-soft);color:var(--danger)}
 .danger{color:var(--danger);cursor:pointer;background:none;border:0;padding:0;width:auto;margin:0;font-size:var(--et-text-caption);min-height:40px}
-.danger:hover{text-decoration:underline}
+@media (hover: hover) and (pointer: fine) { .danger:hover{text-decoration:underline} }
 .muted{color:var(--dim);font-size:var(--et-text-meta)}
 .row{display:flex;gap:var(--et-space-2);align-items:center}
 .shell{display:flex;flex:1;width:min(1200px,96vw);margin:0 auto;gap:var(--et-space-5);padding:var(--et-space-6) var(--et-space-4);align-items:flex-start}
 .menu{width:190px;flex:none;display:flex;flex-direction:column;gap:var(--et-space-1);position:sticky;top:76px}
 .menuitem{display:flex;align-items:center;gap:var(--et-space-3);min-height:40px;padding:0 var(--et-space-3);border-radius:var(--et-radius-sm);color:var(--dim);text-decoration:none;font-size:var(--et-text-body);transition:background var(--et-motion-fast) var(--et-ease),color var(--et-motion-fast) var(--et-ease)}
-.menuitem:hover{background:var(--surface-2);color:var(--text)}
+@media (hover: hover) and (pointer: fine) { .menuitem:hover{background:var(--surface-2);color:var(--text)} }
 .menuitem.active{background:var(--accent-soft);color:var(--accent);font-weight:var(--et-weight-emphasis)}
 .menuitem .ic{width:18px;text-align:center}
 .content{flex:1;min-width:0}
@@ -201,8 +201,8 @@ export function renderLoginPage(): string {
   </section>
   <section class="login-panel">
     <div class="card narrow login-card"><h2>登录</h2>
-<label>账号</label><input id="account" autocomplete="username">
-<label>密码</label><div class="field"><input id="password" type="password" autocomplete="current-password"><button type="button" class="eye-btn" id="pwEye" aria-label="切换密码可见性" title="显示/隐藏密码"><svg viewBox="0 0 24 24" class="ic-eye"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg><svg viewBox="0 0 24 24" class="ic-eye-off" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button></div>
+<label for="account">账号</label><input id="account" autocomplete="username">
+<label for="password">密码</label><div class="field"><input id="password" type="password" autocomplete="current-password"><button type="button" class="eye-btn" id="pwEye" aria-label="切换密码可见性" title="显示/隐藏密码"><svg viewBox="0 0 24 24" class="ic-eye"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg><svg viewBox="0 0 24 24" class="ic-eye-off" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg></button></div>
 <button id="go">登录</button><p class="err" id="msg" role="alert" aria-live="polite"></p></div>
   </section>
 </div>`
@@ -254,18 +254,28 @@ export const BADGE_SCRIPT = `
 
   // 租户引导:session/create 的拒绝帧默认只有手动点击路径会弹 toast(客户端自带),
   // 自动引导(首屏连他人工作区被拒)是静默重试——这里补一条可见的引导条(30s 去重)。
-  // 落座兜底(2026-11-11 E2E 重写):空会话输入框([aria-label="选择工作区"])在场即调度,
-  // 1.2s/3.5s/7s 三次点击自己工作区头行的「+ 新建会话」按钮(上游 Rows.tsx aria=
-  // 在“{name}”中新建会话——走 startSession→openWorkspace,上游复用已开通 blank 会话;
-  // 旧实现点 treeitem 工作区行=仅折叠/展开,永不落座)。9s 仍空转 → 一次性 reload:
-  // 上游 navigation connectBlank 的僵尸 inflight attempt 会静默吞掉后续一切点击,
-  // 客户端无解,重载后 restoreSelection 沿已建会话(dsh.sessions.current)直接落座;
-  // sessionStorage 旗标防循环,落座成功即清。
+  // 落座兜底(2026-11-11 E2E 重写;2026-11-30 判定修正——见 composerInert 注):空会话
+  // 输入框不可用即调度,1.2s/3.5s/7s 三次点击自己工作区头行的「+ 新建会话」按钮
+  // (上游 Rows.tsx aria=在“{name}”中新建会话——走 startSession→openWorkspace,上游复用
+  // 已开通 blank 会话;旧实现点 treeitem 工作区行=仅折叠/展开,永不落座)。9s 仍空转 →
+  // 一次性 reload:上游 navigation connectBlank 的僵尸 inflight attempt 会静默吞掉后续
+  // 一切点击,客户端无解,重载后 restoreSelection 沿已建会话(dsh.sessions.current)直接
+  // 落座;sessionStorage 旗标防循环,落座成功即清。
+  //
+  // 判定修正(2026-11-30,移动端基线 13 台设备实证):旧判定查 [aria-label="选择工作区"]。
+  // rc.5 下首屏 hero 的工作区选择器**即使已落座**也保留该 aria-label(按钮文本显示当前
+  // 工作区名)——旧判定恒真,导致每次落在新会话首屏:1.2/3.5/7s 各一次无谓的程序化点击
+  // (每次导航都会收起用户刚打开的侧栏抽屉)+ 9s 一次性整页 reload(头 9 秒的草稿/菜单
+  // 全部丢失)。改为查 composer 卡内是否真有编辑器:未落座态(整卡是工作区选择器)无
+  // 编辑器 → 兜底照常;已落座(有编辑器)→ 全部跳过。上游无 data-composer-card 的极端
+  // 场景(卡缺席)按未落座处理,兜底语义不变。
   var lastGuide=0
   var seatTries=0
   var RELOAD_FLAG='eternaSeatReload'
   function composerInert(){
-    return !!document.querySelector('[aria-label="选择工作区"]')
+    var card=document.querySelector('[data-composer-card]')
+    if(!card)return true
+    return !card.querySelector('textarea,[contenteditable="true"]')
   }
   function recoverSeat(){
     if(seatTries>=3||!meAccount||!composerInert())return

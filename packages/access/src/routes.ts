@@ -249,6 +249,9 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 快捷键/选中文字)与回写条一并消失,主会话不再收到 [adviser] 纪律段;
   // access 的 /access/api/adviser/* 因服务面缺席回 503 fail-closed(不是 500)。
   { id: 'eterna-adviser', label: '参谋面板' },
+  // 移动端适配层(2026-11-30,56 号):停用后底部导航/设备探测/返回仲裁全不出现,
+  // 桌面照旧;Host tapIndex 随行消失(viewport 回上游原值)。
+  { id: 'eterna-mobile', label: '移动端适配' },
   // 实时评测(2026-11-25,56 号 P0):停用后右栏「评测」tab 与导引卡消失;
   // access 的 /access/api/session-eval/* 因服务面缺席回 503 fail-closed(不是 500)。
   { id: 'eterna-session-eval', label: '实时评测' },

@@ -10,6 +10,9 @@ describe('登录页与门禁角标', () => {
     expect(html).toContain('id="password"')
     expect(html).not.toContain('pw-toggle')
     expect(html).toContain('go.disabled=true')
+    // 可访问性:label 必须经 for/id 关联到输入框(读屏可报字段名)。
+    expect(html).toContain('<label for="account">')
+    expect(html).toContain('<label for="password">')
   })
 
   it('登录页不再含独立页入口(功能入口=设置弹窗)', () => {
@@ -29,9 +32,22 @@ describe('登录页与门禁角标', () => {
   it('门禁脚本:租户引导条+首屏落座兜底在位(拒绝监听/惰性输入框检测/点自己工作区行)', () => {
     expect(BADGE_SCRIPT).toContain('tenant/denied')
     expect(BADGE_SCRIPT).toContain('composerInert')
-    expect(BADGE_SCRIPT).toContain('[aria-label="选择工作区"]')
     expect(BADGE_SCRIPT).toContain('recoverSeat')
     expect(BADGE_SCRIPT).toContain('scheduleRecover')
+  })
+
+  it('落座兜底判定:查 composer 卡内编辑器,不得只查「选择工作区」aria(2026-11-30 回归)', () => {
+    // rc.5 下 hero 工作区选择器即使已落座也保留 aria-label="选择工作区"——旧判定恒真,
+    // 导致每次落在新会话首屏 1.2/3.5/7s 程序化点击(收起用户抽屉)+ 9s 整页 reload。
+    // 判定必须以 [data-composer-card] 内有无编辑器为准;composerInert 函数体内不得再
+    // 引用该 aria(它只允许出现在 recoverSeat 的按钮匹配之外的其他语义里)。
+    const inert = BADGE_SCRIPT.slice(
+      BADGE_SCRIPT.indexOf('function composerInert'),
+      BADGE_SCRIPT.indexOf('function recoverSeat'),
+    )
+    expect(inert).toContain('[data-composer-card]')
+    expect(inert).toContain("querySelector('textarea")
+    expect(inert).not.toContain('选择工作区')
   })
 
   it('injectBadge:注入 </body> 前;无 </body> 追加尾部', () => {

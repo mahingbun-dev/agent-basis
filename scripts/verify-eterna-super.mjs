@@ -62,14 +62,15 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
 // 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
-const EXPECTED_HOST_ENTRIES = 244
+// 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
+const EXPECTED_HOST_ENTRIES = 245
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
 /** T36 固定产品客户端包（super 全挂：10/10）。 */
 const T36_PRODUCT_CLIENT_PACKAGES = [
   'access', 'attachments', 'brand', 'compaction', 'llm-doctor',
-  'memory', 'panel', 'prompt-studio', 'usage-stats', 'workbench',
+  'memory', 'mobile', 'panel', 'prompt-studio', 'usage-stats', 'workbench',
 ]
 /** 可选：设为目录时由本脚本落脱敏证据（inventory/boot 日志/槽位报告）。 */
 const EVIDENCE_DIR = process.env.ETERNA_EVIDENCE_DIR
@@ -154,6 +155,8 @@ const HOST_KEPT_ROWS = [
   'eterna-attachments',
   // 参谋面板（2026-11-24 54 号 P9，与 eterna-web 同构；base⊆super 超集）
   'eterna-adviser',
+  // 移动端适配层（2026-11-30 56 号：shell.bottom 底部导航 + 设备/键盘/返回仲裁）
+  'eterna-mobile',
   // 实时评测（2026-11-25 56 号 P0，与 eterna-web 同构）：本行断言 enabled+active，
   // 捕捉「导入失败 → enabled=true 但 fiberPhase=null」的静默不激活（首轮实测的
   // observe 参数属性语法错即此类；client 半边因此不进花名册）。
@@ -273,7 +276,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-super: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }

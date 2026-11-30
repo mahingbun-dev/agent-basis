@@ -181,6 +181,7 @@ const CSS = `
 [data-eterna-compaction] .ec-empty { padding: var(--et-space-5) 0; color: var(--et-muted); }
 [data-eterna-compaction] .ec-head { display: flex; align-items: center; gap: 8px; margin: 0 0 var(--et-space-3); }
 [data-eterna-compaction] .ec-head h3 { margin: 0; font-size: var(--et-text-lead); font-weight: var(--et-weight-display); }
+/* 设置分区宽度跟随设置弹窗(近乎满视口),故这里用视口断点而非容器查询 */
 @media (max-width: 760px) { [data-eterna-compaction] .ec-cards { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 640px) { [data-eterna-compaction] .ec-cards { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { [data-eterna-compaction] * { animation: none !important; transition: none !important; } }
@@ -188,7 +189,7 @@ const CSS = `
 [data-eterna-compaction='announcement-row'] { margin: var(--et-space-2) 0; font-family: var(--et-font-body); font-size: var(--et-text-meta); color: var(--et-muted); }
 [data-eterna-compaction='announcement-toggle'] { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 0; background: none; color: var(--et-muted); font: inherit; cursor: pointer; }
 [data-eterna-compaction='announcement-toggle']:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 1px; }
-[data-eterna-compaction='announcement-toggle']:hover { color: var(--et-fg-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-compaction='announcement-toggle']:hover { color: var(--et-fg-2); } }
 [data-eterna-compaction='announcement-count'],
 [data-eterna-compaction='announcement-saved'] { font-weight: var(--et-weight-display); color: var(--et-fg-2); font-variant-numeric: tabular-nums; }
 [data-eterna-compaction='announcement-failed'] { color: var(--et-danger); }
@@ -431,7 +432,7 @@ interface ClientContext {
   /** M-C4 公告行:Conversation 事件累计器注册(memory sources 同款结构子集)。 */
   readonly uiConversation?: { readonly events: { register(definition: unknown): () => void } }
   /** M-C4 公告行「查看详情」跳转(memory sources 同款结构子集)。 */
-  readonly layout?: { readonly selectMainPanel: (key: string) => void }
+  readonly layout?: { readonly selectPanel: (key: string | null) => void }
 }
 
 function injectCompactionStyles(doc: Document = document): void {
@@ -466,7 +467,7 @@ export function apply(ctx: ClientContext): () => void {
       locale: NS,
       inject: () => ({
         t,
-        ...(ctx.layout !== undefined ? { openPanel: (): void => { ctx.layout!.selectMainPanel(PANEL_MAIN_KEY) } } : {}),
+        ...(ctx.layout !== undefined ? { openPanel: (): void => { ctx.layout!.selectPanel(PANEL_MAIN_KEY) } } : {}),
       }),
     }, CompactionAnnouncementTailEntry))
   }

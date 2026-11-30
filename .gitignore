@@ -69,3 +69,6 @@ gui-test-screenshots/**/profile*
 
 # 思考强度回放语料(生产日志抽样,永不入库)
 corpus/
+
+# 移动端基线:设备截图按次生成,体积大;只保留数据证据 JSON
+/gui-test-screenshots/mobile-baseline/*/

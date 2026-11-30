@@ -41,9 +41,9 @@ export interface ConnectionFace {
   }
 }
 
-/** 主面板切换(usage-stats/access 同款结构子集;Sources 行「跳转面板」用)。 */
+/** 主面板切换(usage-stats/access 同款结构子集;Sources 行「跳转面板」用;rc.5 ILayout 真名 selectPanel)。 */
 export interface LayoutFace {
-  readonly selectMainPanel: (key: string) => void
+  readonly selectPanel: (key: string | null) => void
 }
 
 /**

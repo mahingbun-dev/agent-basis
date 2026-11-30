@@ -329,7 +329,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // 真值文件(readEntryText 以 anchors[0].file 全文为值)。
     anchors: [
       { file: 'packages/domain-expert/persona.md', line: 1, contains: '# 领域专家开发助手' },
-      { file: WEB_PATCH, line: 845, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 852, contains: 'prefix: !!js' },
     ],
     note: '创建器人格整文件值(模板行 prefix 用 !!js 从 @eterna/domain-expert/persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「领域专家开发助手」预设的人格前缀:访谈优先、安装前必须用户明确同意、需要界面时如实说明个人层不支持 dsh.client、停用/删除会注销预设并让已有会话不可恢复。只影响选择了该预设的会话。',

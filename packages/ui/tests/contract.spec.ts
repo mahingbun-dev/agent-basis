@@ -303,9 +303,12 @@ describe('共享基础件必须在应用内真实生效', () => {
   it('把组件类限定在作用域内是有意为之：根节点必须能承接该标识', () => {
     // 组件的选择器前缀统一，才能被 body 上的单一标识覆盖。
     // 跳过 @media/@keyframes 容器与 keyframes 内的百分比步骤选择器。
+    // 先剥注释：规则前常有一行说明，把注释算进「选择器」会误判为未限作用域
+    // (实测：降动效块里 .et-row:hover 上方那条注释)。
+    const css = COMPONENT_CSS.replace(/\/\*[\s\S]*?\*\//gu, '')
     const selectors: string[] = []
     let inAtRule = 0
-    for (const match of COMPONENT_CSS.matchAll(/([^{}]+)\{/gu)) {
+    for (const match of css.matchAll(/([^{}]+)\{/gu)) {
       const selector = match[1]!.trim()
       if (selector.startsWith('@')) { inAtRule += 1; continue }
       if (inAtRule > 0 && /^[0-9]+(%|\b)/u.test(selector)) continue

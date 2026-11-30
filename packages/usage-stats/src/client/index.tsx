@@ -27,6 +27,11 @@ const CSS = `
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
+  /* 容器查询宿主:本面板会挂到右栏窄列/主区/全屏面板三种宽度,视口断点在该场景
+     下失准(iPad 834 时主区仅约 478px,视口却 ≥768)。此根元素无 position:fixed
+     后代,inline-size containment 不会改变任何浮层定位。 */
+  container-type: inline-size;
+  container-name: eterna-usage-stats;
   max-width: none;
   margin: 0 auto;
   padding: 48px 48px 96px;
@@ -64,13 +69,16 @@ const CSS = `
 [data-eterna-usage-stats] tr:last-child td { border-bottom: 0; }
 [data-eterna-usage-stats] .us-empty { padding: var(--et-space-24) var(--et-space-6); text-align: center; color: var(--et-muted); }
 [data-eterna-usage-stats] .us-error { padding: 24px 0; color: var(--et-danger); }
-@media (max-width: 1100px) {
+/* 面板内降级一律用容器查询(56 号 §8:视口断点只有页面级才准)。本面可能出现在
+   主区、右栏窄列或全屏面板,视口宽度与内容宽度无关;沿用 1100/640 两个档位,
+   但判定基准换成容器自身宽度。 */
+@container eterna-usage-stats (max-width: 1100px) {
   [data-eterna-usage-stats] { padding: var(--et-space-8) var(--et-space-6) var(--et-space-12); }
   [data-eterna-usage-stats] .us-cards { grid-template-columns: 1fr 1fr; }
   [data-eterna-usage-stats] .us-grid { grid-template-columns: 1fr; }
   [data-eterna-usage-stats] .us-chart { height: 180px; }
 }
-@media (max-width: 640px) {
+@container eterna-usage-stats (max-width: 640px) {
   [data-eterna-usage-stats] { padding: var(--et-space-6) var(--et-space-4) var(--et-space-12); }
   [data-eterna-usage-stats] .us-title { font-size: var(--et-text-h3); }
   [data-eterna-usage-stats] .us-cards { grid-template-columns: 1fr 1fr; gap: var(--et-space-3); }
@@ -223,7 +231,7 @@ export function UsageStatsPage(props: UsageStatsPageProps): React.JSX.Element {
 interface ClientContext {
   readonly slots: { inject(slot: string, contribute: () => (() => void) | Generator<() => void>): () => void; register(options: Record<string, unknown>, component: unknown): () => void }
   readonly locale: { register(ns: string, dictionaries: Record<string, Record<string, string>>): () => void; bind(ns: string): (key: string) => string }
-  readonly layout: { selectMainPanel(key: string): void }
+  readonly layout: { selectPanel(key: string): void }
   readonly connection: { rpc: { call(channel: string, endpoint: string, payload: unknown): Promise<{ ok: boolean; value?: unknown; error?: { code?: string; message?: string } }> } }
 }
 

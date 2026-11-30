@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  原生壳的基础色(56 号 §10)。
+
+  与 packages/ui/src/tokens.ts 的 et-bg / et-accent 令牌保持同值:这里是 Android
+  Activity 主题与状态栏的取色,发生在 WebView 挂载之前(启动画面期间),拿不到
+  Web 层的 CSS 变量,只能落成资源值。alter 令牌时两处要一起改——这是本仓库唯一
+  允许写死品牌色值的原生位置(Web 侧的令牌纪律由 lint-ui-tokens 把关)。
+
+  注意:XML 注释内不能出现双连字符,故下方注释以令牌名(不带前缀)指代。
+-->
+<resources>
+    <!-- et-bg:宣纸画布 -->
+    <color name="eternaCanvas">#f4f2ec</color>
+    <!-- et-surface -->
+    <color name="eternaSurface">#fbfaf6</color>
+    <!-- et-accent:黛青 -->
+    <color name="eternaAccent">#2b6272</color>
+
+    <!-- AppCompat 主题要求的三个色位 -->
+    <color name="colorPrimary">#2b6272</color>
+    <color name="colorPrimaryDark">#f4f2ec</color>
+    <color name="colorAccent">#2b6272</color>
+</resources>

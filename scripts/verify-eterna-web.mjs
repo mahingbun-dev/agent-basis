@@ -60,14 +60,15 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
 // 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
 // 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
-const EXPECTED_HOST_ENTRIES = 236
+// 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
+const EXPECTED_HOST_ENTRIES = 237
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
 /** T36 固定产品客户端包（super 全挂、web 少 workbench：按本形态实际挂载取子集）。 */
 const T36_PRODUCT_CLIENT_PACKAGES = [
   'access', 'attachments', 'brand', 'compaction', 'llm-doctor',
-  'memory', 'panel', 'prompt-studio', 'usage-stats', 'workbench',
+  'memory', 'mobile', 'panel', 'prompt-studio', 'usage-stats', 'workbench',
 ]
 /** 可选：设为目录时由本脚本落脱敏证据（inventory/boot 日志/槽位报告）。 */
 const EVIDENCE_DIR = process.env.ETERNA_EVIDENCE_DIR
@@ -155,6 +156,8 @@ const HOST_KEPT_ROWS = [
   // 参谋面板（2026-11-24 54 号 P9 生产挂载：右栏「参谋」tab + 三入口 + 回写条；
   // @eterna/adviser 双面包，行在 insert 块末）
   'eterna-adviser',
+  // 移动端适配层（2026-11-30 56 号：shell.bottom 底部导航 + 设备/键盘/返回仲裁）
+  'eterna-mobile',
   // 实时评测（2026-11-25 56 号 P0 生产挂载：右栏「评测」tab + 只读快照端点；
   // @eterna/session-eval 双面包）。必须列在这里：只查「无 failed 行」漏得掉
   // fiberPhase=null（导入失败的行 enabled=true 但从未激活，2026-11-25 首轮实测：
@@ -267,7 +270,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-web: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'access', 'usage-stats', 'panel', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }

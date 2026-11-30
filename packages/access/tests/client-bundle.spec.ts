@@ -198,7 +198,7 @@ async function loadBundle(role: string | undefined): Promise<Harness> {
       setLocale: () => undefined,
     },
     theme: { getTheme: () => ({ preference: 'system' }), setTheme: () => undefined },
-    layout: { selectMainPanel: () => undefined },
+    layout: { selectPanel: () => undefined },
     uiWorkspace: undefined,
     sessions: undefined,
     configForms: undefined,

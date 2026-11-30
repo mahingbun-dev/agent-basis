@@ -20,7 +20,7 @@ const CSS = `
   cursor: pointer;
   transition: color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-attach='button']:hover:not(:disabled) { color: var(--et-fg-2); background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-attach='button']:hover:not(:disabled) { color: var(--et-fg-2); background: var(--et-surface-2); } }
 [data-eterna-attach='button']:disabled { color: var(--et-muted); opacity: 0.5; cursor: default; }
 [data-eterna-attach='button']:focus-visible {
   outline: none;
@@ -50,8 +50,8 @@ const CSS = `
   transition: opacity var(--et-motion-fast) var(--et-ease);
   z-index: 1;
 }
-[data-eterna-attach='tooltip']:hover::after,
 [data-eterna-attach='tooltip']:focus-within::after { opacity: 1; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-attach='tooltip']:hover::after { opacity: 1; } }
 
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-attach='button'] { transition: none; }

@@ -71,12 +71,16 @@ const CSS = `
   color: var(--et-accent-on);
   box-shadow: var(--et-shadow-r1);
 }
-[data-eterna-presence='page'] [data-action][data-primary='true']:hover:not(:disabled) {
-  background: var(--et-accent-fill-hover);
-  border-color: var(--et-accent-fill-hover);
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-presence='page'] [data-action][data-primary='true']:hover:not(:disabled) {
+    background: var(--et-accent-fill-hover);
+    border-color: var(--et-accent-fill-hover);
+  }
 }
-[data-eterna-presence='page'] [data-action]:hover:not(:disabled):not([data-primary='true']) {
-  background: var(--et-surface-2);
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-presence='page'] [data-action]:hover:not(:disabled):not([data-primary='true']) {
+    background: var(--et-surface-2);
+  }
 }
 /* 幽灵档(data-ghost):无边框、muted 字(「刷新」「仅确认收到」这类) */
 [data-eterna-presence='page'] [data-action][data-ghost='true'] {

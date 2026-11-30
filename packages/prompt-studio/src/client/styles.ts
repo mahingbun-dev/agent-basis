@@ -21,10 +21,17 @@ const CSS = `
   overflow-x: hidden;
   scrollbar-gutter: stable;
   display: block;
-  /* 页面 gutter 与 panel/usage-stats 同档:48 / 48 / 96;断点内距见文末 1100/640。
-     (曾误写成嵌套 var():var() 名字位必须是自定义属性名,整条声明在计算期失效
-     回退 initial,padding 实测 0,页头与三栏全部贴边,2026-11-26 用户报障) */
-  padding: 48px 48px 96px;
+  /* 容器查询宿主(56 号 §8):工坊会挂到主区/全屏面板,视口宽与内容宽无关。
+     iPad 834 竖屏下主区仅约 478px,此前用视口断点导致内容被裁 137px;
+     本根无 position:fixed 后代,inline-size containment 无副作用。 */
+  container-type: inline-size;
+  container-name: eterna-studio;
+  /* 页面 gutter 与 panel/usage-stats 同档:48 / 48 / 96(断点内距见文末 1100/640)。
+     两处历史缺陷在此收口:① 曾写成 var(var(--et-text-h1))——嵌套 var() 的名字位
+     必须是自定义属性名,整条声明在计算期失效回退 initial,padding 实测 0、页头与
+     三栏全部贴边(2026-11-26 用户报障);② 后续用字面 48px 修补,绕过了令牌纪律。
+     现统一为令牌:--et-space-12 = 48px;末位 96px 无同值令牌,保留字面值。 */
+  padding: var(--et-space-12) var(--et-space-12) 96px;
   max-width: none;
   margin: 0 auto;
   font-family: var(--et-font-body);
@@ -50,7 +57,7 @@ const CSS = `
   color: var(--et-fg); background: var(--et-surface); cursor: pointer; white-space: nowrap;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-t7-refresh]:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-t7-refresh]:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 
 /* —— 大数字瓦片 —— */
 [data-t7-stat-row] { display: flex; align-items: baseline; gap: 36px; margin: var(--et-space-5) 0 var(--et-space-6); flex-wrap: wrap; }
@@ -116,7 +123,7 @@ const CSS = `
   color: var(--et-accent-on);
   background: var(--et-accent-fill); border: 0; border-radius: var(--et-radius-md);
 }
-[data-t7-save-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-t7-save-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-t7-save-btn]:disabled { opacity: 0.45; cursor: default; }
 
 /* —— 写结果(就地展示) —— */
@@ -176,14 +183,14 @@ const CSS = `
   color: var(--et-accent-on);
   background: var(--et-accent-fill); border: 0; border-radius: var(--et-radius-md);
 }
-[data-t7-approve-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-t7-approve-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-t7-approve-btn]:disabled, [data-t7-reject-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-t7-reject-btn] {
   padding: 0 var(--et-space-4); height: 40px; min-height: 40px; font: inherit; font-size: var(--et-text-body); cursor: pointer;
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-t7-reject-btn]:hover:not(:disabled) { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-t7-reject-btn]:hover:not(:disabled) { background: var(--et-surface-2); } }
 
 /* —— 版本列表 —— */
 [data-t7-version-list] {
@@ -210,12 +217,16 @@ const CSS = `
   color: var(--et-accent); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-t7-version-toggle]:hover, [data-t7-load-btn]:hover, [data-t7-diff-btn]:hover:not(:disabled),
-[data-t7-export-btn]:hover:not(:disabled) { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) {
+  [data-t7-version-toggle]:hover, [data-t7-load-btn]:hover, [data-t7-diff-btn]:hover:not(:disabled),
+  [data-t7-export-btn]:hover:not(:disabled) { background: var(--et-surface-2); }
+}
 [data-t7-diff-btn]:disabled, [data-t7-export-btn]:disabled { opacity: 0.45; cursor: default; }
-[data-t7-rollback-btn]:hover:not(:disabled) {
-  color: var(--et-warn);
-  background: color-mix(in srgb, var(--et-warn) 10%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  [data-t7-rollback-btn]:hover:not(:disabled) {
+    color: var(--et-warn);
+    background: color-mix(in srgb, var(--et-warn) 10%, transparent);
+  }
 }
 [data-t7-rollback-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-t7-version-content] {
@@ -242,7 +253,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-t7-diff-close]:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-t7-diff-close]:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-t7-diff-note] { margin: 0; font-size: var(--et-text-meta); color: var(--et-muted); }
 [data-t7-diff-identical] { margin: 0; font-size: var(--et-text-meta); color: var(--et-muted); }
 [data-t7-diff-body] {
@@ -276,8 +287,10 @@ const CSS = `
   color: var(--et-accent); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-t7-export-latest]:hover:not(:disabled), [data-t7-import-btn]:hover:not(:disabled) {
-  background: var(--et-surface-2);
+@media (hover: hover) and (pointer: fine) {
+  [data-t7-export-latest]:hover:not(:disabled), [data-t7-import-btn]:hover:not(:disabled) {
+    background: var(--et-surface-2);
+  }
 }
 [data-t7-export-latest]:disabled, [data-t7-import-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-t7-export-status], [data-t7-import-meta] {
@@ -308,10 +321,12 @@ const CSS = `
 }
 [data-ps-entry-list] > li:last-child [data-ps-entry-row] { border-bottom: 0; }
 [data-ps-entry-row][data-ps-selected='true'] { background: var(--et-surface-2); }
-[data-ps-entry-row]:hover [data-ps-entry-row-id],
 [data-ps-entry-row][data-ps-selected='true'] [data-ps-entry-row-id] {
   color: var(--et-accent);
 }
+@media (hover: hover) and (pointer: fine) { [data-ps-entry-row]:hover [data-ps-entry-row-id] {
+  color: var(--et-accent);
+} }
 [data-ps-entry-row-id] {
   font-size: var(--et-text-caption); font-weight: var(--et-weight-display); color: var(--et-fg); overflow-wrap: anywhere;
 }
@@ -491,7 +506,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-ps-snapshot-back]:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-ps-snapshot-back]:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 /* 导入区并入版本 tab:与导出行之间以虚线分隔 */
 [data-ps-transfer-inline] { margin: 4px 0 0; padding: 10px 0 0; border-top: 1px dashed var(--et-border-soft); }
 
@@ -521,7 +536,7 @@ const CSS = `
   color: var(--et-fg);
   background: transparent; border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-ps-ai-polish-btn]:hover:not(:disabled) { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-ps-ai-polish-btn]:hover:not(:disabled) { background: var(--et-surface-2); } }
 [data-ps-ai-polish-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-ps-ai-error] {
   margin: 0; font-size: var(--et-text-caption); line-height: 20px;
@@ -559,14 +574,14 @@ const CSS = `
   color: var(--et-accent-on);
   background: var(--et-accent-fill); border: 0; border-radius: var(--et-radius-md);
 }
-[data-ps-ai-propose-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-ps-ai-propose-btn]:hover:not(:disabled) { background: var(--et-accent-fill-hover); } }
 [data-ps-ai-propose-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-ps-ai-discard-btn] {
   padding: 0 var(--et-space-4); height: 40px; min-height: 40px; font: inherit; font-size: var(--et-text-body); cursor: pointer;
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-ps-ai-discard-btn]:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-ps-ai-discard-btn]:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-ps-ai-discard-btn]:disabled { opacity: 0.45; cursor: default; }
 
 /* —— AI 审核报告卡(T3.3:问题清单+建议列表;仅展示不拦截,对照润色建议稿卡形态) —— */
@@ -576,7 +591,7 @@ const CSS = `
   color: var(--et-fg);
   background: transparent; border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-ps-ai-review-btn]:hover:not(:disabled) { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-ps-ai-review-btn]:hover:not(:disabled) { background: var(--et-surface-2); } }
 [data-ps-ai-review-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-ps-ai-review-error] {
   margin: 0; font-size: var(--et-text-caption); line-height: 20px;
@@ -598,7 +613,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-ps-ai-review-close-btn]:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-ps-ai-review-close-btn]:hover:not(:disabled) { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-ps-ai-review-close-btn]:disabled { opacity: 0.45; cursor: default; }
 [data-ps-ai-review-summary] {
   font-size: var(--et-text-meta); color: var(--et-fg-2);
@@ -683,6 +698,13 @@ const CSS = `
   margin: 0 0 var(--et-space-2); font-size: var(--et-text-caption); font-weight: var(--et-weight-emphasis);
   letter-spacing: var(--et-tracking-caps); color: var(--et-accent);
 }
+.ps-page-actions { flex: none; display: flex; gap: 10px; padding-top: 4px; }
+.ps-page-actions [data-t7-refresh] {
+  padding: 7px 16px; font-size: var(--et-text-caption);
+  color: var(--et-fg-2); background: transparent;
+  border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
+}
+@media (hover: hover) and (pointer: fine) { .ps-page-actions [data-t7-refresh]:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 .ps-page-actions { flex: none; display: flex; gap: var(--et-space-2); padding-top: 0; }
 
 [data-ps-workspace] {
@@ -723,8 +745,17 @@ const CSS = `
   color: var(--et-fg); background: var(--et-surface-3);
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-ps-search]:hover { border-color: var(--et-fg-2); }
+/* 粗指针下输入框加高到 44(56 号 §3 最小命中):40px 是桌面鼠标档。输入框不能靠
+   ::after 外扩(会挡住输入区),只能加高。 */
+@media (pointer: coarse) {
+  [data-ps-search], [data-t7-save-summary] { height: 44px; }
+  /* 折叠标题(summary)默认只有文字高(约 22px),触屏上够不到 44。加高自身:
+     summary 是块级行元素,加 min-height 不影响横向布局。 */
+  [data-t7-studio-root] summary,
+  [data-t7-trace-root] summary { min-height: 44px; display: flex; align-items: center; }
+}
 [data-ps-search]::placeholder { color: var(--et-muted); }
+@media (hover: hover) and (pointer: fine) { [data-ps-search]:hover { border-color: var(--et-fg-2); } }
 .ps-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
 .ps-chip {
   height: 32px; padding: 0 var(--et-space-3); border-radius: var(--et-radius-pill);
@@ -732,7 +763,7 @@ const CSS = `
   color: var(--et-muted); font: inherit; font-size: var(--et-text-meta); font-weight: var(--et-weight-body);
   cursor: pointer;
 }
-.ps-chip:hover { border-color: var(--et-fg-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { .ps-chip:hover { border-color: var(--et-fg-2); color: var(--et-fg); } }
 .ps-chip[aria-pressed='true'] {
   background: var(--et-accent-soft); border-color: transparent; color: var(--et-accent-hover); font-weight: var(--et-weight-display);
 }
@@ -781,7 +812,7 @@ const CSS = `
   font: inherit; font-size: var(--et-text-caption); font-weight: var(--et-weight-body); white-space: nowrap;
   cursor: pointer;
 }
-.ps-tab:hover { color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { .ps-tab:hover { color: var(--et-fg); } }
 .ps-tab[aria-selected='true'] { background: var(--et-surface); color: var(--et-fg); font-weight: var(--et-weight-display); border: 1px solid var(--et-border-soft); }
 .ps-tab-count { font-size: var(--et-text-meta); color: var(--et-muted); font-variant-numeric: tabular-nums; }
 .ps-tab[aria-selected='true'] .ps-tab-count { color: var(--et-accent); }
@@ -815,7 +846,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-md);
 }
-[data-ps-editor-reset]:hover:not(:disabled) { background: var(--et-surface); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-ps-editor-reset]:hover:not(:disabled) { background: var(--et-surface); color: var(--et-fg); } }
 [data-ps-editor-reset]:disabled { opacity: 0.45; cursor: default; }
 .ps-editor-foot [data-t7-save-summary] { flex: 1 1 160px; min-width: 0; }
 
@@ -839,7 +870,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-.ps-compare-swap:hover, .ps-compare-reset:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { .ps-compare-swap:hover, .ps-compare-reset:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 .ps-compare-stat {
   margin-left: auto; display: inline-flex; align-items: center; gap: 8px; padding-bottom: 8px;
   font-size: var(--et-text-meta); color: var(--et-muted); white-space: nowrap;
@@ -963,8 +994,10 @@ const CSS = `
   background: var(--et-surface); /* 不透明表面:sticky 悬浮层不得透出下层内容 */
 }
 
-/* —— 响应式(640px 断点单列自适应;布局本就单列,收边距与字号) —— */
-@media (max-width: 640px) {
+/* —— 响应式(容器宽度 640 以下单列自适应;布局本就单列,收边距与字号) ——
+   用容器查询而非视口断点:iPad 834 竖屏主区约 478px,视口仍 ≥768,媒体查询不触发,
+   内容被裁 137px(56 号 §8 实证反例)。 */
+@container eterna-studio (max-width: 640px) {
   [data-t7-studio-root], [data-t7-trace-root] { padding: var(--et-space-6) var(--et-space-4) var(--et-space-12); }
   [data-t7-heading] { font-size: var(--et-text-h3); line-height: var(--et-leading-tight); }
   [data-t7-stat-row] { gap: var(--et-space-5); }
@@ -986,9 +1019,12 @@ const CSS = `
   border-radius: var(--et-radius-md); box-shadow: var(--et-shadow-r1);
   transition: border-color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
 }
+[data-t7-session-item]:last-child { border-bottom: 1px solid var(--et-border-soft); padding-bottom: 16px; }
+@media (hover: hover) and (pointer: fine) { [data-t7-session-item]:hover { border-color: var(--et-border); background: var(--et-surface-2); } }
+@media (hover: hover) and (pointer: fine) { [data-t7-session-item]:hover [data-t7-session-id] { color: var(--et-accent); } }
 [data-t7-session-item]:last-child { border-bottom: 1px solid var(--et-border-soft); padding-bottom: var(--et-space-4); }
-[data-t7-session-item]:hover { border-color: var(--et-border); background: var(--et-surface-2); }
-[data-t7-session-item]:hover [data-t7-session-id] { color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-t7-session-item]:hover { border-color: var(--et-border); background: var(--et-surface-2); } }
+@media (hover: hover) and (pointer: fine) { [data-t7-session-item]:hover [data-t7-session-id] { color: var(--et-accent); } }
 [data-t7-session-id] { font-size: var(--et-text-caption); font-weight: var(--et-weight-display); color: var(--et-fg); overflow-wrap: anywhere; }
 [data-t7-session-metrics] {
   display: flex; gap: 14px; flex-wrap: wrap; font-size: var(--et-text-meta);
@@ -1003,7 +1039,7 @@ const CSS = `
   color: var(--et-fg-2); background: transparent;
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-t7-trace-back]:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-t7-trace-back]:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-t7-trace-session-id] { font-size: var(--et-text-caption); font-weight: var(--et-weight-display); color: var(--et-fg); overflow-wrap: anywhere; }
 [data-t7-trace-events] { font-size: var(--et-text-meta); color: var(--et-muted); }
 [data-t7-trace-turns] { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 16px; align-items: start; }
@@ -1062,7 +1098,7 @@ const CSS = `
   font-size: var(--et-text-caption); font-weight: var(--et-weight-display); color: var(--et-fg);
   overflow-wrap: anywhere;
 }
-[data-t7-session-item]:hover [data-t7-session-title] { color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-t7-session-item]:hover [data-t7-session-title] { color: var(--et-accent); } }
 
 /* 详情头:标题 + 会话 id + 元信息行 */
 [data-t7-trace-session-title] {
@@ -1354,7 +1390,7 @@ const CSS = `
   transition: transform var(--et-motion-fast) var(--et-ease);
 }
 [data-t7-replay-turn][open] > [data-t7-replay-summary]::before { transform: rotate(90deg); }
-[data-t7-replay-summary]:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-t7-replay-summary]:hover { background: var(--et-surface-2); } }
 [data-t7-replay-summary]:focus-visible { outline: 2px solid var(--et-accent); outline-offset: -2px; }
 [data-t7-replay-body] { padding: 0 16px 16px; border-top: 1px solid var(--et-border-soft); }
 [data-t7-replay-steps] { display: flex; flex-direction: column; margin-top: 10px; }
@@ -1381,13 +1417,15 @@ const CSS = `
   border-radius: var(--et-radius-sm); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-/* —— 循环轨迹:分析视图响应式(档位与 用量统计 一致:1100 两列 / 760 两列紧凑 / 640 不塌单列) —— */
-@media (max-width: 1100px) {
+/* —— 循环轨迹:分析视图响应式(档位与 用量统计 一致:1100 两列 / 760 两列紧凑 / 640 不塌单列)
+   判定基准一律是**容器**宽度(工坊自身),不是视口:工坊会挂到主区或全屏面板,
+   iPad 834 竖屏下主区仅约 478px,用视口断点会漏判(56 号 §8)。 */
+@container eterna-studio (max-width: 1100px) {
   [data-t7-tiles] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-t7-chart-bars] { height: 180px; }
 }
-/* 760px:瓦片两列紧凑(同 .us-cards),逐轮 token 条与重复行纵向堆叠 */
-@media (max-width: 760px) {
+/* <760:瓦片两列紧凑(同 .us-cards),逐轮 token 条与重复行纵向堆叠 */
+@container eterna-studio (max-width: 760px) {
   [data-t7-tiles] { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--et-space-3); }
   [data-t7-tile] { padding: var(--et-space-3); }
   [data-t7-tile-value] { font-size: var(--et-text-lead); }
@@ -1403,14 +1441,13 @@ const CSS = `
   }
   [data-t7-replay-step-names] { grid-column: 1 / -1; }
 }
-/* 640px:保持两列(与用量统计同),仅收紧内距与标题档 */
-@media (max-width: 640px) {
+/* <640:保持两列(与用量统计同),仅收紧内距与标题档 */
+@container eterna-studio (max-width: 640px) {
   [data-t7-layer-title] { font-size: var(--et-text-lead); }
   [data-t7-layer] [data-t7-section-title] { font-size: var(--et-text-body); }
   [data-t7-finding] { padding: var(--et-space-3); border-left-width: 2px; }
   [data-t7-turn-legend] { gap: 10px; }
 }
-
 
 @media (prefers-reduced-motion: reduce) {
   [data-t7-studio-root] button,
@@ -1419,7 +1456,7 @@ const CSS = `
   [data-t7-studio-root] textarea,
   [data-t7-studio-root] select { transition: none; }
 }
-@media (max-width: 1100px) {
+@container eterna-studio (max-width: 1100px) {
   [data-t7-studio-root], [data-t7-trace-root] { padding: var(--et-space-8) var(--et-space-6) var(--et-space-12); }
   [data-ps-group-nav] { grid-template-columns: 1fr; }
   [data-t7-session-list] { grid-template-columns: 1fr; }
@@ -1429,14 +1466,14 @@ const CSS = `
   [data-ps-ai-panel] { grid-column: 1 / -1; }
   .ps-library-list { max-height: 420px; }
 }
-@media (max-width: 760px) {
+@container eterna-studio (max-width: 760px) {
   /* 两栏 → 单列:库/编辑器/AI 依次纵向堆叠 */
   [data-ps-workspace] { grid-template-columns: 1fr; }
   .ps-page-head { flex-direction: column; gap: var(--et-space-3); }
   .ps-page-actions { padding-top: 0; }
   .ps-compare-grid { grid-template-columns: 1fr; row-gap: 1px; }
 }
-@media (max-width: 640px) {
+@container eterna-studio (max-width: 640px) {
   [data-t7-studio-root], [data-t7-trace-root] { padding: var(--et-space-6) var(--et-space-4) 48px; }
   [data-t7-heading] { font-size: var(--et-text-h3); line-height: var(--et-leading-tight); }
 }

@@ -48,6 +48,10 @@ const CSS = `
   font-size: var(--et-text-caption);
   line-height: var(--et-leading-body);
   overflow-y: auto;
+  /* 容器查询宿主:参谋常驻右栏(300–420px 窄列),视口宽度无法反映真实可用宽度。
+     本面无 position:fixed 后代,inline-size containment 不改变任何浮层定位。 */
+  container-type: inline-size;
+  container-name: eterna-adviser;
 }
 [data-eterna-adviser='panel'] h2 {
   display: flex;
@@ -106,9 +110,11 @@ const CSS = `
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-row:hover {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-row:hover {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+  }
 }
 .et-adviser-row:focus-visible {
   outline: none;
@@ -225,10 +231,12 @@ const CSS = `
   box-shadow: var(--et-shadow-raised);
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-selection-action:hover {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
-  color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-selection-action:hover {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+    color: var(--et-accent);
+  }
 }
 .et-adviser-selection-action:focus-visible {
   outline: none;
@@ -276,9 +284,11 @@ const CSS = `
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-model-chip:hover:not(:disabled) {
-  border-color: var(--et-accent);
-  color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-model-chip:hover:not(:disabled) {
+    border-color: var(--et-accent);
+    color: var(--et-accent);
+  }
 }
 .et-adviser-model-chip:focus-visible {
   outline: none;
@@ -353,9 +363,11 @@ const CSS = `
   min-height: 36px;
   font-size: var(--et-text-caption);
 }
-.et-adviser-model-row:hover:not(:disabled),
-.et-adviser-model-effort:hover:not(:disabled) {
-  background: var(--et-surface-2);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-model-row:hover:not(:disabled),
+  .et-adviser-model-effort:hover:not(:disabled) {
+    background: var(--et-surface-2);
+  }
 }
 .et-adviser-model-row:focus-visible,
 .et-adviser-model-effort:focus-visible {
@@ -413,9 +425,11 @@ const CSS = `
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease);
 }
-.et-adviser-button:hover:not(:disabled) {
-  background: var(--et-surface-2);
-  border-color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-button:hover:not(:disabled) {
+    background: var(--et-surface-2);
+    border-color: var(--et-accent);
+  }
 }
 .et-adviser-button:focus-visible {
   outline: none;
@@ -430,11 +444,14 @@ const CSS = `
   background: var(--et-accent-fill);
   color: var(--et-accent-on);
 }
-.et-adviser-button--primary:hover:not(:disabled) {
-  background: var(--et-accent-fill-hover);
+@media (hover: hover) and (pointer: fine) {
+  .et-adviser-button--primary:hover:not(:disabled) {
+    background: var(--et-accent-fill-hover);
+  }
 }
 
-@media (max-width: 640px) {
+/* 容器查询(56 号 §8:面板内降级以内容宽度为准,不用视口断点)。 */
+@container eterna-adviser (max-width: 640px) {
   [data-eterna-adviser='panel'] { padding: var(--et-space-4); }
 }
 
@@ -445,7 +462,11 @@ const CSS = `
 
 /** 注入参谋面板样式;返回撤销函数。 */
 export function injectAdviserStyles(): () => void {
-  const disposeTokens = injectDesignTokens()
+  // bridge:true 是硬契约(2026-11-30 契约化):无参调用会把共享令牌节点
+  // (#eterna-ui-tokens)的内容换成独立页令牌,disposer 还会把它整个删掉——
+  // 若本包先于其它包物化,暖玉桥接与 [data-eterna-ui] 基础件全产品丢失。
+  // 本包只需令牌,不需要落 body 标识(标识由任一 bridge 调用方落一次)。
+  const disposeTokens = injectDesignTokens({ bridge: true })
   const style = document.createElement('style')
   style.dataset.eternaAdviser = ''
   style.textContent = CSS

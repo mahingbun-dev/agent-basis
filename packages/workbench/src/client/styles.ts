@@ -26,6 +26,11 @@ const CSS = `
   line-height: var(--et-leading-body);
   color: var(--et-fg-2);
   min-width: 0;
+  /* 容器查询宿主(56 号 §8):工作台挂主区/全屏面板,视口宽与内容宽无关。
+     inline-size containment 会改写后代 position:fixed 的定位基准 —— 本面的唯一
+     fixed 元素(replay-backdrop)已改 absolute,故此处安全;新增浮层须同样避开 fixed。 */
+  container-type: inline-size;
+  container-name: eterna-workbench;
 }
 /* 头部(标题/Attention 横幅/tab 条)固定不滚,正文独立滚动——滚动容器带
  * padding 会让 sticky 吸在 padding 下沿,内容从 tab 上方穿出(2026-11-19 线上
@@ -101,10 +106,12 @@ const CSS = `
   transition: border-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
 }
 [data-eterna-workbench='open-master'] svg { color: var(--et-muted); flex: none; }
-[data-eterna-workbench='open-master']:hover {
-  border-color: var(--et-accent); color: var(--et-accent); background: var(--et-accent-soft);
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-workbench='open-master']:hover {
+    border-color: var(--et-accent); color: var(--et-accent); background: var(--et-accent-soft);
+  }
 }
-[data-eterna-workbench='open-master']:hover svg { color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='open-master']:hover svg { color: var(--et-accent); } }
 [data-eterna-workbench='sse-chip'] {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: var(--et-text-micro); color: var(--et-success);
@@ -118,7 +125,7 @@ const CSS = `
   color: var(--et-fg-2); background: var(--et-surface);
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
 }
-[data-eterna-workbench='retry']:hover { border-color: var(--et-accent); color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='retry']:hover { border-color: var(--et-accent); color: var(--et-accent); } }
 [data-eterna-workbench='placeholder'] { color: var(--et-muted); font-size: var(--et-text-caption); padding: var(--et-space-4) 0; }
 
 /* —— 视图骨架(view/view-head/kicker/view-desc/sub-h,原型 03)—— */
@@ -150,8 +157,10 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   font-size: var(--et-text-body); color: var(--et-fg-2);
   background: transparent; border: none; cursor: pointer; font-family: inherit;
 }
-[data-eterna-workbench='view-nav'] a:hover,
-[data-eterna-workbench='view-nav'] [data-eterna-workbench='view-tab']:hover { color: var(--et-accent); background: var(--et-accent-soft); text-decoration: none; }
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-workbench='view-nav'] a:hover,
+  [data-eterna-workbench='view-nav'] [data-eterna-workbench='view-tab']:hover { color: var(--et-accent); background: var(--et-accent-soft); text-decoration: none; }
+}
 [data-eterna-workbench='view-nav'] [data-eterna-workbench='view-tab']:focus-visible { outline: var(--et-focus-ring, 2px solid var(--et-accent)); outline-offset: 2px; }
 [data-eterna-workbench='view-nav'] [data-eterna-workbench='view-tab'][data-eterna-workbench-view-active] {
   color: var(--et-accent); background: var(--et-accent-soft); font-weight: var(--et-weight-display);
@@ -169,7 +178,7 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   border: 1px solid var(--et-border); background: var(--et-surface); color: var(--et-fg-2);
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
 }
-[data-eterna-workbench='chip']:hover { border-color: var(--et-accent); color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='chip']:hover { border-color: var(--et-accent); color: var(--et-accent); } }
 [data-eterna-workbench='chip'][data-eterna-workbench-on='true'] {
   border-color: var(--et-accent); color: var(--et-accent);
   background: var(--et-accent-soft); font-weight: var(--et-weight-display);
@@ -278,7 +287,7 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   font-size: var(--et-text-caption); color: var(--et-fg-2);
 }
 [data-eterna-workbench='log-entry'] > summary::-webkit-details-marker { display: none; }
-[data-eterna-workbench='log-entry'] > summary:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='log-entry'] > summary:hover { background: var(--et-surface-2); } }
 [data-eterna-workbench='log-time'] { color: var(--et-meta); flex: none; }
 [data-eterna-workbench='log-src'] { color: var(--et-fg); font-weight: var(--et-weight-display); flex: none; }
 [data-eterna-workbench='log-sum'] { color: var(--et-fg-2); min-width: 0; }
@@ -315,14 +324,14 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
 [data-eterna-workbench='chart-note'] { color: var(--et-muted); font-size: var(--et-text-micro); margin-top: var(--et-space-2); }
 
 /* —— 响应式:1100/760/640(frontend-style §1-6;640 = 移动端可用性承接)—— */
-@media (max-width: 1100px) {
+@container eterna-workbench (max-width: 1100px) {
   [data-eterna-workbench='header'] { padding-top: var(--et-space-6); }
   [data-eterna-workbench='root'] h1 { font-size: var(--et-text-h3); }
   [data-eterna-workbench='metrics'][data-eterna-workbench-metrics-count='4'] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-eterna-workbench='charts'] { grid-template-columns: 1fr; }
   [data-eterna-workbench='log-search'] { width: 180px; }
 }
-@media (max-width: 760px) {
+@container eterna-workbench (max-width: 760px) {
   [data-eterna-workbench='header'] { padding-top: var(--et-space-5); }
   [data-eterna-workbench='root'] h1 { font-size: var(--et-text-lead); }
   [data-eterna-workbench='root'] h2 { font-size: var(--et-text-lead); }
@@ -332,7 +341,7 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   [data-eterna-workbench='log-dur'] { margin-left: 0; }
   [data-eterna-workbench='sse-chip'] { width: 100%; }
 }
-@media (max-width: 640px) {
+@container eterna-workbench (max-width: 640px) {
   [data-eterna-workbench='header'] { padding: var(--et-space-5) var(--et-space-4) 0; }
   [data-eterna-workbench='body'] { padding: 0 var(--et-space-4) var(--et-space-8); }
   [data-eterna-workbench='view-nav'] { margin: 0 calc(-1 * var(--et-space-4)); padding-left: var(--et-space-4); padding-right: var(--et-space-4); }
@@ -357,7 +366,7 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
   transition: border-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-workbench='btn-secondary']:hover { border-color: var(--et-accent); color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='btn-secondary']:hover { border-color: var(--et-accent); color: var(--et-accent); } }
 [data-eterna-workbench='btn-secondary']:disabled { opacity: 0.5; cursor: not-allowed; }
 [data-eterna-workbench='btn'] {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -365,13 +374,13 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   border: 1px solid var(--et-border); background: var(--et-surface); color: var(--et-fg-2);
   font: inherit; font-size: var(--et-text-micro); cursor: pointer; white-space: nowrap;
 }
-[data-eterna-workbench='btn']:hover { border-color: var(--et-accent); color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='btn']:hover { border-color: var(--et-accent); color: var(--et-accent); } }
 [data-eterna-workbench='btn-ghost'] {
   display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px;
   border-radius: var(--et-radius-sm); color: var(--et-muted); font: inherit;
   font-size: var(--et-text-micro); white-space: nowrap;
 }
-[data-eterna-workbench='btn-ghost']:hover { color: var(--et-accent); background: var(--et-accent-soft); text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='btn-ghost']:hover { color: var(--et-accent); background: var(--et-accent-soft); text-decoration: none; } }
 [data-eterna-workbench='replay-label'] { font-size: var(--et-text-caption); color: var(--et-muted); margin-left: var(--et-space-3); }
 /* 暂停/继续双态:按下 = 强调底 + 强调字(此前 aria-pressed 无任何视觉反馈,
  * 叠加空场景无流动边,线上表现为「暂停按钮没效果」)。 */
@@ -409,7 +418,11 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   min-width: 220px; border-style: dashed;
   background: var(--et-surface-2); color: var(--et-muted); cursor: default;
 }
-[data-eterna-workbench='replay-backdrop'] { position: fixed; inset: 0; z-index: 39; display: block; }
+/* 点击外部关闭的遮罩:absolute 而非 fixed。fixed 需要「铺满视口」,一旦祖先出现
+   container-type(inline-size containment)就会改为相对该容器定位;改为相对
+   replay-picker(position:relative)铺开,containment 下行为一致,且遮罩只需覆盖
+   菜单周边即可拦住外部点击。z-index 39 仍低于菜单 40。 */
+[data-eterna-workbench='replay-backdrop'] { position: absolute; inset: -100vh -100vw; z-index: 39; display: block; }
 [data-eterna-workbench='replay-picker']:not([open]) > [data-eterna-workbench='replay-backdrop'] { display: none; }
 [data-eterna-workbench='replay-menu'] {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
@@ -425,10 +438,12 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   text-align: left; cursor: pointer; white-space: nowrap;
 }
 [data-eterna-workbench='replay-option'] svg { color: var(--et-meta); flex: none; }
-[data-eterna-workbench='replay-option']:hover,
 [data-eterna-workbench='replay-option']:focus-visible {
   outline: none; background: var(--et-accent-soft); color: var(--et-accent);
 }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='replay-option']:hover {
+  outline: none; background: var(--et-accent-soft); color: var(--et-accent);
+} }
 [data-eterna-workbench='replay-option'][data-eterna-workbench-selected='true'] { color: var(--et-accent); font-weight: 600; }
 [data-eterna-workbench='replay-option'][data-eterna-workbench-selected='true'] svg { color: var(--et-accent); }
 [data-eterna-workbench='graph-wrap'] {
@@ -471,13 +486,15 @@ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: 
   display: inline-flex; align-items: center; gap: var(--et-space-2); flex-wrap: wrap;
   color: var(--et-fg); font-weight: var(--et-weight-display);
 }
-[data-eterna-workbench='ticket-link']:hover { color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='ticket-link']:hover { color: var(--et-accent); } }
 [data-eterna-workbench='ticket-link'] + [data-eterna-workbench='badge'] { margin-left: var(--et-space-2); }
 tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true'] {
   background: color-mix(in oklab, var(--et-warn), transparent 94%);
 }
-tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:hover {
-  background: color-mix(in oklab, var(--et-warn), transparent 90%);
+@media (hover: hover) and (pointer: fine) {
+  tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:hover {
+    background: color-mix(in oklab, var(--et-warn), transparent 90%);
+  }
 }
 [data-eterna-workbench='row-actions'] { display: flex; gap: var(--et-space-2); white-space: nowrap; }
 [data-eterna-workbench='node-list'] { list-style: none; display: grid; gap: var(--et-space-2); }
@@ -504,7 +521,7 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   padding: 4px 8px; margin-left: -8px; list-style: none;
 }
 [data-eterna-workbench='node-item'] > details > summary::-webkit-details-marker { display: none; }
-[data-eterna-workbench='node-item'] > details > summary:hover { color: var(--et-accent); background: var(--et-accent-soft); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='node-item'] > details > summary:hover { color: var(--et-accent); background: var(--et-accent-soft); } }
 [data-eterna-workbench='event-list'] {
   list-style: none; margin-top: var(--et-space-1);
   border-left: 2px solid var(--et-border-soft); padding-left: var(--et-space-3);
@@ -568,7 +585,7 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   font-size: var(--et-text-caption); padding: 6px 0; min-height: 36px; cursor: pointer; list-style: none;
 }
 [data-eterna-workbench='jobs-done'] > summary::-webkit-details-marker { display: none; }
-[data-eterna-workbench='jobs-done'] > summary:hover { color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='jobs-done'] > summary:hover { color: var(--et-accent); } }
 [data-eterna-workbench='jobs-done'] [data-eterna-workbench='job-list'] { margin-top: var(--et-space-2); }
 [data-eterna-workbench='stat-grid'] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--et-space-3); }
 [data-eterna-workbench='stat-card'] {
@@ -585,12 +602,12 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--et-danger);
 }
 
-/* —— 新增面响应式:1100/760/640(frontend-style §1-6)—— */
-@media (max-width: 1100px) {
+/* —— 新增面响应式:1100/760/640(容器查询,判定基准=工作台自身宽度)—— */
+@container eterna-workbench (max-width: 1100px) {
   [data-eterna-workbench='node-stat'] { margin-left: 0; width: 100%; }
   [data-eterna-workbench='inspector'] { grid-template-columns: 1fr; }
 }
-@media (max-width: 760px) {
+@container eterna-workbench (max-width: 760px) {
   [data-eterna-workbench='row-actions'] { flex-direction: column; align-items: stretch; }
   [data-eterna-workbench='row-actions'] [data-eterna-workbench='btn'],
   [data-eterna-workbench='row-actions'] [data-eterna-workbench='btn-ghost'] { width: 100%; }
@@ -599,7 +616,7 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   [data-eterna-workbench='replay-select'] { width: 100%; max-width: none; }
   [data-eterna-workbench='inspector-meta'] { margin-left: 0; }
 }
-@media (max-width: 640px) {
+@container eterna-workbench (max-width: 640px) {
   [data-eterna-workbench='node-item'] { padding: var(--et-space-3); }
   [data-eterna-workbench='node-item-head'] { gap: var(--et-space-2); }
   [data-eterna-workbench='stat-grid'] { grid-template-columns: 1fr; }
@@ -628,7 +645,7 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   padding: 8px 10px; border-radius: var(--et-radius-sm); border: none; background: none;
   color: var(--et-fg-2); font: inherit; font-size: var(--et-text-caption); text-align: left; cursor: pointer;
 }
-[data-eterna-workbench='session-row']:hover { background: var(--et-surface-2); color: var(--et-fg); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='session-row']:hover { background: var(--et-surface-2); color: var(--et-fg); } }
 [data-eterna-workbench='session-row'][data-eterna-workbench-active='true'] {
   background: var(--et-accent-soft); color: var(--et-accent); font-weight: var(--et-weight-display);
 }
@@ -658,7 +675,7 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   border: 1px solid transparent; color: inherit; font: inherit; background: none;
   text-align: left; cursor: pointer;
 }
-[data-eterna-workbench='task-item']:hover { background: var(--et-surface-2); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='task-item']:hover { background: var(--et-surface-2); } }
 [data-eterna-workbench='task-item'][data-eterna-workbench-active='true'] {
   border-color: var(--et-accent); background: var(--et-accent-soft);
 }
@@ -746,12 +763,12 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   --wb-btn-hover: var(--et-accent-fill-hover);
   background: var(--et-accent-fill); color: var(--et-accent-on); border-color: transparent;
 }
-[data-eterna-workbench='reply-row'] [data-eterna-workbench='btn']:hover { background: var(--wb-btn-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='reply-row'] [data-eterna-workbench='btn']:hover { background: var(--wb-btn-hover); } }
 [data-eterna-workbench='result-actions'] [data-eterna-workbench='btn'] {
   --wb-btn-hover: var(--et-accent-fill-hover);
   background: var(--et-accent-fill); color: var(--et-accent-on); border-color: transparent;
 }
-[data-eterna-workbench='result-actions'] [data-eterna-workbench='btn']:hover { background: var(--wb-btn-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='result-actions'] [data-eterna-workbench='btn']:hover { background: var(--wb-btn-hover); } }
 [data-eterna-workbench='ask-foot'] {
   display: flex; align-items: center; gap: 6px;
   color: var(--et-muted); font-size: var(--et-text-micro); margin: 0;
@@ -824,28 +841,28 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
 }
-[data-eterna-workbench='attn-btn']:hover { background: var(--et-accent-fill-hover); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='attn-btn']:hover { background: var(--et-accent-fill-hover); } }
 [data-eterna-workbench='attn-btn-secondary'] {
   display: inline-flex; align-items: center; gap: 6px;
   min-height: 36px; padding: 8px var(--et-space-4); border-radius: var(--et-radius-sm);
   border: 1px solid var(--et-border); background: var(--et-surface); color: var(--et-fg-2);
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
 }
-[data-eterna-workbench='attn-btn-secondary']:hover { border-color: var(--et-accent); color: var(--et-accent); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='attn-btn-secondary']:hover { border-color: var(--et-accent); color: var(--et-accent); } }
 [data-eterna-workbench='attn-btn-danger'] {
   display: inline-flex; align-items: center; gap: 6px;
   min-height: 36px; padding: 8px var(--et-space-4); border-radius: var(--et-radius-sm);
   border: none; background: transparent; color: var(--et-danger);
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
 }
-[data-eterna-workbench='attn-btn-danger']:hover { background: var(--et-danger-soft); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='attn-btn-danger']:hover { background: var(--et-danger-soft); } }
 [data-eterna-workbench='attn-btn-ghost'] {
   display: inline-flex; align-items: center; gap: 6px;
   min-height: 36px; padding: 8px var(--et-space-4); border-radius: var(--et-radius-sm);
   border: none; background: transparent; color: var(--et-muted);
   font: inherit; font-size: var(--et-text-caption); cursor: pointer;
 }
-[data-eterna-workbench='attn-btn-ghost']:hover { color: var(--et-accent); background: var(--et-accent-soft); }
+@media (hover: hover) and (pointer: fine) { [data-eterna-workbench='attn-btn-ghost']:hover { color: var(--et-accent); background: var(--et-accent-soft); } }
 /* 两击确认臂态(frontend-style §1-4:批准 R3 二次确认 warn 臂环、拒绝 danger 臂环) */
 [data-eterna-workbench-armed='true'][data-eterna-workbench-attention-action='approve'] {
   box-shadow: 0 0 0 2px color-mix(in oklab, var(--et-warn), transparent 50%);
@@ -862,17 +879,17 @@ tbody [data-eterna-workbench='ticket-row'][data-eterna-workbench-stuck='true']:h
 }
 [data-eterna-workbench='attn-escalate'] svg { flex: none; }
 
-/* —— T6/T7 响应式:1100/760/640(frontend-style §1-6;原型 01 标注一:≤760 侧栏置于会话上方)—— */
-@media (max-width: 1100px) {
+/* —— T6/T7 响应式:1100/760/640(容器查询;原型 01 标注一:≤760 侧栏置于会话上方)—— */
+@container eterna-workbench (max-width: 1100px) {
   [data-eterna-workbench='chat-shell'] { grid-template-columns: 300px minmax(0, 1fr); gap: var(--et-space-4); }
   [data-eterna-workbench='chat-body'] { padding: var(--et-space-4); }
 }
-@media (max-width: 760px) {
+@container eterna-workbench (max-width: 760px) {
   [data-eterna-workbench='chat-shell'] { grid-template-columns: 1fr; }
   [data-eterna-workbench='task-item'] { padding: var(--et-space-3); }
   [data-eterna-workbench='side-panel'] { order: -1; }
 }
-@media (max-width: 640px) {
+@container eterna-workbench (max-width: 640px) {
   [data-eterna-workbench='reply-row'] { flex-direction: column; }
   [data-eterna-workbench='reply-row'] [data-eterna-workbench='btn'],
   [data-eterna-workbench='reply-row'] [data-eterna-workbench='attn-btn'] { width: 100%; }

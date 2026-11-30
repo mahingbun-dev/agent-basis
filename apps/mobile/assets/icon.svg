@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="恒灵·EternaAgent">
+  <!--
+    恒灵·EternaAgent 品牌图标 v4
+    语义:恒环为基座,闪电(灵)破环而出。
+    规范:24 网格放大 21.333 倍;Webflow Blue 底 + 白闪电 + 28% 白恒环;
+    16px 使用纯闪电变体(favicon),32px 以上使用完整标。
+  -->
+  <rect width="512" height="512" rx="112" fill="#146ef5"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#ffffff" stroke-opacity=".28" stroke-width="32"/>
+  <path d="M277 43L96 288h139l-32 181 202-245H267l10-181Z" fill="#ffffff"/>
+</svg>

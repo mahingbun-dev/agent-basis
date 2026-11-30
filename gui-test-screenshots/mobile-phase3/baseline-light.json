@@ -1,0 +1,1941 @@
+{
+  "base": "http://127.0.0.1:3237",
+  "scheme": "light",
+  "settleMs": 17000,
+  "devices": {
+    "iphone-14": {
+      "label": "iPhone 14 / 15",
+      "group": "phone",
+      "viewport": "390x844",
+      "ua": "ios",
+      "reloads": [],
+      "strayClicks": [],
+      "surfaces": {
+        "00-login": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": null,
+          "interactive": 4,
+          "smallCount": 4,
+          "smallest": [
+            {
+              "label": "切换密码可见性",
+              "w": 36,
+              "h": 36
+            },
+            {
+              "label": "",
+              "w": 318,
+              "h": 40
+            },
+            {
+              "label": "",
+              "w": 318,
+              "h": 40
+            },
+            {
+              "label": "登录",
+              "w": 318,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": null,
+          "usagePanelPresent": false,
+          "errors": [
+            "Failed to load resource: the server responded with a status of 404 (Not Found)"
+          ]
+        },
+        "02-home": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer",
+            "data-sidebar-instant"
+          ],
+          "interactive": 14,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "打开右侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "选择工作区",
+              "w": 151,
+              "h": 28
+            },
+            {
+              "label": "选择新任务使用的 Agent 预设",
+              "w": 106,
+              "h": 28
+            },
+            {
+              "label": "添加文件或调用指令",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "访问模式，当前：工作区内修改",
+              "w": 44,
+              "h": 28
+            },
+            {
+              "label": "请选择模型",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "域:未识别",
+              "w": 102,
+              "h": 32
+            },
+            {
+              "label": "附件",
+              "w": 36,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "03-sidebar": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "sidebar",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 26,
+          "smallCount": 26,
+          "smallest": [
+            {
+              "label": "",
+              "w": 4,
+              "h": 20
+            },
+            {
+              "label": "新建会话",
+              "w": 220,
+              "h": 24
+            },
+            {
+              "label": "工作区“mobile-baseline”的操作",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "在“mobile-baseline”中新建会话",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "收起侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定基座面板",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定提示词工坊",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定循环轨迹",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定用量统计",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定知识库",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "04-panel-基座面板": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 6,
+          "smallCount": 2,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "刷新",
+              "w": 52,
+              "h": 34
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "04-panel-提示词工坊": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 14,
+          "smallCount": 8,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "全部",
+              "w": 50,
+              "h": 32
+            },
+            {
+              "label": "preset 层",
+              "w": 77,
+              "h": 32
+            },
+            {
+              "label": "领域层",
+              "w": 62,
+              "h": 32
+            },
+            {
+              "label": "运行时层",
+              "w": 74,
+              "h": 32
+            },
+            {
+              "label": "元提示词层",
+              "w": 86,
+              "h": 32
+            },
+            {
+              "label": "刷新",
+              "w": 60,
+              "h": 38
+            },
+            {
+              "label": "搜索提示词条目",
+              "w": 319,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "04-panel-循环轨迹": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 7,
+          "smallCount": 2,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "刷新",
+              "w": 54,
+              "h": 32
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "04-panel-用量统计": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 5,
+          "smallCount": 1,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": true,
+          "errors": []
+        },
+        "04-panel-知识库": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 20,
+          "smallCount": 16,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "全局知识库",
+              "w": 202,
+              "h": 36
+            },
+            {
+              "label": "mobile-baseline ",
+              "w": 202,
+              "h": 36
+            },
+            {
+              "label": "文档",
+              "w": 39,
+              "h": 36
+            },
+            {
+              "label": "新建文档",
+              "w": 52,
+              "h": 36
+            },
+            {
+              "label": "问答",
+              "w": 39,
+              "h": 36
+            },
+            {
+              "label": "待审提案",
+              "w": 52,
+              "h": 36
+            },
+            {
+              "label": "导入",
+              "w": 39,
+              "h": 36
+            },
+            {
+              "label": "成员权限",
+              "w": 52,
+              "h": 36
+            },
+            {
+              "label": "审计",
+              "w": 39,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "04-panel-插件": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "已安装发现恒灵插件我的插件全局蒸",
+              "overflow": 34
+            },
+            {
+              "tag": "div",
+              "label": "插件视图",
+              "overflow": 34
+            },
+            {
+              "tag": "button",
+              "label": "全局蒸馏",
+              "overflow": 32
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "已安装发现恒灵插件我的插件全局蒸",
+              "overflow": 34
+            },
+            {
+              "tag": "div",
+              "label": "插件视图",
+              "overflow": 34
+            },
+            {
+              "tag": "button",
+              "label": "全局蒸馏",
+              "overflow": 32
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 26,
+          "smallCount": 22,
+          "smallest": [
+            {
+              "label": "插件说明",
+              "w": 20,
+              "h": 20
+            },
+            {
+              "label": "查看 子智能体",
+              "w": 56,
+              "h": 20
+            },
+            {
+              "label": "查看 网页搜索与获取",
+              "w": 98,
+              "h": 20
+            },
+            {
+              "label": "查看 Agent 循环",
+              "w": 71,
+              "h": 20
+            },
+            {
+              "label": "查看 终端",
+              "w": 28,
+              "h": 20
+            },
+            {
+              "label": "查看 语音输入",
+              "w": 56,
+              "h": 20
+            },
+            {
+              "label": "启用 语音输入",
+              "w": 36,
+              "h": 20
+            },
+            {
+              "label": "查看 自定义插件索引",
+              "w": 98,
+              "h": 20
+            },
+            {
+              "label": "启用 自定义插件索引",
+              "w": 36,
+              "h": 20
+            },
+            {
+              "label": "查看 自动授权审查",
+              "w": 84,
+              "h": 20
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "05-settings": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 19,
+          "smallCount": 16,
+          "smallest": [
+            {
+              "label": "增大字号",
+              "w": 17,
+              "h": 12
+            },
+            {
+              "label": "减小字号",
+              "w": 17,
+              "h": 12
+            },
+            {
+              "label": "显示代码工作视图",
+              "w": 36,
+              "h": 20
+            },
+            {
+              "label": "更多字体设置",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "工作区内修改",
+              "w": 138,
+              "h": 36
+            },
+            {
+              "label": "中文",
+              "w": 82,
+              "h": 36
+            },
+            {
+              "label": "详细",
+              "w": 82,
+              "h": 36
+            },
+            {
+              "label": "回答结束后",
+              "w": 124,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-通用": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 19,
+          "smallCount": 16,
+          "smallest": [
+            {
+              "label": "增大字号",
+              "w": 17,
+              "h": 12
+            },
+            {
+              "label": "减小字号",
+              "w": 17,
+              "h": 12
+            },
+            {
+              "label": "显示代码工作视图",
+              "w": 36,
+              "h": 20
+            },
+            {
+              "label": "更多字体设置",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "工作区内修改",
+              "w": 138,
+              "h": 36
+            },
+            {
+              "label": "中文",
+              "w": 82,
+              "h": 36
+            },
+            {
+              "label": "详细",
+              "w": 82,
+              "h": 36
+            },
+            {
+              "label": "回答结束后",
+              "w": 124,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-模型": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 19,
+          "smallCount": 18,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "测试",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "编辑 DeepSeek（官方直连） (deepseek)",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "删除 DeepSeek（官方直连） (deepseek)",
+              "w": 44,
+              "h": 28
+            },
+            {
+              "label": "测试",
+              "w": 41,
+              "h": 28
+            },
+            {
+              "label": "编辑 MiMo（小米官方直连） (mimo)",
+              "w": 40,
+              "h": 28
+            },
+            {
+              "label": "删除 MiMo（小米官方直连） (mimo)",
+              "w": 38,
+              "h": 28
+            },
+            {
+              "label": "测试",
+              "w": 41,
+              "h": 28
+            },
+            {
+              "label": "编辑 GLM（智谱官方直连） (glm)",
+              "w": 41,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-Agent 预设": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 18,
+          "smallCount": 15,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "查看配置: 标准模式",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "查看配置: 极简模式",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "查看配置: 创造模式",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "模式说明: 标准模式",
+              "w": 60,
+              "h": 36
+            },
+            {
+              "label": "如何使用: 标准模式",
+              "w": 60,
+              "h": 36
+            },
+            {
+              "label": "模式说明: 极简模式",
+              "w": 60,
+              "h": 36
+            },
+            {
+              "label": "如何使用: 极简模式",
+              "w": 60,
+              "h": 36
+            },
+            {
+              "label": "模式说明: 创造模式",
+              "w": 60,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-账号": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 14,
+          "smallCount": 13,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "切换密码可见性",
+              "w": 36,
+              "h": 36
+            },
+            {
+              "label": "切换密码可见性",
+              "w": 36,
+              "h": 36
+            },
+            {
+              "label": "切换密码可见性",
+              "w": 36,
+              "h": 36
+            },
+            {
+              "label": "Agent 预设",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "账号",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "用户管理",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "MCP 服务器",
+              "w": 129,
+              "h": 40
+            },
+            {
+              "label": "",
+              "w": 316,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-用户管理": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 9,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "Agent 预设",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "账号",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "用户管理",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "MCP 服务器",
+              "w": 129,
+              "h": 40
+            },
+            {
+              "label": "",
+              "w": 77,
+              "h": 40
+            },
+            {
+              "label": "",
+              "w": 77,
+              "h": 40
+            },
+            {
+              "label": "角色",
+              "w": 110,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-MCP 服务器": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 9,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "Agent 预设",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "账号",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "用户管理",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "MCP 服务器",
+              "w": 129,
+              "h": 40
+            },
+            {
+              "label": "全局",
+              "w": 50,
+              "h": 40
+            },
+            {
+              "label": "管理员目录",
+              "w": 89,
+              "h": 40
+            },
+            {
+              "label": "打开全局设置",
+              "w": 124,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-消息与审批": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 6,
+          "smallCount": 6,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "MCP 服务器",
+              "w": 129,
+              "h": 40
+            },
+            {
+              "label": "消息与审批",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "上下文压缩",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-上下文压缩": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 9,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "MCP 服务器",
+              "w": 129,
+              "h": 40
+            },
+            {
+              "label": "消息与审批",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "上下文压缩",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-审批队列": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 7,
+          "smallCount": 7,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "上下文压缩",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "记忆",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "更新记录",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "流程启动条",
+              "w": 122,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-记忆": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 12,
+          "smallCount": 12,
+          "smallest": [
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "",
+              "w": 16,
+              "h": 16
+            },
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "上下文压缩",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "记忆",
+              "w": 108,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-更新记录": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 3
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 9,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "上下文压缩",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "记忆",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "更新记录",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "流程启动条",
+              "w": 122,
+              "h": 40
+            },
+            {
+              "label": "查看",
+              "w": 64,
+              "h": 40
+            },
+            {
+              "label": "查看",
+              "w": 64,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "06-settings-流程启动条": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "settings",
+          "docOverflowX": 0,
+          "clippedOverflow": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "offenders": [
+            {
+              "tag": "div",
+              "label": "",
+              "overflow": 2
+            }
+          ],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 9,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "显示触发条",
+              "w": 36,
+              "h": 20
+            },
+            {
+              "label": "打开配置文件",
+              "w": 94,
+              "h": 28
+            },
+            {
+              "label": "关闭",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "新增流程",
+              "w": 78,
+              "h": 36
+            },
+            {
+              "label": "导入内置模板",
+              "w": 104,
+              "h": 36
+            },
+            {
+              "label": "审批队列",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "记忆",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "更新记录",
+              "w": 108,
+              "h": 40
+            },
+            {
+              "label": "流程启动条",
+              "w": 122,
+              "h": 40
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "07-rightpane": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-rightbar-fullscreen",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 22,
+          "smallCount": 12,
+          "smallest": [
+            {
+              "label": "选择 Shell",
+              "w": 20,
+              "h": 20
+            },
+            {
+              "label": "选择工作区",
+              "w": 151,
+              "h": 28
+            },
+            {
+              "label": "选择新任务使用的 Agent 预设",
+              "w": 106,
+              "h": 28
+            },
+            {
+              "label": "添加文件或调用指令",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "访问模式，当前：工作区内修改",
+              "w": 44,
+              "h": 28
+            },
+            {
+              "label": "请选择模型",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "开始",
+              "w": 100,
+              "h": 28
+            },
+            {
+              "label": "退出全屏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "收起右侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "07b-adviser": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-rightbar-fullscreen",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 22,
+          "smallCount": 12,
+          "smallest": [
+            {
+              "label": "选择 Shell",
+              "w": 20,
+              "h": 20
+            },
+            {
+              "label": "选择工作区",
+              "w": 151,
+              "h": 28
+            },
+            {
+              "label": "选择新任务使用的 Agent 预设",
+              "w": 106,
+              "h": 28
+            },
+            {
+              "label": "添加文件或调用指令",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "访问模式，当前：工作区内修改",
+              "w": 44,
+              "h": 28
+            },
+            {
+              "label": "请选择模型",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "开始",
+              "w": 100,
+              "h": 28
+            },
+            {
+              "label": "退出全屏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "收起右侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "09-account-menu": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "sidebar",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 31,
+          "smallCount": 31,
+          "smallest": [
+            {
+              "label": "",
+              "w": 4,
+              "h": 20
+            },
+            {
+              "label": "新建会话",
+              "w": 220,
+              "h": 24
+            },
+            {
+              "label": "工作区“mobile-baseline”的操作",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "在“mobile-baseline”中新建会话",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "复制账户 ID",
+              "w": 24,
+              "h": 24
+            },
+            {
+              "label": "收起侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定基座面板",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定提示词工坊",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定循环轨迹",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "从侧边栏取消固定用量统计",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        },
+        "10-after-usage": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 5,
+          "smallCount": 1,
+          "smallest": [
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": true,
+          "errors": []
+        },
+        "08-model-menu": {
+          "vw": 390,
+          "vh": 844,
+          "scope": "page",
+          "docOverflowX": 0,
+          "clippedOverflow": [],
+          "offenders": [],
+          "frameAttrs": [
+            "data-rightbar-collapsed",
+            "data-sidebar-collapsed",
+            "data-sidebar-drawer"
+          ],
+          "interactive": 14,
+          "smallCount": 9,
+          "smallest": [
+            {
+              "label": "打开右侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "选择工作区",
+              "w": 151,
+              "h": 28
+            },
+            {
+              "label": "选择新任务使用的 Agent 预设",
+              "w": 106,
+              "h": 28
+            },
+            {
+              "label": "添加文件或调用指令",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "访问模式，当前：工作区内修改",
+              "w": 44,
+              "h": 28
+            },
+            {
+              "label": "请选择模型",
+              "w": 46,
+              "h": 28
+            },
+            {
+              "label": "打开侧边栏",
+              "w": 28,
+              "h": 28
+            },
+            {
+              "label": "域:未识别",
+              "w": 102,
+              "h": 32
+            },
+            {
+              "label": "附件",
+              "w": 36,
+              "h": 36
+            }
+          ],
+          "shortcutHints": 0,
+          "media": {
+            "coarse": true,
+            "hoverNone": true
+          },
+          "shellBottomEntries": 1,
+          "usagePanelPresent": false,
+          "errors": []
+        }
+      }
+    }
+  },
+  "defects": [
+    "iphone-14:00-login Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "iphone-14:04-panel-插件 有内容被裁在视口外:<div>34px <div>34px <button>32px",
+    "iphone-14: 设置导航首屏看不到 9 个分区:账号、用户管理、MCP 服务器、消息与审批、上下文压缩、审批队列、记忆、更新记录、流程启动条"
+  ]
+}

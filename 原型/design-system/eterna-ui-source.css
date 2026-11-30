@@ -1,0 +1,207 @@
+/* 由 packages/ui/src/tokens.ts 的 WEBFLOW_TOKENS_CSS 机械导出,勿手改 */
+
+:root, [data-eterna-theme='light'] {
+  color-scheme: light;
+
+  /* 中性（暖玉阶，无冷灰）——画布是宣纸，不是纯白 */
+  --et-bg: #f4f2ec;
+  --et-surface: #fbfaf6;
+  --et-surface-2: #efede5;
+  --et-surface-3: #e6e3d9;
+  --et-fg: #1b1e1c;
+  --et-fg-2: #3c423e;
+  --et-muted: #5f655f;
+  --et-meta: #6f756e;
+  --et-border: #dcd8cd;
+  --et-border-soft: #eae6dc;
+
+  /* 主色：黛青（唯一强调色：链接/焦点/主按钮/选中） */
+  --et-accent: #2b6272;
+  --et-accent-hover: #224f5c;
+  --et-accent-active: #1b4049;
+  --et-accent-fill: #2b6272;
+  --et-accent-fill-hover: #224f5c;
+  --et-accent-on: #fbfaf6;
+  --et-accent-soft: rgba(43, 98, 114, 0.1);
+
+  /* 语义色（必须配文字或形状，不做大面积底色） */
+  --et-success: #2d7a55;
+  --et-warn: #94661c;
+  --et-warn-soft: rgba(148, 102, 28, 0.1);
+  --et-danger: #a63d2e;
+  --et-danger-soft: rgba(166, 61, 46, 0.1);
+
+  /* 图形专用色（只说明数据，不进文案层） */
+  --et-jade: #3f7d6a;
+  --et-sand: #c2a179;
+
+  /* 材质：玉质斜面（每屏 ≤1 处）+ 四级暖调柔影 */
+  --et-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.72), inset 0 0 0 1px rgba(255, 255, 255, 0.26);
+  --et-shadow-r1: 0 1px 2px rgba(38, 42, 36, 0.05), 0 2px 6px rgba(38, 42, 36, 0.04);
+  --et-shadow-r2: 0 1px 2px rgba(38, 42, 36, 0.05), 0 8px 24px rgba(38, 42, 36, 0.07);
+  --et-shadow-r3: 0 2px 6px rgba(38, 42, 36, 0.07), 0 16px 40px rgba(38, 42, 36, 0.1);
+  --et-shadow-r4: 0 4px 12px rgba(38, 42, 36, 0.09), 0 24px 64px rgba(38, 42, 36, 0.18);
+  --et-scrim: rgba(22, 25, 23, 0.42);
+
+  --et-focus-ring: 0 0 0 3px rgba(43, 98, 114, 0.22);
+  --et-selection: rgba(43, 98, 114, 0.22);
+  --et-overlay: rgba(22, 25, 23, 0.42);
+
+  /* 标题用宋、正文用黑：宋体只用于页面/分区标题与强调数字 */
+  --et-font-display: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "STSong", Georgia, serif;
+  --et-font-body: "PingFang SC", "HarmonyOS Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, sans-serif;
+  --et-font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --et-text-micro: 11px;
+  --et-text-meta: 12px;
+  --et-text-caption: 13px;
+  --et-text-body: 15px;
+  --et-text-lead: 17px;
+  --et-text-h3: 22px;
+  --et-text-h2: 28px;
+  --et-text-h1: 40px;
+  --et-text-hero: 64px;
+  --et-leading-body: 1.7;
+  --et-leading-tight: 1.05;
+  --et-leading-snug: 1.35;
+  --et-tracking-display: 0;
+  --et-tracking-caps: 0.08em;
+  --et-weight-body: 400;
+  --et-weight-emphasis: 500;
+  --et-weight-display: 600;
+
+  --et-space-1: 4px;
+  --et-space-2: 8px;
+  --et-space-3: 12px;
+  --et-space-4: 16px;
+  --et-space-5: 20px;
+  --et-space-6: 24px;
+  --et-space-7: 28px;
+  --et-space-8: 32px;
+  --et-space-12: 48px;
+  --et-space-24: 96px;
+
+  /* 圆角阶梯：子 = 父 − 内距，向下取最近档 */
+  --et-radius-xs: 8px;
+  --et-radius-sm: 12px;
+  --et-radius-md: 16px;
+  --et-radius-lg: 22px;
+  --et-radius-xl: 28px;
+  --et-radius-2xl: 36px;
+  --et-radius-pill: 9999px;
+
+  --et-motion-fast: 120ms;
+  --et-motion-base: 220ms;
+  --et-motion-enter: 380ms;
+  --et-ease: cubic-bezier(0.22, 0.61, 0.24, 1);
+
+  --et-container: 1200px;
+  /* 主面板与设置弹窗默认全宽；保留一个可选阅读上限，避免未来页面重新缩回窄列。 */
+  --et-container-panel: 1600px;
+  --et-gutter: 24px;
+
+  /* 四级暖调柔影（浅色基准值；桥接块内会按主题覆盖为深色值）。
+     必须放 SHARED：否则只用桥接模式时取不到，阴影会退回浏览器默认/深色值。 */
+  --et-shadow-r1: 0 1px 2px rgba(38, 42, 36, 0.05), 0 2px 6px rgba(38, 42, 36, 0.04);
+  --et-shadow-r2: 0 1px 2px rgba(38, 42, 36, 0.05), 0 8px 24px rgba(38, 42, 36, 0.07);
+  --et-shadow-r3: 0 2px 6px rgba(38, 42, 36, 0.07), 0 16px 40px rgba(38, 42, 36, 0.1);
+  --et-shadow-r4: 0 4px 12px rgba(38, 42, 36, 0.09), 0 24px 64px rgba(38, 42, 36, 0.18);
+  --et-warn-soft: rgba(148, 102, 28, 0.1);
+  --et-jade: #3f7d6a;
+  --et-sand: #c2a179;
+
+  /* 兼容别名：v3 代码仍引用 --et-shadow / --et-shadow-raised，指向 v4 档位 */
+  --et-shadow: 0 1px 2px rgba(38, 42, 36, 0.05), 0 8px 24px rgba(38, 42, 36, 0.07);
+  --et-shadow-raised: 0 1px 2px rgba(38, 42, 36, 0.05), 0 8px 24px rgba(38, 42, 36, 0.07);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-eterna-theme='light']) {
+  color-scheme: dark;
+
+  /* 墨玉，不用纯黑：保留绿灰底调 */
+  --et-bg: #161917;
+  --et-surface: #1d211f;
+  --et-surface-2: #242826;
+  --et-surface-3: #2c312e;
+  --et-fg: #eceee9;
+  --et-fg-2: #c4c9c2;
+  --et-muted: #9aa096;
+  --et-meta: #8b9188;
+  --et-border: #333835;
+  --et-border-soft: #272b29;
+
+  --et-accent: #7fb2bd;
+  --et-accent-hover: #9cc7d0;
+  --et-accent-active: #6ba3af;
+  --et-accent-fill: #39727f;
+  --et-accent-fill-hover: #43828f;
+  --et-accent-on: #f7fbfc;
+  --et-accent-soft: rgba(127, 178, 189, 0.16);
+
+  --et-success: #6cc294;
+  --et-warn: #dfae62;
+  --et-warn-soft: rgba(223, 174, 98, 0.14);
+  --et-danger: #e08a7b;
+  --et-danger-soft: rgba(224, 138, 123, 0.14);
+
+  --et-jade: #5f9b86;
+  --et-sand: #a98a63;
+
+  /* 深色阴影加深但降低不透明度，靠 bevel 与边框提亮 */
+  --et-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --et-shadow-r1: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --et-shadow-r2: 0 2px 6px rgba(0, 0, 0, 0.34), 0 10px 28px rgba(0, 0, 0, 0.24);
+  --et-shadow-r3: 0 4px 12px rgba(0, 0, 0, 0.4), 0 18px 44px rgba(0, 0, 0, 0.34);
+  --et-shadow-r4: 0 8px 20px rgba(0, 0, 0, 0.46), 0 28px 72px rgba(0, 0, 0, 0.5);
+  --et-scrim: rgba(8, 10, 9, 0.62);
+
+  --et-focus-ring: 0 0 0 3px rgba(127, 178, 189, 0.26);
+  --et-selection: rgba(127, 178, 189, 0.26);
+  --et-overlay: rgba(8, 10, 9, 0.62);
+}
+}
+[data-eterna-theme='dark'] {
+  color-scheme: dark;
+
+  /* 墨玉，不用纯黑：保留绿灰底调 */
+  --et-bg: #161917;
+  --et-surface: #1d211f;
+  --et-surface-2: #242826;
+  --et-surface-3: #2c312e;
+  --et-fg: #eceee9;
+  --et-fg-2: #c4c9c2;
+  --et-muted: #9aa096;
+  --et-meta: #8b9188;
+  --et-border: #333835;
+  --et-border-soft: #272b29;
+
+  --et-accent: #7fb2bd;
+  --et-accent-hover: #9cc7d0;
+  --et-accent-active: #6ba3af;
+  --et-accent-fill: #39727f;
+  --et-accent-fill-hover: #43828f;
+  --et-accent-on: #f7fbfc;
+  --et-accent-soft: rgba(127, 178, 189, 0.16);
+
+  --et-success: #6cc294;
+  --et-warn: #dfae62;
+  --et-warn-soft: rgba(223, 174, 98, 0.14);
+  --et-danger: #e08a7b;
+  --et-danger-soft: rgba(224, 138, 123, 0.14);
+
+  --et-jade: #5f9b86;
+  --et-sand: #a98a63;
+
+  /* 深色阴影加深但降低不透明度，靠 bevel 与边框提亮 */
+  --et-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --et-shadow-r1: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --et-shadow-r2: 0 2px 6px rgba(0, 0, 0, 0.34), 0 10px 28px rgba(0, 0, 0, 0.24);
+  --et-shadow-r3: 0 4px 12px rgba(0, 0, 0, 0.4), 0 18px 44px rgba(0, 0, 0, 0.34);
+  --et-shadow-r4: 0 8px 20px rgba(0, 0, 0, 0.46), 0 28px 72px rgba(0, 0, 0, 0.5);
+  --et-scrim: rgba(8, 10, 9, 0.62);
+
+  --et-focus-ring: 0 0 0 3px rgba(127, 178, 189, 0.26);
+  --et-selection: rgba(127, 178, 189, 0.26);
+  --et-overlay: rgba(8, 10, 9, 0.62);
+}
+

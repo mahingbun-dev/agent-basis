@@ -86,7 +86,7 @@ describe('模块装载冒烟(vm)', () => {
         bind: () => (key: string) => key,
       },
       connection: { rpc: { call: async () => ({ ok: false }) } },
-      layout: { selectMainPanel: () => undefined },
+      layout: { selectPanel: () => undefined },
       uiConversation: {
         events: {
           register: (definition: { kind: string }) => {

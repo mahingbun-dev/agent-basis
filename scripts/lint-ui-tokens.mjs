@@ -68,6 +68,13 @@ const LADDER_EXEMPT = new Set([
   'packages/access/src/pages.ts',
 ])
 
+/**
+ * 断点阶梯(frontend-style §5.1):唯一集合 1100 / 760 / 640。
+ * 容器查询也走同一阶梯 —— 判定基准从视口换成容器,但档位值不另起炉灶,
+ * 否则会出现「容器 680 降级、视口 640 降级」这种两套阈值互不对应的情况。
+ */
+const BREAKPOINT_LADDER = new Set([1100, 760, 640])
+
 const HEX_ALLOWED = new Set([
   'packages/ui/src/tokens.ts',
   'packages/brand/src/client/index.ts',
@@ -220,8 +227,19 @@ for (const dir of SCAN_DIRS) {
         typeViolations.push({ file: rel, kind: 'fontSize', value })
       }
     }
-    for (const match of code.matchAll(/@media[^{}]*?(?:max|min)-width:\s*(?:900|960)px/gu)) {
-      issues.push(`${rel}: 规范外断点 ${match[0]}(请改用 1100/760/640)`)
+    // 规范外断点(frontend-style §5.1):唯一集合 1100 / 760 / 640。
+    // 面板内部应改容器查询(56 号 §8),容器查询档位同样只认这三档。
+    // 此前只拦 900/960,实测漏掉 860(access 发布说明单列化)与 680(panel 条带)。
+    for (const match of code.matchAll(/@(?:media|container)[^{}]*?(?:max|min)-(?:width|inline-size):\s*([0-9]+)px/gu)) {
+      const value = Number(match[1])
+      if (!BREAKPOINT_LADDER.has(value)) {
+        issues.push(`${rel}: 规范外断点 ${value}px(请改用 1100/760/640;面板内改容器查询)`)
+      }
+    }
+    // 未门控 :hover(frontend-style §1-6 / 56 号 §3):触屏上 :hover 会粘在最后触碰
+    // 的元素上(按下后一直高亮)。规则必须包在 @media (hover: hover) and (pointer: fine) 内。
+    for (const issue of checkUngatedHover(code)) {
+      issues.push(`${rel}: ${issue}`)
     }
     // v4 字重(42 号 §5.2):只有 400/500/600 三档。用令牌优先;
     // 字面 500 仅允许"强调"用途(按钮/徽标/选中项标签),正文必须 400。
@@ -282,6 +300,64 @@ for (const dir of SCAN_DIRS) {
       if (!known.has(match[0])) issues.push(`${rel}: 上游不存在的令牌 ${match[0]}`)
     }
   }
+}
+
+/**
+ * 未门控 :hover 检测(56 号 §3 / frontend-style §1-6)。
+ *
+ * 触屏设备上 :hover 会「粘」在最后触碰的元素上(没有指针离开事件),用户按下按钮
+ * 后它会一直保持高亮;因此除少数有意为之的情形外,悬停态必须包在
+ * `@media (hover: hover) and (pointer: fine)` 里。
+ *
+ * 实现 = 花括号深度扫描:遇到 `{` 时把选择器前缀压栈并标记它是否 hover 媒体;
+ * 若某条 *规则* 的选择器含 `:hover` 且其祖先链里没有 hover 媒体 → 违规。
+ * 注释与字符串先由 stripComments 处理;单行媒体块(`@media (...) { a:hover {...} }`)
+ * 也能被正确识别,因为 `{` 会先于规则入栈。
+ *
+ * @param {string} code 已去注释的源码。
+ * @returns {string[]} 违规说明(含选择器,便于定位)。
+ */
+function checkUngatedHover(code) {
+  const HOVER_MEDIA = /hover\s*:\s*hover/u
+  const found = []
+  const stack = [] // true = 该层是 hover 媒体块
+  let depth = 0
+  let preludeStart = 0
+  let i = 0
+  while (i < code.length) {
+    const ch = code[i]
+    if (ch === '{') {
+      const prelude = code.slice(preludeStart, i).trim()
+      // 注意:不能用 ^ 锚点。JS 里 CSS 常写成字符串数组
+      // ("…}", "@media (hover:hover){…}"),相邻元素之间的引号/逗号/换行会被
+      // 算进 prelude 前缀,锚点正则就漏判了(实测 knowledge-admin 4 处误报)。
+      const isMedia = /@(?:media|container|supports)\b/u.test(prelude)
+      const isHoverMedia = isMedia && HOVER_MEDIA.test(prelude)
+      if (!isMedia && prelude.includes(':hover') && !stack.some(Boolean)) {
+        found.push(`未门控 :hover 「${prelude.slice(0, 80)}」(包进 @media (hover: hover) and (pointer: fine))`)
+      }
+      stack.push(isHoverMedia)
+      depth += 1
+      i += 1
+      preludeStart = i
+      continue
+    }
+    if (ch === '}') {
+      depth -= 1
+      if (stack.length > 0) stack.pop()
+      i += 1
+      preludeStart = i
+      continue
+    }
+    if (ch === ';' && depth === 0) {
+      // 顶层 @import/@charset 之类,重置前缀
+      i += 1
+      preludeStart = i
+      continue
+    }
+    i += 1
+  }
+  return found
 }
 
 /**

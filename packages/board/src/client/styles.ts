@@ -53,13 +53,13 @@ ${PAGE} .eb-btn {
   cursor: pointer;
   transition: background var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
-${PAGE} .eb-btn:hover { background: var(--et-surface-2); }
+${PAGE} @media (hover: hover) and (pointer: fine) { .eb-btn:hover { background: var(--et-surface-2); } }
 ${PAGE} .eb-btn:focus-visible { outline: none; border-color: var(--et-accent); box-shadow: var(--et-focus-ring); }
 ${PAGE} .eb-btn[data-kind='primary'] {
   background: var(--et-accent-fill); border-color: var(--et-accent-fill);
   color: var(--et-accent-on); box-shadow: var(--et-shadow-r1);
 }
-${PAGE} .eb-btn[data-kind='primary']:hover { background: var(--et-accent-fill-hover); border-color: var(--et-accent-fill-hover); }
+${PAGE} @media (hover: hover) and (pointer: fine) { .eb-btn[data-kind='primary']:hover { background: var(--et-accent-fill-hover); border-color: var(--et-accent-fill-hover); } }
 ${PAGE} .eb-btn[data-kind='ghost'] { border-color: transparent; color: var(--et-muted); }
 ${PAGE} .eb-btn[data-kind='danger'] { border-color: color-mix(in oklab, var(--et-danger), transparent 60%); color: var(--et-danger); }
 ${PAGE} .eb-btn[data-armed='true'] { background: var(--et-danger-soft); border-color: var(--et-danger); }
@@ -71,7 +71,7 @@ ${PAGE} .eb-icon-btn {
   border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
   background: var(--et-surface); color: var(--et-fg-2); cursor: pointer;
 }
-${PAGE} .eb-icon-btn:hover { background: var(--et-surface-2); }
+${PAGE} @media (hover: hover) and (pointer: fine) { .eb-icon-btn:hover { background: var(--et-surface-2); } }
 ${PAGE} .eb-icon-btn:focus-visible { outline: none; border-color: var(--et-accent); box-shadow: var(--et-focus-ring); }
 
 /* ── 工具条 ── */
@@ -183,7 +183,7 @@ ${PAGE} [data-card] {
   cursor: grab; touch-action: manipulation;
   transition: box-shadow var(--et-motion-fast) var(--et-ease), transform var(--et-motion-fast) var(--et-ease);
 }
-${PAGE} [data-card]:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-2px); }
+${PAGE} @media (hover: hover) and (pointer: fine) { [data-card]:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-2px); } }
 ${PAGE} [data-card]:focus-visible { outline: none; box-shadow: var(--et-focus-ring), var(--et-shadow-r2); }
 ${PAGE} [data-card][data-dragging='true'] { opacity: 0.4; }
 ${PAGE} [data-card][data-picked='true'] { box-shadow: var(--et-focus-ring), var(--et-shadow-r2); }
@@ -268,7 +268,7 @@ ${PAGE} [data-row] {
   text-align: left; cursor: pointer;
   transition: box-shadow var(--et-motion-fast) var(--et-ease), transform var(--et-motion-fast) var(--et-ease);
 }
-${PAGE} [data-row]:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-1px); }
+${PAGE} @media (hover: hover) and (pointer: fine) { [data-row]:hover { box-shadow: var(--et-shadow-r2); transform: translateY(-1px); } }
 ${PAGE} [data-row]:focus-visible { outline: none; box-shadow: var(--et-focus-ring), var(--et-shadow-r2); }
 ${PAGE} [data-row][data-done='true'] [data-row-title] { color: var(--et-muted); text-decoration: line-through; }
 ${PAGE} [data-check] {
@@ -393,7 +393,8 @@ ${PAGE} [data-empty] {
 /* 动效预算:常驻循环 0 处;reduced-motion 去掉位移 */
 @media (prefers-reduced-motion: reduce) {
   ${PAGE} *, ${PAGE} *::before { transition-duration: 120ms !important; animation: none !important; }
-  ${PAGE} [data-card]:hover, ${PAGE} [data-row]:hover { transform: none; }
+  ${PAGE}   $ {PAGE}
+  @media (hover: hover) and (pointer: fine) { [data-card]:hover {PAGE} }   @media (hover: hover) and (pointer: fine) { [data-row]:hover { transform: none; } }
 }
 `
 

@@ -72,9 +72,11 @@ const CSS = `
   font-size: var(--et-text-micro);
   cursor: pointer;
 }
-.et-eval-button:hover:not(:disabled) {
-  background: var(--et-surface-2);
-  color: var(--et-fg);
+@media (hover: hover) and (pointer: fine) {
+  .et-eval-button:hover:not(:disabled) {
+    background: var(--et-surface-2);
+    color: var(--et-fg);
+  }
 }
 .et-eval-button:focus-visible {
   outline: none;
@@ -626,8 +628,10 @@ const CSS = `
   text-align: left;
   cursor: pointer;
 }
-[data-eterna-eval-cal='metric-btn']:hover {
-  color: var(--et-accent);
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-eval-cal='metric-btn']:hover {
+    color: var(--et-accent);
+  }
 }
 [data-eterna-eval-cal='metric-btn']:focus-visible {
   outline: none;
