@@ -56,7 +56,7 @@ try {
     page.on('response', (r) => { if (r.url().includes('/api/my-plugins/') && r.status() !== 200) bad.push({ status: r.status(), url: r.url() }) })
 
     await openPluginsPage(page)
-    // ── 我的插件页签 ──
+    // ── 我的插件页签(2026-11-30 起与「恒灵插件」同构的 ea-pcard 卡片形态)──
     await page.getByRole('tab', { name: '我的插件' }).first().click()
     await page.waitForTimeout(4000)
     const mine = page.locator('[data-eterna-my-plugins]').first()
@@ -64,20 +64,29 @@ try {
     checks[`${scheme}.rows`] = await page.locator('[data-eterna-plugin-row]').evaluateAll(els => els.map(e => ({
       id: e.getAttribute('data-eterna-plugin-row'),
       mount: e.querySelector('[data-eterna-plugin-mount]')?.getAttribute('data-eterna-plugin-mount'),
+      card: e.tagName === 'LI' && e.classList.contains('ea-pcard'),
+      icon: e.querySelector('.ea-picon') !== null,
+      switch: e.querySelector('button[role="switch"]') !== null,
     })))
+    // 卡片形态硬断言:不再有 ea-row 裸行(样式与内置/恒灵插件一致)
+    const bareRows = await page.locator('[data-eterna-my-plugins] .ea-list .ea-row').count()
+    if (bareRows !== 0) throw new Error(`${scheme}:我的插件仍有 ${bareRows} 条设置面板式裸行`)
     await page.screenshot({ path: join(OUT, `my-plugins-${scheme}.png`) })
 
-    // 真实点击链路:个人行「启用」→ 徽标变 mounted(证明浏览器 RPC 真通)
-    const enableBtn = page.locator('[data-eterna-plugin-row] button', { hasText: '启用' }).first()
-    if (await enableBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await enableBtn.click()
+    // 真实点击链路:个人行开关 → 徽标变 mounted(证明浏览器 RPC 真通)。
+    // 卡片化后启停是行尾 role=switch(不再有「启用/停用」文字按钮)。
+    const toggle = page.locator('[data-eterna-plugin-row] button[role="switch"]').first()
+    if (await toggle.isVisible({ timeout: 2000 }).catch(() => false)) {
+      const checked = await toggle.getAttribute('aria-checked')
+      if (checked === 'true') { await toggle.click(); await page.waitForTimeout(3000) }
+      await toggle.click()
       await page.waitForTimeout(3500)
       const after = await page.locator('[data-eterna-plugin-row] [data-eterna-plugin-mount]').first().getAttribute('data-eterna-plugin-mount')
-      checks[`${scheme}.enableClick`] = { afterMount: after }
+      checks[`${scheme}.enableClick`] = { afterMount: after, ariaChecked: await toggle.getAttribute('aria-checked') }
       await page.screenshot({ path: join(OUT, `my-plugins-${scheme}-mounted.png`) })
       // 复位(停用),保证两主题起点一致
-      const disableBtn = page.locator('[data-eterna-plugin-row] button', { hasText: '停用' }).first()
-      if (await disableBtn.isVisible({ timeout: 2000 }).catch(() => false)) { await disableBtn.click(); await page.waitForTimeout(2500) }
+      const nowChecked = await toggle.getAttribute('aria-checked')
+      if (nowChecked === 'true') { await toggle.click(); await page.waitForTimeout(2500) }
     }
     // 扫描导入:点「扫描 plugins 目录」→ 空态或候选按钮
     const scanBtn = page.locator('[data-eterna-plugin-scan]').first()

@@ -165,6 +165,16 @@ const CSS = `
   background: none; color: var(--et-muted); font-size: var(--et-text-caption); cursor: pointer; }
 [data-eterna-access-root] .ea-del:hover { color: var(--et-danger); background: var(--et-danger-soft); }
 [data-eterna-access-root] .ea-del.ea-armed { background: var(--et-danger-soft); color: var(--et-danger); font-weight: var(--et-weight-display); }
+/* 卡片说明行内的三级文字动作(低频、非主路径;与 ea-del 同为裸文字按钮,
+   但用中性色并带下划线提示可点,不占行尾动作预算)。 */
+[data-eterna-access-root] .ea-textbtn {
+  border: 0; padding: 0; min-height: 24px; background: none; cursor: pointer;
+  color: var(--et-muted); font-family: var(--et-font-body); font-size: var(--et-text-meta);
+  text-decoration: underline; text-underline-offset: 3px;
+}
+[data-eterna-access-root] .ea-textbtn:hover:not(:disabled) { color: var(--et-fg); }
+[data-eterna-access-root] .ea-textbtn:disabled { opacity: .5; cursor: not-allowed; }
+[data-eterna-access-root] .ea-textbtn:focus-visible { outline: none; box-shadow: var(--et-focus-ring); border-radius: var(--et-radius-sm); }
 [data-eterna-access-root] .ea-pill { display: inline-flex; align-items: center; border-radius: var(--et-radius-pill); padding: 2px 10px;
   font-size: var(--et-text-meta); line-height: var(--et-leading-snug); font-weight: var(--et-weight-emphasis); white-space: nowrap; }
 [data-eterna-access-root] .ea-pill.danger { background: var(--et-danger-soft); color: var(--et-danger); }
@@ -174,6 +184,7 @@ const CSS = `
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-access-root] .ea-switch .ea-thumb,
   [data-eterna-access-root] .ea-btn,
+  [data-eterna-access-root] .ea-textbtn,
   [data-eterna-access-root] input.ea-input,
   [data-eterna-access-root] select.ea-input { transition: none; }
 }
@@ -185,28 +196,33 @@ const CSS = `
   /* 装载徽标含「含界面/界面已加载」后变长:窄屏独占一行,避免被视口裁掉。 */
   [data-eterna-access-root] .ea-row-meta { flex: 1 1 100%; min-width: 0; }
   [data-eterna-access-root] .ea-table { min-width: 560px; }
+  /* 「我的插件」卡片的说明行较长(pluginId + 装载状态 + 转内置):窄屏整行下移,
+     行尾动作仍留在一行,不被挤成多条碎片。 */
+  [data-eterna-access-root] .ea-skill-meta { flex: 1 1 100%; }
 }
 
 /* —— 插件页只读态(T6.2,2026-11-24:非 admin 全员可见只读;真正边界在服务端 403)——
    选择器与 plugin-page-guard.ts 的 WRITE_CONTROLS 同口径:上游 ui-primitives
    的 Switch/Button 无稳定 class(哈希随构建变),只能按语义面(role=switch +
-   固定 aria-label)定位。写控件置灰并摘掉指针事件;「刷新」是读操作,不在此列。 */
-html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "] {
+   固定 aria-label)定位。写控件置灰并摘掉指针事件;「刷新」是读操作,不在此列。
+   2026-11-30:「我的插件」页签的本人控件带 data-eterna-personal-control 豁免
+   (:not() 与守卫选择器逐字对应),否则个人层启停开关会被一起置灰。 */
+html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:not([data-eterna-personal-control]) {
   opacity: .45;
   cursor: not-allowed;
   pointer-events: none;
 }
 /* 焦点环一并去掉:置灰控件仍可被 Tab 到达(disabled 属性不归我们管),但不应给出
    「可操作」的视觉反馈。 */
-html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:focus-visible {
+html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:not([data-eterna-personal-control]):focus-visible {
   outline: none;
   box-shadow: none;
 }

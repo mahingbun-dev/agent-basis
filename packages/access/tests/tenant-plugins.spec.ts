@@ -278,6 +278,43 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     expect(loader.stateOf('user:alice:broken').mounted).toBe(false)
   })
 
+  it('同一键并发 mount 串行化:两次都成功、不留撞名残留(2026-11-30 缺陷回归)', async () => {
+    // 事故形态:bootScan 在 agentPresets 就绪时被复位重跑(plugin.ts),与上一次
+    // 仍在 await import() 的 mount 并发;两者都先 unmountKey 清账 → 后到者撞名,
+    // failMount 又用「失败记录(names 空)」覆盖成功记录 → 工具名永久泄漏
+    // (卸载/重装/重启都救不回来;本地实例实测)。
+    const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
+    const [r1, r2] = await Promise.all([
+      loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 }),
+      loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 }),
+    ])
+    expect(r1.ok, r1.error ?? '').toBe(true)
+    expect(r2.ok, r2.error ?? '').toBe(true)
+    // 只留一份活装载;旧记录的工具已被注销(不泄漏)
+    expect(registered.filter(t => !t.disposed)).toHaveLength(1)
+    expect(loader.stateOf('user:alice:hello').mounted).toBe(true)
+    // 泄漏会让后续 mount 恒撞名——这里必须能继续卸载与重装
+    loader.unmount('user:alice:hello')
+    expect(registered.filter(t => !t.disposed)).toHaveLength(0)
+    const again = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
+    expect(again.ok, again.error ?? '').toBe(true)
+  })
+
+  it('失败状态覆盖旧装载时先还账:不泄漏 takenNames(2026-11-30 回归)', async () => {
+    // 先成功装一次,再让同键 mount 因契约不合法失败——失败记录必须先把旧装载
+    // 完整回收,否则工具名永久占位,后续任何 mount 都撞名。
+    const good = writeToolPlugin(join(dir, 'good'), 'greet')
+    const first = await loader.mount('user:alice:hello', { dir: good, ownerUserId: 1 })
+    expect(first.ok, first.error ?? '').toBe(true)
+    const noManifest = join(dir, 'empty'); mkdirSync(noManifest)
+    const failed = await loader.mount('user:alice:hello', { dir: noManifest, ownerUserId: 1 })
+    expect(failed.ok).toBe(false)
+    // 旧装载已回收(disposer 执行),名字释放 → 再装合法目录可成功
+    expect(registered.every(t => t.disposed)).toBe(true)
+    const retry = await loader.mount('user:alice:hello', { dir: good, ownerUserId: 1 })
+    expect(retry.ok, retry.error ?? '').toBe(true)
+  })
+
   it('bootScan:个人 enabled 行按 owner 挂、共享 enabled 行全局挂;单插件失败不炸', async () => {
     const good = writeToolPlugin(join(dir, 'good'), 'greet')
     const bad = join(dir, 'bad'); mkdirSync(bad)

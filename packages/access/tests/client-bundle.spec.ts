@@ -19,7 +19,9 @@ import {
   applyPluginPageRole,
   installReadOnlyGuard,
   isWriteControl,
+  OWN_CONTROL_ATTRIBUTE,
   ROLE_ATTRIBUTE,
+  WRITE_CONTROL_SELECTORS,
 } from '../src/client/plugin-page-guard.ts'
 
 const bundlePath = join(import.meta.dirname, '..', 'lib', 'client.js')
@@ -47,6 +49,10 @@ describe('lib/client.js 工件形态', () => {
     // 选择器面(ASCII 部分;中文 aria-label 前缀在产物里是 \u 转义,断言转义形)
     expect(code).toContain('[data-plugin-panel] button[role="switch"]')
     expect(code).toContain('button[aria-label^="\\u9009\\u62E9\\u6DFB\\u52A0\\u63D2\\u4EF6\\u65B9\\u5F0F"]')
+    // 2026-11-30:个人层控件豁免标记必须与守卫选择器一起进包(缺一即普通用户
+    // 启停自己插件被拦)。
+    expect(code).toContain('data-eterna-personal-control')
+    expect(code).toContain(':not([data-eterna-personal-control])')
   })
 })
 
@@ -231,6 +237,20 @@ describe('模块装载冒烟(vm)', () => {
     harness.dispose()
   })
 
+  it('「我的插件」与内置/恒灵插件同构的卡片形态(2026-11-30):ea-pcard 卡片 + 行尾开关', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 卡片与「恒灵插件」页签同一套 ea-* 类;不再是设置面板式 ea-list/ea-row 裸行
+    expect(code).toContain('className: "ea-pcard"')
+    expect(code).toContain('ea-picon')
+    expect(code).toContain('ea-ptitle-row')
+    expect(code).toContain('ea-pend')
+    // 启停改行尾原生开关(role=switch),并带本人豁免标记
+    expect(code).toContain('plugins.groupInstalled')
+    expect(code).toContain('data-eterna-personal-control')
+    // 卡片标题 = pluginId 名称段;完整 id 在说明行 code 里(data 属性仍是完整 id)
+    expect(code).toContain('data-eterna-plugin-row')
+  })
+
   it('非 admin:plugins.tab 两枚页签都在位(我的插件可操作 + 恒灵插件只读)', async () => {
     const harness = await loadBundle('user')
     const tabs = idsIn(harness, 'plugins.tab')
@@ -313,9 +333,30 @@ describe('模块装载冒烟(vm)', () => {
 
 // ── 只读守卫单测(选择器面与拦截语义) ──
 
-/** 目标元素桩:closest 命中给定选择器之一即返回自身(EventTarget 形状由断言侧转换)。 */
-const targetClosest = (...matched: string[]): EventTarget => ({
-  closest: (selector: string) => (matched.includes(selector) ? {} : null),
+/** 目标元素桩:按选择器语义匹配(不生搬字符串——守卫选择器带 :not() 后,
+ *  逐字比对会退化成「只证明自己抄了一遍」)。
+ *  - `[data-plugin-panel]` = 元素在插件页面板内;
+ *  - `role="switch"` / `aria-label^="…"` = 控件的语义面;
+ *  - `:not([data-eterna-personal-control])` = 未带本人豁免标记。 */
+interface ControlStub {
+  readonly inPanel?: boolean
+  readonly role?: string
+  readonly label?: string
+  readonly own?: boolean
+}
+
+const targetClosest = (control: ControlStub): EventTarget => ({
+  closest: (selector: string) => {
+    if (selector.includes('[data-plugin-panel]') && control.inPanel === false) return null
+    const role = /role="([^"]+)"/u.exec(selector)?.[1]
+    if (role !== undefined && control.role !== role) return null
+    const prefix = /aria-label\^="([^"]+)"/u.exec(selector)?.[1]
+    if (prefix !== undefined && !(control.label ?? '').startsWith(prefix)) return null
+    const exact = /aria-label="([^"]+)"/u.exec(selector)?.[1]
+    if (exact !== undefined && control.label !== exact) return null
+    if (selector.includes(`:not([${OWN_CONTROL_ATTRIBUTE}])`) && control.own === true) return null
+    return {}
+  },
 }) as unknown as EventTarget
 
 /** 一次文档事件的最小面(preventDefault / stopImmediatePropagation 可观测)。 */
@@ -328,18 +369,28 @@ const fakeEvent = (target: EventTarget) => {
 describe('只读守卫(plugin-page-guard)', () => {
   it('写控件与读控件区分:开关/添加/卸载/更新命中,刷新不命中', () => {
     // role=switch(启停开关)
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[role="switch"]'))).toBe(true)
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[aria-label^="添加插件"]'))).toBe(true)
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[aria-label^="选择添加插件方式"]'))).toBe(true)
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[aria-label^="卸载 "]'))).toBe(true)
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[aria-label^="更新 "]'))).toBe(true)
+    expect(isWriteControl(targetClosest({ inPanel: true, role: 'switch' }))).toBe(true)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '添加插件' }))).toBe(true)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '选择添加插件方式' }))).toBe(true)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '卸载 foo' }))).toBe(true)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '更新 foo' }))).toBe(true)
     // 「刷新」是读操作,必须保持可点
-    expect(isWriteControl(targetClosest('[data-plugin-panel] button[aria-label="刷新"]'))).toBe(false)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '刷新' }))).toBe(false)
     // 面板外的同类 role=switch(设置弹窗自绘开关)不误伤
-    expect(isWriteControl(targetClosest('button[role="switch"]'))).toBe(false)
+    expect(isWriteControl(targetClosest({ inPanel: false, role: 'switch' }))).toBe(false)
     // 非元素目标/null 一律放行
     expect(isWriteControl(null)).toBe(false)
     expect(isWriteControl({} as never)).toBe(false)
+  })
+
+  it('本人豁免标记放行:个人层启停开关不被当成上游写控件(2026-11-30)', () => {
+    // 「我的插件」页签渲染在 [data-plugin-panel] 内,其开关带 own 标记 → 放行
+    expect(isWriteControl(targetClosest({ inPanel: true, role: 'switch', own: true }))).toBe(false)
+    expect(isWriteControl(targetClosest({ inPanel: true, label: '卸载 mine', own: true }))).toBe(false)
+    // 同面板内不带标记的上游开关仍拦
+    expect(isWriteControl(targetClosest({ inPanel: true, role: 'switch', own: false }))).toBe(true)
+    // 选择器面与样式表同源:每条写控件选择器都带豁免排除
+    expect(WRITE_CONTROL_SELECTORS.every(selector => selector.includes(`:not([${OWN_CONTROL_ATTRIBUTE}])`))).toBe(true)
   })
 
   it('捕获阶段拦下写控件的 click 与 Enter/Space,读控件与其它键不拦', () => {
@@ -355,24 +406,29 @@ describe('只读守卫(plugin-page-guard)', () => {
     const keydown = handlers.get('keydown')!
     void doc
 
-    const writeClick = fakeEvent(targetClosest('[data-plugin-panel] button[role="switch"]'))
+    const writeClick = fakeEvent(targetClosest({ inPanel: true, role: 'switch' }))
     click(writeClick.event)
     expect(writeClick.preventDefault).toHaveBeenCalledTimes(1)
     expect(writeClick.stopImmediatePropagation).toHaveBeenCalledTimes(1)
 
-    const refreshClick = fakeEvent(targetClosest('[data-plugin-panel] button[aria-label="刷新"]'))
+    const ownClick = fakeEvent(targetClosest({ inPanel: true, role: 'switch', own: true }))
+    click(ownClick.event)
+    expect(ownClick.preventDefault).not.toHaveBeenCalled()
+    expect(ownClick.stopImmediatePropagation).not.toHaveBeenCalled()
+
+    const refreshClick = fakeEvent(targetClosest({ inPanel: true, label: '刷新' }))
     click(refreshClick.event)
     expect(refreshClick.preventDefault).not.toHaveBeenCalled()
     expect(refreshClick.stopImmediatePropagation).not.toHaveBeenCalled()
 
     for (const key of ['Enter', ' ']) {
-      const writeKey = fakeEvent(targetClosest('[data-plugin-panel] button[aria-label^="卸载 "]'))
+      const writeKey = fakeEvent(targetClosest({ inPanel: true, label: '卸载 foo' }))
       keydown({ ...writeKey.event, key })
       expect(writeKey.preventDefault, key).toHaveBeenCalledTimes(1)
       expect(writeKey.stopImmediatePropagation, key).toHaveBeenCalledTimes(1)
     }
     // Tab 焦点遍历不受影响(无障碍)
-    const tab = fakeEvent(targetClosest('[data-plugin-panel] button[role="switch"]'))
+    const tab = fakeEvent(targetClosest({ inPanel: true, role: 'switch' }))
     keydown({ ...tab.event, key: 'Tab' })
     expect(tab.preventDefault).not.toHaveBeenCalled()
 
