@@ -1030,7 +1030,12 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   transition: color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
 }
 @media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-mcp-tab:hover { color: var(--et-fg); } }
-[data-eterna-access-root] .ea-mcp-tab[data-active="true"] {
+/* 合并冲突残片(3822970e,2026-11-30):这里曾留下一条只剩选择器的空壳规则
+   .ea-mcp-tab[data-active=true] + 左花括号——它自己没闭合,后面的 @media 与
+   :is(.ea-mcp-tab, .ea-tab)[data-active=true] 全被当成 CSS 嵌套吞了进去,
+   并一路吞掉本文件后面所有规则(实测 CSSOM 到 ea-mcp-tab 就断,.ern-* 公告
+   弹窗整族不生效:390 下变成 5544px 高的无样式长条,关不掉)。删掉空壳即可,
+   它的意图已被下方 :is() 超集规则完整覆盖。 */
 @media (hover: hover) and (pointer: fine) { [data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab):hover { color: var(--et-fg); } }
 [data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab)[data-active="true"] {
   color: var(--et-fg);
