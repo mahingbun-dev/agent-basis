@@ -3,7 +3,18 @@
  * 配置形状对构 pi-ai config(modelFields.input / modelOverrides / defaultInput)。
  */
 import { describe, expect, it } from 'vitest'
-import { enrichModelCatalog, visionIndexFromConfigEditor, VISION_BADGE } from '../src/model-catalog.ts'
+import {
+  IMAGE_GEN_BADGE,
+  IMAGE_GEN_PRESET_ID,
+  VIDEO_GEN_BADGE,
+  VIDEO_GEN_PRESET_ID,
+  VISION_BADGE,
+  classifyModelCapability,
+  enrichModelCatalog,
+  filterModelCatalogForPreset,
+  isModelAllowedForPreset,
+  visionIndexFromConfigEditor,
+} from '../src/model-catalog.ts'
 
 describe('visionIndexFromConfigEditor', () => {
   it('提取:显式 input 胜、defaultInput 只兜真未知、非 pi-ai 行不采', () => {
@@ -85,5 +96,84 @@ describe('enrichModelCatalog', () => {
     const catalog = { groups: [{ id: 'g', models: [{ id: 'm' }] }] }
     expect(enrichModelCatalog(catalog, new Map())).toBe(catalog)
     expect(enrichModelCatalog({}, new Map([['g', new Set(['m'])]]))).toEqual({})
+  })
+
+  it('为图片生成/视频生成模型自动补「图片生成」与「视频生成」badge', () => {
+    const catalog = {
+      groups: [{
+        id: 'opendesign-media',
+        models: [
+          { id: 'nano-banana-2', name: 'Nano Banana 2' },
+          { id: 'wan-2.7', name: 'Wan 2.7' },
+          { id: 'gpt-5.4', name: 'GPT 5.4' },
+        ],
+      }],
+    }
+    const out = enrichModelCatalog(catalog, new Map([['opendesign-media', new Set(['gpt-5.4'])]]))
+    expect(out.groups[0]!.models[0]!).toMatchObject({ badge: IMAGE_GEN_BADGE })
+    expect(out.groups[0]!.models[1]!).toMatchObject({ badge: VIDEO_GEN_BADGE })
+    expect(out.groups[0]!.models[2]!).toMatchObject({ badge: VISION_BADGE })
+  })
+})
+
+describe('多模态能力分类与按预设过滤', () => {
+  const fullCatalog = {
+    groups: [
+      {
+        id: 'opendesign',
+        name: 'OpenDesign',
+        models: [
+          { id: 'gpt-5.4', name: 'GPT 5.4', badge: VISION_BADGE },
+          { id: 'deepseek-v3.2', name: 'DeepSeek V3.2' },
+        ],
+      },
+      {
+        id: 'opendesign-media',
+        name: 'OpenDesign 多模态',
+        models: [
+          { id: 'nano-banana-2', name: 'Nano Banana 2', badge: IMAGE_GEN_BADGE },
+          { id: 'seedream-5.5', name: 'Seedream 5.5', badge: IMAGE_GEN_BADGE },
+          { id: 'wan-2.7', name: 'Wan 2.7', badge: VIDEO_GEN_BADGE },
+          { id: 'doubao-seedance-2-5-260628', name: 'Doubao Seedance 2.5', badge: VIDEO_GEN_BADGE },
+        ],
+      },
+    ],
+  }
+
+  it('classifyModelCapability 识别 badge 与已知模型 id', () => {
+    expect(classifyModelCapability({ id: 'custom-img', badge: IMAGE_GEN_BADGE })).toBe('image-gen')
+    expect(classifyModelCapability({ id: 'custom-vid', badge: VIDEO_GEN_BADGE })).toBe('video-gen')
+    expect(classifyModelCapability({ id: 'nano-banana-2' })).toBe('image-gen')
+    expect(classifyModelCapability({ id: 'wan-2.7' })).toBe('video-gen')
+    expect(classifyModelCapability({ id: 'gpt-5.4', badge: VISION_BADGE })).toBe('chat')
+  })
+
+  it('文生图预设仅保留图片生成模型并剔除非多模态供应商', () => {
+    const out = filterModelCatalogForPreset(fullCatalog, IMAGE_GEN_PRESET_ID)
+    expect(out.groups.map(g => g.id)).toEqual(['opendesign-media'])
+    expect(out.groups[0]!.models.map(m => m.id)).toEqual(['nano-banana-2', 'seedream-5.5'])
+  })
+
+  it('视频生成预设仅保留视频生成模型并剔除非多模态与图片模型', () => {
+    const out = filterModelCatalogForPreset(fullCatalog, VIDEO_GEN_PRESET_ID)
+    expect(out.groups.map(g => g.id)).toEqual(['opendesign-media'])
+    expect(out.groups[0]!.models.map(m => m.id)).toEqual(['wan-2.7', 'doubao-seedance-2-5-260628'])
+  })
+
+  it('普通预设隐藏图片/视频生成模型，保留对话与视觉模型', () => {
+    const out = filterModelCatalogForPreset(fullCatalog, 'standard')
+    expect(out.groups.map(g => g.id)).toEqual(['opendesign'])
+    expect(out.groups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4', 'deepseek-v3.2'])
+  })
+
+  it('isModelAllowedForPreset 拒绝跨预设选模', () => {
+    expect(isModelAllowedForPreset(IMAGE_GEN_PRESET_ID, { id: 'nano-banana-2' })).toBe(true)
+    expect(isModelAllowedForPreset(IMAGE_GEN_PRESET_ID, { id: 'gpt-5.4' })).toBe(false)
+    expect(isModelAllowedForPreset(IMAGE_GEN_PRESET_ID, { id: 'wan-2.7' })).toBe(false)
+    expect(isModelAllowedForPreset(VIDEO_GEN_PRESET_ID, { id: 'wan-2.7' })).toBe(true)
+    expect(isModelAllowedForPreset(VIDEO_GEN_PRESET_ID, { id: 'nano-banana-2' })).toBe(false)
+    expect(isModelAllowedForPreset('standard', { id: 'gpt-5.4' })).toBe(true)
+    expect(isModelAllowedForPreset('standard', { id: 'nano-banana-2' })).toBe(false)
+    expect(isModelAllowedForPreset(undefined, { id: 'wan-2.7' })).toBe(false)
   })
 })

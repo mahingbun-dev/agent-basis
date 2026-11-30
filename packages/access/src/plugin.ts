@@ -47,7 +47,7 @@ import { SkillStore } from './skills-store.ts'
 import { createTenantPluginLoader, type TenantPluginPresetsFace, type TenantPluginToolsFace } from './tenant-plugins.ts'
 import { listTenantUi, readTenantUiBundle } from './tenant-plugin-ui.ts'
 import { createTenantArtifacts } from './artifacts-service.ts'
-import { DOMAIN_EXPERT_PLUGIN_ID, DOMAIN_EXPERT_PRESET_ID, installPresetGuard } from './preset-guard.ts'
+import { installPresetGuard, managedPresetUnavailable } from './preset-guard.ts'
 import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
@@ -771,10 +771,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         const face: unknown = inner.reflect.get('agentPresets', false)
         disposers.push(installPresetGuard(face, {
           sessionOwnerOf: (id: string) => store.sessionOwner(id),
-          // 领域专家开发助手在恒灵插件页签被停用/删除 → 预设取消(58 号 §9):
-          // roster 隐藏 + select/mount 回退部署默认,存量会话恢复切标准模式。
-          presetUnavailable: (presetId: string) => presetId === DOMAIN_EXPERT_PRESET_ID
-            && (store.isPluginDisabled(DOMAIN_EXPERT_PLUGIN_ID) || store.isPluginRemoved(DOMAIN_EXPERT_PLUGIN_ID)),
+          // 受管产品预设(领域专家开发助手、文生图、视频生成)在恒灵插件页签被停用/删除
+          // → 预设取消:roster 隐藏 + select/mount 回退部署默认,存量会话恢复切标准模式。
+          presetUnavailable: (presetId: string) => managedPresetUnavailable(presetId, store),
           audit,
         }))
         // 注册表后到:重跑 bootScan,补挂声明 dsh.presets 的包(首次扫描时可能因

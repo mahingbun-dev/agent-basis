@@ -392,6 +392,12 @@ interface AccessClientContext {
     projectionStore?(sessionId: string): {
       apply?(key: string, value: unknown, seq: number): void
     } | undefined
+    /** 会话列表快照(读取当前会话的 agentPreset 投影,供模型菜单按预设过滤)。 */
+    readonly list?: {
+      getSnapshot?(): {
+        readonly byId?: Readonly<Record<string, { readonly projectionValues?: { readonly agentPreset?: unknown } } | undefined>>
+      } | undefined
+    }
     /**
      * 上游 ClientSessions:解析 subagent 地址(参谋/子代理子会话非普通会话)。
      * 与 ui-model-selection 的可用性门同源;旧壳缺席=不判。
@@ -729,14 +735,23 @@ function registerModelDrawer(ctx: AccessClientContext): void {
     menuHost?.remove(); menuHost = null
   }
 
+  const readSessionPreset = (sessionId: string): string | undefined => {
+    try {
+      const raw = ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.projectionValues?.agentPreset
+      return typeof raw === 'string' && raw !== '' ? raw : undefined
+    } catch { return undefined }
+  }
+
   const openMenu = (sessionId: string, anchor: { x: number; y: number; width: number; top: number }): void => {
     closeMenu('reopen')
     menuHost = document.createElement('div')
     menuHost.setAttribute('data-eterna-model-menu-root', '')
     document.body.appendChild(menuHost)
     menuRoot = createRoot(menuHost)
+    const agentPreset = readSessionPreset(sessionId)
     menuRoot.render(<ModelMenu
       sessionId={sessionId}
+      {...(agentPreset === undefined ? {} : { agentPreset })}
       anchor={anchor}
       dismiss={closeMenu}
       openModelsSettings={openModelsSettings}

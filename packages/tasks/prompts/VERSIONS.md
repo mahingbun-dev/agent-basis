@@ -16,7 +16,7 @@ sha256 前 32 位十六进制;装配 = 段内行以空格连接、空行分段,�
 |---|---|---|---|
 | shared.md | runtime/shared | orchestrator+worker | 5ef43de048060d521b465aa574e4c3e0 |
 | orchestrator.md | runtime/orchestrator | orchestrator | 93b6332ee9bbb3e171d7ca552153a4f6 |
-| worker.md | runtime/worker | worker | b2eb7693aa31c93c213913285e7cd6ac |
+| worker.md | runtime/worker | worker | 6c4313dba963f0571704887c4bb9a298 |
 | subscriptions.md | runtime/subscriptions | orchestrator+worker | c8c059a67d6cf96d7465eb1fdd21333e |
 | replies.md | runtime/replies | orchestrator+worker | 40e769405348a7a3ceac724ed0f0d469 |
 | dispatch.md | runtime/dispatch | orchestrator | 43d51cfd8b73650b52b65672b515b8c8 |

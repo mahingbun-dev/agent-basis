@@ -1,0 +1,253 @@
+/**
+ * OpenDesign 多模态自定义 LlmAdapter(`opendesign-media`):
+ * - 向宿主 `ctx.llm` 注册 9 个图片生成模型(打「图片生成」标签)与 3 个视频生成模型
+ *   (打「视频生成」标签),使模型选择器原生呈现这些多模态模型并在文生图/视频生成预设
+ *   下可直接选用与执行。
+ * - `stream()` 将用户最后一条消息文本作为提示词,分别委派到图片生成(`/v1/images/generations`)
+ *   或视频生成(`ETERNA_VIDEO_GEN_URL`),落盘到工作区 `.eterna/images` / `.eterna/videos`,
+ *   并按 DSH StreamChunk 协议(`block-start` → `text-delta` → `block-end` → `usage` → `finish`)
+ *   返回清晰中文结果(含产物路径与来源 URL)。
+ * - 注意:不使用 TypeScript 参数属性(`constructor(private readonly ...)`),严格遵循
+ *   DSH strip-only TS 加载规则。
+ */
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  LlmAdapter,
+  type GenerateOptions,
+  type LlmModelInfo,
+  type LlmProviderInfo,
+  type LlmResolvedModelInfo,
+  type RequestMessage,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import {
+  IMAGE_MODELS,
+  ImageGenError,
+  generateImages,
+  normalizeInput,
+  type DownloadLike,
+  type FetchLike,
+  type GeneratedImage,
+} from './generate.ts'
+import {
+  IMAGE_GEN_BADGE,
+  MEDIA_PROVIDER_ID,
+  MEDIA_PROVIDER_NAME,
+  VIDEO_GEN_BADGE,
+  VIDEO_MODELS,
+  generateVideo,
+  normalizeVideoInput,
+  type GeneratedVideo,
+} from './media.ts'
+
+/** 适配器依赖面(与工具层共用;测试可注入纯假体)。 */
+export interface MediaAdapterDeps {
+  readonly baseURL: string
+  readonly apiKey: () => string | undefined
+  readonly videoEndpoint: () => string | undefined
+  readonly fetch: FetchLike
+  readonly download: DownloadLike
+  /** 图片落盘目录解析(按 sessionId 或兜底到默认目录)。 */
+  readonly resolveImageDir: (sessionId?: string) => string
+  /** 视频落盘目录解析(按 sessionId 或兜底到默认目录)。 */
+  readonly resolveVideoDir: (sessionId?: string) => string
+}
+
+/** 扩展名推导(图片)。 */
+export function imageExtensionOf(contentType: string): string {
+  const lower = contentType.toLowerCase()
+  if (lower.includes('png')) return 'png'
+  if (lower.includes('webp')) return 'webp'
+  if (lower.includes('gif')) return 'gif'
+  return 'jpg'
+}
+
+/** 扩展名推导(视频)。 */
+export function videoExtensionOf(contentType: string): string {
+  const lower = contentType.toLowerCase()
+  if (lower.includes('webm')) return 'webm'
+  if (lower.includes('quicktime') || lower.includes('mov')) return 'mov'
+  return 'mp4'
+}
+
+/** UTC 时间戳前缀(保证文件名稳定有序)。 */
+function stamp(): string {
+  return new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19)
+}
+
+/** 落盘图片产物,返回绝对路径列表。 */
+export function persistImages(images: readonly GeneratedImage[], outputRoot: string): string[] {
+  mkdirSync(outputRoot, { recursive: true })
+  const base = stamp()
+  return images.map((image, index) => {
+    const file = join(outputRoot, `${base}-${index + 1}.${imageExtensionOf(image.contentType)}`)
+    writeFileSync(file, image.bytes)
+    return file
+  })
+}
+
+/** 落盘视频产物,返回绝对路径。 */
+export function persistVideo(video: GeneratedVideo, outputRoot: string): string {
+  mkdirSync(outputRoot, { recursive: true })
+  const file = join(outputRoot, `${stamp()}-1.${videoExtensionOf(video.contentType)}`)
+  writeFileSync(file, video.bytes)
+  return file
+}
+
+/** 从会话消息列表提取最新一条用户消息的纯文本(用于多模态直出)。 */
+export function extractLatestUserPrompt(messages: readonly RequestMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message === undefined || message.role !== 'user') continue
+    const content: unknown = message.content
+    if (typeof content === 'string') {
+      const trimmed = content.trim()
+      if (trimmed !== '') return trimmed
+      continue
+    }
+    if (Array.isArray(content)) {
+      const parts: string[] = []
+      for (const block of content as readonly unknown[]) {
+        if (typeof block !== 'object' || block === null) continue
+        const rec = block as { readonly type?: unknown; readonly text?: unknown }
+        if (rec.type === 'text' && typeof rec.text === 'string') {
+          const text = rec.text.trim()
+          if (text !== '') parts.push(text)
+        }
+      }
+      if (parts.length > 0) return parts.join('\n')
+    }
+  }
+  return ''
+}
+
+/** 从提示词里提取显式宽高比标记(如 `16:9` / `9:16` / `1:1` / `4:3` / `3:4`)。 */
+function extractAspectRatioHint(prompt: string): string | undefined {
+  const match = /\b(16:9|9:16|1:1|4:3|3:4|21:9)\b/.exec(prompt)
+  return match?.[1]
+}
+
+/** 构造所有注册到 `opendesign-media` 的模型列表(9 图片 + 3 视频)。 */
+export function buildMediaModelInfos(provider = MEDIA_PROVIDER_ID): LlmModelInfo[] {
+  const imageInfos: LlmModelInfo[] = IMAGE_MODELS.map(entry => ({
+    provider,
+    id: entry.id,
+    name: entry.name,
+    description: entry.note ?? 'OpenDesign 图片生成模型',
+    inputModalities: ['text', 'image'],
+    badge: IMAGE_GEN_BADGE,
+  }))
+  const videoInfos: LlmModelInfo[] = VIDEO_MODELS.map(entry => ({
+    provider,
+    id: entry.id,
+    name: entry.name,
+    description: entry.note ?? 'OpenDesign 视频生成模型',
+    inputModalities: ['text', 'image'],
+    badge: VIDEO_GEN_BADGE,
+  }))
+  return [...imageInfos, ...videoInfos]
+}
+
+/** 判断模型 id 归属哪类多模态生成能力。 */
+export function mediaKindOfModel(modelId: string): 'image' | 'video' | undefined {
+  if (IMAGE_MODELS.some(m => m.id === modelId)) return 'image'
+  if (VIDEO_MODELS.some(m => m.id === modelId)) return 'video'
+  return undefined
+}
+
+/**
+ * OpenDesign 多模态模型适配器。
+ */
+export class OpenDesignMediaAdapter extends LlmAdapter {
+  private readonly deps: MediaAdapterDeps
+
+  constructor(deps: MediaAdapterDeps) {
+    super()
+    this.deps = deps
+  }
+
+  override providerInfo(provider: string): LlmProviderInfo {
+    return { id: provider, name: MEDIA_PROVIDER_NAME }
+  }
+
+  override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    return Promise.resolve(buildMediaModelInfos(provider))
+  }
+
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    const info = buildMediaModelInfos(provider).find(item => item.id === model)
+    return Promise.resolve({
+      provider,
+      id: model,
+      name: info?.name ?? model,
+      ...info?.description === undefined ? {} : { description: info.description },
+      inputModalities: ['text', 'image'],
+      context: { contextWindow: 32768 },
+      defaultMaxTokens: 4096,
+    })
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const prompt = extractLatestUserPrompt(options.messages)
+    const kind = mediaKindOfModel(options.model)
+    let text: string
+
+    if (prompt === '') {
+      text = '请提供需要生成的画面或视频描述（提示词不能为空）。'
+    } else if (kind === 'image') {
+      try {
+        const aspectRatio = extractAspectRatioHint(prompt)
+        const normalized = normalizeInput({
+          prompt,
+          model: options.model,
+          ...aspectRatio === undefined ? {} : { aspectRatio },
+        })
+        const images = await generateImages(normalized, {
+          fetch: this.deps.fetch,
+          apiKey: this.deps.apiKey,
+          baseURL: this.deps.baseURL,
+          download: this.deps.download,
+        })
+        const dir = this.deps.resolveImageDir(options.sessionId)
+        const files = persistImages(images, dir)
+        const lines = files.map((file, index) => `${index + 1}. \`${file}\`\n   来源：${images[index]?.url ?? ''}`)
+        text = `已使用 **${normalized.model}** 生成 ${files.length} 张图片并保存到工作区：\n${lines.join('\n')}`
+      } catch (error) {
+        text = error instanceof ImageGenError
+          ? `图片生成失败（${error.code}）：${error.message}`
+          : `图片生成失败：${error instanceof Error ? error.message : String(error)}`
+      }
+    } else if (kind === 'video') {
+      try {
+        const aspectRatio = extractAspectRatioHint(prompt)
+        const normalized = normalizeVideoInput({
+          prompt,
+          model: options.model,
+          ...aspectRatio === undefined ? {} : { aspectRatio },
+        })
+        const video = await generateVideo(normalized, {
+          fetch: this.deps.fetch,
+          apiKey: this.deps.apiKey,
+          videoEndpoint: this.deps.videoEndpoint,
+          download: this.deps.download,
+        })
+        const dir = this.deps.resolveVideoDir(options.sessionId)
+        const file = persistVideo(video, dir)
+        text = `已使用 **${normalized.model}** 生成视频并保存到工作区：\n1. \`${file}\`\n   来源：${video.url}`
+      } catch (error) {
+        text = error instanceof ImageGenError
+          ? `视频生成失败（${error.code}）：${error.message}`
+          : `视频生成失败：${error instanceof Error ? error.message : String(error)}`
+      }
+    } else {
+      text = `未知多模态模型「${options.model}」，请在模型选择器中切换为图片生成或视频生成模型。`
+    }
+
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'usage', usage: { inputTokens: Math.max(1, Math.ceil(prompt.length / 4)), outputTokens: Math.max(1, Math.ceil(text.length / 4)) } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}

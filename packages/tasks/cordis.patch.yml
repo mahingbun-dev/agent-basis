@@ -114,6 +114,19 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
+          # ── 多模态子代理委派（2026-11-30）──────────────────────────────────
+          # 允许 SuperAgent worker 按需选用文生图(eterna-image-gen)或视频生成
+          # (eterna-video-gen)预设启动单层子代理;子会话由 @eterna/imagegen 自动
+          # 对齐到对应多模态模型,无需继承父 worker 的文本模型。
+          - id: tool-media-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: media_subagent
+              allowedAgentPresets:
+                - eterna-image-gen
+                - eterna-video-gen
+              maxDepth: 1
           # ── 压缩组(28 号 §3 YAML 原文照搬;行序保留,见文件头)──────────────────
           - id: compaction
             name: cordis:group

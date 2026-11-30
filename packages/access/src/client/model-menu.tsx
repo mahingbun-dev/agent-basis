@@ -29,6 +29,7 @@ import { Icon } from '@eterna/ui/icons'
 import { biasLabel, biasVisible } from './bias-view.ts'
 import { TwoClickButton } from './confirm-button.tsx'
 import { fuzzyMatch, normalizeQuery, stepIndex } from './model-search.ts'
+import { IMAGE_GEN_PRESET_ID, VIDEO_GEN_PRESET_ID, filterModelCatalogForPreset } from '../model-catalog.ts'
 
 /** typert RPC 同构信封(POST /api/session/<method>)。 */
 async function rpc<T>(method: string, args: Record<string, unknown>): Promise<T> {
@@ -163,6 +164,8 @@ function resolveBadgeText(text: NonNullable<CatalogModel['badge']>['text']): str
 export interface ModelMenuOwner {
   /** 会话 id(当前 composer 绑定)。 */
   readonly sessionId: string
+  /** 当前会话激活的预设 id(用于按预设过滤多模态模型;缺席时由服务端按 sessionId 解析)。 */
+  readonly agentPreset?: string
   /** 触发按钮 rect(锚定)。 */
   readonly anchor: { x: number; y: number; width: number; top: number }
   /** 关闭并聚焦回触发器。 */
@@ -277,12 +280,19 @@ export function ModelMenu(props: ModelMenuOwner): React.JSX.Element {
     })
   }
 
-  // 初始 current:触发按钮 aria「…当前 X，推理等级 Y」+catalog 匹配 id/name
+  // 初始 current:触发按钮 aria「…当前 X，推理等级 Y」+catalog 匹配 id/name;
+  // 传 sessionId(及已知 agentPreset)给 modelCatalog,并在客户端做同构二次兜底过滤:
+  // 文生图预设只显「图片生成」模型、视频生成预设只显「视频生成」模型、普通预设隐藏纯生成模型。
   useEffect(() => {
     let alive = true
-    rpc<CatalogValue>('modelCatalog', {}).then(value => {
+    const catalogRequest: Record<string, unknown> = { sessionId: props.sessionId }
+    if (props.agentPreset !== undefined && props.agentPreset !== '') catalogRequest.agentPreset = props.agentPreset
+    rpc<CatalogValue>('modelCatalog', { request: catalogRequest }).then(value => {
       if (!alive) return
-      const gs = value?.groups ?? []
+      const filtered = props.agentPreset !== undefined
+        ? filterModelCatalogForPreset(value ?? {}, props.agentPreset)
+        : (value ?? {})
+      const gs = filtered.groups ?? []
       setGroups(gs)
       const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '').startsWith('选择模型'))
       const aria = btn?.getAttribute('aria-label') ?? ''
@@ -297,9 +307,15 @@ export function ModelMenu(props: ModelMenuOwner): React.JSX.Element {
           }
         }
       }
+      // 刚切入文生图/视频生成预设且按钮 aria 仍为旧对话模型时,默认定位到过滤后首个可用供应商/模型
+      const firstGroup = gs[0]
+      const firstModel = firstGroup?.models?.[0]
+      if (firstGroup !== undefined && firstModel !== undefined) {
+        setCurrent({ provider: firstGroup.id, model: firstModel.id })
+      }
     }).catch((e: unknown) => { if (alive) setError(e instanceof Error ? e.message : String(e)) })
     return () => { alive = false }
-  }, [])
+  }, [props.sessionId, props.agentPreset])
 
   // 全局点击/ESC 关闭(子面板点行不关——面板内导航)
   // isConnected 守卫(2026-11-12 防御):宿主若被外部 remove 而未 unmount,监听器
@@ -474,7 +490,13 @@ export function ModelMenu(props: ModelMenuOwner): React.JSX.Element {
       {/* 「模型」标题行 + 搜索框(2026-11-23):搜索常驻不折叠,避免多一次展开成本;
           输入框内 ↑↓ 移高亮、Enter 选、Esc 先清空查询(空查询时 Esc 才关面板)。 */}
       <div style={S.sectionRow}>
-        <span style={S.sectionLabel}>模型</span>
+        <span style={S.sectionLabel}>
+          {props.agentPreset === IMAGE_GEN_PRESET_ID
+            ? '图片生成模型'
+            : props.agentPreset === VIDEO_GEN_PRESET_ID
+              ? '视频生成模型'
+              : '模型'}
+        </span>
         <span className="ea-model-search" style={S.searchWrap}>
           <Icon name="search" size={14} />
           <input

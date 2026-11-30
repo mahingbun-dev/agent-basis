@@ -30,6 +30,8 @@ describe('tenant 守卫', () => {
   // modelCatalog 专路测试注入口:配置行清单(缺省 undefined=纯透传)与上游返回值
   let configEditorConfiguration: unknown
   let upstreamCatalog: Record<string, unknown>
+  // sessionPreset 表:供 selectModel / modelCatalog(sessionId) 读取当前会话预设
+  let sessionPresets: Map<string, string | undefined>
   // 个人 MCP 补挂戏份(ensurePersonalMcp):只记 id,不测 runtime 本体
   let personalMounts: string[]
   let audits: AccessAuditEvent[]
@@ -41,6 +43,7 @@ describe('tenant 守卫', () => {
     routes = new Map()
     audits = []
     configEditorConfiguration = undefined
+    sessionPresets = new Map()
     upstreamCatalog = {
       default: { provider: 'litellm', model: 'glm-flash' },
       routableProviders: ['litellm'],
@@ -100,6 +103,15 @@ describe('tenant 守卫', () => {
         modelCatalog: (request: unknown) => {
           calls.push({ service: 'sessionController', method: 'modelCatalog', params: [request] })
           return upstreamCatalog
+        },
+        selectModel: (request: unknown) => {
+          calls.push({ service: 'sessionController', method: 'selectModel', params: [request] })
+          return { selected: true }
+        },
+        projections: (request: unknown) => {
+          const sid = (request as { sessionId?: string } | undefined)?.sessionId
+          const preset = sid === undefined ? undefined : sessionPresets.get(sid)
+          return { projections: preset === undefined ? {} : { agentPreset: preset } }
         },
       },
       configEditor: {
@@ -297,6 +309,91 @@ describe('tenant 守卫', () => {
     configEditorConfiguration = undefined
     const passthrough = await call('/api/session/modelCatalog', 'bob', {})
     expect((passthrough.result?.result as { value: unknown }).value).toEqual(upstreamCatalog)
+  })
+
+  it('session/modelCatalog 与 session/selectModel 按预设过滤并阻止跨预设选模', async () => {
+    upstreamCatalog = {
+      default: { provider: 'opendesign', model: 'gpt-5.4' },
+      routableProviders: ['opendesign', 'opendesign-media'],
+      groups: [
+        {
+          id: 'opendesign',
+          name: 'OpenDesign',
+          models: [{ id: 'gpt-5.4', name: 'GPT 5.4' }],
+        },
+        {
+          id: 'opendesign-media',
+          name: 'OpenDesign 多模态',
+          models: [
+            { id: 'nano-banana-2', name: 'Nano Banana 2' },
+            { id: 'wan-2.7', name: 'Wan 2.7' },
+          ],
+        },
+      ],
+      failures: [],
+    }
+    store.recordSession('s-img', aliceId, null)
+    store.recordSession('s-vid', aliceId, null)
+    store.recordSession('s-std', aliceId, null)
+    sessionPresets.set('s-img', 'eterna-image-gen')
+    sessionPresets.set('s-vid', 'eterna-video-gen')
+    sessionPresets.set('s-std', 'standard')
+
+    type CatalogGroups = Array<{ id: string; models: Array<{ id: string; badge?: unknown }> }>
+    const groupsOf = (res: CallOutcome): CatalogGroups =>
+      ((res.result?.result as { value: { groups: CatalogGroups } }).value).groups
+
+    // modelCatalog 按 sessionId 查预设过滤：文生图仅返回图片生成模型且带「图片生成」badge
+    const imgCat = await call('/api/session/modelCatalog', 'alice', { request: { sessionId: 's-img' } })
+    const imgGroups = groupsOf(imgCat)
+    expect(imgGroups.map(g => g.id)).toEqual(['opendesign-media'])
+    expect(imgGroups[0]!.models.map(m => m.id)).toEqual(['nano-banana-2'])
+    expect(imgGroups[0]!.models[0]!.badge).toEqual({ text: { en: 'Image Gen', zh: '图片生成' }, tone: 'info' })
+
+    // 视频预设仅返回视频生成模型且带「视频生成」badge
+    const vidCat = await call('/api/session/modelCatalog', 'alice', { request: { agentPreset: 'eterna-video-gen' } })
+    const vidGroups = groupsOf(vidCat)
+    expect(vidGroups[0]!.models.map(m => m.id)).toEqual(['wan-2.7'])
+    expect(vidGroups[0]!.models[0]!.badge).toEqual({ text: { en: 'Video Gen', zh: '视频生成' }, tone: 'warning' })
+
+    // 普通预设隐藏图片/视频生成模型
+    const stdCat = await call('/api/session/modelCatalog', 'alice', { request: { sessionId: 's-std' } })
+    const stdGroups = groupsOf(stdCat)
+    expect(stdGroups.map(g => g.id)).toEqual(['opendesign'])
+    expect(stdGroups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4'])
+
+    // 他人会话的 sessionId 查 modelCatalog 被租户守卫拒绝
+    const foreignCat = await call('/api/session/modelCatalog', 'bob', { request: { sessionId: 's-img' } })
+    expect(JSON.stringify(foreignCat.result)).toContain('tenant/denied')
+
+    // selectModel: 文生图预设拒绝非图片模型，放行图片模型
+    const badImgSel = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-img', provider: 'opendesign', model: 'gpt-5.4' },
+    })
+    expect(JSON.stringify(badImgSel.result)).toContain('tenant/denied')
+    expect(JSON.stringify(badImgSel.result)).toContain('图片生成')
+    const okImgSel = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-img', provider: 'opendesign-media', model: 'nano-banana-2' },
+    })
+    expect(okImgSel.result?.result).toMatchObject({ ok: true, value: { selected: true } })
+
+    // selectModel: 视频预设拒绝图片模型，放行视频模型
+    const badVidSel = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-vid', provider: 'opendesign-media', model: 'nano-banana-2' },
+    })
+    expect(JSON.stringify(badVidSel.result)).toContain('tenant/denied')
+    expect(JSON.stringify(badVidSel.result)).toContain('视频生成')
+    const okVidSel = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-vid', provider: 'opendesign-media', model: 'wan-2.7' },
+    })
+    expect(okVidSel.result?.result).toMatchObject({ ok: true, value: { selected: true } })
+
+    // selectModel: 普通预设拒绝纯生成模型
+    const badStdSel = await call('/api/session/selectModel', 'alice', {
+      request: { sessionId: 's-std', provider: 'opendesign-media', model: 'nano-banana-2' },
+    })
+    expect(JSON.stringify(badStdSel.result)).toContain('tenant/denied')
+    expect(JSON.stringify(badStdSel.result)).toContain('纯图片/视频生成模型')
   })
 
   it('T2.5 迁移:存量 workspace 幂等划归首个 admin', () => {

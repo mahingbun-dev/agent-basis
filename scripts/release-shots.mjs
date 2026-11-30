@@ -146,7 +146,7 @@ function log(message) {
 // 与 docker/entrypoint.sh 第 3 步 ETERNA_PKGS 同源:新包落进容器清单时必须同步这里,
 // 否则发布截图跑在缺插件的隔离实例上,新功能页直接没有入口(2026-11-30 加 board /
 // presence / domain-expert / session-eval / knowledge-admin 时补齐)。
-const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile']
+const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen']
 const SUPER_PACKAGES = ['tasks', 'channels', 'interact', 'workbench', 'toolkit']
 
 function materializeProfile() {

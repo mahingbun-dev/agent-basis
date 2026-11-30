@@ -15,8 +15,15 @@ import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
-import { DOMAIN_EXPERT_PRESET_ID, domainExpertPresetUnavailable } from './preset-guard.ts'
-import { enrichModelCatalog, visionIndexFromConfigEditor } from './model-catalog.ts'
+import { managedPresetUnavailable } from './preset-guard.ts'
+import {
+  IMAGE_GEN_PRESET_ID,
+  VIDEO_GEN_PRESET_ID,
+  enrichModelCatalog,
+  filterModelCatalogForPreset,
+  isModelAllowedForPreset,
+  visionIndexFromConfigEditor,
+} from './model-catalog.ts'
 import type { CatalogValueShape } from './model-catalog.ts'
 import { decayBias } from './thinking-score.ts'
 // ── 知识库管理端点:调用者身份与服务面结构子集(仅类型;运行期零依赖)──
@@ -387,10 +394,10 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
         tenantAudit(deps, 'session.create.denied', ctx.account, { reason: 'preset-owner', agentPreset: requestedPreset })
         return deniedFrame(rpcId, '该预设属于其他用户，不能用于你的会话')
       }
-      // 领域专家开发助手被停用/删除 → 预设取消(58 号 §9):剥掉 agentPreset,
-      // 会话按部署默认预设创建(与 mount 回退同语义:标准模式),投影不残留旧 id。
-      if (requestedPreset === DOMAIN_EXPERT_PRESET_ID && domainExpertPresetUnavailable(deps.store)) {
-        tenantAudit(deps, 'session.create.fallback', ctx.account, { reason: 'domain-expert-disabled', agentPreset: requestedPreset })
+      // 受管产品预设(领域专家开发助手、文生图、视频生成)被停用/删除 → 预设取消:
+      // 剥掉 agentPreset,会话按部署默认预设创建(与 mount 回退同语义:标准模式)。
+      if (managedPresetUnavailable(requestedPreset, deps.store)) {
+        tenantAudit(deps, 'session.create.fallback', ctx.account, { reason: 'managed-preset-disabled', agentPreset: requestedPreset })
         request = { ...request, agentPreset: undefined }
       }
     }
@@ -493,6 +500,32 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
+      // selectModel 预设-模型能力硬守卫(2026-11-30):文生图预设仅允许「图片生成」模型、
+      // 视频生成预设仅允许「视频生成」模型、普通对话预设禁止切纯生成模型,防绕过 UI 误选。
+      if (name === 'selectModel' && sessionId !== undefined) {
+        const provider = firstString(request0, 'provider') ?? firstString(args, 'provider')
+        const model = firstString(request0, 'model') ?? firstString(args, 'model')
+        if (model !== undefined) {
+          let activePreset: string | undefined
+          try {
+            const proj = await callService(sc, 'projections', { sessionId }, signal) as {
+              readonly projections?: { readonly agentPreset?: unknown }
+              readonly agentPreset?: unknown
+            } | undefined
+            const rawPreset = proj?.projections?.agentPreset ?? proj?.agentPreset
+            if (typeof rawPreset === 'string' && rawPreset !== '') activePreset = rawPreset
+          } catch { /* 读取投影失败不阻断合法切换 */ }
+          if (!isModelAllowedForPreset(activePreset, { ...(provider === undefined ? {} : { provider }), id: model })) {
+            const hint = activePreset === IMAGE_GEN_PRESET_ID
+              ? '当前为「文生图」预设，仅可选择带「图片生成」标签的多模态模型'
+              : activePreset === VIDEO_GEN_PRESET_ID
+                ? '当前为「视频生成」预设，仅可选择带「视频生成」标签的多模态模型'
+                : '纯图片/视频生成模型仅可在「文生图」或「视频生成」预设下使用'
+            tenantAudit(deps, 'session.selectModel.denied', ctx.account, { sessionId, agentPreset: activePreset ?? null, provider: provider ?? null, model })
+            return deniedFrame(rpcId, hint)
+          }
+        }
+      }
       const value = await callService(sc, name, request0 ?? args, signal)
       return okFrame(rpcId, value)
     })
@@ -520,17 +553,38 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   //    configEditor 经 reflect 机会语义读取,缺席/未就绪→空索引=逐字段纯透传;
   //    富化只补缺,provider 自带 badge(官方 listing 来源)与 failures 原样不动。
   //    同一 RPC 亦供上游 ui-model-selection(触发器/上游菜单)——一处富化双端亮。 ──
-  register('/api/session/modelCatalog', async (rpcId, args, _ctx, signal) => {
+  register('/api/session/modelCatalog', async (rpcId, args, ctx, signal) => {
     const sc = serviceOf(deps, 'sessionController')
     if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
-    const value = await callService(sc, 'modelCatalog', args.request ?? args, signal) as CatalogValueShape | undefined
+    const request0 = args.request as Record<string, unknown> | undefined
+    const reqSessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
+    const reqPreset = firstString(request0, 'agentPreset') ?? firstString(args, 'agentPreset')
+    if (reqSessionId !== undefined && deps.store.sessionOwner(reqSessionId) !== ctx.userId) {
+      return deniedFrame(rpcId, '会话不存在或不属于你')
+    }
+    const value = await callService(sc, 'modelCatalog', {}, signal) as CatalogValueShape | undefined
     let visionIndex: Map<string, Set<string>> = new Map()
     const configEditor = serviceOf(deps, 'configEditor') as { configuration?: () => unknown } | undefined
     try {
       const configuration = configEditor?.configuration?.()
       if (configuration !== undefined) visionIndex = visionIndexFromConfigEditor(configuration)
     } catch { /* 配置面未就绪:空索引=纯透传,不炸目录读 */ }
-    return okFrame(rpcId, enrichModelCatalog(value ?? {}, visionIndex))
+    const enriched = enrichModelCatalog(value ?? {}, visionIndex)
+    let filterPreset = reqPreset
+    if (filterPreset === undefined && reqSessionId !== undefined) {
+      try {
+        const proj = await callService(sc, 'projections', { sessionId: reqSessionId }, signal) as {
+          readonly projections?: { readonly agentPreset?: unknown }
+          readonly agentPreset?: unknown
+        } | undefined
+        const rawPreset = proj?.projections?.agentPreset ?? proj?.agentPreset
+        if (typeof rawPreset === 'string' && rawPreset !== '') filterPreset = rawPreset
+      } catch { /* 读取失败退回普通对话视图 */ }
+    }
+    if (filterPreset !== undefined || reqSessionId !== undefined) {
+      return okFrame(rpcId, filterModelCatalogForPreset(enriched, filterPreset))
+    }
+    return okFrame(rpcId, enriched)
   })
 
   // ── session/thinkingAuto 专路(2026-11-18,思考强度自动模式开关)──

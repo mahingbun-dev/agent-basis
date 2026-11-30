@@ -258,6 +258,9 @@ render_profile() {
       // 领域专家开发助手(58 号,2026-11-30):停用主行连带裁掉产品预设行——预设
       // 直接取消;存量会话恢复由 access 的 mount 回退切到部署默认(标准模式)。
       family["eterna-domain-expert"] = ["preset-domain-expert-builder"]
+      // 多模态生成(2026-11-30):停用主行连带裁掉文生图/视频生成两个预设行——预设
+      // 直接取消;存量会话恢复由 access 的 preset-guard 回退切到部署默认(标准模式)。
+      family["eterna-imagegen"] = ["preset-image-gen", "preset-video-gen"]
       for (const [main, rows] of Object.entries(family)) {
         if (disabled.has(main)) for (const row of rows) disabled.add(row)
       }
@@ -310,7 +313,9 @@ render_profile() {
     # mobile(2026-11-30 56 号):底部导航 + 设备探测 + App 下载页。缺链即 insert 行静默
     # disable(导航不出现、侧栏无「移动端」入口、下载页打不开),桌面照旧不报错——
     # 这种"静默降级"最容易漏出部署,清单必须与 patch 模板逐包对齐。
-    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile"
+    # imagegen(2026-11-30):多模态生成(文生图/视频生成双预设 + opendesign-media 适配器 +
+    # image_generate/video_generate 工具 + 设置分区)。缺链即 insert 行与双预设静默失效。
+    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile imagegen"
   fi
   for pkg in $ETERNA_PKGS; do
     ln -sfn "$REPO/packages/$pkg" "$PROFILE_DIR/node_modules/@eterna/$pkg"

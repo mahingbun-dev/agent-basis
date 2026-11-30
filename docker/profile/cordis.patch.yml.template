@@ -907,6 +907,47 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+    # ── 多模态生成（文生图 / 视频生成，2026-11-30）──────────────────────────────
+    # @eterna/imagegen：注册 opendesign-media 多模态适配器（9 图片「图片生成」+
+    # 3 视频「视频生成」）、image_generate/video_generate 工具、设置分区与预设选模。
+    # 双预设 eterna-image-gen / eterna-video-gen 仅展示对应能力标签的多模态模型。
+    # 前置：profile node_modules symlink @eterna/imagegen（entrypoint 第 3 步清单）。
+    - id: eterna-imagegen
+      name: '@eterna/imagegen'
+    - id: preset-image-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-image-gen
+        name: 文生图
+        description: "专注文生图与图像创作:仅展示带「图片生成」标签的多模态图片模型,产物保存至工作区 .eterna/images/。"
+        order: 94
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-image.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+    - id: preset-video-gen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-video-gen
+        name: 视频生成
+        description: "专注视频生成与分镜创作:仅展示带「视频生成」标签的多模态视频模型,产物保存至工作区 .eterna/videos/。"
+        order: 95
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/imagegen/package.json')), 'persona-video.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
 
 # ── Companion 浏览器执行面（E4 生产挂载，2026-11-11）：用户浏览器=执行面 ────
 # dsh-mcp-client stdio 挂 browser-relay 的 MCP server（三工具 mcp__browser__*）；
@@ -1054,37 +1095,72 @@
               medium: medium
               high: high
 
-      # ── OpenDesign（Go 套餐，2026-11-12 从 ZCode 供应商配置收编，用户指令；同日晚重落地）──
+      # ── OpenDesign（Go 套餐直连，2026-11-12 收编；2026-11-30 按网关实测全量重建）──
       # anthropic-messages 协议：baseURL 不带 /v1（pi-ai 追加 v1/messages，
       # llm-doctor API_ENDPOINT_PATHS 标定；上游实测 GET /v1/messages=405 存在）。
-      # 14 模型=ZCode 侧 Go 套餐全量目录（GET /v1/models 实测），contextWindow
-      # 统一声明 300000（用户此前在 ZCode 侧同一裁定）——唯一例外 kimi-k2.7-code
-      # 官方元数据 context_limit 硬顶 262000，按实值声明（声明超实值=超长会话
-      # 中途 400）。maxTokens 按目录 output_budget 实值声明；input 按目录
-      # input_modalities（pi-ai 模态枚举仅 text/image，file/video 类上游宣称
-      # 不在此声明）。reasoningEfforts（2026-11-13 批量补声明，用户指令；此前
-      # 「网关未标定宁缺勿错」按各上游官方文档逐家族标定收尾）：档位只在上游
-      # 文档明载的范围内给——claude-haiku-5.5（adaptive effort low–max，medium
-      # 默认）/gpt-6-luna（none–max 全档）给到 max（luna 另含 xhigh）；
-      # deepseek-v4-pro（V4-Pro-Max 命名档）与 deepseek-v4.1-flash（1017 版
-      # low/medium/high/max）加 max，v4-flash/eco 保守三档；hy4-preview 上游
-      # 仅 low/high 两档；glm-5.3-flash/flashx、kimi-k2.7-code（thinking-only）、
-      # minimax-m3.1-flash（深度五档无 off）思考均不可关，mimo-v2.6 系与仓库
-      # mimo 直连同款三档。菜单统一不含 off（off: null=不上菜单；默认不选档
-      # 即不发 reasoning 字段=上游默认行为，声明档位不改变现网默认请求）。
-      # pi-ai anthropic-messages 走预算式 thinking（wire 值仅在
-      # forceAdaptiveThinking 下生效，本表未设），档位→预算在 pi-ai 内折算、
-      # 由网关转译上游；某档上游不认=该轮 400，设置页「模型」分区逐模型删档
-      # 即可（volatile 热生效）。
+      # 目录真值 = 网关 `GET /v1/models`（Bearer 鉴权；x-api-key 在该端点 401，
+      # 但 /v1/messages 两种都收）：62 个模型 = 50 对话 + 12 图片/视频。本表只收
+      # 对话模型——宿主 llm-pi-ai 无 image model 消费方（generateImages 零引用），
+      # 图片/视频走 @eterna/imagegen 插件的独立工具面，不进模型选择器。
+      #
+      # contextWindow 用目录 metadata.context_budget（非 context_limit）：与 ZCode
+      # 侧 opendesign-go 现有 33 个模型 33/33 逐一相等，且贴合网关自己的 input
+      # 预算口径。context_limit（1M 级）是模型理论上限，声明它会让压缩阈值按 0.7
+      # 折算后远超套餐实际可用输入。唯一例外 minimax-m3.1-flash：网关未给
+      # context_budget/output_budget，退回 context_limit=1000000 并省略 maxTokens
+      # （让 pi-ai 目录/路由默认兜底，宁缺勿超——声明超实值=超长会话中途 400）。
+      # maxTokens 按目录 output_budget 实值（32000/64000/128000）。
+      # input 按目录 input_modalities 取 text/image（pi-ai 模态枚举只有这两个；
+      # file/video/audio 上游虽宣称，pi-ai 无对应枚举，不在此声明）。
+      #
+      # reasoningEfforts（2026-11-30 全量实测重标定，逐模型 3 档 × 2 种派发各打一次）：
+      # 一、off: null 必须全量声明。抓包实证 pi-ai anthropic-messages streamSimple：
+      #     写 off: null  → 未选档时不发 thinking 字段（上游默认行为，安全）；
+      #     省略 off 键  → 未选档时发 thinking:{type:"disabled"}，实测 17 个模型
+      #     （claude-fable-5.1/5.2、sonnet-5.5、gemini-3.7/3.8-flash、gemini-4-argon/
+      #     carbon/neon、gpt-6-astra、gpt-6.1-sol、grok-4.5/4.6/4.7、minimax-m3.1-flash、
+      #     muse-ember/spark/wonder）对它回 400 upstream_error。省略 off 键会直接
+      #     打挂这些模型的默认请求，不是「少一个档位」那么轻。
+      # 二、low 档对 4 个模型暂不开放：pi-ai 低档默认预算 2048，实测
+      #     claude-sonnet-5.5、glm-5.3-flashx、kimi-k2.7-code、qwen3.7-max 在
+      #     budget_tokens=2048 回 400、4096 起才 200；本路由已抬高
+      #     thinkingBudgets.low=4096 兜底，但为兼容上游直连预算差异，此 4 个模型仅暴露
+      #     off / medium / high 三档（省略 low）。
+      # 三、budget_tokens 与档位的实测对应（网关按预算转译上游）：
+      #     low=4096 / medium=8192 / high=16384。claude-sonnet-5.5 只认自适应
+      #     thinking（预算式恒 400），但它的 off: null 让未选档请求保持安全，
+      #     选档后由网关自行转译，故仍按三档声明。
+      #
+      # 曾误判澄清：claude-fable-5.1/5.2、claude-sonnet-5、gpt-6.2-astra/sol 在
+      # 简单提示词下不产 thinking 块，一度被当成「不支持思考」；换成难题 +
+      # budget=32000 后全部产出 thinking，实为「思考门槛高」而非不支持。
       opendesign:
         displayName: OpenDesign（Go 套餐）
         apiKeyEnv: OPENDESIGN_API_KEY
         api: anthropic-messages
         baseURL: https://amr-link.open-design.ai
+        # 低档预算抬到实测安全下限(默认 2048 会让 4 个模型 400)
+        thinkingBudgets:
+          minimal: 4096
+          low: 4096
+          medium: 8192
+          high: 16384
         models:
-          - id: claude-haiku-5.5
-            name: Claude Haiku 5.5
-            contextWindow: 300000
+          - id: claude-fable-5
+            name: Claude Fable 5
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-fable-5.1
+            name: Claude Fable 5.1
+            contextWindow: 328000
             maxTokens: 128000
             input:
               - text
@@ -1094,10 +1170,91 @@
               low: low
               medium: medium
               high: high
-              max: max
+          - id: claude-fable-5.2
+            name: Claude Fable 5.2
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-haiku-5.5
+            name: Claude Haiku 5.5
+            contextWindow: 228000
+            maxTokens: 128000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-opus-4.8
+            name: Claude Opus 4.8
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-opus-5
+            name: Claude Opus 5
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-opus-5.5
+            name: Claude Opus 5.5
+            contextWindow: 328000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-sonnet-5
+            name: Claude Sonnet 5
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: claude-sonnet-5.5
+            name: Claude Sonnet 5.5
+            contextWindow: 328000
+            maxTokens: 128000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              medium: medium
+              high: high
           - id: deepseek-v4-flash
             name: DeepSeek V4 Flash
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1108,7 +1265,7 @@
               high: high
           - id: deepseek-v4-flash-vision-exp
             name: DeepSeek V4 Flash 视觉实验
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1120,7 +1277,7 @@
               high: high
           - id: deepseek-v4-pro
             name: DeepSeek V4 Pro
-            contextWindow: 300000
+            contextWindow: 328000
             maxTokens: 128000
             input:
               - text
@@ -1129,10 +1286,9 @@
               low: low
               medium: medium
               high: high
-              max: max
           - id: deepseek-v4.1-flash
             name: DeepSeek V4.1 Flash
-            contextWindow: 300000
+            contextWindow: 328000
             maxTokens: 128000
             input:
               - text
@@ -1142,11 +1298,93 @@
               low: low
               medium: medium
               high: high
-              max: max
           - id: deepseek-v4.1-flash-eco
             name: DeepSeek V4.1 Flash Eco
-            contextWindow: 300000
+            contextWindow: 328000
             maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-3.7-flash
+            name: Gemini 3.7 Flash
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-3.8-flash
+            name: Gemini 3.8 Flash
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-4-argon
+            name: Gemini 4 Argon
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-4-carbon
+            name: Gemini 4 Carbon
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-4-hydrogen
+            name: Gemini 4 Hydrogen
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gemini-4-neon
+            name: Gemini 4 Neon
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: glm-5.2
+            name: GLM 5.2
+            contextWindow: 232000
+            maxTokens: 32000
             input:
               - text
             reasoningEfforts:
@@ -1156,7 +1394,7 @@
               high: high
           - id: glm-5.3-flash
             name: GLM 5.3 Flash
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1168,8 +1406,55 @@
               high: high
           - id: glm-5.3-flashx
             name: GLM 5.3 FlashX
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              medium: medium
+              high: high
+          - id: gpt-5.6-luna
+            name: GPT-5.6 Luna
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-5.6-sol
+            name: GPT-5.6 Sol
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-5.6-terra
+            name: GPT-5.6 Terra
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-6-astra
+            name: GPT-6 Astra
+            contextWindow: 400000
+            maxTokens: 128000
             input:
               - text
               - image
@@ -1180,7 +1465,7 @@
               high: high
           - id: gpt-6-luna
             name: GPT-6 Luna
-            contextWindow: 300000
+            contextWindow: 400000
             maxTokens: 128000
             input:
               - text
@@ -1190,21 +1475,163 @@
               low: low
               medium: medium
               high: high
-              xhigh: xhigh
-              max: max
+          - id: gpt-6-sol
+            name: GPT-6 Sol
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-6.1-sol
+            name: GPT-6.1 Sol
+            contextWindow: 400000
+            maxTokens: 128000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-6.1-terra
+            name: GPT-6.1 Terra
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-6.2-astra
+            name: GPT-6.2 Astra
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: gpt-6.2-sol
+            name: GPT-6.2 Sol
+            contextWindow: 304000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: grok-4.5
+            name: Grok 4.5
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: grok-4.6
+            name: Grok 4.6
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: grok-4.7
+            name: Grok 4.7
+            contextWindow: 328000
+            maxTokens: 128000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: hy4
+            name: Hy4
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: hy4-flash
+            name: Hy4 Flash
+            contextWindow: 264000
+            maxTokens: 64000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
           - id: hy4-preview
             name: Hy4 Preview
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
             reasoningEfforts:
               off: null
               low: low
+              medium: medium
               high: high
           - id: kimi-k2.7-code
             name: Kimi K2.7 Code
-            contextWindow: 262000
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              medium: medium
+              high: high
+          - id: kimi-k3
+            name: Kimi K3
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: kimi-k3.1-pro
+            name: Kimi K3.1 Pro
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1216,7 +1643,7 @@
               high: high
           - id: mimo-v2.6-flash
             name: MiMo V2.6 Flash
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1228,7 +1655,7 @@
               high: high
           - id: mimo-v2.6-pro
             name: MiMo V2.6 Pro
-            contextWindow: 300000
+            contextWindow: 232000
             maxTokens: 32000
             input:
               - text
@@ -1240,7 +1667,65 @@
               high: high
           - id: minimax-m3.1-flash
             name: MiniMax M3.1 Flash
-            contextWindow: 300000
+            contextWindow: 1000000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: muse-ember-1.0
+            name: Muse Ember 1.0
+            contextWindow: 328000
+            maxTokens: 128000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: muse-spark-1.3
+            name: Muse Spark 1.3
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: muse-wonder
+            name: Muse Wonder
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+          - id: qwen3.7-max
+            name: Qwen 3.7 Max
+            contextWindow: 232000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              medium: medium
+              high: high
+          - id: qwen4-max
+            name: Qwen 4 Max
+            contextWindow: 232000
+            maxTokens: 32000
             input:
               - text
               - image
