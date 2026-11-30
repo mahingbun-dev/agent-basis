@@ -155,6 +155,8 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
   // 曾只按 pluginId 键控,停用个人行把共享装载一并拆掉(2026-11-18 GUI 实证)。
   const mounts = new Map<string, MountRecord>()
   const takenNames = new Set<string>()
+  /** 每键的 mount 串行链(并发 mount 会互相撞名并泄漏 takenNames;见 mount 头注)。 */
+  const mountChains = new Map<string, Promise<void>>()
   const mountKey = (pluginId: string, layer: TenantPluginLayer): string => `${layer}:${pluginId}`
 
   const stateOf = (pluginId: string, layer: TenantPluginLayer = 'personal'): TenantPluginState => {
@@ -184,11 +186,17 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
     unmountKey(mountKey(pluginId, layer))
   }
 
-  /** 记一条未挂载状态(失败隔离:不炸 boot,原因经 state 下发给 UI/工具)。 */
+  /** 记一条未挂载状态(失败隔离:不炸 boot,原因经 state 下发给 UI/工具)。
+   *
+   *  覆盖前必须先把旧记录的账还清(2026-11-30):并发 mount 曾让「失败记录」
+   *  直接 set 掉「成功记录」,旧记录里的工具名既没被 unregister 也没从
+   *  takenNames 释放 —— 名字永久泄漏,后续所有 mount 都撞名,卸载/重装/重启
+   *  都救不回来。走 unmountKey 先把旧装载完整回收,再落失败状态。 */
   const failMount = (
     key: string, pluginId: string, dir: string, layer: TenantPluginLayer,
     ownerUserId: number | undefined, reason: string,
   ): void => {
+    unmountKey(key)
     mounts.set(key, {
       names: [], disposers: [], layer, ownerUserId, clientHalf: undefined, http: new Map(),
       presets: [], skills: [],
@@ -258,6 +266,29 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
   async function mount(pluginId: string, opts: { readonly dir: string; readonly ownerUserId?: number }): Promise<TenantPluginMountResult> {
     const layer: TenantPluginLayer = opts.ownerUserId === undefined ? 'shared' : 'personal'
     const key = mountKey(pluginId, layer)
+    // 同一键的并发 mount 必须串行(2026-11-30 实测缺陷):bootScan 在
+    // agentPresets 就绪时被复位重跑(plugin.ts:782),若上一次 mount 还在
+    // `await import(...)` 中途,两次 mount 都会先 unmountKey 清空、再各自
+    // register——后完成的那次撞名失败,failMount 又用「失败记录(names 空)」
+    // 覆盖先成功的那条,于是 takenNames 里的工具名永久泄漏:此后任何
+    // unmountKey 都清不掉,删除重装/重启进程都救不回来(实测)。
+    // 串行后第二次 mount 先完整卸载第一次的成果,行为退化为幂等重装。
+    const previous = mountChains.get(key) ?? Promise.resolve()
+    const current = previous.catch(() => { /* 前序失败不阻断本次 */ })
+      .then(() => mountInner(pluginId, opts, key, layer))
+    const tail = current.then(() => undefined, () => undefined)
+    mountChains.set(key, tail)
+    try {
+      return await current
+    } finally {
+      if (mountChains.get(key) === tail) mountChains.delete(key)
+    }
+  }
+
+  async function mountInner(
+    pluginId: string, opts: { readonly dir: string; readonly ownerUserId?: number },
+    key: string, layer: TenantPluginLayer,
+  ): Promise<TenantPluginMountResult> {
     unmountKey(key)
     const reject = (reason: string): TenantPluginMountResult => {
       failMount(key, pluginId, opts.dir, layer, opts.ownerUserId, reason)

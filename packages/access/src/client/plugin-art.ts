@@ -20,6 +20,7 @@ export type PluginArtName =
   | 'prompt'
   | 'board'
   | 'expert'
+  | 'plugin'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   governance: [
@@ -95,6 +96,14 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M12 12.5h12M12 16.5h7' } },
     { tag: 'circle', attrs: { cx: 26, cy: 27, r: 4.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
     { tag: 'path', attrs: { d: 'M26 25v4M24 27h4', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 个人插件(「我的插件」卡片,2026-11-30):拼图块 = 可插拔件,
+     强调色落在右侧凸榫——与恒灵插件卡片的双色语言同源。 */
+  plugin: [
+    { tag: 'path', attrs: { d: 'M9 8.5h5.5a2.5 2.5 0 0 1 5 0H25a1.5 1.5 0 0 1 1.5 1.5v4.5a2.5 2.5 0 0 1 0 5V25a1.5 1.5 0 0 1-1.5 1.5h-5a2.5 2.5 0 0 0-5 0H9A1.5 1.5 0 0 1 7.5 25v-5.5a2.5 2.5 0 0 0 0-5V10A1.5 1.5 0 0 1 9 8.5z' } },
+    { tag: 'path', attrs: { d: 'M19.5 8.5a2.5 2.5 0 0 0-5 0', stroke: 'var(--et-accent)' } },
+    { tag: 'circle', attrs: { cx: 22, cy: 18.5, r: 2.4, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
   ],
 }
 

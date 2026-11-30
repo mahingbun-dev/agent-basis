@@ -20,6 +20,12 @@ function Artwork({ name, size = 36 }: ArtworkProps & { readonly name: PluginArtN
   )
 }
 
+/** 单枚插件图标(36 网格双色线稿)。个人插件卡片也走同一集合,
+ *  不另写一次性 SVG(iconography §3)。 */
+export function PluginArt(props: ArtworkProps & { readonly name: PluginArtName }): React.JSX.Element {
+  return <Artwork name={props.name} size={props.size ?? 36} />
+}
+
 function artworkFor(name: PluginArtName): (props: ArtworkProps) => React.JSX.Element {
   return function PluginArtwork(props: ArtworkProps): React.JSX.Element {
     return <Artwork name={name} size={props.size ?? 36} />
