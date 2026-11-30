@@ -34,6 +34,14 @@ function SharedSection(): React.JSX.Element | null {
   const [busyId, setBusyId] = useState('')
   const [note, setNote] = useState('')
 
+  // 共享行沿用个人层 pluginId(user:<账号>:<名称>,转内置不改名)。卡片标题与
+  // 开关朗读只取名称段——「user:Mr.Ma:」这类技术前缀不上界面(2026-11-30 用户
+  // 要求,与「我的插件」卡片 titleOf 同一分工);启停 RPC 仍传完整 pluginId。
+  const titleOf = (pluginId: string): string => {
+    const segments = pluginId.split(':')
+    return segments.length >= 3 ? segments.slice(2).join(':') : pluginId
+  }
+
   const refresh = useCallback(async (): Promise<void> => {
     const r = await postRpc('/api/my-plugins/shared/list')
     if (r.ok && typeof r.value === 'object' && r.value !== null) setItems((r.value as { items: SharedPlugin[] }).items)
@@ -70,14 +78,14 @@ function SharedSection(): React.JSX.Element | null {
         <div className="ea-phead">
           <div className="ea-pmain">
             <div className="ea-ptitle-row">
-              <span className="ea-ptitle">{item.pluginId}</span>
+              <span className="ea-ptitle">{titleOf(item.pluginId)}</span>
               <span className="ea-pill neutral">{item.enabled ? (item.mounted ? `已装载 ${item.tools.length} 个工具` : '已启用(未装载)') : '已停用'}</span>
             </div>
             <span className="ea-pdesc">{item.mountError !== undefined && item.mountError !== '' ? `装载失败:${item.mountError}` : item.tools.length > 0 ? item.tools.join(', ') : item.dir}</span>
           </div>
           <div className="ea-pend">
             <Switch checked={item.enabled} disabled={busyId === item.pluginId}
-              label={`${item.pluginId}(共享工具,${item.enabled ? '已启用' : '已停用'})`}
+              label={`${titleOf(item.pluginId)}(共享工具,${item.enabled ? '已启用' : '已停用'})`}
               onToggle={() => { toggle(item) }} />
           </div>
         </div>

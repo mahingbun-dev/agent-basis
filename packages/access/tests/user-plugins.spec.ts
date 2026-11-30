@@ -157,6 +157,7 @@ describe('T6:装载器接入后的端点即时语义', () => {
   })
   afterEach(() => {
     loader.unmount('user:alice:hello')
+    loader.unmount('user:bob:hello')
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -283,5 +284,31 @@ describe('T6:装载器接入后的端点即时语义', () => {
     const dest = join(dir, 'plugins-promoted', 'user_alice_hello')
     expect(statSync(join(dest, 'index.js')).mode & 0o777).toBe(0o644)
     expect(statSync(dest).mode & 0o777).toBe(0o755)
+  })
+
+  it('转内置申请:提交后 list 即下发 promotePending,重复申请拒;审批通过转终态(2026-11-30:提交即反馈,无需二次点击)', async () => {
+    writePlugin(join(root, 'bob', 'plugins', 'hello'))
+    await call('/api/my-plugins/install', 'bob', { request: { name: 'hello', dir: 'hello' } })
+    const listBefore = await call('/api/my-plugins/list', 'bob', {})
+    const before = (listBefore.result as { value?: { items?: Array<{ promotePending?: boolean }> } }).value?.items?.[0]
+    expect(before?.promotePending).toBeUndefined()
+    // bob 提交申请 → ok 帧 + list 即刻呈现待审态(卡片收起入口的数据源)
+    const req = await call('/api/my-plugins/promote-request', 'bob', { request: { pluginId: 'user:bob:hello' } })
+    expect((req.result as { ok?: boolean }).ok).toBe(true)
+    const listAfter = await call('/api/my-plugins/list', 'bob', {})
+    const after = (listAfter.result as { value?: { items?: Array<{ promotePending?: boolean }> } }).value?.items?.[0]
+    expect(after?.promotePending).toBe(true)
+    // 在途去重:同一插件再点一次 → 拒绝帧(用户不再需要第二次点击)
+    const dup = await call('/api/my-plugins/promote-request', 'bob', { request: { pluginId: 'user:bob:hello' } })
+    expect((dup.result as { error?: { code?: string } }).error?.code).toBe('tenant/denied')
+    // admin(alice)通过审批 → 个人行转终态,list 的待审态随之消失
+    const pendingRow = store.approvalsPending().find(a => String(a.type) === 'plugin-promote')
+    expect(pendingRow).toBeDefined()
+    const decide = await call('/api/my-plugins/promote-decide', 'alice', { request: { requestId: Number(pendingRow?.id), approve: true, note: '' } })
+    expect((decide.result as { ok?: boolean }).ok).toBe(true)
+    const listFinal = await call('/api/my-plugins/list', 'bob', {})
+    const final = (listFinal.result as { value?: { items?: Array<{ promoted?: boolean; promotePending?: boolean }> } }).value?.items?.[0]
+    expect(final?.promoted).toBe(true)
+    expect(final?.promotePending).toBeUndefined()
   })
 })
