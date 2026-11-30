@@ -1,0 +1,8 @@
+{
+  "name": "weekly-report",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.js",
+  "private": true,
+  "description": "把聊天里的进展整理成周报，一句话拉出本周要点"
+}

@@ -24,6 +24,8 @@ interface SharedPlugin {
   enabled: boolean
   mounted: boolean
   tools: string[]
+  /** manifest description(服务端 shared/list 已带);缺席时回落工具名/目录。 */
+  description?: string
   mountError?: string
 }
 
@@ -41,6 +43,15 @@ function SharedSection(): React.JSX.Element | null {
     const segments = pluginId.split(':')
     return segments.length >= 3 ? segments.slice(2).join(':') : pluginId
   }
+  // 说明行=manifest description(中文一句话,服务端 shared/list 已带);缺席时回落
+  // 工具名/目录,与「我的插件」descriptionOf 同口径。工具名退到轻量元信息行,
+  // 装载失败原因优先占该行(2026-11-30 用户要求共享工具补中文说明)。
+  const failed = (item: SharedPlugin): boolean => item.mountError !== undefined && item.mountError !== ''
+  const descriptionOf = (item: SharedPlugin): string => item.description
+    ?? (item.tools.length > 0 ? item.tools.join(' · ') : item.dir)
+  const metaOf = (item: SharedPlugin): string => failed(item)
+    ? `装载失败:${item.mountError ?? ''}`
+    : item.description !== undefined && item.tools.length > 0 ? item.tools.join(' · ') : ''
 
   const refresh = useCallback(async (): Promise<void> => {
     const r = await postRpc('/api/my-plugins/shared/list')
@@ -81,7 +92,8 @@ function SharedSection(): React.JSX.Element | null {
               <span className="ea-ptitle">{titleOf(item.pluginId)}</span>
               <span className="ea-pill neutral">{item.enabled ? (item.mounted ? `已装载 ${item.tools.length} 个工具` : '已启用(未装载)') : '已停用'}</span>
             </div>
-            <span className="ea-pdesc">{item.mountError !== undefined && item.mountError !== '' ? `装载失败:${item.mountError}` : item.tools.length > 0 ? item.tools.join(', ') : item.dir}</span>
+            <span className="ea-pdesc">{descriptionOf(item)}</span>
+            {metaOf(item) !== '' && <span className="ea-skill-meta" data-eterna-shared-meta>{metaOf(item)}</span>}
           </div>
           <div className="ea-pend">
             <Switch checked={item.enabled} disabled={busyId === item.pluginId}
