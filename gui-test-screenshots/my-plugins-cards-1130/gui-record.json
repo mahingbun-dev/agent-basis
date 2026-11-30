@@ -1,0 +1,60 @@
+{
+  "at": "2026-11-30T03:50:04.886Z",
+  "base": "http://127.0.0.1:3238",
+  "checks": {
+    "light.cards": [
+      {
+        "id": "user:Mr.Ma:hello-ui",
+        "tag": "LI",
+        "card": true,
+        "icon": true,
+        "title": "hello-ui",
+        "desc": "个人 UI 插件最小模板:工具 + 数据面 + 设置分区界面(2026-11-30)",
+        "mount": "mounted",
+        "switchOwn": true
+      }
+    ],
+    "light.bareRows": 0,
+    "light.manageCards": 17,
+    "light.manageGroups": 2,
+    "light.toggle": {
+      "enabledMount": "mounted",
+      "enabledUi": "true",
+      "pillsEnabled": [
+        "界面已加载"
+      ],
+      "disabledMount": "disabled",
+      "pillsDisabled": [
+        "已停用"
+      ]
+    },
+    "light.badRpc": [],
+    "dark.cards": [
+      {
+        "id": "user:Mr.Ma:hello-ui",
+        "tag": "LI",
+        "card": true,
+        "icon": true,
+        "title": "hello-ui",
+        "desc": "个人 UI 插件最小模板:工具 + 数据面 + 设置分区界面(2026-11-30)",
+        "mount": "mounted",
+        "switchOwn": true
+      }
+    ],
+    "dark.bareRows": 0,
+    "dark.manageCards": 17,
+    "dark.manageGroups": 2,
+    "dark.toggle": {
+      "enabledMount": "mounted",
+      "enabledUi": "true",
+      "pillsEnabled": [
+        "界面已加载"
+      ],
+      "disabledMount": "disabled",
+      "pillsDisabled": [
+        "已停用"
+      ]
+    },
+    "dark.badRpc": []
+  }
+}

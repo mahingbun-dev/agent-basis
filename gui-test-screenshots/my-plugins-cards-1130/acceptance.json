@@ -1,0 +1,25 @@
+{
+  "ranAt": "2026-11-30T03:50:59.825Z",
+  "base": "http://127.0.0.1:3238 (本地真 boot:profiles/eterna-web,DSH_HOME=.eterna-home)",
+  "codeRef": "main 37ab182 (Merge PR #186)+ packages/access/lib/client.js 由该提交构建",
+  "checks": [
+    "admin:我的插件 tab 渲染 li.ea-pcard 卡片(图标块/标题+徽标/一句说明/元信息行/行尾两击删除+开关)",
+    "admin:无设置面板式裸行(ea-list .ea-row 计数 0)",
+    "admin:对照「恒灵插件」页签卡片组同构(.ea-pcard/17 张, .ea-group/2 组)",
+    "admin:行尾开关真实启停 mounted ↔ disabled,徽标 界面已加载 ↔ 已停用,/api/my-plugins/* 全 200",
+    "member(非 admin):本人插件开关 pointer-events:auto / opacity:1,可停用再启用",
+    "member(非 admin):上游「恒灵插件」开关 pointer-events:none / opacity:0.45,注入 DOM click 被守卫拦截(aria-checked 未变)"
+  ],
+  "screenshots": [
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-light-1440.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-light-900.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-light-390.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-dark-1440.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-dark-900.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-dark-390.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-light-toggle.png",
+    "gui-test-screenshots/my-plugins-cards-1130/my-plugins-dark-toggle.png",
+    "gui-test-screenshots/my-plugins-cards-1130/member-disabled.png",
+    "gui-test-screenshots/my-plugins-cards-1130/member-manage-readonly.png"
+  ]
+}
