@@ -55,16 +55,42 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 900 
 const page = await context.newPage()
 
 // ── 登录一次 ───────────────────────────────────────────────────────────────
+// 生产形态登录是两步：POST /login(JSON) 只回 redirect，必须**跟一次**该 redirect
+// 才铸 dsh 会话 cookie（deploy/verify.sh 同款，2026-11-19 实测）。只靠页面表单
+// 的 waitForURL 在生产上会超时（本脚本 2026-11-30 实测）。
+async function loginViaApi() {
+  const response = await page.request.post(`${BASE}/login`, {
+    data: { account: ACCOUNT, password: PASSWORD },
+    headers: { 'content-type': 'application/json' },
+  })
+  if (!response.ok()) return false
+  const body = await response.json().catch(() => null)
+  const redirect = typeof body?.redirect === 'string' ? body.redirect : ''
+  if (redirect === '') return false
+  // 生产 redirect 是公网根；本机验证要剥成 path 再打 BASE，否则 token cookie
+  // 落在公网域名/localhost 不一致，守卫认不出会话（verify.sh 同款教训）。
+  const path = redirect.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/u, '')
+  const target = path === '' ? '/' : path
+  await page.goto(`${BASE}${target}`, { waitUntil: 'domcontentloaded' })
+  return true
+}
+
 await page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' })
 await page.waitForTimeout(1200)
 if (page.url().includes('/login')) {
-  await page.fill('#account', ACCOUNT)
-  await page.fill('#password', PASSWORD)
-  await Promise.all([
-    page.waitForURL(url => !url.pathname.startsWith('/login'), { timeout: 25000 }),
-    page.click('#go'),
-  ])
-  expect('登录成功', true)
+  const ok = await loginViaApi()
+  if (ok) {
+    expect('登录成功', true)
+  } else {
+    // 兜底：页面表单（本地实例没有 dsh 桥接时走这条）
+    await page.fill('#account', ACCOUNT)
+    await page.fill('#password', PASSWORD)
+    await Promise.all([
+      page.waitForURL(url => !url.pathname.startsWith('/login'), { timeout: 25000 }),
+      page.click('#go'),
+    ])
+    expect('登录成功（表单兜底）', true)
+  }
 } else {
   expect('已在会话内（跳过登录）', true)
 }
@@ -89,11 +115,22 @@ async function dismissAnnouncement() {
 await dismissAnnouncement()
 
 /**
- * 桌面（≥760）侧栏常驻，什么都不用做——点底部导航反而会切走。
- * 窄屏侧栏在抽屉里：点底部导航「面板」把抽屉打开。
+ * 桌面（≥760）侧栏常驻，什么都不用做。
+ *
+ * 窄屏（<760）侧栏在抽屉里，而抽屉是 **toggle**，所以必须先判断当前状态：
+ * - 抽屉关着 → 侧栏被 translate 移出视口，点条目会一直等可见性直到超时；
+ * - 抽屉开着 → 直接点条目即可。
+ * 判定不能用 `getBoundingClientRect().width > 0`：关着的抽屉宽度照样是 258，
+ * 只是被移出视口（2026-11-30 实测，改成看左边界是否在视口内）。
  */
 async function ensureSidebarVisible() {
   if (await page.evaluate(() => window.innerWidth) >= 760) return
+  const open = await page.evaluate(() => {
+    const list = document.querySelector('nav[aria-label="全局面板"]')
+    if (list === null) return false
+    return list.getBoundingClientRect().left >= 0
+  })
+  if (open) return
   const navPanels = page.locator('.et-m-nav-item').nth(1)
   if (await navPanels.count() > 0 && await navPanels.isVisible().catch(() => false)) {
     await navPanels.click().catch(() => {})
@@ -103,12 +140,14 @@ async function ensureSidebarVisible() {
 
 /**
  * 点侧栏「移动端」并等页面文本出现。真值判定用 body 文本，不用 attached。
- * 必须点 BUTTON 本体（aria-label=移动端），不能点里面的 span：
- * 实测点 span 时选中不生效（页面不挂载），点按钮才切换 main 槽。
+ *
+ * 两个坑（都实测过）：
+ * - 必须点 BUTTON 本体（aria-label=移动端），点内层 span 不切换选中态；
+ * - 不能用 getByRole(name) 裸查：窄屏下底部导航/其它位置也可能命中同名按钮，
+ *   strict mode 直接抛。用 `nav[aria-label="全局面板"]` 收敛到侧栏面板列表。
  */
 async function openDownloadPage() {
-  const item = page.getByRole('button', { name: '移动端', exact: true }).first()
-  // 刚 goto 完侧栏可能还没水合，等它可见再点（点早等于点空）
+  const item = page.locator('nav[aria-label="全局面板"] button[aria-label="移动端"]').first()
   await item.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {})
   if (await item.count() === 0) return false
   await item.click({ timeout: 10000 }).catch(() => {})
