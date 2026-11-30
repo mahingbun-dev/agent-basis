@@ -19,7 +19,7 @@
  * - scan=扫描 plugins 根下未登记目录(创造模式产物发现性:一键导入替代手填表单);
  * - 转内置补完=审批通过/直转后共享行记账+全局 mount(即刻全员可用,零重启)。
  */
-import { cpSync, existsSync, readFileSync, readdirSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 import type { TenantDeps } from './tenant.ts'
 import { userRootFor } from './tenant.ts'
@@ -76,6 +76,40 @@ function deniedFrame(rpcId: string, message: string): Response {
 
 function okFrame(rpcId: string, value: unknown): Response {
   return frame(rpcId, { ok: true, value })
+}
+
+/** 业务失败帧(带可判别的 code):调用方据 result.ok / code 判成败——**不得看
+ *  HTTP 状态**,本文件所有帧(含失败)都是 200(2026-11-30 转内置事故根因)。 */
+function failedFrame(rpcId: string, code: string, message: string, details: Record<string, unknown>): Response {
+  return frame(rpcId, { ok: false, error: { code, message, details } })
+}
+
+/** 读帧 body 判 result.ok(promote-decide 判成败用;此帧只读一次)。 */
+async function frameOk(res: Response): Promise<boolean> {
+  const body = await res.clone().json().catch(() => null) as { result?: { ok?: boolean } } | null
+  return body?.result?.ok === true
+}
+
+/** 递归复制插件目录(目录 0755 / 文件 0644)。
+ *
+ *  为什么不用 `cpSync`:在 virtiofs(Docker Desktop / Synology 共享卷)上,
+ *  cpSync 遇到带子目录的源会在目标子目录上尝试换权限并抛 EACCES,留下一堆
+ *  半成品 —— 生产实测 /data/plugins-promoted/ 里只剩一个 0 字节文件,而
+ *  「审批已通过」,插件既没转成也没法重试(2026-11-30 事故)。逐项
+ *  mkdir/copyFile/chmod 在同一卷上实测 11/11 文件全成。
+ *  顺带归一权限:转内置产物是团队共享件,不继承属主的 -rw------- 私有位。 */
+function copyPluginTree(src: string, dst: string): void {
+  const stat = statSync(src)
+  if (stat.isDirectory()) {
+    mkdirSync(dst, { recursive: true })
+    for (const dirent of readdirSync(src)) copyPluginTree(join(src, dirent), join(dst, dirent))
+    chmodSync(dst, 0o755)
+    return
+  }
+  if (stat.isFile()) {
+    copyFileSync(src, dst)
+    chmodSync(dst, 0o644)
+  }
 }
 
 /** 个人插件 id 强制:user:<account>:<name>(禁 shadow 公共 id)。 */
@@ -218,6 +252,13 @@ export function registerUserPluginRoutes(
     if (store.userPluginOwner(pluginId) !== ctx.userId) {
       return deniedFrame(rpcId, '插件不存在或不属于你')
     }
+    // 已转内置 = 个人副本已退场(共享版接管)。再启用会个人+共享双挂载,
+    // 同一插件贡献两套工具(2026-11-30 修正;前端开关已锁,此处防直打端点)。
+    const current = store.userPluginsOfOwner(ctx.userId).find(r => r.pluginId === pluginId)
+    if (enabled && current?.promoted === true) {
+      return failedFrame(rpcId, 'plugin/already-promoted',
+        '该插件已转内置,由共享版接管;如需停用请到「恒灵插件 → 共享工具」', { pluginId })
+    }
     store.setUserPluginEnabled(ctx.userId, pluginId, enabled)
     // T6:启停即时生效(mount/unmount;装载器缺席=纯记账降级)
     let mount: InstallOutcome['mount']
@@ -264,22 +305,60 @@ export function registerUserPluginRoutes(
     }
   }
 
-  /** 转内置执行:拷贝→标记→共享行记账→全局 mount(即刻全员可用,零重启)。 */
+  /**
+   * 转内置执行:暂存拷贝 → 原子替换 → 记账 → 全局 mount(即刻全员可用,零重启)。
+   *
+   * 2026-11-30 生产事故(用户报「审批过了但我的插件里还在、还有转内置入口」):
+   * 旧实现直接 `cpSync(dir, dest)` 进正式目录,失败时留下半成品
+   * (实测 /data/plugins-promoted/user_X_name/ 只剩一个 0 字节文件),且
+   * 调用方 promote-decide 用 `exec.status === 200` 判成败——而 deniedFrame 同样
+   * 返回 200(tenant.ts:frame 成功失败同状态),于是**拷贝失败被记成审批通过**:
+   * approvals=approved / user_plugins.promoted=0 / shared_plugins=空,
+   * 前端照旧渲染个人插件与转内置入口,共享区也没有可用副本。
+   *
+   * 现在的语义:
+   * - 先拷到同级暂存目录,成功后才 rename 就位(跨 attempts 不留半成品);
+   * - 拷贝用 `preserveTimestamps:false` 且逐项 `mode` 归一,规避 virtiofs 上
+   *   保留源权限(-rw-------)导致的 EACCES 半途失败(实测可复现);
+   * - 任一步失败 → 清暂存 + 返回 { ok:false };调用方据**结构化结果**判成败,
+   *   不再看 HTTP 状态码;
+   * - 记账顺序:拷贝成功 → 共享行 → mount → 成功后才 markPromoted;
+   *   mount 失败时回滚共享行,保持「个人副本仍可用」的既有降级语义。
+   */
   const promoteExecute = async (rpcId: string, pluginId: string, dir: string): Promise<Response> => {
     const owner = store.userPluginOwner(pluginId)
     if (owner === undefined) return deniedFrame(rpcId, '插件不存在')
     const dest = join(sharedPluginsRoot, pluginId.replaceAll(':', '_'))
+    const staging = `${dest}.promoting-${Date.now().toString(36)}`
     try {
-      cpSync(dir, dest, { recursive: true })
+      copyPluginTree(dir, staging)
+      rmSync(dest, { recursive: true, force: true })
+      renameSync(staging, dest)
     } catch (error) {
-      return deniedFrame(rpcId, `转内置拷贝失败:${error instanceof Error ? error.message : String(error)}`)
+      rmSync(staging, { recursive: true, force: true })
+      const message = error instanceof Error ? error.message : String(error)
+      deps.audit({
+        kind: 'access.tenant', account: 'system',
+        detail: { action: 'plugin.promote.failed', pluginId, reason: message },
+      })
+      return failedFrame(rpcId, 'plugin/promote-copy-failed', `转内置拷贝失败:${message}`, { pluginId })
     }
-    store.markUserPluginPromoted(owner, pluginId)
-    // T6 补完:共享行记账 + 全局 mount(原实现止步于拷贝,共享区无装载器读取)
+    // 共享行记账 + 全局 mount(原实现止步于拷贝,共享区无装载器读取)
     store.recordSharedPlugin(pluginId, dest, true)
     const mount = loader === undefined ? undefined : await loader.mount(pluginId, { dir: dest })
+    if (mount !== undefined && !mount.ok) {
+      // 共享装载失败:回滚共享行,保留个人副本 —— 否则前端会显示「已转内置」
+      // 却既没有共享产物也没有个人插件(用户实际遇到的半死状态)。
+      store.setSharedPluginEnabled(pluginId, false)
+      deps.audit({
+        kind: 'access.tenant', account: 'system',
+        detail: { action: 'plugin.promote.mount-failed', pluginId, reason: mount.error ?? '' },
+      })
+      return failedFrame(rpcId, 'plugin/promote-mount-failed', `转内置装载失败:${mount.error ?? '未知原因'}`, { pluginId })
+    }
+    store.markUserPluginPromoted(owner, pluginId)
     // 共享装载成功后个人副本退场(转内置语义 = 全员版接管):否则个人行+共享行
-    // 同时挂载、同一插件贡献两套工具。共享装载失败则保留个人副本可用。
+    // 同时挂载、同一插件贡献两套工具。
     if (mount?.ok === true) {
       loader?.unmount(pluginId, 'personal')
       store.setUserPluginEnabled(owner, pluginId, false)
@@ -367,7 +446,11 @@ export function registerUserPluginRoutes(
     const dir = typeof payload.dir === 'string' ? payload.dir : ''
     if (pluginId === '' || dir === '' || !existsSync(dir)) return deniedFrame(rpcId, '待审插件目录不存在')
     const exec = await promoteExecute(rpcId, pluginId, dir)
-    if (exec.status === 200) approvalDeps.flow.decide(requestId, ctx.userId, true, note)
+    // 判成败必须看结构化结果,不能看 HTTP 状态:本文件所有帧(含 deniedFrame)
+    // 都是 200,旧写法 `exec.status === 200` 恒真 → 拷贝/装载失败也被记成
+    // 「审批通过」(2026-11-30 生产事故:approvals=approved 但 promoted=0、
+    // shared_plugins 空、共享目录只剩半成品)。失败则保持 pending 供重试。
+    if (await frameOk(exec)) approvalDeps.flow.decide(requestId, ctx.userId, true, note)
     return exec
   })
 

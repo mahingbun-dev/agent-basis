@@ -3,7 +3,7 @@
  * id 前缀强制 user:<account>:<name>;dir 钳 <userRoot>/plugins/;跨用户操作拒。
  * T6(2026-11-18):装载器接入后的启停/移除/扫描/共享/转内置即时语义(loader 假件+真夹具)。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -129,7 +129,7 @@ describe('T6:装载器接入后的端点即时语义', () => {
     routes = new Map()
     session = new SessionService(Buffer.from('uplug2-secret-uplug2-00'))
     root = join(dir, 'workspaces')
-    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8', role: 'admin' })
     const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8' })
     aliceId = alice.user.id
     bobId = bob.user.id
@@ -239,5 +239,49 @@ describe('T6:装载器接入后的端点即时语义', () => {
     await call('/api/my-plugins/shared/disable', 'alice', { request: { pluginId: 'user:alice:hello' } })
     expect(registered.every(t => t.disposed)).toBe(true)
     expect(store.sharedPlugins()[0]?.enabled).toBe(false)
+  })
+
+  it('转内置拷贝失败:结构化失败帧 + 不留半成品 + 不标记 promoted(2026-11-30 事故回归)', async () => {
+    await call('/api/my-plugins/install', 'alice', { request: { name: 'hello', dir: 'hello' } })
+    // 制造拷贝失败:把共享目标根做成「同名文件」,rmSync+mkdir 都无解 → 必然抛错。
+    const promotedRoot = join(dir, 'plugins-promoted')
+    writeFileSync(promotedRoot, 'blocker')
+    const promote = await call('/api/my-plugins/promote-direct', 'alice', { request: { pluginId: 'user:alice:hello' } })
+    const result = promote.result as { ok?: boolean; error?: { code?: string }; value?: { promoted?: boolean } }
+    // 关键断言:HTTP 恒 200,成败只能靠 result.ok —— 旧实现正是拿 status===200
+    // 判成败,导致拷贝失败仍被记成「审批通过」。
+    expect(result.ok).toBe(false)
+    expect(result.error?.code).toBe('plugin/promote-copy-failed')
+    expect(result.value?.promoted).toBeUndefined()
+    // 记账面必须干净:既没标 promoted,也没登记共享行
+    expect(store.userPluginsOfOwner(aliceId)[0]?.promoted).toBe(false)
+    expect(store.userPluginsOfOwner(aliceId)[0]?.enabled).toBe(true)
+    expect(store.sharedPlugins()).toHaveLength(0)
+  })
+
+  it('转内置成功:个人行终态锁定,再 enable 被拒(防止双挂载)', async () => {
+    await call('/api/my-plugins/install', 'alice', { request: { name: 'hello', dir: 'hello' } })
+    const promote = await call('/api/my-plugins/promote-direct', 'alice', { request: { pluginId: 'user:alice:hello' } })
+    const result = promote.result as { ok?: boolean; error?: { code?: string } }
+    expect(result.ok).toBe(true)
+    expect(store.userPluginsOfOwner(aliceId)[0]?.promoted).toBe(true)
+    const reEnable = await call('/api/my-plugins/enable', 'alice', { request: { pluginId: 'user:alice:hello' } })
+    const reResult = reEnable.result as { ok?: boolean; error?: { code?: string } }
+    expect(reResult.ok).toBe(false)
+    expect(reResult.error?.code).toBe('plugin/already-promoted')
+    // 个人副本仍未挂载(共享版独占)
+    expect(store.userPluginsOfOwner(aliceId)[0]?.enabled).toBe(false)
+  })
+
+  it('转内置拷贝:副本权限归一,不继承源文件私有位(2026-11-30 virtiofs 回归)', async () => {
+    await call('/api/my-plugins/install', 'alice', { request: { name: 'hello', dir: 'hello' } })
+    // 源文件收成 -rw-------(生产里的实际形态;cpSync 在 virtiofs 上会因此 EACCES)
+    chmodSync(join(root, 'alice', 'plugins', 'hello', 'index.js'), 0o600)
+    const promote = await call('/api/my-plugins/promote-direct', 'alice', { request: { pluginId: 'user:alice:hello' } })
+    const result = promote.result as { ok?: boolean; error?: { code?: string } }
+    expect(result.ok).toBe(true)
+    const dest = join(dir, 'plugins-promoted', 'user_alice_hello')
+    expect(statSync(join(dest, 'index.js')).mode & 0o777).toBe(0o644)
+    expect(statSync(dest).mode & 0o777).toBe(0o755)
   })
 })

@@ -1,0 +1,213 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "mobile-app",
+      "file": "01-mobile-app.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"移动端\"]"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-mobile-app-page]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "移动端 App",
+          "timeout": 20000
+        },
+        {
+          "click": {
+            "text": "怎么安装未签名的 iOS 包？",
+            "exact": true
+          }
+        },
+        {
+          "waitMs": 1200
+        }
+      ]
+    },
+    {
+      "id": "board-parse",
+      "file": "03-board-parse.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"任务\"]"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-board=\"page\"]",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "fill": {
+            "selector": "[aria-label=\"一句话添加任务或日程\"]",
+            "text": "每周五晚上 复盘周进度"
+          }
+        },
+        {
+          "waitMs": 1500
+        }
+      ]
+    },
+    {
+      "id": "board-repeat",
+      "file": "04-board-repeat.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"任务\"]"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-board=\"page\"]",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "fill": {
+            "selector": "[aria-label=\"一句话添加任务或日程\"]",
+            "text": "每周五晚上 复盘周进度"
+          }
+        },
+        {
+          "click": {
+            "text": "添加",
+            "exact": true
+          }
+        },
+        {
+          "waitMs": 1800
+        },
+        {
+          "fill": {
+            "selector": "[aria-label=\"一句话添加任务或日程\"]",
+            "text": "今天 整理会议纪要 重要"
+          }
+        },
+        {
+          "click": {
+            "text": "添加",
+            "exact": true
+          }
+        },
+        {
+          "waitMs": 1800
+        },
+        {
+          "click": {
+            "role": "tab",
+            "name": "清单"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "evalJs": "(async () => { const snap = await fetch('/access/api/board/snapshot', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}) }).then(r => r.json()); return JSON.stringify({ tasks: (snap?.tasks ?? []).length }) })()"
+        }
+      ]
+    },
+    {
+      "id": "plugins",
+      "file": "02-plugins.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "seedPlugin": {
+            "name": "hello-ui",
+            "template": "packages/brand/skills/dsh-doc/templates/personal-ui"
+          }
+        },
+        {
+          "evalJs": "(async () => { const r = await fetch('/api/my-plugins/install', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/install', payload: { args: { request: { name: 'hello-ui', dir: 'hello-ui' } } } }) }); const b = await r.json(); return JSON.stringify({ status: r.status, ok: b?.result?.ok ?? false }) })()"
+        },
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"插件\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "click": {
+            "role": "tab",
+            "name": "我的插件"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-my-plugins]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "已装载",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1200
+        }
+      ]
+    }
+  ]
+}

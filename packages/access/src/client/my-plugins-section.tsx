@@ -132,7 +132,8 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     const switchLabel = `${title}（${item.enabled ? t('plugins.pillEnabled') : t('plugins.pillDisabled')}）`
     const failed = item.mountError !== undefined && item.mountError !== ''
     const uiState = item.ui === true ? tenantUiStatus().find(row => row.pluginId === item.pluginId)?.state : undefined
-    return <li className="ea-pcard" key={item.pluginId} data-eterna-plugin-row={item.pluginId}>
+    const promoted = item.promoted
+    return <li className={promoted ? 'ea-pcard ea-act' : 'ea-pcard'} key={item.pluginId} data-eterna-plugin-row={item.pluginId} data-eterna-plugin-promoted={promoted ? 'true' : undefined}>
       <div className="ea-phead">
         <span className="ea-picon" aria-hidden="true"><PluginArt name="plugin" size={36} /></span>
         <div className="ea-pmain">
@@ -141,17 +142,23 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
               data-eterna-plugin-row 已足以定位,恒灵插件卡片同样不显示 id。 */}
           <div className="ea-ptitle-row">
             <span className="ea-ptitle">{title}</span>
-            {!item.enabled && <span className="ea-pill neutral">{t('plugins.pillDisabled')}</span>}
-            {item.enabled && failed && <span className="ea-pill warn">{t('plugins.mountFailed')}</span>}
-            {item.ui === true && <span className="ea-pill neutral">{uiState === 'loaded' ? t('plugins.uiLoaded') : uiState === 'error' ? t('plugins.uiFailed') : t('plugins.ui')}</span>}
-            {item.promoted && <span className="ea-pill neutral">{t('plugins.promoted')}</span>}
+            {/* 已转内置是终态,不再叠加「已停用」徽标:个人副本本就是被共享版
+                接管后退场的,两个徽标并列会让用户以为插件坏了。 */}
+            {promoted
+              ? <span className="ea-pill neutral">{t('plugins.promoted')}</span>
+              : <>
+                {!item.enabled && <span className="ea-pill neutral">{t('plugins.pillDisabled')}</span>}
+                {item.enabled && failed && <span className="ea-pill warn">{t('plugins.mountFailed')}</span>}
+                {item.ui === true && <span className="ea-pill neutral">{uiState === 'loaded' ? t('plugins.uiLoaded') : uiState === 'error' ? t('plugins.uiFailed') : t('plugins.ui')}</span>}
+              </>}
           </div>
-          <span className="ea-pdesc">{descriptionOf(item)}</span>
-          <span className="ea-skill-meta" data-eterna-plugin-mount={item.enabled ? (item.mounted ? 'mounted' : failed ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
-            <span>{mountMeta(item)}</span>
+          <span className="ea-pdesc">{promoted ? t('plugins.promotedDesc') : descriptionOf(item)}</span>
+          <span className="ea-skill-meta" data-eterna-plugin-mount={promoted ? 'promoted' : item.enabled ? (item.mounted ? 'mounted' : failed ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
+            <span>{promoted ? t('plugins.promotedHint') : mountMeta(item)}</span>
             {/* 转内置是低频的团队动作:收进元信息行做三级文字动作,卡片行尾只留
-                开关与两击删除(与「恒灵插件」卡片同构,v4「动作 ≤2」)。 */}
-            {!item.promoted && <>
+                开关与两击删除(与「恒灵插件」卡片同构,v4「动作 ≤2」)。
+                已转内置的行不再给入口——共享版已在「恒灵插件」接管。 */}
+            {!promoted && <>
               <span>·</span>
               <button type="button" className="ea-textbtn" disabled={busy}
                 onClick={() => { void action('/api/my-plugins/promote-request', { pluginId: item.pluginId }) }}>
@@ -164,9 +171,15 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
             onConfirm={() => { void action('/api/my-plugins/remove', { pluginId: item.pluginId }) }} />
           {/* own:个人层开关由本人操作,插件页只读守卫(plugin-page-guard)按
               data-eterna-personal-control 显式放行——页签内容渲染在
-              [data-plugin-panel] 内,不加标记会被按「上游写控件」拦掉。 */}
-          <Switch checked={item.enabled} disabled={busy} label={switchLabel} own
-            onToggle={() => { void action(item.enabled ? '/api/my-plugins/disable' : '/api/my-plugins/enable', { pluginId: item.pluginId }) }} />
+              [data-plugin-panel] 内,不加标记会被按「上游写控件」拦掉。
+              已转内置:开关锁死。个人副本已被共享版接管,再打开会个人+共享
+              双挂载、同一插件贡献两套工具(2026-11-30 修正)。 */}
+          <Switch checked={promoted ? true : item.enabled} disabled={busy || promoted}
+            label={promoted ? `${title}（${t('plugins.promoted')}）` : switchLabel} own
+            onToggle={() => {
+              if (promoted) return
+              void action(item.enabled ? '/api/my-plugins/disable' : '/api/my-plugins/enable', { pluginId: item.pluginId })
+            }} />
         </div>
       </div>
     </li>
