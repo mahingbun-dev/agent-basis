@@ -13,7 +13,6 @@ import { MyPluginsTab, NotificationsSection, ApprovalQueueSection } from './my-p
 import { ManageTab } from './plugins-manager.tsx'
 import { DirectoryTreeFlow } from './directory-tree.tsx'
 import { ModelMenu } from './model-menu.tsx'
-import { findModelTrigger } from './model-trigger.ts'
 import { ThinkingFeedbackActions, type ThinkingFeedbackInjected } from './thinking-feedback.tsx'
 import { SessionBindingProbe, type SessionProbeProps } from './session-probe.tsx'
 import { activeSessionId, isSubagentSession } from './session-bridge.ts'
@@ -796,10 +795,7 @@ function registerModelDrawer(ctx: AccessClientContext): void {
   }
 
   const attach = (): void => {
-    // 谓词收敛到 model-trigger.ts：空会话的触发按钮 aria 是「请选择模型」(未选模型),
-    // 只匹配「选择模型」会让劫持装不上 → 点开的是上游原生菜单(不带 agentPreset,
-    // 文生图预设下菜单里全是对话模型)。2026-12-01 生产实测。
-    const btn = findModelTrigger()
+    const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '').startsWith('选择模型'))
     if (btn === undefined || btn.getAttribute('data-eterna-drawer-bound') === '1') return
     btn.setAttribute('data-eterna-drawer-bound', '1')
     btn.addEventListener('click', (e: MouseEvent) => {
