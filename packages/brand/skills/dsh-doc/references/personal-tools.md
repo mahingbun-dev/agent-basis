@@ -10,7 +10,10 @@
 plugins/hello/
 ├── package.json     # { "name": "...", "version": "0.0.0", "type": "module", "main": "index.js" }
 ├── index.js         # Host 半边:export function apply(ctx) { ctx.tools.register({...}) }
-└── lib/client.js    # 可选 UI 半边(闭包工厂工件,见下)
+├── lib/client.js    # 可选 UI 半边(闭包工厂工件,见下)
+├── icon.svg         # 可选 显示元数据(见「显示元数据」)
+├── locale/zh.json   # 可选 中文标题/说明/详情文件名
+└── docs/DETAIL.md   # 可选 详情页正文
 ```
 
 - `main` 必须指向 `.js`/`.mjs` 纯 JS(ESM 或 CJS 皆可;TS 先编译,不编译会被拒载)。
@@ -23,6 +26,36 @@ plugins/hello/
   写成裸属性映射(`{ who: { type: 'string' } }`)时装载器会代编译,但转内置/发布成 bundle 后不再经过
   装载器——裸映射顶层出现 `title`/`description` 等参数名会被严格供应商当作 JSON Schema 注解关键字,
   整条请求 400(2026-11-19 线上事故)。一律直接写对象根。
+
+## 显示元数据(2026-12-01 起;强烈建议每件插件都产出)
+
+三种形态在「我的插件」/「恒灵插件」里共用同一套卡片与详情页。元数据缺席**不会**导致
+拒载,但卡片会退化成「通用拼图图标 + 目录名」,详情页只剩一句说明——用户看不出它是干什么的。
+
+| 文件 | 作用 | 缺席时的退化 |
+|---|---|---|
+| `package.json` 的 `icon` | 卡片与详情页的图标(相对路径,留在插件目录内) | 回落内置的通用拼图 |
+| `locale/zh.json` 的 `meta.title` / `meta.description` | 卡片标题与一句话说明(中文名优先) | 回落插件目录名 / 工具名列表 |
+| `locale/zh.json` 的 `meta.detail` + `docs/DETAIL.md` | 详情页正文 | 依次回落 `docs/DETAIL.md` → `DETAIL.md` → `README.md` → `description` |
+
+`icon` 只接受 **SVG / PNG / JPEG / WebP**,≤256 KiB,路径不得越出插件目录(`../` 与
+指向目录外的 symlink 一律忽略)。图标请画成 **36 × 36 网格的双色线稿**:前景线用
+`currentColor`,焦点元素用 `var(--et-accent)` / `var(--et-accent-soft)`——这样深浅主题
+自动跟随。**不要写死色值,不要画背景方块**(卡片自己画外框),也不要用位图截图。
+
+`locale` 的形状与上游 bundle 完全一致(`{ "meta": { "title", "description", "detail" } }`),
+所以这些文件在插件转内置、发布成 bundle 后**直接被上游消费**,不用重写。`en.json` 可选,
+但建议与 `zh.json` 成对;缺失时回落到 `package.json` 的 `description`。
+
+`meta.detail` 是相对包根的 `/` 分隔路径,须以 `.md`/`.markdown` 结尾且不得越界。
+
+详情正文的写作口径(三段式,中文散文):① 它做什么(能力面 + 边界)② 在哪里能看到或触发
+(带确切 UI 标签,用户能照着复现)③ 停用后会失去什么、保留什么。只写实测可得的事实,
+不编造功能与数字;上限 64 KiB,300–800 字最合适。支持 `##` 标题、段落、列表、行内 `code`
+与 **粗体**——表格、图片、HTML 不渲染,不要写。
+
+最小模板见 `templates/personal-tool/` 与 `templates/personal-ui/`(两者都带 `icon.svg`、
+`locale/{zh,en}.json` 与 `docs/DETAIL.md` 可直接照抄改名)。
 
 ## 流程
 

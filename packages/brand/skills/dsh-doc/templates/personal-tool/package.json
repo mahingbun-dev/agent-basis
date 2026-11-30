@@ -3,5 +3,8 @@
   "version": "0.0.0",
   "type": "module",
   "main": "index.js",
-  "private": true
+  "private": true,
+  "description": "个人工具插件最小模板(2026-12-01 补显示元数据:icon + locale + docs/DETAIL.md)",
+  "icon": "icon.svg",
+  "files": ["index.js", "icon.svg", "locale", "docs"]
 }

@@ -251,6 +251,30 @@ describe('模块装载冒烟(vm)', () => {
     expect(code).toContain('data-eterna-plugin-row')
   })
 
+  it('三渠道插件都有详情页入口与 manifest 图标(2026-12-01)', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 详情视图:原地替换 + 返回面包屑(不新增独立页面/弹窗)
+    expect(code).toContain('data-eterna-plugin-detail')
+    expect(code).toContain('ea-detail-crumb')
+    expect(code).toContain('ea-detail-title')
+    // 三类卡片的标题都是可点按钮(恒灵/共享/个人共用同一个类)
+    expect(code).toContain('ea-ptitle-btn')
+    // manifest 图标走 img,缺席回落通用拼图——两条路径都必须存在
+    expect(code).toContain('ea-picon-img')
+    expect(code).toContain('pluginArtSvg')
+    // 详情正文数据面:个人/共享走 RPC;内置走本地目录(零网络)
+    expect(code).toContain('/api/my-plugins/detail')
+    expect(code).toContain('ea-md')
+  })
+
+  it('反向:没有 manifest 图标的插件仍渲染通用拼图(不退化成空图标块)', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 缺 icon 分支必须是 PluginArt name="plugin"(与「我的插件」原有兜底同源),
+    // 不是 null —— 空 ea-picon 块正是本次缺陷的可见形态。
+    expect(code).not.toMatch(/meta === undefined \? null/)
+    expect(code).toContain('name: "plugin"')
+  })
+
   it('非 admin:plugins.tab 两枚页签都在位(我的插件可操作 + 恒灵插件只读)', async () => {
     const harness = await loadBundle('user')
     const tabs = idsIn(harness, 'plugins.tab')

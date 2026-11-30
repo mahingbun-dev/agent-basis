@@ -62,14 +62,25 @@ const UPSTREAM_FILES = [
   'templates/mcp/package.json',
 ] as const
 
-/** 本部署品牌增量(非上游文件;重放时保留)。 */
+/** 本部署品牌增量(非上游文件;重放时保留)。
+ *  2026-12-01:两个个人插件模板补显示元数据三件套(icon + locale + docs/DETAIL.md)
+ *  ——用户要求「所有渠道插件都有主题图标、都能点进详情看中文介绍」,创造模式产出
+ *  的插件必须同样带齐,否则装进「我的插件」就退化成通用拼图 + 目录名。 */
 const BRAND_FILES = [
   'references/personal-tools.md',
   'templates/personal-tool/package.json',
   'templates/personal-tool/index.js',
+  'templates/personal-tool/icon.svg',
+  'templates/personal-tool/locale/zh.json',
+  'templates/personal-tool/locale/en.json',
+  'templates/personal-tool/docs/DETAIL.md',
   'templates/personal-ui/package.json',
   'templates/personal-ui/index.js',
   'templates/personal-ui/lib/client.js',
+  'templates/personal-ui/icon.svg',
+  'templates/personal-ui/locale/zh.json',
+  'templates/personal-ui/locale/en.json',
+  'templates/personal-ui/docs/DETAIL.md',
 ] as const
 
 /** 已被 dsh-doc 取代的 alpha.3 基线 skill 目录。 */
@@ -121,6 +132,39 @@ describe('brand skills: rc.5 dsh-doc 基线', () => {
     expect(skill).toContain('references/personal-tools.md')
     expect(skill).toContain('templates/personal-tool/')
     expect(skill).toContain('install_personal_plugin')
+    // 2026-12-01:显示元数据是交付必备项,提示必须出现在 SKILL 正文里
+    expect(skill).toContain('locale/zh.json')
+    expect(skill).toContain('docs/DETAIL.md')
+  })
+
+  it('模板的显示元数据三件套可用(icon 合规 + locale 三字段 + 详情三段式)', () => {
+    for (const template of ['personal-tool', 'personal-ui']) {
+      const root = join(skillRoot, 'templates', template)
+      // ① icon:36 网格 SVG,只用 currentColor 与 --et-accent 令牌,零字面色值
+      const icon = readFileSync(join(root, 'icon.svg'), 'utf8')
+      expect(icon, `${template} icon 网格`).toContain('viewBox="0 0 36 36"')
+      expect(icon, `${template} icon 必须用令牌而非字面色值`).not.toMatch(/#[0-9a-f]{3,8}\b/iu)
+      expect(icon).toContain('currentColor')
+      // ② locale:title/description/detail 三字段齐备且是中文,detail 指向存在的文件
+      const locale = JSON.parse(readFileSync(join(root, 'locale/zh.json'), 'utf8')) as { meta?: Record<string, string> }
+      const meta = locale.meta ?? {}
+      expect(meta.title, `${template} 缺 meta.title`).toBeDefined()
+      expect(meta.description, `${template} 缺 meta.description`).toBeDefined()
+      expect(meta.detail, `${template} 缺 meta.detail`).toBeDefined()
+      expect(/[\u4E00-\u9FFF]/u.test(`${meta.title}${meta.description}`)).toBe(true)
+      expect(existsSync(join(root, meta.detail ?? '')), `${template} 的 meta.detail 指向不存在的文件`).toBe(true)
+      // ③ 详情正文:三段式小节齐备(做什么 / 在哪用 / 停用后会怎样)
+      const detail = readFileSync(join(root, 'docs/DETAIL.md'), 'utf8')
+      for (const heading of ['它做什么', '在哪里用', '停用后会怎样']) {
+        expect(detail, `${template} 详情缺小节「${heading}」`).toContain(heading)
+      }
+      // ④ manifest 必须声明 icon 并把三件套登记进 files(否则发布时被 npm 裁掉)
+      const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { icon?: string; files?: string[] }
+      expect(manifest.icon).toBe('icon.svg')
+      expect(manifest.files).toContain('icon.svg')
+      expect(manifest.files).toContain('locale')
+      expect(manifest.files).toContain('docs')
+    }
   })
 
   it('旧 4 个 skill 目录已移除(不残留重复入口)', () => {

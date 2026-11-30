@@ -8,7 +8,9 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { clientIp, parseAvatarDataUrl, type AccessReply, type AccessRequest } from '../src/http.ts'
-import { handleAccessRequest, handleTenantPluginHttpRequest, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
+import { handleAccessRequest, handleTenantPluginHttpRequest, RED_LINE_PLUGINS, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
+import { PLUGIN_DETAILS } from '../src/client/plugin-details.ts'
+import { PLUGIN_META } from '../src/client/plugin-meta.tsx'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
@@ -436,6 +438,55 @@ describe('access 路由核心', () => {
     expect(clientIp('203.0.113.9, 10.0.0.1')).toBe('203.0.113.9')
     expect(clientIp(['198.51.100.7'])).toBe('198.51.100.7')
     expect(clientIp(undefined)).toBe('local')
+  })
+})
+
+/**
+ * 恒灵插件目录完整性(2026-12-01):卡片元数据 / 详细介绍的键集必须与启停登记册
+ * 逐项相等。
+ *
+ * 缺陷回顾:PLUGIN_META 曾只登记 13 项而登记册有 19 项,缺的 6 项在「恒灵插件」
+ * 页签画成空图标块、说明退回 `eterna-*` 技术 id(用户截图实证)。当时没有任何护栏
+ * ——新增插件只改 routes.ts 就静默上线。本测试把「新增插件必须同时补卡片与详情」
+ * 变成 CI 硬约束,并逐项断言展示字段非空(空串同样是退化)。
+ */
+describe('恒灵插件目录完整性(PLUGIN_META / PLUGIN_DETAILS ≡ 启停登记册)', () => {
+  /** 登记册全集 = 红线 ∪ 可停用。 */
+  const registry = [...RED_LINE_PLUGINS, ...TOGGLEABLE_PLUGINS.map(p => p.id)]
+
+  it('PLUGIN_META 键集与登记册逐项相等(不多不少)', () => {
+    expect(Object.keys(PLUGIN_META).sort()).toStrictEqual([...registry].sort())
+  })
+
+  it('PLUGIN_DETAILS 键集与 PLUGIN_META 相等(卡片有元数据 ⇒ 详情有正文)', () => {
+    expect(Object.keys(PLUGIN_DETAILS).sort()).toStrictEqual(Object.keys(PLUGIN_META).sort())
+  })
+
+  it('每一项的 title / desc / detail 三段都非空且是中文', () => {
+    for (const { id, label } of TOGGLEABLE_PLUGINS) {
+      const meta = PLUGIN_META[id]
+      expect(meta, `${id} 缺 PLUGIN_META(卡片会画空图标块)`).toBeDefined()
+      expect(meta?.title.trim(), `${id} title 为空`).not.toBe('')
+      expect(meta?.desc.trim(), `${id} desc 为空`).not.toBe('')
+      // 卡片标题必须与登记册 label 同源同义(相等或包含)——真正的退化是退回
+      // `eterna-*` 技术 id,那两种情况都不满足。允许包含是因为个别插件登记册用
+      // 短名(侧栏入口「任务」)、卡片用产品全名(「任务看板」),两者都对。
+      expect(
+        meta?.title === label || (meta?.title.includes(label) ?? false) || label.includes(meta?.title ?? '\u0000'),
+        `${id} 的卡片标题「${meta?.title ?? ''}」与登记册 label「${label}」无关`,
+      ).toBe(true)
+      const detail = PLUGIN_DETAILS[id]
+      expect(detail?.summary.trim(), `${id} 缺详情 summary`).not.toBe('')
+      expect(detail?.where.trim(), `${id} 缺详情 where`).not.toBe('')
+      // 中文护栏:一段里至少有一个汉字,防止把英文上游描述直接搬进来。
+      expect(/[\u4E00-\u9FFF]/u.test(`${meta?.title}${meta?.desc}${detail?.summary}`), `${id} 展示文案不含中文`).toBe(true)
+    }
+    // 红线插件同样要有明确交代(为何不可停用),不是留空。
+    for (const id of RED_LINE_PLUGINS) {
+      const meta = PLUGIN_META[id]
+      expect(meta, `${id} 缺 PLUGIN_META`).toBeDefined()
+      expect(PLUGIN_DETAILS[id]?.disabled?.trim(), `${id} 是红线插件,必须写明不可停用的原因`).not.toBe('')
+    }
   })
 })
 

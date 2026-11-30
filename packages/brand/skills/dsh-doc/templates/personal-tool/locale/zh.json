@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "问候示例",
+    "description": "提供一个 hello 工具:给指定的人回一句问候。",
+    "detail": "docs/DETAIL.md"
+  }
+}
