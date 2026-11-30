@@ -8,6 +8,11 @@
  *
  * ## 状态三重
  * 状态点 = 形(空心环/实心珠)+ 色 + 字(列头文案、卡片 chip),不靠颜色独立表意。
+ *
+ * ## 日历上的重复任务(2026-11-30)
+ * 库里只有一条重复任务;未来周期的胶囊由 `occurrenceDates` **读时投影**出来,
+ * 带 `data-virtual` 且**不带 `data-task-id`**——拖拽命中只认后者,所以虚拟实例
+ * 天然拖不动,点击只打开那条真实任务。虚线 + 降低对比度表达"计划中,还没到"。
  */
 import type { ReactElement } from 'react'
 import { Icon } from '@eterna/ui/icons'
@@ -22,8 +27,11 @@ import {
   monthLabel,
   overdueDays,
   priorityLabel,
-  repeatLabel,
+  repeatEnded,
+  repeatText,
   tasksOfDay,
+  virtualOccurrencesOn,
+  whenLabel,
 } from './date.ts'
 import { STATUS_LABEL, STATUS_ORDER, memberName, type BoardActions } from './ui-types.ts'
 
@@ -36,16 +44,20 @@ function cardChips(task: TaskView, now: string): ReactElement[] {
   if (task.dueOn !== null) {
     chips.push(isOverdue(task, now)
       ? <span key="due" className="eb-chip" data-tone="danger">{`逾期 ${overdueDays(task, now)} 天`}</span>
-      : <span key="due" className="eb-chip">{task.dueOn === now ? '今天截止' : `截止 ${dayLabel(task.dueOn, now)}`}</span>)
+      : <span key="due" className="eb-chip">{task.dueOn === now ? '今天截止' : `截止 ${whenLabel(task.dueOn, task.dueTime, now)}`}</span>)
   }
   if (task.priority > 0) {
     chips.push(<span key="pri" className="eb-chip" data-tone={task.priority === 2 ? 'danger' : 'warn'}>{priorityLabel(task.priority)}</span>)
   }
   if (task.repeat !== 'none') {
-    chips.push(<span key="rep" className="eb-chip">{repeatLabel(task.repeat)}</span>)
+    chips.push(
+      <span key="rep" className="eb-chip" data-tone="jade">
+        {repeatEnded(task) ? `${repeatText(task)} · 已结束` : repeatText(task)}
+      </span>,
+    )
   }
   if (task.scheduledOn !== null && task.scheduledOn !== task.dueOn) {
-    chips.push(<span key="sch" className="eb-chip">{task.scheduledOn === now ? '排期今天' : dayLabel(task.scheduledOn, now)}</span>)
+    chips.push(<span key="sch" className="eb-chip">{task.scheduledOn === now ? `排期今天 ${task.scheduledTime ?? ''}`.trim() : whenLabel(task.scheduledOn, task.scheduledTime, now)}</span>)
   }
   return chips
 }
@@ -104,7 +116,7 @@ function TaskCard(props: {
         data-check=""
         type="button"
         aria-pressed={task.status === 'done'}
-        aria-label="标记完成"
+        aria-label={task.repeat === 'none' ? '标记完成' : '完成本次并排到下一次'}
         onClick={(event) => { event.stopPropagation(); actions.onToggleDone(task) }}
       >
         {task.status === 'done' ? <Icon name="check" size={14} /> : null}
@@ -112,13 +124,17 @@ function TaskCard(props: {
       <span data-row-body>
         <span data-row-title data-drag-label="">{task.title}</span>
         <span data-row-sub>
-          {task.scheduledOn === null || task.scheduledOn === task.dueOn ? null : <span>{`排期 ${dayLabel(task.scheduledOn, actions.now)}`}</span>}
+          {task.scheduledOn === null || task.scheduledOn === task.dueOn
+            ? null
+            : <span>{`排期 ${whenLabel(task.scheduledOn, task.scheduledTime, actions.now)}`}</span>}
           {task.dueOn === null ? null : (
             <span data-danger={overdue ? 'true' : undefined}>
-              {isOverdue(task, actions.now) ? `逾期 ${overdueDays(task, actions.now)} 天` : `截止 ${dayLabel(task.dueOn, actions.now)}`}
+              {isOverdue(task, actions.now) ? `逾期 ${overdueDays(task, actions.now)} 天` : `截止 ${whenLabel(task.dueOn, task.dueTime, actions.now)}`}
             </span>
           )}
-          {task.repeat === 'none' ? null : <span>{repeatLabel(task.repeat)}</span>}
+          {task.repeat === 'none'
+            ? null
+            : <span>{repeatEnded(task) ? `${repeatText(task)} · 已结束` : repeatText(task)}</span>}
           {who === '' ? null : <span>{who}</span>}
         </span>
       </span>
@@ -186,7 +202,7 @@ export function CalendarView(props: {
           <Icon name="chevron-right" size={18} />
         </button>
         <span data-cal-month="">{monthLabel(actions.month)}</span>
-        <span data-cal-note="">拖任务到另一天即改排期;拖日程即改日期</span>
+        <span data-cal-note="">拖任务改排期;虚线是重复任务的未来周期(只读)</span>
         <div data-cal-nav="">
           <button className="eb-btn" data-size="sm" type="button" onClick={actions.onToday}>今天</button>
         </div>
@@ -198,9 +214,11 @@ export function CalendarView(props: {
         {cells.map((cell) => {
           const dayTasks = tasksOfDay(props.tasks, cell.date)
           const dayEvents = eventsOfDay(props.events, cell.date)
+          const virtual = virtualOccurrencesOn(props.tasks, cell.date, actions.now)
           const items = [
             ...dayEvents.map(event => ({ kind: 'event' as const, event })),
             ...dayTasks.map(task => ({ kind: 'task' as const, task })),
+            ...virtual.map(task => ({ kind: 'virtual' as const, task })),
           ]
           return (
             <div
@@ -234,6 +252,21 @@ export function CalendarView(props: {
                   >
                     {item.event.title}
                   </span>
+                ) : item.kind === 'virtual' ? (
+                  // 虚拟未来周期:无 data-task-id ⇒ 拖拽命中不到;点击打开真实任务。
+                  <span
+                    key={`v-${item.task.id}-${cell.date}`}
+                    data-pill=""
+                    data-virtual="true"
+                    data-drag-label=""
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${item.task.title}(重复任务的下一次,只读)`}
+                    onClick={() => { actions.onOpenTask(item.task) }}
+                    onKeyDown={(event) => { if (event.key === 'Enter') actions.onOpenTask(item.task) }}
+                  >
+                    {item.task.scheduledTime === null ? item.task.title : `${item.task.scheduledTime} ${item.task.title}`}
+                  </span>
                 ) : (
                   <span
                     key={`t-${item.task.id}`}
@@ -247,7 +280,7 @@ export function CalendarView(props: {
                     onKeyDown={(event) => { props.onCardKeyDown(event, item.task) }}
                     onClick={() => { actions.onOpenTask(item.task) }}
                   >
-                    {item.task.title}
+                    {item.task.scheduledTime === null ? item.task.title : `${item.task.scheduledTime} ${item.task.title}`}
                   </span>
                 ))}
                 {items.length > 3 ? <span data-day-more="">{`还有 ${items.length - 3} 项`}</span> : null}
@@ -255,7 +288,9 @@ export function CalendarView(props: {
               <div data-day-dots="" aria-hidden="true">
                 {items.map((item, index) => item.kind === 'event'
                   ? <i key={`de-${index}`} data-kind="event" />
-                  : <i key={`dt-${index}`} data-overdue={isOverdue(item.task, actions.now) ? 'true' : undefined} />)}
+                  : item.kind === 'virtual'
+                    ? <i key={`dv-${index}`} data-kind="virtual" />
+                    : <i key={`dt-${index}`} data-overdue={isOverdue(item.task, actions.now) ? 'true' : undefined} />)}
               </div>
             </div>
           )

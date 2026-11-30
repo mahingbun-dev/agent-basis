@@ -5,10 +5,11 @@ import { describe, expect, it } from 'vitest'
 import type { Task } from '../src/types.ts'
 import {
   buildMonthGrid,
+  describeRepeat,
   dueReminders,
   eventCoversDay,
+  nextOccurrence,
   occurrenceDates,
-  occurrenceKey,
 } from '../src/recurring.ts'
 
 /** 造一条最小任务。 */
@@ -23,8 +24,12 @@ function task(overrides: Partial<Task>): Task {
     scheduledOn: null,
     dueOn: null,
     repeat: 'none',
+    repeatAnchorOn: null,
     repeatUntil: null,
-    repeatOf: null,
+    repeatDoneCount: 0,
+    repeatLastDone: null,
+    scheduledTime: null,
+    dueTime: null,
     doneAt: null,
     createdAt: '2026-11-30T00:00:00.000Z',
     updatedAt: '2026-11-30T00:00:00.000Z',
@@ -123,14 +128,60 @@ describe('buildMonthGrid', () => {
   })
 })
 
-describe('eventCoversDay / occurrenceKey', () => {
+describe('nextOccurrence(完成即滚到下一次)', () => {
+  it('每天:严格晚于今天,逾期完成不补历史', () => {
+    // 当前这一次是 11-25(逾期 5 天),今天 11-30 → 直接跳 12-01,不补 11-26..30。
+    expect(nextOccurrence({
+      repeat: 'daily', anchorOn: '2026-11-20', currentOn: '2026-11-25', after: '2026-11-30',
+    })).toBe('2026-12-01')
+  })
+
+  it('每周:按种子日对齐,今天当场完成也跳到下一周', () => {
+    // 种子 11-06(周五);当前 11-27(周五),今天 11-30 → 12-04(周五)。
+    expect(nextOccurrence({
+      repeat: 'weekly', anchorOn: '2026-11-06', currentOn: '2026-11-27', after: '2026-11-30',
+    })).toBe('2026-12-04')
+  })
+
+  it('每月:月末夹到当月最后一天,下月仍回到锚点日(不漂移)', () => {
+    // 种子 31 号;当前 1-31,今天 2-01 → 2-28(短月),再下一次回到 3-31。
+    expect(nextOccurrence({
+      repeat: 'monthly', anchorOn: '2027-01-31', currentOn: '2027-01-31', after: '2027-02-01',
+    })).toBe('2027-02-28')
+    expect(nextOccurrence({
+      repeat: 'monthly', anchorOn: '2027-01-31', currentOn: '2027-02-28', after: '2027-02-28',
+    })).toBe('2027-03-31')
+  })
+
+  it('越过 repeatUntil → null(重复结束)', () => {
+    expect(nextOccurrence({
+      repeat: 'daily', anchorOn: '2026-11-01', currentOn: '2026-11-30', after: '2026-11-30', until: '2026-11-30',
+    })).toBeNull()
+  })
+
+  it('none / 非法输入 → null', () => {
+    expect(nextOccurrence({
+      repeat: 'none', anchorOn: '2026-11-01', currentOn: '2026-11-01', after: '2026-11-01',
+    })).toBeNull()
+    expect(nextOccurrence({
+      repeat: 'weekly', anchorOn: '2026-02-31', currentOn: '2026-02-28', after: '2026-02-28',
+    })).toBeNull()
+  })
+})
+
+describe('describeRepeat', () => {
+  it('带锚点的中文描述', () => {
+    expect(describeRepeat('none', null)).toBe('不重复')
+    expect(describeRepeat('daily', '2026-12-04')).toBe('每天')
+    expect(describeRepeat('weekly', '2026-12-04')).toBe('每周五')
+    expect(describeRepeat('monthly', '2026-12-05')).toBe('每月5号')
+    expect(describeRepeat('weekly', null)).toBe('每周')
+  })
+})
+
+describe('eventCoversDay', () => {
   it('跨天日程覆盖区间内每一天', () => {
     expect(eventCoversDay('2026-12-03', '2026-12-05', '2026-12-04')).toBe(true)
     expect(eventCoversDay('2026-12-03', '2026-12-05', '2026-12-06')).toBe(false)
-  })
-
-  it('唯一键区分个人空间与看板', () => {
-    expect(occurrenceKey(null, 't1', '2026-12-01')).toBe('personal:t1:2026-12-01')
-    expect(occurrenceKey('b1', 't1', '2026-12-01')).toBe('b1:t1:2026-12-01')
   })
 })

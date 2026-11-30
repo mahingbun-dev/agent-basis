@@ -29,10 +29,14 @@ export interface TaskView {
   readonly status: TaskStatusView
   readonly priority: PriorityView
   readonly scheduledOn: string | null
+  readonly scheduledTime: string | null
   readonly dueOn: string | null
+  readonly dueTime: string | null
   readonly repeat: RepeatView
+  readonly repeatAnchorOn: string | null
   readonly repeatUntil: string | null
-  readonly repeatOf: string | null
+  readonly repeatDoneCount: number
+  readonly repeatLastDone: string | null
   readonly doneAt: string | null
   readonly createdAt: string
   readonly updatedAt: string
@@ -96,7 +100,9 @@ export interface ParsedCaptureView {
   readonly kind: 'task' | 'event'
   readonly title: string
   readonly scheduledOn: string | null
+  readonly scheduledTime: string | null
   readonly dueOn: string | null
+  readonly dueTime: string | null
   readonly priority: PriorityView
   readonly repeat: RepeatView
   readonly ignoredTime: string | null

@@ -126,8 +126,12 @@ function taskDigest(task: Task): Record<string, unknown> {
     status: task.status,
     priority: task.priority,
     scheduledOn: task.scheduledOn,
+    scheduledTime: task.scheduledTime,
     dueOn: task.dueOn,
+    dueTime: task.dueTime,
     repeat: task.repeat,
+    repeatUntil: task.repeatUntil,
+    repeatDoneCount: task.repeatDoneCount,
     assignee: task.assignee,
     boardId: task.boardId,
     rev: task.rev,
@@ -235,9 +239,9 @@ export function registerBoardTools(register: ToolRegistrar['register'], service:
 
   disposers.push(register(toDshTool({
     name: TOOL_NAMES.capture,
-    description: '把一句话（用户原话）落成任务或日程。自动识别日期、优先级、重复；日程需带「日程:」前缀。返回解析结果，便于向用户复述。',
+    description: '把一句话（用户原话）落成任务或日程。自动识别日期、时刻、优先级、重复（「每周五晚上复盘」→ 每周五 20:00 起）。日程需带「日程:」前缀。返回解析结果，便于向用户复述。',
     schema: z.object({
-      text: z.string().min(1).describe('用户原话，例如「明天下午三点 交周报 重要」'),
+      text: z.string().min(1).describe('用户原话，例如「明天下午三点 交周报 重要」「每周五晚上 复盘周进度」'),
       board: z.string().optional().describe('看板 id；不填 = 我的个人任务'),
     }).strict(),
     execute: (args, exec) => run(exec, (actor) => {
@@ -283,16 +287,18 @@ export function registerBoardTools(register: ToolRegistrar['register'], service:
 
   disposers.push(register(toDshTool({
     name: TOOL_NAMES.update,
-    description: '改一条任务（只改传入字段）。改多条前先 board_list 确认 id。',
+    description: '改一条任务（只改传入字段）。改多条前先 board_list 确认 id。重复任务改日期即改锚点；把重复设为 none 即停止重复。',
     schema: z.object({
       id: z.string().min(1),
       board: z.string().optional(),
       title: z.string().optional(),
       notes: z.string().optional(),
-      status: z.enum(['todo', 'doing', 'done']).optional(),
+      status: z.enum(['todo', 'doing', 'done']).optional().describe('设为 done：重复任务会滚动到下一次（不新增任务行）'),
       priority: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
       scheduledOn: z.string().nullable().optional().describe('排期日 YYYY-MM-DD；null = 取消排期'),
+      scheduledTime: z.string().nullable().optional().describe('排期时刻 HH:MM；null = 只有日期'),
       dueOn: z.string().nullable().optional(),
+      dueTime: z.string().nullable().optional().describe('截止时刻 HH:MM'),
       repeat: z.enum(['none', 'daily', 'weekly', 'monthly']).optional(),
       repeatUntil: z.string().nullable().optional(),
       assignee: z.string().nullable().optional().describe('必须是看板成员账号'),
@@ -309,7 +315,9 @@ export function registerBoardTools(register: ToolRegistrar['register'], service:
           ...args.status === undefined ? {} : { status: args.status },
           ...args.priority === undefined ? {} : { priority: args.priority },
           ...args.scheduledOn === undefined ? {} : { scheduledOn: args.scheduledOn },
+          ...args.scheduledTime === undefined ? {} : { scheduledTime: args.scheduledTime },
           ...args.dueOn === undefined ? {} : { dueOn: args.dueOn },
+          ...args.dueTime === undefined ? {} : { dueTime: args.dueTime },
           ...args.repeat === undefined ? {} : { repeat: args.repeat },
           ...args.repeatUntil === undefined ? {} : { repeatUntil: args.repeatUntil },
           ...args.assignee === undefined ? {} : { assignee: args.assignee },

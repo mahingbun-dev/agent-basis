@@ -5,10 +5,10 @@
  * 与存储无关,放客户端。
  */
 import { addDays, describeDay, diffDays, parseYmd, startOfWeek, ymd } from '../parse.ts'
-import { buildMonthGrid, eventCoversDay } from '../recurring.ts'
+import { buildMonthGrid, describeRepeat, eventCoversDay, occurrenceDates } from '../recurring.ts'
 import type { EventView, TaskView } from './api.ts'
 
-export { addDays, buildMonthGrid, describeDay, diffDays, eventCoversDay, parseYmd, startOfWeek, ymd }
+export { addDays, buildMonthGrid, describeDay, describeRepeat, diffDays, eventCoversDay, occurrenceDates, parseYmd, startOfWeek, ymd }
 
 /** 今日 `YYYY-MM-DD`(本地)。 */
 export function today(): string {
@@ -56,6 +56,49 @@ export function dayLabel(value: string, now: string): string {
   return describeDay(value, now)
 }
 
+/** 日期 + 可选时刻(「今天 20:00」/「12月4日 · 周五 20:00」;无时刻退化为日期)。 */
+export function whenLabel(value: string, time: string | null, now: string): string {
+  return time === null ? describeDay(value, now) : `${describeDay(value, now)} ${time}`
+}
+
+/** 重复规则的中文描述(带锚点:「每周五」/「每月5号」)。 */
+export function repeatText(task: Pick<TaskView, 'repeat' | 'repeatAnchorOn'>): string {
+  return describeRepeat(task.repeat, task.repeatAnchorOn)
+}
+
+/** 重复任务是否已经终止(越过结束日后收口)。 */
+export function repeatEnded(task: Pick<TaskView, 'repeat' | 'repeatUntil' | 'repeatDoneCount' | 'status'>): boolean {
+  return task.repeat !== 'none' && task.status === 'done' && task.repeatDoneCount > 0
+}
+
+/**
+ * 某天的重复虚拟实例(读时投影;不含真实任务的当天)。
+ *
+ * 只投影"未来"的周期:严格晚于今天、且严格晚于任务当前排期日。后者必须成立——
+ * 锚点起算的历史周期(刚被勾掉的那一期)已经消费过,再画出来就成了"同一期既完成
+ * 又待办"(浏览器实测踩到:滚动后上一期日期仍出现虚线胶囊)。
+ */
+export function virtualOccurrencesOn(
+  tasks: readonly TaskView[],
+  day: string,
+  today: string,
+): readonly TaskView[] {
+  if (day <= today) return []
+  return tasks.filter(task =>
+    task.repeat !== 'none'
+    && task.status !== 'done'
+    && task.scheduledOn !== null
+    && task.scheduledOn !== day
+    && task.scheduledOn < day
+    && occurrenceDates({
+      repeat: task.repeat,
+      startOn: task.repeatAnchorOn ?? task.scheduledOn,
+      until: task.repeatUntil,
+      from: day,
+      to: day,
+    }).includes(day))
+}
+
 /** 某天可见的日程(含跨天)。 */
 export function eventsOfDay(events: readonly EventView[], day: string): readonly EventView[] {
   return events.filter(event => eventCoversDay(event.startOn, event.endOn, day))
@@ -81,7 +124,7 @@ export function shiftMonth(cursor: Date, delta: number): Date {
   return new Date(cursor.getFullYear(), cursor.getMonth() + delta, 1)
 }
 
-/** 重复规则的中文标签。 */
+/** 重复规则的中文标签(不带锚点;下拉菜单用)。 */
 export function repeatLabel(repeat: TaskView['repeat']): string {
   return repeat === 'daily' ? '每天' : repeat === 'weekly' ? '每周' : repeat === 'monthly' ? '每月' : '不重复'
 }

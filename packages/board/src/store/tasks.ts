@@ -31,10 +31,12 @@ export interface NewTask {
   readonly status?: TaskStatus
   readonly priority?: Priority
   readonly scheduledOn?: string | null
+  readonly scheduledTime?: string | null
   readonly dueOn?: string | null
+  readonly dueTime?: string | null
   readonly repeat?: Repeat
+  readonly repeatAnchorOn?: string | null
   readonly repeatUntil?: string | null
-  readonly repeatOf?: string | null
   readonly source?: TaskSource
   readonly captureText?: string | null
   readonly sortOrder?: number
@@ -62,10 +64,14 @@ interface TaskRow {
   readonly status: string
   readonly priority: number
   readonly scheduled_on: string | null
+  readonly scheduled_time: string | null
   readonly due_on: string | null
+  readonly due_time: string | null
   readonly repeat: string
+  readonly repeat_anchor_on: string | null
   readonly repeat_until: string | null
-  readonly repeat_of: string | null
+  readonly repeat_done_count: number
+  readonly repeat_last_done: string | null
   readonly done_at: string | null
   readonly created_at: string
   readonly updated_at: string
@@ -101,10 +107,14 @@ function toTask(row: TaskRow): Task {
     status: row.status as TaskStatus,
     priority: row.priority === 1 ? 1 : row.priority === 2 ? 2 : 0,
     scheduledOn: row.scheduled_on,
+    scheduledTime: row.scheduled_time,
     dueOn: row.due_on,
+    dueTime: row.due_time,
     repeat: row.repeat as Repeat,
+    repeatAnchorOn: row.repeat_anchor_on,
     repeatUntil: row.repeat_until,
-    repeatOf: row.repeat_of,
+    repeatDoneCount: row.repeat_done_count,
+    repeatLastDone: row.repeat_last_done,
     doneAt: row.done_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -181,10 +191,10 @@ export class TaskStore {
     const now = this.#now()
     const stamp = new Date(now).toISOString()
     this.db.prepare(
-      `INSERT INTO task (id, board_id, title, notes, status, priority, scheduled_on, due_on,
-        repeat, repeat_until, repeat_of, done_at, created_at, updated_at, rev, source,
-        capture_text, sort_order, assignee, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, ?, ?, ?, ?)`,
+      `INSERT INTO task (id, board_id, title, notes, status, priority, scheduled_on, scheduled_time,
+        due_on, due_time, repeat, repeat_anchor_on, repeat_until, repeat_done_count, repeat_last_done,
+        done_at, created_at, updated_at, rev, source, capture_text, sort_order, assignee, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, 1, ?, ?, ?, ?, ?)`,
     ).run(
       input.id,
       this.boardId,
@@ -193,10 +203,12 @@ export class TaskStore {
       input.status ?? 'todo',
       input.priority ?? 0,
       input.scheduledOn ?? null,
+      input.scheduledTime ?? null,
       input.dueOn ?? null,
+      input.dueTime ?? null,
       input.repeat ?? 'none',
+      input.repeatAnchorOn ?? null,
       input.repeatUntil ?? null,
-      input.repeatOf ?? null,
       stamp,
       stamp,
       input.source ?? 'manual',
@@ -229,8 +241,11 @@ export class TaskStore {
       status: patch.status ?? current.status,
       priority: patch.priority ?? current.priority,
       scheduledOn: patch.scheduledOn === undefined ? current.scheduledOn : patch.scheduledOn,
+      scheduledTime: patch.scheduledTime === undefined ? current.scheduledTime : patch.scheduledTime,
       dueOn: patch.dueOn === undefined ? current.dueOn : patch.dueOn,
+      dueTime: patch.dueTime === undefined ? current.dueTime : patch.dueTime,
       repeat: patch.repeat ?? current.repeat,
+      repeatAnchorOn: patch.repeatAnchorOn === undefined ? current.repeatAnchorOn : patch.repeatAnchorOn,
       repeatUntil: patch.repeatUntil === undefined ? current.repeatUntil : patch.repeatUntil,
       assignee: patch.assignee === undefined ? current.assignee : patch.assignee,
       sortOrder: patch.sortOrder ?? current.sortOrder,
@@ -239,9 +254,9 @@ export class TaskStore {
     const doneAt = next.status === 'done' ? current.doneAt ?? stamp : null
     const scope = this.#scope()
     this.db.prepare(
-      `UPDATE task SET title = ?, notes = ?, status = ?, priority = ?, scheduled_on = ?, due_on = ?,
-         repeat = ?, repeat_until = ?, assignee = ?, sort_order = ?, done_at = ?,
-         updated_at = ?, rev = rev + 1
+      `UPDATE task SET title = ?, notes = ?, status = ?, priority = ?, scheduled_on = ?, scheduled_time = ?,
+         due_on = ?, due_time = ?, repeat = ?, repeat_anchor_on = ?, repeat_until = ?,
+         assignee = ?, sort_order = ?, done_at = ?, updated_at = ?, rev = rev + 1
        WHERE id = ? AND ${scope.sql}`,
     ).run(
       next.title,
@@ -249,8 +264,11 @@ export class TaskStore {
       next.status,
       next.priority,
       next.scheduledOn,
+      next.scheduledTime,
       next.dueOn,
+      next.dueTime,
       next.repeat,
+      next.repeatAnchorOn,
       next.repeatUntil,
       next.assignee,
       next.sortOrder,
@@ -261,6 +279,41 @@ export class TaskStore {
     )
     const updated = this.getTask(id)
     if (updated === undefined) throw new BoardFailure('unavailable', '任务更新后读不回来')
+    return updated
+  }
+
+  /**
+   * 重复任务完成一次:同一条滚到下一期(不新建行)。
+   *
+   * 组合写必须原子(R12:滚动一半失败会留下"已完成但没下一次"的悬空行),
+   * 故不复用 `updateTask` 的分字段语义,一次 UPDATE 写全。
+   *
+   * @param id - 任务 id。
+   * @param input.scheduledOn / input.dueOn - 下一次的日期(null = 该字段原本就没有)。
+   * @param input.doneOn - 完成日(`YYYY-MM-DD`)。
+   * @param input.expectedRev - 乐观锁。
+   */
+  rollRepeat(id: string, input: {
+    readonly scheduledOn: string | null
+    readonly dueOn: string | null
+    readonly doneOn: string
+    readonly expectedRev?: number
+  }): Task {
+    const current = this.getTask(id)
+    if (current === undefined) throw new BoardFailure('not-found', '任务不存在或不属于这个看板')
+    if (input.expectedRev !== undefined && input.expectedRev !== current.rev) {
+      throw new BoardFailure('conflict', '这一条已被他人修改,请刷新后重试')
+    }
+    const stamp = new Date(this.#now()).toISOString()
+    const scope = this.#scope()
+    this.db.prepare(
+      `UPDATE task SET status = 'todo', scheduled_on = ?, due_on = ?,
+         repeat_done_count = repeat_done_count + 1, repeat_last_done = ?,
+         done_at = NULL, updated_at = ?, rev = rev + 1
+       WHERE id = ? AND ${scope.sql}`,
+    ).run(input.scheduledOn, input.dueOn, input.doneOn, stamp, id, ...scope.params)
+    const updated = this.getTask(id)
+    if (updated === undefined) throw new BoardFailure('unavailable', '任务滚动后读不回来')
     return updated
   }
 

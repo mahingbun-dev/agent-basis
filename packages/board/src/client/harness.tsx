@@ -37,10 +37,14 @@ interface Task {
   status: 'todo' | 'doing' | 'done'
   priority: 0 | 1 | 2
   scheduledOn: string | null
+  scheduledTime: string | null
   dueOn: string | null
+  dueTime: string | null
   repeat: 'none' | 'daily' | 'weekly' | 'monthly'
+  repeatAnchorOn: string | null
   repeatUntil: string | null
-  repeatOf: string | null
+  repeatDoneCount: number
+  repeatLastDone: string | null
   doneAt: string | null
   createdAt: string
   updatedAt: string
@@ -69,16 +73,16 @@ interface BoardEvent {
 const stamp = '2026-11-30T02:00:00.000Z'
 
 let tasks: Task[] = [
-  { id: 't1', boardId: 'b1', title: '写发布说明', notes: '重点写迁移步骤。', status: 'doing', priority: 1, scheduledOn: TODAY, dueOn: TODAY, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'quick_add', captureText: '今天 写发布说明 重要', sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 't2', boardId: 'b1', title: '复核迁移脚本', notes: '', status: 'todo', priority: 2, scheduledOn: shift(-1), dueOn: shift(-2), repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'bob', createdBy: 'alice' },
-  { id: 't3', boardId: 'b1', title: '截图三视口', notes: '', status: 'todo', priority: 0, scheduledOn: shift(1), dueOn: null, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 't4', boardId: 'b1', title: '回归 164 条用例', notes: '', status: 'doing', priority: 1, scheduledOn: shift(1), dueOn: shift(-1), repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'carol', createdBy: 'bob' },
-  { id: 't5', boardId: 'b1', title: '部署到预发', notes: '', status: 'todo', priority: 1, scheduledOn: shift(3), dueOn: shift(3), repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 't6', boardId: 'b1', title: '修掉 lint 告警', notes: '', status: 'done', priority: 0, scheduledOn: shift(-1), dueOn: null, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: stamp, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 'p1', boardId: null, title: '整理本周笔记', notes: '', status: 'todo', priority: 0, scheduledOn: TODAY, dueOn: null, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 'p2', boardId: null, title: '预约牙医', notes: '', status: 'todo', priority: 1, scheduledOn: shift(4), dueOn: null, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 'p3', boardId: null, title: '读完那篇论文', notes: '', status: 'done', priority: 0, scheduledOn: shift(-2), dueOn: null, repeat: 'none', repeatUntil: null, repeatOf: null, doneAt: stamp, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
-  { id: 't7', boardId: 'b1', title: '每周同步进度', notes: '', status: 'todo', priority: 0, scheduledOn: shift(2), dueOn: null, repeat: 'weekly', repeatUntil: null, repeatOf: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 't1', boardId: 'b1', title: '写发布说明', notes: '重点写迁移步骤。', status: 'doing', priority: 1, scheduledOn: TODAY, scheduledTime: null, dueOn: TODAY, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'quick_add', captureText: '今天 写发布说明 重要', sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 't2', boardId: 'b1', title: '复核迁移脚本', notes: '', status: 'todo', priority: 2, scheduledOn: shift(-1), scheduledTime: null, dueOn: shift(-2), dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'bob', createdBy: 'alice' },
+  { id: 't3', boardId: 'b1', title: '截图三视口', notes: '', status: 'todo', priority: 0, scheduledOn: shift(1), scheduledTime: null, dueOn: null, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 't4', boardId: 'b1', title: '回归 164 条用例', notes: '', status: 'doing', priority: 1, scheduledOn: shift(1), scheduledTime: null, dueOn: shift(-1), dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'carol', createdBy: 'bob' },
+  { id: 't5', boardId: 'b1', title: '部署到预发', notes: '', status: 'todo', priority: 1, scheduledOn: shift(3), scheduledTime: null, dueOn: shift(3), dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 't6', boardId: 'b1', title: '修掉 lint 告警', notes: '', status: 'done', priority: 0, scheduledOn: shift(-1), scheduledTime: null, dueOn: null, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: stamp, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 'p1', boardId: null, title: '整理本周笔记', notes: '', status: 'todo', priority: 0, scheduledOn: TODAY, scheduledTime: null, dueOn: null, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 'p2', boardId: null, title: '预约牙医', notes: '', status: 'todo', priority: 1, scheduledOn: shift(4), scheduledTime: null, dueOn: null, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 'p3', boardId: null, title: '读完那篇论文', notes: '', status: 'done', priority: 0, scheduledOn: shift(-2), scheduledTime: null, dueOn: null, dueTime: null, repeat: 'none', repeatAnchorOn: null, repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: stamp, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
+  { id: 't7', boardId: 'b1', title: '每周同步进度', notes: '', status: 'todo', priority: 0, scheduledOn: shift(2), scheduledTime: null, dueOn: null, dueTime: null, repeat: 'weekly', repeatAnchorOn: shift(2), repeatUntil: null, repeatDoneCount: 2, repeatLastDone: shift(-5), doneAt: null, createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null, sortOrder: 0, assignee: 'alice', createdBy: 'alice' },
 ]
 
 let events: BoardEvent[] = [
@@ -124,6 +128,23 @@ function fail(status: number, message: string): Response {
 
 const realFetch = window.fetch.bind(window)
 
+/** harness 内的重复展开(与生产同一份纯函数;只在 mock 服务端里用)。 */
+function occurrenceDatesFrom(anchor: string, repeat: Task['repeat'], after: string): readonly string[] {
+  const start = new Date(`${anchor}T00:00:00`)
+  const upper = new Date(`${shift(120)}T00:00:00`)
+  const out: string[] = []
+  const cursor = new Date(start)
+  for (let guard = 0; guard < 200 && cursor <= upper; guard += 1) {
+    const pad = (value: number): string => (value < 10 ? '0' : '') + value
+    const value = `${cursor.getFullYear()}-${pad(cursor.getMonth() + 1)}-${pad(cursor.getDate())}`
+    if (value >= after) out.push(value)
+    if (repeat === 'daily') cursor.setDate(cursor.getDate() + 1)
+    else if (repeat === 'weekly') cursor.setDate(cursor.getDate() + 7)
+    else cursor.setMonth(cursor.getMonth() + 1)
+  }
+  return out
+}
+
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
   if (!url.includes('/access/api/board/')) return realFetch(input, init)
@@ -143,15 +164,44 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
       events = [...events, event]
       return json({ parsed, event })
     }
+    const anchorOn = parsed.scheduledOn ?? parsed.dueOn
     const task: Task = {
       id: `t${Date.now()}`, boardId: board, title: parsed.title, notes: '', status: 'todo',
-      priority: parsed.priority, scheduledOn: parsed.scheduledOn, dueOn: parsed.dueOn,
-      repeat: parsed.repeat, repeatUntil: null, repeatOf: null, doneAt: null,
+      priority: parsed.priority, scheduledOn: parsed.scheduledOn, scheduledTime: parsed.scheduledTime,
+      dueOn: parsed.dueOn, dueTime: parsed.dueTime,
+      repeat: parsed.repeat, repeatAnchorOn: parsed.repeat === 'none' ? null : anchorOn,
+      repeatUntil: null, repeatDoneCount: 0, repeatLastDone: null, doneAt: null,
       createdAt: stamp, updatedAt: stamp, rev: 1, source: 'quick_add', captureText: text,
       sortOrder: 0, assignee: ME, createdBy: ME,
     }
     tasks = [...tasks, task]
     return json({ parsed, task })
+  }
+
+  if (action === 'task-save' && body.id === undefined) {
+    // 结构化新建(mock):字段与生产同形,重复任务单条 + 锚点。
+    const fields = (body.fields ?? {}) as Record<string, unknown>
+    const repeat = (fields.repeat ?? 'none') as Task['repeat']
+    const scheduledOn = typeof fields.scheduledOn === 'string' && fields.scheduledOn !== '' ? fields.scheduledOn : null
+    const dueOn = typeof fields.dueOn === 'string' && fields.dueOn !== '' ? fields.dueOn : null
+    const created: Task = {
+      id: `t${Date.now()}`, boardId: board,
+      title: String(fields.title ?? '任务'), notes: String(fields.notes ?? ''),
+      status: 'todo',
+      priority: Number(fields.priority ?? 0) as Task['priority'],
+      scheduledOn, scheduledTime: scheduledOn === null ? null : String(fields.scheduledTime ?? '') || null,
+      dueOn, dueTime: dueOn === null ? null : String(fields.dueTime ?? '') || null,
+      repeat,
+      // 重复任务没给日期:落今天(与生产同口径)。
+      repeatAnchorOn: repeat === 'none' ? null : (scheduledOn ?? dueOn ?? TODAY),
+      repeatUntil: typeof fields.repeatUntil === 'string' && fields.repeatUntil !== '' ? fields.repeatUntil : null,
+      repeatDoneCount: 0, repeatLastDone: null, doneAt: null,
+      createdAt: stamp, updatedAt: stamp, rev: 1, source: 'manual', captureText: null,
+      sortOrder: 0, assignee: typeof fields.assignee === 'string' && fields.assignee !== '' ? fields.assignee : null,
+      createdBy: ME,
+    }
+    tasks = [...tasks, created]
+    return json(created)
   }
 
   if (action === 'task-move' || action === 'task-save') {
@@ -160,8 +210,25 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
     const current = tasks[index]
     if (current === undefined) return fail(404, '任务不存在或不属于这个看板')
     const fields = action === 'task-move' ? body : (body.fields ?? {}) as Record<string, unknown>
+    // 重复任务完成即滚动:harness 与生产同语义(只留一条,计数 +1)。
+    if (current.repeat !== 'none' && fields.status === 'done') {
+      const anchor = current.repeatAnchorOn ?? current.scheduledOn ?? current.dueOn ?? TODAY
+      const dates = occurrenceDatesFrom(anchor, current.repeat, TODAY)
+      const next = dates.find(date => date > (current.scheduledOn ?? current.dueOn ?? TODAY)) ?? shift(7)
+      const rolled: Task = {
+        ...current,
+        status: 'todo',
+        scheduledOn: current.scheduledOn === null ? null : next,
+        dueOn: current.dueOn === null ? null : next,
+        repeatDoneCount: current.repeatDoneCount + 1,
+        repeatLastDone: TODAY,
+        rev: current.rev + 1,
+      }
+      tasks = tasks.map((task, at) => at === index ? rolled : task)
+      return json(rolled)
+    }
     const next: Record<string, unknown> = { ...current, rev: current.rev + 1 }
-    for (const key of ['status', 'scheduledOn', 'dueOn', 'title', 'notes', 'priority', 'repeat', 'repeatUntil', 'assignee']) {
+    for (const key of ['status', 'scheduledOn', 'scheduledTime', 'dueOn', 'dueTime', 'title', 'notes', 'priority', 'repeat', 'repeatAnchorOn', 'repeatUntil', 'assignee']) {
       if (key in fields) next[key] = fields[key]
     }
     tasks = tasks.map((task, at) => at === index ? next as unknown as Task : task)
@@ -184,6 +251,14 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Res
     const created = { id: `b${Date.now()}`, name: String(body.name ?? '新看板'), ownerAccount: ME, createdAt: stamp, archivedAt: null }
     boards.push(created)
     return json(created)
+  }
+
+  if (action === 'event-save') {
+    const fields = (body.fields ?? {}) as Record<string, unknown>
+    const startOn = String(fields.startOn ?? TODAY)
+    const event = { id: `e${Date.now()}`, boardId: board, title: String(fields.title ?? '日程'), notes: String(fields.notes ?? ''), startOn, endOn: String(fields.endOn ?? startOn), taskId: null, createdAt: stamp, updatedAt: stamp, rev: 1, createdBy: ME }
+    events = [...events, event]
+    return json(event)
   }
 
   if (action === 'activity') return json([])
