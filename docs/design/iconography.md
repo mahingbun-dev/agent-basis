@@ -36,7 +36,7 @@
 ### 2.2 现有集合
 
 `gauge` 基座面板 · `chart` 用量统计 · `prompt` 提示词工坊 · `trace` 循环轨迹 ·
-`folder` 目录 · `chevron-right/down` 展开收起 · `eye/eye-off` 密码可见性 ·
+`folder` 目录 · `chevron-right/left/down` 展开收起与月份翻页 · `eye/eye-off` 密码可见性 ·
 `search` 搜索 · `plus` 新建 · `check` 成功 · `close` 关闭 · `copy` 复制 ·
 `trash` 删除 · `arrow-right` 前进/打开 · `memory` 记忆(三层叠片,M-M3 T12) ·
 `bookmark` 书签/画像标记(M-M3 T12) · `domain` 域(虚线分组,M-M3 T12) ·
@@ -49,6 +49,7 @@
 `chevron-left` 返回 · `more` 更多/溢出菜单(三个空心圆,不占实心节点) · `grid` 面板入口(与插件卡片「面板=四格」同义) ·
 `list` 会话列表入口(三条圆角行) · `panel-left`/`panel-right` 左右侧栏开关(与上游壳同形)——
 后六枚为移动端底部导航与全屏面板而加(2026-11-24)。
+`users` 成员与邀请(任务看板,57 号;与 `kanban` 同族双人轮廓,T2 留白 3.5/19.5)。
 
 ## 3. 插件卡片图标
 

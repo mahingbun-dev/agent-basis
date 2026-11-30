@@ -2,7 +2,7 @@
 
 <!-- EternaAgent 适配(2026-11-20;上游 re-diff 重放时保留本段): -->
 <!-- 本部署已裁切 plugin_manager/plugin_market(三方准入红线),下文 install_bundle 流程不可执行。 -->
-**EternaAgent 本部署**:工具型插件走个人层——写到工作区 `plugins/<目录名>/`,调用 `install_personal_plugin`(契约见 `references/personal-tools.md`,模板 `templates/personal-tool/`);全员可用走设置弹窗「我的插件」转内置(管理员审批);UI/bundle 型需管理员手工 bundle 安装。下文 `install_bundle` 与 `plugin_manager` 步骤仅作 bundle 设计参考。
+**EternaAgent 本部署**:个人插件走个人层——写到工作区 `plugins/<目录名>/`,调用 `install_personal_plugin`(契约见 `references/personal-tools.md`,模板 `templates/personal-tool/` 与带界面的 `templates/personal-ui/`);UI 半边(`dsh.client`)随清单热加载、数据面走 `ctx.http`;全员可用走设置弹窗「我的插件」转内置(管理员审批);bundle 型需管理员手工 bundle 安装。下文 `install_bundle` 与 `plugin_manager` 步骤仅作 bundle 设计参考。
 
 A plugin change is a bundle: author its package in ordinary workspace files, then install it with `plugin_manager` `action: install_bundle` and the absolute package directory as `target`. Changes affect every session in the profile and survive restart. Read `references/compositions.md` for agent preset changes.
 

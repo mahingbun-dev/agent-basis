@@ -60,7 +60,10 @@ const PROBE_TIMEOUT_MS = 10_000
 // 其组成插件行挂 preset 后面,不占宿主树)。
 // 2026-11-23 /clear:command-clear 为组内嵌套行(顶层 `- ` 行口径不变),常量不动。
 // 2026-11-24 54 号:参谋面板 +2 行(eterna-adviser 挂载行 + eterna-adviser-preset)。
-const EXPECTED_HOST_ENTRIES = 240
+// 2026-11-25 56 号:实时评测 P0 +1 行(eterna-session-eval 挂载行,单插行无 preset)。
+// 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
+// 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
+const EXPECTED_HOST_ENTRIES = 245
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
@@ -152,7 +155,21 @@ const HOST_KEPT_ROWS = [
   'eterna-attachments',
   // 参谋面板（2026-11-24 54 号 P9，与 eterna-web 同构；base⊆super 超集）
   'eterna-adviser',
+  // 移动端适配层（2026-11-30 56 号：shell.bottom 底部导航 + 设备/键盘/返回仲裁）
   'eterna-mobile',
+  // 实时评测（2026-11-25 56 号 P0，与 eterna-web 同构）：本行断言 enabled+active，
+  // 捕捉「导入失败 → enabled=true 但 fiberPhase=null」的静默不激活（首轮实测的
+  // observe 参数属性语法错即此类；client 半边因此不进花名册）。
+  'eterna-session-eval',
+  // 会话协作（2026-11-27 P1，与 eterna-web 同构）：Host 半边零路由（T2），
+  // 缺链时该行静默不激活，故同 session-eval 列入 enabled+active 断言面。
+  'eterna-presence',
+  // 任务看板（2026-11-30 57 号生产挂载：三视图 + 跨租户共享 + board_* 八工具；
+  // @eterna/board 双面插件，Host 半边零路由，HTTP 面由 access 登记）。同
+  // session-eval 的理由列入：缺链/缺 bundle 时该行静默不激活，必须断言 enabled+active。
+  'eterna-board',
+  // 领域专家开发助手（2026-11-30 58 号规范，与 eterna-web 同构）
+  'eterna-domain-expert',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -259,7 +276,7 @@ if (!existsSync(join(knowledgeAdminPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-super: packages/knowledge-admin/lib/client.js 缺失——先跑 pnpm --filter @eterna/knowledge-admin run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'mobile']
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'llm-openai', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
@@ -474,6 +491,10 @@ pass('eterna-prompt-studio (prompt studio panel) enabled+active',
 const standard = presetByName.get('standard')
 pass('standard preset composed and default', standard !== undefined && standard.isDefault === true,
   standard === undefined ? 'preset standard missing from the roster' : `presets: ${[...presetByName.keys()].join(', ')}`)
+const domainExpert = presetByName.get('eterna-domain-expert-builder')
+pass('domain-expert builder preset composed (not broken)',
+  domainExpert !== undefined && domainExpert.broken === undefined,
+  domainExpert === undefined ? 'preset eterna-domain-expert-builder missing' : `broken=${String(domainExpert.broken ?? 'no')}`)
 if (standard !== undefined) {
   const rowById = new Map(standard.rows.map((row) => [row.entryId, row]))
   const presetMissing = PRESET_KEPT_ROWS.filter((id) => !rowById.has(id))
@@ -589,7 +610,7 @@ pass(`template overrides: ${EXPECTED_TEMPLATE_OVERRIDES - unknownOverrides.lengt
     ? 'all override ids present & settled'
     : unknownOverrides.map((row) => `${row.id}@line ${row.line}`).join('; '))
 
-// 3h. host entry count（T11 交付口径：super 235）。
+// 3h. host entry count(T11 交付口径 235;2026-11-30 presence 双面插件 +1=241)。
 pass(`host entry count = ${EXPECTED_HOST_ENTRIES}`, snapshot.entries.length === EXPECTED_HOST_ENTRIES,
   `live=${snapshot.entries.length}, expected=${EXPECTED_HOST_ENTRIES}`)
 

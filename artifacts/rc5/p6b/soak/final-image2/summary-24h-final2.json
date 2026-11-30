@@ -1,0 +1,111 @@
+{
+  "script": "scripts/soak-rc5.mjs",
+  "tag": "24h-final2",
+  "suite": "both",
+  "startedAt": "2026-11-20T06:08:06.781Z",
+  "endedAt": "2026-11-21T06:08:06.785Z",
+  "plannedSeconds": 86400,
+  "elapsedSeconds": 86400,
+  "reason": "planned-end",
+  "window": {
+    "complete": true,
+    "requirement": "24h 窗口未满不得判定通过（54 §6.3）",
+    "note": "窗口已满"
+  },
+  "container": "eterna-rc5-e1",
+  "dataRoot": "/Users/sunny/eterna-data/test-rc5/e1",
+  "counts": {
+    "termSamples": 1414,
+    "dataSamples": 283
+  },
+  "logs": {
+    "term": "/Users/sunny/code/agent-basis-rc5/artifacts/rc5/p6b/soak/final-image2/term-013-24h-final2.jsonl",
+    "data": "/Users/sunny/code/agent-basis-rc5/artifacts/rc5/p6b/soak/final-image2/data-009-24h-final2.jsonl",
+    "soak": "/Users/sunny/code/agent-basis-rc5/artifacts/rc5/p6b/soak/final-image2/soak-24h-final2.log"
+  },
+  "term": {
+    "verdict": "FAIL",
+    "samples": 1414,
+    "basis": {
+      "warmupSeconds": 3600,
+      "baselineSamples": 59,
+      "steadySamples": 30,
+      "method": "预热期后基线中位数 vs 末 30min 中位数"
+    },
+    "fd": {
+      "first": 292,
+      "last": 602,
+      "min": 38,
+      "max": 602,
+      "baseline": 72,
+      "steady": 596,
+      "growth": 524,
+      "spreadAfterWarmup": 542,
+      "ok": false
+    },
+    "rssKb": {
+      "first": 560816,
+      "last": 340144,
+      "min": 335168,
+      "max": 595568,
+      "baseline": 487628,
+      "steady": 340044,
+      "growthMb": -144.13,
+      "limitMb": 38.1,
+      "ok": true
+    },
+    "churn": {
+      "cycles": 1355,
+      "failures": 1,
+      "firstError": "create=ok attach=ok close={\n          \"code\": \"gateway/internal\",\n          \"message\": \"terminal cleanup failed; surviving pids: 43260\",\n          \"details\": {}\n}",
+      "ok": false
+    },
+    "longProcess": {
+      "started": true,
+      "ok": true,
+      "detail": "spawned pid detached"
+    }
+  },
+  "data": {
+    "verdict": "PASS",
+    "samples": 283,
+    "cycles": 566,
+    "writerFailures": 0,
+    "writerErrors": [],
+    "integrityFailures": [],
+    "lockMatches": 0,
+    "walBytesFirst": [
+      {
+        "file": "access/users.db",
+        "walBytes": 8272
+      },
+      {
+        "file": ".eterna/memory.sqlite3",
+        "walBytes": 90672
+      },
+      {
+        "file": "knowledge-admin/access.sqlite3",
+        "walBytes": 0
+      }
+    ],
+    "walBytesLast": [
+      {
+        "file": "access/users.db",
+        "walBytes": 4128272
+      },
+      {
+        "file": ".eterna/memory.sqlite3",
+        "walBytes": 90672
+      },
+      {
+        "file": "knowledge-admin/access.sqlite3",
+        "walBytes": 0
+      }
+    ],
+    "sessionRows": 1017
+  },
+  "limitations": [
+    "attach churn 每 tick 走一次 WS mux（open→snapshot→断开）+ create/close；崩溃/拒绝按 fail 记账",
+    "进程/内存采样为容器 /proc 只读采样（60s 级），非 profiler"
+  ]
+}

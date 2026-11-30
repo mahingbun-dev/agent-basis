@@ -18,6 +18,9 @@ export type PluginArtName =
   | 'brand'
   | 'panel'
   | 'prompt'
+  | 'board'
+  | 'expert'
+  | 'plugin'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   governance: [
@@ -78,6 +81,29 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   prompt: [
     { tag: 'path', attrs: { d: 'M6.5 9h11M6.5 15h11M6.5 21h6' } },
     { tag: 'path', attrs: { d: 'M20 26.5l7-7 3 3-7 7-4 .9.9-3.9z', fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 任务看板(57 号,2026-11-30):三列高度不等的看板,中列用强调色表示"进行中"。 */
+  board: [
+    { tag: 'rect', attrs: { x: 6, y: 7, width: 7, height: 22, rx: 2.5 } },
+    { tag: 'rect', attrs: { x: 14.5, y: 7, width: 7, height: 15, rx: 2.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'rect', attrs: { x: 23, y: 7, width: 7, height: 10, rx: 2.5 } },
+  ],
+  // 领域专家开发助手:访谈卡(问题行+气泡尾)+ 装配节点(加号)。
+  expert: [
+    { tag: 'rect', attrs: { x: 6.5, y: 7, width: 23, height: 14, rx: 3.3 } },
+    { tag: 'path', attrs: { d: 'M12 21v5l5-4' } },
+    { tag: 'path', attrs: { d: 'M12 12.5h12M12 16.5h7' } },
+    { tag: 'circle', attrs: { cx: 26, cy: 27, r: 4.5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'path', attrs: { d: 'M26 25v4M24 27h4', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 个人插件(「我的插件」卡片,2026-11-30):拼图块 = 可插拔件,
+     强调色落在右侧凸榫——与恒灵插件卡片的双色语言同源。 */
+  plugin: [
+    { tag: 'path', attrs: { d: 'M9 8.5h5.5a2.5 2.5 0 0 1 5 0H25a1.5 1.5 0 0 1 1.5 1.5v4.5a2.5 2.5 0 0 1 0 5V25a1.5 1.5 0 0 1-1.5 1.5h-5a2.5 2.5 0 0 0-5 0H9A1.5 1.5 0 0 1 7.5 25v-5.5a2.5 2.5 0 0 0 0-5V10A1.5 1.5 0 0 1 9 8.5z' } },
+    { tag: 'path', attrs: { d: 'M19.5 8.5a2.5 2.5 0 0 0-5 0', stroke: 'var(--et-accent)' } },
+    { tag: 'circle', attrs: { cx: 22, cy: 18.5, r: 2.4, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
   ],
 }
 

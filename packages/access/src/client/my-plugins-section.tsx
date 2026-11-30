@@ -1,13 +1,22 @@
 /**
- * 设置弹窗分区:我的插件(个人层发现/启停/安装/转内置)+消息与审批(全员)+
- * 审批队列(admin)。数据走同源 /api/my-plugins/* 与 /api/approvals/*。
+ * 右侧「插件」页页签:我的插件(个人层发现/启停/安装/转内置)。
+ * 数据走同源 /api/my-plugins/*;消息与审批、审批队列两个设置分区同在本文件
+ * (NotificationsSection/ApprovalQueueSection),数据走 /api/notifications、
+ * /api/approvals/*。
+ *
+ * 视觉(2026-11-30 用户要求「个人插件样式与内置/恒灵插件一致」):与「恒灵插件」
+ * 页签同构——ea-group 分组 + ea-cards 行卡(48px 图标块 + 标题/徽标/说明 + 行尾
+ * 开关与两击删除)。不再用设置面板式的 ea-list 裸行。
  * UI 纪律:ea-* 令牌类(styles.ts)/合并保存思路/两击确认/防重复点击。
  */
 import { useCallback, useEffect, useState } from 'react'
 import type { PluginTabProps, PluginTabUpdate } from '@deepseek-ai/dsh-client-ui-plugin-manager'
 import { ArmedDelete } from './confirm-button.tsx'
 import type { Translate } from './i18n.ts'
+import { PluginArt } from './plugin-meta.tsx'
 import { postRpc } from './rpc.ts'
+import { Switch } from './switch.tsx'
+import { refreshTenantUi, tenantUiStatus } from './tenant-ui-host.ts'
 
 interface MyPlugin {
   pluginId: string
@@ -18,7 +27,11 @@ interface MyPlugin {
   withinRoot: boolean
   mounted: boolean
   tools: string[]
+  /** manifest description(2026-11-30):卡片说明行;缺席时回落工具名/目录。 */
+  description?: string
   mountError?: string
+  /** 客户端半边(装载成功且 manifest 声明 dsh.client)。 */
+  ui?: boolean
 }
 
 interface ScanItem {
@@ -68,6 +81,7 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     if (r.ok && typeof r.value === 'object' && r.value !== null) {
       setItems((r.value as { items: MyPlugin[] }).items)
     }
+    refreshTenantUi()
   }, [])
   useEffect(() => { void refresh() }, [refresh])
 
@@ -77,7 +91,11 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     try {
       const r = await postRpc(path, { request: body })
       if (!r.ok) setMessage(r.error?.message ?? t('plugins.actionFailed'))
-      else await refresh()
+      else {
+        await refresh()
+        // UI 半边随装/启停/移除即时装卸(浏览器宿主按清单对账;幂等)。
+        refreshTenantUi()
+      }
     } finally { setBusy(false) }
   }
 
@@ -91,63 +109,112 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     } finally { setBusy(false) }
   }
 
-  // 装载状态徽标文案(T6 装载器):已启用=已装载 n 个工具/装载失败(+原因);
-  // 已停用=未装载;转内置标记独立追加。
+  // 装载状态文案(T6 装载器):已启用=已装载 n 个工具/装载失败(+原因);
+  // 已停用=未装载。UI 半边(含界面/界面已加载/界面加载失败)走标题行徽标
+  // ——服务端只知有没有工件,加载真值在页面(tenant-ui-host)。
   const mountMeta = (item: MyPlugin): string => {
     if (!item.enabled) return t('plugins.disabled')
     if (item.mountError !== undefined && item.mountError !== '') return `${t('plugins.mountFailed')}(${item.mountError})`
     if (item.mounted) return t('plugins.mountedTools').replace('{count}', String(item.tools.length))
     return t('plugins.enabled')
   }
+  // pluginId = user:<账号>:<名称>(user-plugins.ts personalPluginId);卡片标题只取名称,
+  // 与「恒灵插件」卡片「标题=插件名、说明=一句话」的分工一致(技术 id 不上卡片)。
+  const titleOf = (item: MyPlugin): string => {
+    const segments = item.pluginId.split(':')
+    return segments.length >= 3 ? segments.slice(2).join(':') : item.pluginId
+  }
+  const descriptionOf = (item: MyPlugin): string => item.description
+    ?? (item.tools.length > 0 ? item.tools.join(' · ') : item.dir)
 
-  return <section className="ea-section" data-eterna-access-root data-eterna-my-plugins>
-    <h3>{t('plugins.title')}</h3>
-    <p className="ea-hint">{t('plugins.hint')}</p>
+  const card = (item: MyPlugin): React.JSX.Element => {
+    const title = titleOf(item)
+    const switchLabel = `${title}（${item.enabled ? t('plugins.pillEnabled') : t('plugins.pillDisabled')}）`
+    const failed = item.mountError !== undefined && item.mountError !== ''
+    const uiState = item.ui === true ? tenantUiStatus().find(row => row.pluginId === item.pluginId)?.state : undefined
+    return <li className="ea-pcard" key={item.pluginId} data-eterna-plugin-row={item.pluginId}>
+      <div className="ea-phead">
+        <span className="ea-picon" aria-hidden="true"><PluginArt name="plugin" size={36} /></span>
+        <div className="ea-pmain">
+          {/* 三行结构与「恒灵插件」卡片同构:标题+徽标行 / 一句话说明 / 轻量元信息
+              (装载状态 + 低频「转内置」文字动作)。技术 id 不上卡片——分组头与
+              data-eterna-plugin-row 已足以定位,恒灵插件卡片同样不显示 id。 */}
+          <div className="ea-ptitle-row">
+            <span className="ea-ptitle">{title}</span>
+            {!item.enabled && <span className="ea-pill neutral">{t('plugins.pillDisabled')}</span>}
+            {item.enabled && failed && <span className="ea-pill warn">{t('plugins.mountFailed')}</span>}
+            {item.ui === true && <span className="ea-pill neutral">{uiState === 'loaded' ? t('plugins.uiLoaded') : uiState === 'error' ? t('plugins.uiFailed') : t('plugins.ui')}</span>}
+            {item.promoted && <span className="ea-pill neutral">{t('plugins.promoted')}</span>}
+          </div>
+          <span className="ea-pdesc">{descriptionOf(item)}</span>
+          <span className="ea-skill-meta" data-eterna-plugin-mount={item.enabled ? (item.mounted ? 'mounted' : failed ? 'failed' : 'recorded') : 'disabled'} data-eterna-plugin-ui={item.ui === true ? 'true' : undefined}>
+            <span>{mountMeta(item)}</span>
+            {/* 转内置是低频的团队动作:收进元信息行做三级文字动作,卡片行尾只留
+                开关与两击删除(与「恒灵插件」卡片同构,v4「动作 ≤2」)。 */}
+            {!item.promoted && <>
+              <span>·</span>
+              <button type="button" className="ea-textbtn" disabled={busy}
+                onClick={() => { void action('/api/my-plugins/promote-request', { pluginId: item.pluginId }) }}>
+                {t('plugins.promote')}</button>
+            </>}
+          </span>
+        </div>
+        <div className="ea-pend">
+          <ArmedDelete busy={busy} label={t('plugins.delete')} confirmLabel={t('plugins.deleteConfirm')}
+            onConfirm={() => { void action('/api/my-plugins/remove', { pluginId: item.pluginId }) }} />
+          {/* own:个人层开关由本人操作,插件页只读守卫(plugin-page-guard)按
+              data-eterna-personal-control 显式放行——页签内容渲染在
+              [data-plugin-panel] 内,不加标记会被按「上游写控件」拦掉。 */}
+          <Switch checked={item.enabled} disabled={busy} label={switchLabel} own
+            onToggle={() => { void action(item.enabled ? '/api/my-plugins/disable' : '/api/my-plugins/enable', { pluginId: item.pluginId }) }} />
+        </div>
+      </div>
+    </li>
+  }
+
+  return <div data-eterna-access-root data-eterna-my-plugins>
+    <p className="ea-lead">{t('plugins.hint')}</p>
     {message !== '' && <p className="ea-error" role="alert">{message}</p>}
-    <div className="ea-list">
-      {items.length === 0 && <p className="ea-hint">{t('plugins.empty')}</p>}
-      {items.map(item => <div key={item.pluginId} className="ea-row" data-eterna-plugin-row={item.pluginId}>
-        <span className="ea-row-title">{item.pluginId}</span>
-        <span className="ea-row-meta" data-eterna-plugin-mount={item.enabled ? (item.mounted ? 'mounted' : item.mountError !== undefined && item.mountError !== '' ? 'failed' : 'recorded') : 'disabled'}>
-          {mountMeta(item)}{item.promoted ? ` · ${t('plugins.promoted')}` : ''}
-        </span>
-        <span className="ea-row-actions">
-          <button type="button" className="ea-btn ghost" disabled={busy}
-            onClick={() => { void action(item.enabled ? '/api/my-plugins/disable' : '/api/my-plugins/enable', { pluginId: item.pluginId }) }}>
-            {item.enabled ? t('plugins.disable') : t('plugins.enable')}
-          </button>
-          <ArmedDelete busy={busy} label={t('plugins.delete')} confirmLabel={t('plugins.deleteConfirm')} onConfirm={() => { void action('/api/my-plugins/remove', { pluginId: item.pluginId }) }} />
-          {!item.promoted && <button type="button" className="ea-btn ghost" disabled={busy}
-            onClick={() => { void action('/api/my-plugins/promote-request', { pluginId: item.pluginId }) }}>
-            {t('plugins.promote')}</button>}
-        </span>
-      </div>)}
-    </div>
-    {/* T6 发现性:扫描 plugins 根下未登记目录,一键导入(替代手填表单) */}
-    <div className="ea-row" style={{ marginTop: 10 }}>
-      <button type="button" className="ea-btn ghost" disabled={busy} data-eterna-plugin-scan
-        onClick={() => { void scan() }}>
-        {t('plugins.scan')}
-      </button>
-      {scanned !== undefined && (scanned.length === 0
-        ? <span className="ea-hint">{t('plugins.scanEmpty')}</span>
-        : <span className="ea-row-actions">
-          {scanned.map(entry => <button key={entry.dirName} type="button" className="ea-btn ghost" disabled={busy}
-            onClick={() => { void action('/api/my-plugins/install', { name: entry.dirName, dir: entry.dirName }) }}>
-            {`${t('plugins.install')}: ${entry.dirName}`}
-          </button>)}
-        </span>)}
-    </div>
-    <div className="ea-row" style={{ marginTop: 10 }}>
-      <input className="ea-input" placeholder={t('plugins.namePlaceholder')} aria-label={t('plugins.nameLabel')}
-        value={name} onChange={e => { setName(e.target.value) }} />
-      <input className="ea-input" placeholder={t('plugins.dirPlaceholder')} aria-label={t('plugins.dirLabel')}
-        value={dirName} onChange={e => { setDirName(e.target.value) }} />
-      <button type="button" className="ea-btn" disabled={busy || name === '' || dirName === ''}
-        onClick={() => { void action('/api/my-plugins/install', { name, dir: dirName }).then(() => { setName(''); setDirName('') }) }}>
-        {t('plugins.install')}</button>
-    </div>
-  </section>
+    <section className="ea-group">
+      <div className="ea-group-head">
+        <h3 className="ea-group-title">{t('plugins.groupInstalled')}</h3>
+        <span className="ea-group-hint">{t('plugins.count').replace('{count}', String(items.length))}</span>
+      </div>
+      {items.length === 0
+        ? <p className="ea-hint">{t('plugins.empty')}</p>
+        : <ul className="ea-cards">{items.map(card)}</ul>}
+    </section>
+    <section className="ea-group">
+      <div className="ea-group-head">
+        <h3 className="ea-group-title">{t('plugins.groupInstall')}</h3>
+        <span className="ea-group-hint">{t('plugins.groupInstallHint')}</span>
+      </div>
+      {/* T6 发现性:扫描 plugins 根下未登记目录,一键导入(替代手填表单) */}
+      <div className="ea-row">
+        <button type="button" className="ea-btn ghost" disabled={busy} data-eterna-plugin-scan
+          onClick={() => { void scan() }}>
+          {t('plugins.scan')}
+        </button>
+        {scanned !== undefined && (scanned.length === 0
+          ? <span className="ea-hint">{t('plugins.scanEmpty')}</span>
+          : <span className="ea-row-actions">
+            {scanned.map(entry => <button key={entry.dirName} type="button" className="ea-btn ghost" disabled={busy}
+              onClick={() => { void action('/api/my-plugins/install', { name: entry.dirName, dir: entry.dirName }) }}>
+              {`${t('plugins.install')}: ${entry.dirName}`}
+            </button>)}
+          </span>)}
+      </div>
+      <div className="ea-row">
+        <input className="ea-input" placeholder={t('plugins.namePlaceholder')} aria-label={t('plugins.nameLabel')}
+          value={name} onChange={e => { setName(e.target.value) }} />
+        <input className="ea-input" placeholder={t('plugins.dirPlaceholder')} aria-label={t('plugins.dirLabel')}
+          value={dirName} onChange={e => { setDirName(e.target.value) }} />
+        <button type="button" className="ea-btn" disabled={busy || name === '' || dirName === ''}
+          onClick={() => { void action('/api/my-plugins/install', { name, dir: dirName }).then(() => { setName(''); setDirName('') }) }}>
+          {t('plugins.install')}</button>
+      </div>
+    </section>
+  </div>
 }
 
 export function NotificationsSection(props: { readonly t: Translate }): React.JSX.Element {

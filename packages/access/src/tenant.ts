@@ -14,6 +14,8 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
+import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
+import { DOMAIN_EXPERT_PRESET_ID, domainExpertPresetUnavailable } from './preset-guard.ts'
 import { enrichModelCatalog, visionIndexFromConfigEditor } from './model-catalog.ts'
 import type { CatalogValueShape } from './model-catalog.ts'
 import { decayBias } from './thinking-score.ts'
@@ -374,8 +376,24 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 自动落座由登录开通保障:开通过的工作区 + 首开空会话让 recentWorkspace 首屏
   // 选中用户自己的工作区(拒绝仅发生在点他人工作区/极端竞态,属预期反馈)。
   register('/api/session/create', async (rpcId, args, ctx) => {
-    const request = args.request as
-      { workspaceId?: string; cwd?: string; sessionId?: string; agentPreset?: string } | undefined
+    let request = args.request as
+      { workspaceId?: string; cwd?: string; sessionId?: string; agentPreset?: string | undefined } | undefined
+    // 个人预设(T6 扩展,2026-11-30):只能用本人的 `user:<userId>:<slug>`;他人预设
+    // 的组合可能引用他人技能目录,必须在建会话前拒绝(注册表本身不做归属判定)。
+    const requestedPreset = typeof request?.agentPreset === 'string' ? request.agentPreset : undefined
+    if (requestedPreset !== undefined) {
+      const presetOwner = personalPresetOwner(requestedPreset)
+      if (presetOwner !== undefined && presetOwner !== ctx.userId) {
+        tenantAudit(deps, 'session.create.denied', ctx.account, { reason: 'preset-owner', agentPreset: requestedPreset })
+        return deniedFrame(rpcId, '该预设属于其他用户，不能用于你的会话')
+      }
+      // 领域专家开发助手被停用/删除 → 预设取消(58 号 §9):剥掉 agentPreset,
+      // 会话按部署默认预设创建(与 mount 回退同语义:标准模式),投影不残留旧 id。
+      if (requestedPreset === DOMAIN_EXPERT_PRESET_ID && domainExpertPresetUnavailable(deps.store)) {
+        tenantAudit(deps, 'session.create.fallback', ctx.account, { reason: 'domain-expert-disabled', agentPreset: requestedPreset })
+        request = { ...request, agentPreset: undefined }
+      }
+    }
     const root = userRoot(ctx)
     const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined
     const cwd = typeof request?.cwd === 'string' ? resolve(request.cwd) : undefined
@@ -479,6 +497,22 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       return okFrame(rpcId, value)
     })
   }
+
+  // ── skills/list(冷会话斜杠菜单):上游 SessionSkillCatalog 只按 sessionId 读投影,
+  //    不校验归属。这里按会话账本补同一把锁,他人会话一律拒;数据面仍委派上游
+  //    服务(不复制 cwd/preset 解析)。热会话同一路径也经此,归属一致。
+  register('/api/skills/list', async (rpcId, args, ctx, signal) => {
+    const request0 = args.request as Record<string, unknown> | undefined
+    const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
+    if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
+      tenantAudit(deps, 'skills.list.denied', ctx.account, { reason: 'owner' })
+      return deniedFrame(rpcId, '会话不存在或不属于你')
+    }
+    const catalog = serviceOf(deps, 'sessionSkillCatalog')
+    if (catalog === undefined) return failureFrame(rpcId, new Error('sessionSkillCatalog not ready'))
+    const value = await callService(catalog, 'list', request0 ?? args, signal)
+    return okFrame(rpcId, value)
+  })
 
   // ── session/modelCatalog 专路(2026-11-13,模型能力 tag):catalog 请求不带
   //    sessionId/workspaceId/cwd,通用循环守卫本就全放行——专路只为在响应上富化
@@ -948,6 +982,12 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 普通用户走个人层(mcp-personal,按用户表),不碰全局表。
   // 真值=行 id(settingsNs),与 profile 的 `- id: mcp-manager` 行同名。
   const GATEWAY_SETTINGS_NS: ReadonlySet<string> = new Set(['llm-pi-ai', 'mcp-manager'])
+  /**
+   * 默认预设设置面(2026-11-30):agent-preset-registry 行的命名空间。写面仍对全员
+   * 开放(用户选自己的默认),但不得把**他人**的个人预设(id `user:<userId>:<slug>`)
+   * 设为部署默认——注册表是全局的,这条设置会串租户。
+   */
+  const PRESET_SETTINGS_NS: ReadonlySet<string> = new Set(['agent-preset-registry', 'agent-presets'])
   /** 角色拒绝文案(按命名空间给可执行的下一步;同含「仅管理员可修改」便于客户端识别)。 */
   const gatewaySettingsDeniedMessage = (ns: string): string => ns === 'mcp-manager'
     ? '系统 MCP 服务器配置仅管理员可修改（普通用户请使用个人 MCP 设置）'
@@ -1054,6 +1094,17 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       const bound = (original as (...args: unknown[]) => unknown).bind(settingsController)
       settingsController[method] = (...callArgs: unknown[]): unknown => {
         const ns0 = settingsNsOf(callArgs)
+        // 个人预设默认值门(先于网关门):只拦他人 user: 预设,不拦产品预设。
+        if (ns0 !== undefined && PRESET_SETTINGS_NS.has(ns0)) {
+          const presetPrincipal = invocationOf().principal
+          if (presetPrincipal?.kind === 'eterna-user' && typeof presetPrincipal.userId === 'number'
+            && containsForeignPersonalPreset(callArgs, presetPrincipal.userId)) {
+            tenantAudit(deps, 'gateway.preset-default.denied', String(presetPrincipal.userId), { ns: ns0, method })
+            const error = new Error('默认预设不能指向其他用户的个人预设') as Error & { code?: string }
+            error.code = 'tenant/denied'
+            throw error
+          }
+        }
         if (ns0 === undefined || !GATEWAY_SETTINGS_NS.has(ns0)) return bound(...callArgs)
         // 角色门只管 eterna-user principal(mux 换血用户);owner/本地流放行
         const principal = invocationOf().principal

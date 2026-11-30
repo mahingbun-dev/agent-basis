@@ -101,6 +101,14 @@ rules:
     effect: allow
     tools: ['create_worktree']
     reason: 会话工作区内建分支/worktree 并切换会话 cwd,属沙箱兜底的工作区操作面
+  - id: allow-presence
+    effect: allow
+    tools: ['presence_list', 'presence_declare', 'presence_check', 'presence_send', 'presence_inbox', 'presence_ack', 'presence_reply']
+    reason: 会话间协作面(@eterna/presence 七工具,2026-11-29 补遗):花名册/声明/查重为只读与自身台账写;投递只在本租户内、目标经 authorize 单点判定,跨账号与参谋会话一律拒。未列名时落 default,而「完全权限」预设 = approval never 会把 ask 确定性自动拒——与 2026-11-10「完全权限全拒」事故同类,故必须显式 allow
+  - id: allow-board
+    effect: allow
+    tools: ['board_capture', 'board_list', 'board_update', 'board_move', 'board_schedule', 'board_event_create', 'board_boards', 'board_share']
+    reason: 任务看板面(@eterna/board 八工具,2026-11-30):读写范围由 BoardService 单点 ACL 判定——个人库只在本账号工作区,共享看板非成员一律 not-found、只读成员写操作 403、邀请需 owner;工具只落用户的任务与日程,不触达凭据/文件/网络。未列名时落 default,而「完全权限」预设 = approval never 会把 ask 确定性自动拒——与 2026-11-10「完全权限全拒」事故同类,故必须显式 allow
   # working_directory 刻意不列:cwd 即沙箱写边界,运行期改 cwd 属边界相关操作,维持 default: ask
   # (fail-closed);待 P1-T3「沙箱写边界钉死=账号目录+pre-execute 钳制」落地后再评估放行。
   # ——2026-11-10 I2 事故(cherry 会话)中该工具被全拒属空规则副作用,非刻意收紧。

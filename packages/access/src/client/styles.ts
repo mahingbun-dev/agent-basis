@@ -187,6 +187,16 @@ const CSS = `
   background: none; color: var(--et-muted); font-size: var(--et-text-caption); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-del:hover { color: var(--et-danger); background: var(--et-danger-soft); } }
 [data-eterna-access-root] .ea-del.ea-armed { background: var(--et-danger-soft); color: var(--et-danger); font-weight: var(--et-weight-display); }
+/* 卡片说明行内的三级文字动作(低频、非主路径;与 ea-del 同为裸文字按钮,
+   但用中性色并带下划线提示可点,不占行尾动作预算)。 */
+[data-eterna-access-root] .ea-textbtn {
+  border: 0; padding: 0; min-height: 24px; background: none; cursor: pointer;
+  color: var(--et-muted); font-family: var(--et-font-body); font-size: var(--et-text-meta);
+  text-decoration: underline; text-underline-offset: 3px;
+}
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-textbtn:hover:not(:disabled) { color: var(--et-fg); } }
+[data-eterna-access-root] .ea-textbtn:disabled { opacity: .5; cursor: not-allowed; }
+[data-eterna-access-root] .ea-textbtn:focus-visible { outline: none; box-shadow: var(--et-focus-ring); border-radius: var(--et-radius-sm); }
 [data-eterna-access-root] .ea-pill { display: inline-flex; align-items: center; border-radius: var(--et-radius-pill); padding: 2px 10px;
   font-size: var(--et-text-meta); line-height: var(--et-leading-snug); font-weight: var(--et-weight-emphasis); white-space: nowrap; }
 [data-eterna-access-root] .ea-pill.danger { background: var(--et-danger-soft); color: var(--et-danger); }
@@ -196,6 +206,7 @@ const CSS = `
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-access-root] .ea-switch .ea-thumb,
   [data-eterna-access-root] .ea-btn,
+  [data-eterna-access-root] .ea-textbtn,
   [data-eterna-access-root] input.ea-input,
   [data-eterna-access-root] select.ea-input { transition: none; }
 }
@@ -204,29 +215,36 @@ const CSS = `
   [data-eterna-access-root] .ea-phead { gap: 10px; padding: 12px 0; }
   [data-eterna-access-root] .ea-ptitle { white-space: normal; }
   [data-eterna-access-root] .ea-row-actions { width: 100%; margin-left: 0; }
+  /* 装载徽标含「含界面/界面已加载」后变长:窄屏独占一行,避免被视口裁掉。 */
+  [data-eterna-access-root] .ea-row-meta { flex: 1 1 100%; min-width: 0; }
   [data-eterna-access-root] .ea-table { min-width: 560px; }
+  /* 「我的插件」卡片的说明行较长(pluginId + 装载状态 + 转内置):窄屏整行下移,
+     行尾动作仍留在一行,不被挤成多条碎片。 */
+  [data-eterna-access-root] .ea-skill-meta { flex: 1 1 100%; }
 }
 
 /* —— 插件页只读态(T6.2,2026-11-24:非 admin 全员可见只读;真正边界在服务端 403)——
    选择器与 plugin-page-guard.ts 的 WRITE_CONTROLS 同口径:上游 ui-primitives
    的 Switch/Button 无稳定 class(哈希随构建变),只能按语义面(role=switch +
-   固定 aria-label)定位。写控件置灰并摘掉指针事件;「刷新」是读操作,不在此列。 */
-html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "],
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "] {
+   固定 aria-label)定位。写控件置灰并摘掉指针事件;「刷新」是读操作,不在此列。
+   2026-11-30:「我的插件」页签的本人控件带 data-eterna-personal-control 豁免
+   (:not() 与守卫选择器逐字对应),否则个人层启停开关会被一起置灰。 */
+html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:not([data-eterna-personal-control]),
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:not([data-eterna-personal-control]) {
   opacity: .45;
   cursor: not-allowed;
   pointer-events: none;
 }
 /* 焦点环一并去掉:置灰控件仍可被 Tab 到达(disabled 属性不归我们管),但不应给出
    「可操作」的视觉反馈。 */
-html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:focus-visible,
-html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:focus-visible {
+html[data-eterna-access-role="member"] [data-plugin-panel] button[role="switch"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="添加插件"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="选择添加插件方式"]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="卸载 "]:not([data-eterna-personal-control]):focus-visible,
+html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="更新 "]:not([data-eterna-personal-control]):focus-visible {
   outline: none;
   box-shadow: none;
 }
@@ -691,19 +709,98 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 [data-eterna-ui] .eap-reason code { word-break: break-all; }
 [data-eterna-ui] .eap-meta { margin: 0; font-size: var(--et-text-meta); color: var(--et-meta); }
 
-/* ── 提问卡(2026-11-17):ask_user_question 的 web 可见面。上游前端卡片组件在
+/* ── 提问卡(v2 2026-11-25):ask_user_question 的 web 可见面。上游前端卡片组件在
    mux 换血后收不到 waterfall(网关只发 owner peer),本卡=宿主提问桥的浏览器半边。
-   与审批卡同层叠放(z-index 同档,纵向堆叠),但语义色用 accent 而非 warn。 ── */
-[data-eterna-ui] .eq-body {
+   与审批卡同层叠放,但语义色用 accent 而非 warn。
+   v2 根因:旧卡没有高度上限,题一多就从输入卡顶边往上顶穿视口——顶部题目被裁掉,
+   且卡片自身不可滚动(用户实测「太多题,直接看不见」)。现在:卡片定高(上限=
+   决策层量测的 --decision-avail),头部/底部固定,题区 .eq-body 是唯一滚动轴,
+   边缘渐隐 + 「共 N 题 · 已答 K/N」明示还有多少题没看。 ── */
+[data-eterna-ui] .eq-head {
+  flex: none;
   display: flex;
-  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: var(--et-space-3);
-  padding: 12px 16px 0;
+  flex-wrap: wrap;
+  padding: 18px var(--et-space-5) 10px;
+}
+[data-eterna-ui] .eq-head-main {
+  display: flex;
+  align-items: center;
+  gap: var(--et-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 [data-eterna-ui] .eq-title {
   margin: 0;
   font-size: var(--et-text-body);
-  font-weight: var(--et-weight-body);
+  font-weight: var(--et-weight-display);
+  line-height: var(--et-leading-snug);
+}
+[data-eterna-ui] .eq-count {
+  margin: 1px 0 0;
+  flex: none;
+  font-size: var(--et-text-meta);
+  color: var(--et-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* 题区定高 + 唯一滚动轴:头部/底部不随题滚走;上下渐隐只在真有被遮内容时出现。 */
+[data-eterna-ui] .eq-body-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+[data-eterna-ui] .eq-body-wrap::before,
+[data-eterna-ui] .eq-body-wrap::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 28px;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 1;
+  transition: opacity var(--et-motion-fast) var(--et-ease);
+}
+[data-eterna-ui] .eq-body-wrap::before {
+  inset-block-start: 0;
+  background: linear-gradient(to bottom, var(--et-surface), transparent);
+}
+[data-eterna-ui] .eq-body-wrap::after {
+  inset-block-end: 0;
+  background: linear-gradient(to top, var(--et-surface), transparent);
+}
+[data-eterna-ui] .eq-body-wrap[data-edge~='top']::before,
+[data-eterna-ui] .eq-body-wrap[data-edge~='bottom']::after { opacity: 1; }
+[data-eterna-ui] .eq-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-5);
+  padding: 4px var(--et-space-5) 10px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--et-fg) 22%, transparent) transparent;
+}
+[data-eterna-ui] .eq-body::-webkit-scrollbar { width: 10px; }
+[data-eterna-ui] .eq-body::-webkit-scrollbar-track { background: transparent; }
+[data-eterna-ui] .eq-body::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--et-radius-pill);
+  background: color-mix(in oklab, var(--et-fg) 22%, transparent);
+  background-clip: content-box;
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-ui] .eq-body::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--et-fg) 36%, transparent);
+    background-clip: content-box;
+  }
 }
 [data-eterna-ui] .eq-field {
   margin: 0;
@@ -711,76 +808,176 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
   border: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--et-space-2);
+  gap: 10px;
   min-inline-size: 0;
 }
-[data-eterna-ui] .eq-question {
-  padding: 0;
-  font-size: var(--et-text-caption);
-  color: var(--et-fg-2);
+[data-eterna-ui] .eq-qhead {
   display: flex;
-  align-items: center;
-  gap: var(--et-space-2);
+  align-items: baseline;
   flex-wrap: wrap;
+  gap: var(--et-space-2);
 }
-[data-eterna-ui] .eq-chip {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: var(--et-radius-pill);
-  background: var(--et-accent-soft);
+[data-eterna-ui] .eq-tag {
   color: var(--et-accent);
   font-size: var(--et-text-caption);
+  font-weight: var(--et-weight-emphasis);
+  white-space: nowrap;
+}
+[data-eterna-ui] .eq-question {
+  color: var(--et-fg);
+  font-size: var(--et-text-body);
+  line-height: var(--et-leading-snug);
+}
+[data-eterna-ui] .eq-multi {
+  padding: 1px 7px;
+  border: 1px solid var(--et-border-soft);
+  border-radius: var(--et-radius-pill);
+  color: var(--et-muted);
+  font-size: var(--et-text-micro);
+  line-height: 1.5;
+  white-space: nowrap;
 }
 [data-eterna-ui] .eq-options {
   display: flex;
   flex-direction: column;
-  gap: var(--et-space-1);
+  gap: var(--et-space-2);
 }
+/* 选项 = 整行卡片(ZCode 形态):圆环 + 标题 + 说明;选中只染边框与浅底。 */
 [data-eterna-ui] .eq-option {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 2px var(--et-space-2);
-  align-items: start;
-  padding: 8px 10px;
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 14px;
   border: 1px solid var(--et-border-soft);
   border-radius: var(--et-radius-sm);
+  background: var(--et-surface);
   cursor: pointer;
-  transition: border-color var(--et-motion-fast) var(--et-ease), background var(--et-motion-fast) var(--et-ease);
+  transition: border-color var(--et-motion-fast) var(--et-ease), background-color var(--et-motion-fast) var(--et-ease);
 }
 @media (hover: hover) and (pointer: fine) { [data-eterna-ui] .eq-option:hover { border-color: var(--et-accent); } }
+@media (hover: hover) and (pointer: fine) { [data-eterna-ui] .eq-option:hover { border-color: color-mix(in oklab, var(--et-accent), transparent 55%); } }
 [data-eterna-ui] .eq-option:focus-within { box-shadow: var(--et-focus-ring); }
 [data-eterna-ui] .eq-option-on {
   border-color: var(--et-accent);
   background: var(--et-accent-soft);
 }
+/* 原生控件只留语义与焦点，视觉由 .eq-mark 自绘——深色 UA 会把未选中的
+   radio 渲染成白实心，看起来像全部选中（2026-11-25 深色实测）。 */
 [data-eterna-ui] .eq-option input {
-  grid-row: 1 / span 2;
-  margin: 2px 0 0;
-  accent-color: var(--et-accent);
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
 }
-[data-eterna-ui] .eq-option-label { font-size: var(--et-text-body); }
+[data-eterna-ui] .eq-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  border: 1.5px solid color-mix(in oklab, var(--et-meta), transparent 30%);
+  border-radius: var(--et-radius-pill);
+  background: var(--et-surface);
+  color: var(--et-accent-on);
+  transition: border-color var(--et-motion-fast) var(--et-ease), background-color var(--et-motion-fast) var(--et-ease);
+}
+[data-eterna-ui] .eq-option-on .eq-mark {
+  border-color: var(--et-accent-fill);
+  background: var(--et-accent-fill);
+}
+[data-eterna-ui] .eq-radio-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--et-radius-pill);
+  background: var(--et-accent-on);
+}
+[data-eterna-ui] .eq-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+[data-eterna-ui] .eq-option-label {
+  font-size: var(--et-text-body);
+  line-height: 1.5;
+  color: var(--et-fg);
+}
 [data-eterna-ui] .eq-option-desc {
-  grid-column: 2;
   font-size: var(--et-text-caption);
+  line-height: 1.55;
   color: var(--et-muted);
 }
-[data-eterna-ui] .eq-custom {
-  padding: 7px 10px;
-  border: 1px solid var(--et-border-soft);
-  border-radius: var(--et-radius-sm);
-  background: var(--et-surface);
-  color: var(--et-fg);
-  font: inherit;
-  font-size: var(--et-text-body);
+/* 「其他」输入沿用 .et-input 的 v4 输入契约(surface-3 凹槽 + sm 圆角 + 40 高)。 */
+[data-eterna-ui] .eq-custom { width: 100%; }
+[data-eterna-ui] .eq-error {
+  flex: none;
+  margin: 0;
+  padding: 0 var(--et-space-5) var(--et-space-2);
+  font-size: var(--et-text-caption);
+  color: var(--et-danger);
 }
-[data-eterna-ui] .eq-custom:focus {
-  outline: none;
-  border-color: var(--et-accent);
-  box-shadow: var(--et-focus-ring);
+[data-eterna-ui] .eq-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px var(--et-space-5) 12px;
+  border-top: 1px solid var(--et-border-soft);
 }
 [data-eterna-ui] .eq-meta { margin: 0; font-size: var(--et-text-caption); color: var(--et-muted); }
+/* 底栏三段：跳过（左）— 题号步进器（中）— 提交（右） */
+[data-eterna-ui] .eq-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--et-space-2);
+  flex-wrap: wrap;
+  width: 100%;
+  margin: 0;
+}
+[data-eterna-ui] .eq-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--et-space-2);
+  min-width: 0;
+}
+[data-eterna-ui] .eq-nav { width: 32px; padding: 0; flex: none; color: var(--et-fg-2); }
+[data-eterna-ui] .eq-nav-flip { transform: rotate(180deg); }
+[data-eterna-ui] .eq-step {
+  font-size: var(--et-text-caption);
+  color: var(--et-fg-2);
+  font-weight: var(--et-weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* 读屏播报用（切题时更新）；视觉不可见 */
+[data-eterna-ui] .eq-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+@media (max-width: 760px) {
+  [data-eterna-ui] .eq-head { padding: 16px 14px 8px; }
+  [data-eterna-ui] .eq-body { padding: 2px 14px 8px; }
+  [data-eterna-ui] .eq-foot { padding: 10px 14px 12px; }
+  [data-eterna-ui] .eq-option { padding: 10px 12px; }
+}
 @media (prefers-reduced-motion: reduce) {
-  [data-eterna-ui] .eq-option { transition: none; }
+  [data-eterna-ui] .eq-option,
+  [data-eterna-ui] .eq-mark,
+  [data-eterna-ui] .eq-body-wrap::before,
+  [data-eterna-ui] .eq-body-wrap::after { transition: none; }
 }
 /* 思考强度反馈按钮(2026-11-18 V2):挂 assistant 动作条,不在 access root 内,
    故不加 [data-eterna-access-root] 前缀;令牌桥接后深浅主题自动跟随。 */
@@ -809,13 +1006,13 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 /* —— MCP 服务器分区(T28):页签 + 内联表单 + 行卡 ——
    v4:所有颜色/字号/圆角/间距只取 --et-*;断点只用 760/640;
    页签选中态用前景色而非 accent(强调色预算 ≤2/屏)。 */
-[data-eterna-access-root] .ea-mcp-tabs {
+[data-eterna-access-root] :is(.ea-mcp-tabs, .ea-tabs) {
   display: flex;
   gap: var(--et-space-1);
   border-bottom: 1px solid var(--et-border-soft);
   overflow-x: auto;
 }
-[data-eterna-access-root] .ea-mcp-tab {
+[data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab) {
   flex: none;
   min-height: 40px;
   margin: 0;
@@ -834,11 +1031,13 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 }
 @media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-mcp-tab:hover { color: var(--et-fg); } }
 [data-eterna-access-root] .ea-mcp-tab[data-active="true"] {
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab):hover { color: var(--et-fg); } }
+[data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab)[data-active="true"] {
   color: var(--et-fg);
   border-bottom-color: var(--et-fg);
   font-weight: var(--et-weight-emphasis);
 }
-[data-eterna-access-root] .ea-mcp-tab:focus-visible {
+[data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab):focus-visible {
   outline: none;
   border-radius: var(--et-radius-sm);
   box-shadow: var(--et-focus-ring);
@@ -882,6 +1081,189 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 [data-eterna-access-root] .ea-mcp-header-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); }
 [data-eterna-access-root] .ea-mcp-header-row .ea-input { flex: 1 1 160px; }
 [data-eterna-access-root] .ea-mcp-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); }
+[data-eterna-access-root] .ea-mcp-probe {
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-2);
+  padding-top: var(--et-space-3);
+  border-top: 1px solid var(--et-border-soft);
+}
+[data-eterna-access-root] .ea-mcp-args { resize: vertical; min-height: 72px; font-family: var(--et-font-mono); }
+/* 工具名/文件 chips:可换行,长名不撑破卡片 */
+[data-eterna-access-root] .ea-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-1); min-width: 0; }
+[data-eterna-access-root] .ea-chips .ea-tag { max-width: 100%; overflow-wrap: anywhere; }
+/* ===== 左侧入口整页(技能 / MCP 服务器):大标题 + 页签 + 卡片 =====
+   与用量统计/工坊页同族:根自带页边距,不依赖宿主 shell 的 padding;
+   断点只用 1100/640(gutter 24/16),与 v4 §6 一致。
+   滚动职责在根:宿主 main 槽的 .centerCol 是 overflow:hidden(AppFrame
+   不代滚),占位页必须自带滚动容器,否则内容超高被裁掉且滚动无效
+   (2026-11-29 用户报障「技能市场无法滚动」)。height:100% + border-box
+   落在根元素自身,与 prompt-studio 根同款:全局 * 规则不含根,漏
+   border-box 会把 100% 宽 + 96px 横向 padding 推出宿主右缘。 */
+[data-eterna-access-root].ea-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-4);
+  padding: 48px 48px 96px;
+  height: 100%;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+/* 定高滚动容器里 flex 子项默认 flex-shrink:1 会先被压缩再溢出:
+   全部 flex:none 保持自然高度,由根滚动。 */
+[data-eterna-access-root].ea-page > * { flex: none; }
+[data-eterna-access-root].ea-page .ea-page-head { display: flex; flex-direction: column; gap: var(--et-space-2); }
+[data-eterna-access-root].ea-page .ea-page-title {
+  margin: 0;
+  font-size: var(--et-text-h2);
+  line-height: var(--et-leading-tight);
+  font-weight: var(--et-weight-display);
+  letter-spacing: var(--et-tracking-display);
+  font-family: var(--et-font-display);
+}
+[data-eterna-access-root].ea-page .ea-page-desc {
+  margin: 0;
+  color: var(--et-muted);
+  font-size: var(--et-text-caption);
+  line-height: var(--et-leading-body);
+}
+@media (max-width: 1100px) {
+  [data-eterna-access-root].ea-page { padding: 32px 24px 72px; }
+}
+@media (max-width: 640px) {
+  [data-eterna-access-root].ea-page { padding: 24px 16px 64px; }
+}
+/* ===== 技能市场(2026-11-26):来源/搜索工具栏 + 结果卡片(复用 ea-pcard) ===== */
+[data-eterna-access-root] .ea-market { display: flex; flex-direction: column; gap: var(--et-space-3); min-width: 0; }
+[data-eterna-access-root] .ea-market-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--et-space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+[data-eterna-access-root] .ea-row select.ea-market-source { flex: 0 0 auto; width: 168px; min-width: 148px; max-width: 240px; }
+[data-eterna-access-root] .ea-market-search { display: flex; align-items: center; gap: var(--et-space-2); flex: 1 1 260px; min-width: 0; }
+[data-eterna-access-root] .ea-market-search .ea-input { flex: 1 1 auto; min-width: 0; }
+[data-eterna-access-root] .ea-market-search .ea-btn { flex: 0 0 auto; white-space: nowrap; }
+[data-eterna-access-root] .ea-market-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+[data-eterna-access-root] .ea-market-sources { flex-direction: column; align-items: stretch; }
+[data-eterna-access-root] .ea-market-source-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--et-space-1); }
+[data-eterna-access-root] .ea-market-source-list li { display: flex; align-items: center; gap: var(--et-space-2); flex-wrap: wrap; }
+[data-eterna-access-root] .ea-market-url { color: var(--et-muted); font-size: var(--et-text-meta); overflow-wrap: anywhere; max-width: 100%; }
+[data-eterna-access-root] .ea-market-add { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); margin-top: var(--et-space-2); }
+[data-eterna-access-root] .ea-market-add .ea-input { flex: 1 1 180px; min-width: 0; width: auto; }
+/* 分页揭示行:进度居左、按钮跟排;列表尾随,不另起遮罩。 */
+[data-eterna-access-root] .ea-market-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--et-space-3);
+}
+@media (max-width: 640px) {
+  [data-eterna-access-root] .ea-market-controls { flex-direction: column; align-items: stretch; }
+  [data-eterna-access-root] .ea-row select.ea-market-source { width: 100%; max-width: none; }
+  [data-eterna-access-root] .ea-market-search { flex-basis: auto; }
+  [data-eterna-access-root] .ea-market-add .ea-input { flex-basis: 100%; }
+  /* 窄屏:市场卡片两个动作(安装/装到共享)整体下移一行,不挤压摘要 */
+  [data-eterna-access-root] .ea-market .ea-phead { flex-wrap: wrap; }
+  [data-eterna-access-root] .ea-market .ea-pend { flex: 1 1 100%; justify-content: flex-end; padding-top: var(--et-space-2); }
+}
+/* ===== 技能页(我的/共享):卡片复用 ea-pcard,编辑器/安装区只补本页壳 ===== */
+[data-eterna-access-root] .ea-skill-panel { display: flex; flex-direction: column; gap: var(--et-space-3); min-width: 0; }
+[data-eterna-access-root] .ea-skill-toolbar { gap: var(--et-space-3); }
+[data-eterna-access-root] .ea-skill-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); }
+[data-eterna-access-root] .ea-skill-card-title { margin: 0; font-size: var(--et-text-body); font-weight: var(--et-weight-display); }
+[data-eterna-access-root] .ea-skill-install {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--et-space-4);
+  padding: var(--et-space-4) var(--et-space-5);
+  border: 1px solid var(--et-border-soft);
+  border-radius: var(--et-radius-lg);
+  background: var(--et-surface-2);
+}
+[data-eterna-access-root] .ea-skill-install-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+[data-eterna-access-root] .ea-skill-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-3);
+  padding: var(--et-space-5);
+  border: 1px solid var(--et-border-soft);
+  border-radius: var(--et-radius-lg);
+  background: var(--et-surface);
+  box-shadow: var(--et-shadow-r1);
+}
+[data-eterna-access-root] .ea-skill-field { display: flex; flex-direction: column; gap: var(--et-space-2); min-width: 0; }
+[data-eterna-access-root] .ea-skill-field .ea-label { margin-top: 0; }
+[data-eterna-access-root] .ea-skill-editor {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 280px;
+  max-height: 60vh;
+  padding: var(--et-space-3);
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-md);
+  background: var(--et-surface-2);
+  color: var(--et-fg);
+  font-family: var(--et-font-mono);
+  font-size: var(--et-text-meta);
+  line-height: var(--et-leading-body);
+  resize: vertical;
+}
+[data-eterna-access-root] .ea-skill-editor:focus-visible {
+  outline: none;
+  border-color: var(--et-accent);
+  box-shadow: var(--et-focus-ring);
+}
+[data-eterna-access-root] .ea-skill-editor[readonly] { color: var(--et-muted); }
+[data-eterna-access-root] .ea-skill-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--et-space-2) var(--et-space-4);
+  padding: var(--et-space-2) var(--et-space-3);
+  border-radius: var(--et-radius-md);
+  background: var(--et-surface-2);
+  color: var(--et-muted);
+  font-size: var(--et-text-meta);
+  line-height: var(--et-leading-body);
+}
+[data-eterna-access-root] .ea-skill-preview strong { color: var(--et-fg-2); font-weight: var(--et-weight-emphasis); }
+[data-eterna-access-root] .ea-skill-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--et-space-1);
+  color: var(--et-muted);
+  font-size: var(--et-text-meta);
+  line-height: var(--et-leading-body);
+}
+[data-eterna-access-root] .ea-skill-meta code {
+  font-family: var(--et-font-mono);
+  font-size: var(--et-text-meta);
+  overflow-wrap: anywhere;
+}
+[data-eterna-access-root] .ea-skill-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); }
+@media (max-width: 760px) {
+  [data-eterna-access-root] .ea-skill-install { flex-direction: column; align-items: stretch; }
+}
+@media (max-width: 640px) {
+  [data-eterna-access-root] .ea-skill-form { padding: var(--et-space-4); }
+  [data-eterna-access-root] .ea-skill-editor { min-height: 220px; }
+  [data-eterna-access-root] .ea-skill-actions { width: 100%; }
+  [data-eterna-access-root] .ea-skill-actions .ea-btn { flex: 1 1 auto; }
+}
 /* 列表行:主信息 + 操作,高 ≥56(v4 §6),窄屏操作整行下移 */
 [data-eterna-access-root] .ea-mcp-item {
   display: flex;
@@ -919,10 +1301,10 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 }
 @media (max-width: 640px) {
   [data-eterna-access-root] .ea-mcp-fields { grid-template-columns: 1fr; }
-  [data-eterna-access-root] .ea-mcp-tabs { border-bottom: 0; }
+  [data-eterna-access-root] :is(.ea-mcp-tabs, .ea-tabs) { border-bottom: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  [data-eterna-access-root] .ea-mcp-tab { transition: none; }
+  [data-eterna-access-root] :is(.ea-mcp-tab, .ea-tab) { transition: none; }
 }
 /* ===== 版本更新介绍弹窗(55 号):shell.overlay 席位 + 设置分区列表 =====
    浮层由 layout 的 list/root 槽承载,该层可穿透——根节点本身不收指针,

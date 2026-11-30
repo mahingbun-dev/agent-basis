@@ -19,7 +19,7 @@
  * - scan=扫描 plugins 根下未登记目录(创造模式产物发现性:一键导入替代手填表单);
  * - 转内置补完=审批通过/直转后共享行记账+全局 mount(即刻全员可用,零重启)。
  */
-import { cpSync, existsSync, readdirSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 import type { TenantDeps } from './tenant.ts'
 import { userRootFor } from './tenant.ts'
@@ -48,10 +48,20 @@ export interface UserPluginLoader {
   mount(pluginId: string, opts: { readonly dir: string; readonly ownerUserId?: number }): Promise<{
     readonly ok: boolean
     readonly tools?: readonly string[]
+    readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
     readonly error?: string
   }>
   unmount(pluginId: string, layer?: 'personal' | 'shared'): void
-  stateOf(pluginId: string, layer?: 'personal' | 'shared'): { readonly mounted: boolean; readonly tools: readonly string[]; readonly error?: string }
+  stateOf(pluginId: string, layer?: 'personal' | 'shared'): {
+    readonly mounted: boolean
+    readonly tools: readonly string[]
+    readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
+    readonly error?: string
+  }
 }
 
 function frame(rpcId: string, result: unknown): Response {
@@ -83,6 +93,21 @@ export function personalPluginDir(userRoot: string, dirName: string): string | u
   return dir
 }
 
+/**
+ * 读 manifest 的展示摘要(2026-11-30):「我的插件」卡片说明行数据源。
+ * 只读 `description` 一个字段,读不到就省略——卡片回落显示工具名/目录,不编造。
+ */
+function manifestDescription(dir: string): string | undefined {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as unknown
+    if (typeof manifest !== 'object' || manifest === null) return undefined
+    const description = (manifest as Record<string, unknown>).description
+    return typeof description === 'string' && description !== '' ? description : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** 审批流依赖(T7;可选——缺席降级:转内置申请不可用,个人插件不受影响)。 */
 export interface ApprovalDeps {
   readonly flow: ApprovalFlow
@@ -95,7 +120,14 @@ export interface InstallOutcome {
   readonly pluginId?: string
   readonly dir?: string
   readonly error?: string
-  readonly mount?: { readonly ok: boolean; readonly tools?: readonly string[]; readonly error?: string }
+  readonly mount?: {
+    readonly ok: boolean
+    readonly tools?: readonly string[]
+    readonly ui?: { readonly rev: string }
+    readonly presets?: readonly string[]
+    readonly skills?: readonly string[]
+    readonly error?: string
+  }
 }
 
 /**
@@ -145,6 +177,7 @@ export function registerUserPluginRoutes(
     const userRoot = userRootFor(deps.tenantRoot, ctx.account)
     const items = rows.map((row) => {
       const state = loader?.stateOf(row.pluginId)
+      const description = manifestDescription(row.dir)
       return {
         pluginId: row.pluginId,
         dir: row.dir,
@@ -154,7 +187,12 @@ export function registerUserPluginRoutes(
         withinRoot: row.dir.startsWith(resolve(userRoot, 'plugins') + sep),
         mounted: state?.mounted ?? false,
         tools: state?.tools ?? [],
+        ...(description === undefined ? {} : { description }),
+        ...(state?.presets === undefined ? {} : { presets: state.presets }),
+        ...(state?.skills === undefined ? {} : { skills: state.skills }),
         mountError: state?.error,
+        // 客户端半边(2026-11-30):「我的插件」行内「含界面」徽标的数据源。
+        ui: state?.ui !== undefined,
       }
     })
     return okFrame(rpcId, { items })
@@ -262,7 +300,16 @@ export function registerUserPluginRoutes(
     if (approvalDeps === undefined || !approvalDeps.isAdmin(ctx.userId)) return deniedFrame(rpcId, '仅管理员可查看共享插件')
     const items = store.sharedPlugins().map((row) => {
       const state = loader?.stateOf(row.pluginId, 'shared')
-      return { ...row, mounted: state?.mounted ?? false, tools: state?.tools ?? [], mountError: state?.error }
+      const description = manifestDescription(row.dir)
+      return {
+        ...row,
+        mounted: state?.mounted ?? false,
+        tools: state?.tools ?? [],
+        ...(description === undefined ? {} : { description }),
+        ...(state?.presets === undefined ? {} : { presets: state.presets }),
+        ...(state?.skills === undefined ? {} : { skills: state.skills }),
+        mountError: state?.error,
+      }
     })
     return okFrame(rpcId, { items })
   })

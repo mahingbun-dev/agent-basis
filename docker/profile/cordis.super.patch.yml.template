@@ -957,6 +957,40 @@
     # 全不出现，access 的 /access/api/adviser/* 恒 503 fail-closed）。
     - id: eterna-adviser
       name: '@eterna/adviser'
+    # ── 移动端适配层挂载（2026-11-30，56 号）────────────────────────────────
+    # @eterna/mobile 双面插件（Host 半边 tapIndex:viewport/theme-color；浏览器半边
+    # shell.bottom 底部导航 + 设备形态/安全区/键盘让位/返回仲裁）。前置：profile
+    # node_modules symlink @eterna/mobile（verify-eterna-*.mjs 物化）；缺链即整行
+    # 静默 disable（导航/探测全不出现，桌面照旧）。
+    - id: eterna-mobile
+      name: '@eterna/mobile'
+
+    # ── 实时评测挂载（2026-11-25，56 号 P0）──────────────────────────────────
+    # @eterna/session-eval 双面插件（Host 半边 idle 载具 + 只读服务面 + 浏览器半边
+    # 右栏「评测」tab）。前置：profile node_modules symlink @eterna/session-eval
+    # （verify-eterna-*.mjs 物化 / entrypoint 第 3 步全量清单）；缺链即整行静默
+    # disable（「评测」tab 不出现，access 的 /access/api/session-eval/* 恒 503
+    # fail-closed）。快照只读、零模型成本，不改会话日志。
+    - id: eterna-session-eval
+      name: '@eterna/session-eval'
+
+    # ── 会话协作挂载（2026-11-27，与 base 模板同构）────────────────────────────
+    # @eterna/presence 双面插件（Host 半边服务面 + 7 个 presence_* 工具 + [presence]
+    # 纪律段；浏览器半边侧栏「会话协作」页 + 设置分区）。前置：profile node_modules
+    # symlink @eterna/presence + lib/client.js；缺一即整行静默 disable
+    # （presence_* 不注册、access 的 /access/api/presence/* 恒 503 fail-closed）。
+    - id: eterna-presence
+      name: '@eterna/presence'
+
+    # ── 任务看板挂载（2026-11-30，57 号）──────────────────────────────────
+    # @eterna/board 双面插件（Host 半边服务面 + 浏览器半边侧栏「任务」页与设置
+    # 分区「任务看板」）。前置：profile node_modules symlink @eterna/board +
+    # lib/client.js 已构建（verify-eterna-*.mjs 物化 / entrypoint 第 3 步全量清单）；
+    # 缺链即整行静默 disable（三视图不出现，board_* 八工具不注册，access 的
+    # /access/api/board/* 恒 503 fail-closed）。零自注册路由（T2），HTTP 面
+    # 全部由 access 登记；个人库落 workspace，共享池 cwd 基且 ACL 在 BoardService。
+    - id: eterna-board
+      name: '@eterna/board'
     # ── eterna-adviser preset（参谋组合：只读工具面 + 独立压缩组）────────────
     # ⚠ 必须在 profile 里定义：profile 的 patch 只 insert 插件行，不加载包内
     # bundle patch —— 只加挂载行时 create 报 `Unknown agent preset: eterna-adviser`
@@ -1039,6 +1073,89 @@
           # ── 全局工具守门（必须最后一行；见本段头注）────────────────────────
           - id: tool-guard
             name: '@eterna/adviser/tool-guard'
+
+    # ── 领域专家开发助手（2026-11-30，58 号规范）──────────────────────────────
+    # @eterna/domain-expert：访谈式创建器（6 个 domain_pack_* 工具）+ 产品级预设。
+    # 前置：profile node_modules symlink @eterna/domain-expert（entrypoint 第 3 步
+    # 清单）；缺链即整行静默 disable。预设必须在此定义（同 adviser 2026-11-24 定谳：
+    # profile 的 patch 不加载包内 bundle patch）。
+    - id: eterna-domain-expert
+      name: '@eterna/domain-expert'
+    - id: preset-domain-expert-builder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-domain-expert-builder
+        name: 领域专家开发助手
+        description: "访谈式创建领域专家插件包:调研、澄清、固化规范,生成个人插件+个人预设+技能+MCP 并安装到你的个人插件列表。"
+        order: 93
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'persona.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+            config:
+              mode: timed
+              timeout: 300
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@eterna/domain-expert/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/basic-plugin'
+                config: {}
+              - id: command-compact
+                name: '@eterna/compaction/command-plugin'
+              - id: tool-result-pruner
+                name: '@eterna/compaction/pruner-plugin'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
 
 # ── Companion 浏览器执行面（E4 生产挂载，2026-11-11）：用户浏览器=执行面 ────
 # dsh-mcp-client stdio 挂 browser-relay 的 MCP server（三工具 mcp__browser__*）；

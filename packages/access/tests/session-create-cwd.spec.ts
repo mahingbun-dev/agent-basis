@@ -72,4 +72,25 @@ describe('T1(G5):session/create defaultCwd 钳制', () => {
     expect(JSON.stringify(r)).not.toContain('tenant/denied')
     expect(lastCreatePayload?.cwd).toBeUndefined()
   })
+
+  it('agentPreset 在用 → 原样转发', async () => {
+    const r = await create({ agentPreset: 'eterna-domain-expert-builder' })
+    expect(JSON.stringify(r)).not.toContain('tenant/denied')
+    expect(lastCreatePayload?.agentPreset).toBe('eterna-domain-expert-builder')
+  })
+
+  it('领域专家插件停用 → agentPreset 被剥掉(预设取消,会话落部署默认=标准模式,58 号 §9)', async () => {
+    store.disablePlugin('eterna-domain-expert')
+    const r = await create({ agentPreset: 'eterna-domain-expert-builder' })
+    expect(JSON.stringify(r)).not.toContain('tenant/denied')
+    expect(lastCreatePayload?.agentPreset).toBeUndefined()
+    expect(lastCreatePayload?.cwd).toBe(join(root, 'alice'))
+  })
+
+  it('领域专家插件停用不影响其它产品预设转发', async () => {
+    store.disablePlugin('eterna-domain-expert')
+    const r = await create({ agentPreset: 'eterna-adviser' })
+    expect(JSON.stringify(r)).not.toContain('tenant/denied')
+    expect(lastCreatePayload?.agentPreset).toBe('eterna-adviser')
+  })
 })

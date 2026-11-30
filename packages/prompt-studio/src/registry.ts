@@ -183,7 +183,8 @@ export const DEFAULT_ENTRY_ID = 'preset.standard.persona'
 const UPGRADE_OVERWRITE_RISK = 'profile/pack 升级合并可能覆盖本地编辑——preset 层 6 条托管键自 2026-11-18 起由 entrypoint 渲染门控按基线快照自动移植(docker/profile/migrate-prompt-edits.mjs);其余条目仍以版本库可回滚兜底'
 
 /**
- * 全部存量条目(17 条:preset×6、domain×4、runtime×5、meta×2——meta 层为
+ * 全部存量条目(20 条:preset×7、domain×4、runtime×7、meta×2——2026-11-30 增
+ * preset.domain-expert-builder.persona;meta 层为
  * T3.1 新增的元提示词登记;runtime.memory.search-prefix 为 M-M1 T5 新增,
  * 19 §3-T5;runtime.agent-loop 为 rc.5 B13 新增,v1 agent-loop 注入登记)。
  * 行号锚 2026-11-20 按 rc.5 容器模板重测（B13：模板 = 生产渲染源）;
@@ -315,6 +316,29 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     effect: {
       radius: 'immediate-new-session',
       note: '与 standard 档同机制:写回后改后新开的 plan 模式会话立即用新段(t7-e2e 15.18-15.23 实测于同构 cordis 预设行;plan 模式激活时才注入)。',
+    },
+  },
+  // ── preset 层:领域专家开发助手(58 号规范,2026-11-30)────────────────────
+  {
+    id: 'preset.domain-expert-builder.persona',
+    layer: 'preset',
+    kind: 'patch-value',
+    source: '@deepseek-ai/dsh-persona',
+    // 整文件值:persona 文本只在 packages/domain-expert/persona.md 维护,模板/live
+    // patch 用 !!js 读取(不重复文本)。故按 persona.md 整文件登记,锚点首项必须是
+    // 真值文件(readEntryText 以 anchors[0].file 全文为值)。
+    anchors: [
+      { file: 'packages/domain-expert/persona.md', line: 1, contains: '# 领域专家开发助手' },
+      { file: WEB_PATCH, line: 852, contains: 'prefix: !!js' },
+    ],
+    note: '创建器人格整文件值(模板行 prefix 用 !!js 从 @eterna/domain-expert/persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
+    description: '「领域专家开发助手」预设的人格前缀:访谈优先、安装前必须用户明确同意、需要界面时如实说明个人层不支持 dsh.client、停用/删除会注销预设并让已有会话不可恢复。只影响选择了该预设的会话。',
+    risks: [UPGRADE_OVERWRITE_RISK, '人格是行为约束:改写若删掉「安装前二次确认」「界面能力如实告知」两条,创建器可能直接安装或承诺做不到的 UI。'],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'immediate-new-session',
+      note: '文件真值 + !!js 读取:改 persona.md 后新会话立即用新文;进行中会话沿用开启时快照。',
     },
   },
   // ── 领域层:两 pack 的 system-prompt.personaPrefix(>- 块标量)+ persona.md 全文 ──
@@ -467,8 +491,8 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@core/agent-loop',
     anchors: [
       { file: 'packages/agent-loop/src/plugin.ts', line: 15, contains: 'inject: { tools: true, llm: true, session: true, systemPrompt: true } as never' },
-      { file: 'packages/agent-loop/src/loop.ts', line: 56, contains: 'ctx.systemPrompt.assemble({ variables: options.promptVariables ?? {} })' },
-      { file: 'packages/agent-loop/src/loop.ts', line: 58, contains: "role: 'system'" },
+      { file: 'packages/agent-loop/src/loop.ts', line: 60, contains: 'ctx.systemPrompt.assemble({ variables: options.promptVariables ?? {} })' },
+      { file: 'packages/agent-loop/src/loop.ts', line: 62, contains: "role: 'system'" },
     ],
     note: '运行时注入型:v1 线 agent-loop 插件(inject systemPrompt)把 ctx.systemPrompt.assemble() 的装配结果作为首条 system 消息送入模型——无自有提示词文本,只消费装配面;登记用于满足 prompt-scan 的「systemPrompt: true 注入声明必须登记」铁律(rc.5 B13 明文项)。',
     description: 'v1 线 agent-loop 的系统提示消费点(运行时注入):每轮把宿主 systemPrompt 装配结果作为 system 消息送入模型;本身不产出提示词文本,不可编辑。',
@@ -503,6 +527,82 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     effect: {
       radius: 'runtime-rebuilt',
       note: '静态文本:改后新会话立即用新文;进行中会话沿用装配时快照。不可经工作室修改(当前无版本链读取面,回落内置常量)。',
+    },
+  },
+  // ── 运行时层第 7 条(2026-11-27;会话协作纪律)────────────────────────────
+  {
+    id: 'runtime.presence.discipline',
+    layer: 'runtime',
+    kind: 'runtime-injection',
+    source: '@eterna/presence',
+    anchors: [
+      { file: 'packages/presence/src/section.ts', line: 25, contains: "PRESENCE_SECTION_NAME = 'eterna-presence:discipline'" },
+      { file: 'packages/presence/src/section.ts', line: 28, contains: 'PRESENCE_SECTION_ORDER = 9070' },
+      { file: 'packages/presence/src/section.ts', line: 55, contains: "'## 会话协作(presence)'" },
+      { file: 'packages/presence/src/plugin.ts', line: 235, contains: 'systemPrompt.section(createPresenceSection(' },
+    ],
+    note: '运行时注入型:会话协作纪律段(section 名 eterna-presence:discipline,order 9070,紧随 [adviser] 9060)。presence_* 七工具在根 ctx 注册(inject 而成全局可见),不声明纪律则模型会每轮都 declare、把 presence_send 当派活通道、或反复尝试给参谋发消息。文本同时钉住三条硬边界:协作消息不是决策通道、不寻址参谋、不跨账号。',
+    description: '会话协作纪律段(运行时注入):每次会话装配系统提示时追加一段 [presence] 说明——开工前先查重并声明一次当前工作(不每轮声明);发现重叠先判断是否真同一件事;收到消息必须 reply 或 ack 不无视;并划清边界(协作消息不是派活通道、不寻址参谋等私人旁注会话、不跨账号寻址、子会话对外身份是父会话)。没有它,花名册会退化成噪音、互聊会被误当决策通道。',
+    risks: [
+      '文本是行为约束不是建议:删掉「不是决策通道」会让模型用 presence_send 派活(与 27 号 §2.1 纪律二「跨工单协调走工单交接」冲突)。',
+      '纪律只覆盖提示词面:代码层 authorize.ts 另有硬拒(参谋/跨租户/子→外部主),提示词删除不会导致越权,但会导致反复失败重试。',
+      '文本随 config.allowSubToForeignMain 变体(子会话那一条措辞不同),故同一部署内不同开关会产出不同 section 文本。',
+    ],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'runtime-rebuilt',
+      note: '静态文本(仅子→外部主一条随 config 变):改后新会话立即用新文;进行中会话沿用装配时快照。不可经工作室修改(运行时注入型拒写)。',
+    },
+  },
+  // ── 运行时层第 8 条(basis CLI 独立进程;技能目录)──────────────────────────
+  {
+    id: 'runtime.basis.skills-catalog',
+    layer: 'runtime',
+    kind: 'runtime-injection',
+    source: '@basis/skills',
+    anchors: [
+      { file: 'packages/skills/src/plugin.ts', line: 23, contains: "SKILLS_SECTION_NAME = 'basis-skills'" },
+      { file: 'packages/skills/src/plugin.ts', line: 79, contains: 'ctx.systemPrompt.section({' },
+      { file: 'packages/skills/src/plugin.ts', line: 82, contains: 'text: () => service.catalog(),' },
+    ],
+    note: '运行时注入型(basis CLI,不进 DSH profile):技能目录 section(basis-skills,order 300)由 packages/skills 在每次 system prompt 装配时现扫 .basis/skills、skills、packages/brand/skills 生成 <available_skills>;`skill` 工具按 name 加载 SKILL.md。目录内容随文件系统变化,无静态全文。',
+    description: 'basis 技能目录(运行时注入):basis CLI 每次装配系统提示时扫描技能目录并追加 <available_skills> 清单(名称/描述/适用场景);模型据此决定是否调用 `skill` 工具加载正文与资源路径。技能文件改动下一次会话装配即生效,不可经工作室编辑。',
+    risks: [
+      '目录文本随本地技能文件动态变化;技能 frontmatter 坏/重名/名目录不一致会被扫描器跳过并记 warning,不阻塞其他技能。',
+      '技能正文是模型指令:写入不可信技能等于改变模型行为;技能目录仅本地部署者可写,不进网络上传面(个人/共享技能由 access 侧独立管理)。',
+    ],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'runtime-rebuilt',
+      note: '不可经工作室修改(运行时注入型拒写);basis 独立进程每次装配重扫目录,文件改动下一次 run/会话即生效,进行中 turn 的 system prompt 沿用装配时快照。',
+    },
+  },
+  // ── 运行时层第 9 条(2026-11-30;任务看板纪律)────────────────────────────
+  {
+    id: 'runtime.board.discipline',
+    layer: 'runtime',
+    kind: 'runtime-injection',
+    source: '@eterna/board',
+    anchors: [
+      { file: 'packages/board/src/section.ts', line: 16, contains: "BOARD_SECTION_NAME = 'eterna-board:discipline'" },
+      { file: 'packages/board/src/section.ts', line: 19, contains: 'BOARD_SECTION_ORDER = 9080' },
+      { file: 'packages/board/src/section.ts', line: 24, contains: "'## 任务看板(board_*)'" },
+      { file: 'packages/board/src/plugin.ts', line: 156, contains: 'systemPrompt.section(createBoardSection())' },
+    ],
+    note: '运行时注入型:任务看板纪律段(section 名 eterna-board:discipline,order 9080,紧随 [presence] 9070)。board_* 八工具在根 ctx 注册(inject 而成全局可见)。文本钉住四条边界:用户的任务不是模型步骤清单(步骤用 todo_write)、回答"今天有什么"前先 board_list 现读、只做日期级要如实告知、拿不准日期不替用户填。',
+    description: '任务看板纪律段(运行时注入):每次会话装配系统提示时追加一段 [board] 说明——用户说"记一下/提醒我/排一下/共享给某人"时用 board_capture 把原话落成任务或日程;改单条用 board_update、拖列改期用 board_move、批量填空闲日用 board_schedule;并划清边界(不把执行步骤写进看板、只做日期级、不猜日期、成员管理只有所有者能做)。没有它,模型会把用户任务写进自己的 todo 清单,或反过来把步骤清单塞进看板。',
+    risks: [
+      '文本是行为约束不是建议:删掉「不是步骤清单」会让模型把 todo_write 的内容同步进用户看板,污染用户数据。',
+      '纪律只覆盖提示词面:代码层 BoardService 另有 ACL 硬拒(非成员 404、只读 403),提示词删除不会导致越权,但会导致反复失败重试。',
+      '文本随工具名变化:board_* 改名必须同步本段,否则模型会调用不存在的工具。',
+    ],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'runtime-rebuilt',
+      note: '静态文本:改后新会话立即用新文;进行中会话沿用装配时快照。不可经工作室修改(运行时注入型拒写)。',
     },
   },
   // ── meta 层:工作室 AI 能力自管的元提示词(T3.1,计划书 §4「吃自己的狗粮」)────
@@ -617,6 +717,16 @@ export const PROMPT_TEMPLATE_REGISTRATIONS: readonly PromptTemplateRegistration[
   {
     yaml: { file: SUPER_PATCH, rowId: 'preset-standard', pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
     note: 'super 模板 preset-standard plan-mode section = base 模板同键同文镜像(真值条目 preset.standard.plan-mode.section);super 侧不立双条目',
+  },
+  {
+    // 扫描器口径:insert 块内的行归属「前一个顶层 - id: 行」,故 rowId 取 directory-picker
+    // (两份模板 insert 块前的最后一个顶层行);真实宿主行由 pluginPath 标识。
+    yaml: { file: WEB_PATCH, rowId: 'directory-picker', pluginPath: ['preset-domain-expert-builder', 'persona'], configKey: 'prefix' },
+    note: 'base 模板 preset-domain-expert-builder persona prefix = 整文件条目 preset.domain-expert-builder.persona 的 !!js 读取点;insert 块内行的扫描归属=前一个顶层行(directory-picker),真值仍以 persona.md 为准',
+  },
+  {
+    yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-domain-expert-builder', 'persona'], configKey: 'prefix' },
+    note: 'super 模板 preset-domain-expert-builder persona prefix = base 模板同键同文镜像(真值条目 preset.domain-expert-builder.persona,registry yaml 锚定 packages/domain-expert/persona.md);super 侧不立双条目',
   },
   {
     yaml: { file: ACP_PATCH, rowId: 'system-prompt', configKey: 'personaPrefix' },

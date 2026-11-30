@@ -43,6 +43,8 @@ export interface AccessDeps {
   readonly provisionWorkspace: (user: { readonly id: number; readonly account: string }) => Promise<void>
   /** companion 中继公网 ws 地址(ETERNA_RELAY_PUBLIC_URL;缺省=指引页按本机端口展示)。 */
   readonly relayPublicWsUrl?: string | undefined
+  /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
+  readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
   readonly approvalBridge?: {
     listFor(ownerId: number): ToolApprovalView[]
@@ -77,11 +79,57 @@ export interface AccessDeps {
    */
   readonly adviser?: (() => AdviserFace | undefined) | undefined
   /**
+   * 实时评测服务面(2026-11-25 56 号 P0;反射键 'eternaSessionEval' 的结构面):
+   * 每次请求现读,插件未装载返回 undefined → 端点 503(fail-closed)。
+   * access 为 Tier1,**不 import @eterna/session-eval**——结构面声明在本文件
+   * (adviser 同纪律;铁律 T2:数据面经插件提供、HTTP 面只在 access 登记)。
+   */
+  readonly sessionEval?: (() => SessionEvalFace | undefined) | undefined
+  /**
    * 登出回调(2026-11-20 B14 个人 MCP):会话 cookie 清除前摘除该用户 live scope。
    * 同步签名,实现方自吞异常(登出不能被资源回收失败阻断)。
    */
   readonly onLogout?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
+  /**
+   * 会话协作服务面(2026-11-27 P2;反射键 'eternaPresence' 的结构面):
+   * 每次请求现读,presence 插件未装载返回 undefined → 端点 503(fail-closed)。
+   * access 为 Tier1,**不 import @eterna/presence**——结构面声明在
+   * `presence-routes.ts`(adviser/session-eval 同纪律;铁律 T2)。
+   */
+  readonly presence?: (() => PresenceFaceShape | undefined) | undefined
+  /**
+   * 个人/共享 UI 插件接入面(2026-11-30):清单 + 客户端工件 + 插件数据面派发。
+   * 归属鉴权在本文件完成(会话 → 用户),插件只拿已解析身份;未装配=功能缺席。
+   */
+  readonly tenantPlugins?: TenantPluginUiAccess | undefined
+  /**
+   * 任务看板服务面(2026-11-30;反射键 'eternaBoard' 的结构面)。
+   * 每次请求现读,插件未装载返回 undefined → 端点 503(fail-closed)。
+   * access 为 Tier1,**不 import @eterna/board**——结构面声明在 board-routes.ts。
+   */
+  readonly board?: (() => BoardFaceShape | undefined) | undefined
 }
+
+/** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
+export type PresenceFaceShape = import('./presence-routes.ts').PresenceFace
+
+/** 个人插件数据派发结果(定义在 tenant-plugins.ts,此处只引类型避免循环 import)。 */
+export type TenantPluginHttpDispatch = import('./tenant-plugins.ts').TenantPluginHttpResult
+
+/** 个人/共享 UI 插件接入面(实现见 tenant-plugin-ui.ts + plugin.ts 装配)。 */
+export interface TenantPluginUiAccess {
+  list(userId: number): import('./tenant-plugin-ui.ts').TenantUiItem[]
+  bundle(pluginId: string, userId: number): import('./tenant-plugin-ui.ts').TenantUiBundle
+  http(
+    pluginId: string,
+    path: string,
+    args: unknown,
+    user: { readonly id: number; readonly account: string },
+  ): Promise<TenantPluginHttpDispatch>
+}
+
+/** 任务看板服务面的结构面(定义在 board-routes.ts)。 */
+export type BoardFaceShape = import('./board-routes.ts').BoardFace
 
 /**
  * 参谋服务面(结构子集;`packages/adviser/src/service.ts` 的 AdviserService 签名)。
@@ -91,6 +139,27 @@ export interface AdviserFace {
   list(parentSessionId: string): Promise<readonly AdviserSessionRow[]>
   create(parentSessionId: string, seedText: string, childId?: string): Promise<AdviserCreateOutcome>
   deliver(parentSessionId: string, text: string, delivery: 'inject' | 'followup'): Promise<AdviserDeliverOutcome>
+  /**
+   * 参谋模型读写(2026-11-25 模型解耦):selection 省略=只读。
+   * 子父关系校验在 adviser 服务内(access 只校验父会话归属)。
+   */
+  model(parentSessionId: string, childSessionId: string, selection?: AdviserModelChoice): Promise<AdviserModelOutcome>
+}
+
+/**
+ * 评测服务面(结构子集;`packages/session-eval/src/service.ts` 的 SessionEvalService)。
+ * 载荷整体 JSON 序列化,access 不解释领域字段(只透传 + 归属校验 + 角色闸)。
+ */
+export interface SessionEvalFace {
+  snapshot(sessionId: string, now?: number): Promise<unknown>
+  evaluate(sessionId: string, options?: { readonly scope?: 'all' | 'outcome' | 'process'; readonly turn?: number; readonly account?: string }): Promise<unknown>
+  settings(account?: string): Promise<unknown>
+  saveConfig(input: unknown): Promise<unknown>
+  saveBusinessMetric(account: string, input: unknown, baseVersion: number): Promise<unknown>
+  parseBusinessMetrics(text: string): Promise<unknown>
+  label(sessionId: string, input: unknown, account: string): Promise<unknown>
+  trial(sessionId: string, metricKey: string, turn: number | undefined, account: string): Promise<unknown>
+  overview(sessionIds: readonly string[], now?: number): Promise<unknown>
 }
 
 /** 参谋会话行(与 adviser 侧 AdviserSessionView 同形)。 */
@@ -108,6 +177,18 @@ export type AdviserCreateOutcome =
 /** 投递结果(与 adviser 侧 AdviserDeliverResult 同形)。 */
 export type AdviserDeliverOutcome =
   | { readonly ok: true; readonly delivery: 'inject' | 'followup'; readonly sessionId: string }
+  | { readonly ok: false; readonly code: string; readonly message: string }
+
+/** 参谋模型选择(与 adviser 侧 AdviserModelSelection 同形)。 */
+export interface AdviserModelChoice {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+/** 模型读/写结果(与 adviser 侧 AdviserModelOutcome 同形)。 */
+export type AdviserModelOutcome =
+  | { readonly ok: true; readonly selection: AdviserModelChoice | undefined }
   | { readonly ok: false; readonly code: string; readonly message: string }
 
 /** tasks 设置视图(结构面;载荷整体 JSON 序列化,access 不解释领域字段)。 */
@@ -171,6 +252,22 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 移动端适配层(2026-11-30,56 号):停用后底部导航/设备探测/返回仲裁全不出现,
   // 桌面照旧;Host tapIndex 随行消失(viewport 回上游原值)。
   { id: 'eterna-mobile', label: '移动端适配' },
+  // 实时评测(2026-11-25,56 号 P0):停用后右栏「评测」tab 与导引卡消失;
+  // access 的 /access/api/session-eval/* 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-session-eval', label: '实时评测' },
+  // 会话协作(2026-11-27):停用后花名册/收件箱/重叠告警整块消失,主会话不再收到
+  // [presence] 纪律段,presence_* 七工具不再注册;access 的 /access/api/presence/*
+  // 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-presence', label: '会话协作' },
+  // 任务看板(2026-11-30):停用后侧栏「任务」入口与三视图整块消失,主会话不再
+  // 收到 [board] 纪律段,board_* 八工具不再注册;access 的 /access/api/board/*
+  // 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-board', label: '任务' },
+  // 领域专家开发助手(2026-11-30,58 号):停用=「预设直接取消」——entrypoint 渲染时
+  // 连带裁剪 preset-domain-expert-builder 行(family 展开);运行期 access 网关把该
+  // 预设从 roster 隐藏、select/mount 回退部署默认预设,存量会话恢复时自动切到
+  // 标准模式,不再因预设定义缺席而恢复失败(见 preset-guard.ts)。
+  { id: 'eterna-domain-expert', label: '领域专家开发助手' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {
@@ -225,6 +322,32 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname === '/access/api/release-notes' && method === 'GET') return handleReleaseNotesView(deps, req)
   if (req.pathname === '/access/api/release-notes/seen' && method === 'POST') return handleReleaseNotesSeen(deps, req, ip)
   if (req.pathname.startsWith(RELEASE_ASSET_PREFIX) && method === 'GET') return handleReleaseNotesAsset(deps, req)
+  // 个人/共享 UI 插件(2026-11-30):清单 + 客户端工件。数据面是异步(post body→插件
+  // handler),走 handleTenantPluginHttpRequest 独立入口(createNodeHandler 分流)。
+  if (req.pathname === TENANT_PLUGIN_UI_ROUTE && method === 'GET') {
+    const user = requireUser(deps, req)
+    if (user === undefined) return errorReply(401, '未登录')
+    return jsonResponse(200, { items: deps.tenantPlugins?.list(user.id) ?? [] }, [['cache-control', 'no-store']])
+  }
+  if (req.pathname === TENANT_PLUGIN_BUNDLE_ROUTE && method === 'GET') {
+    const user = requireUser(deps, req)
+    if (user === undefined) return errorReply(401, '未登录')
+    const pluginId = new URLSearchParams(req.query ?? '').get('plugin') ?? ''
+    if (pluginId === '') return errorReply(400, '缺少 plugin 参数')
+    if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
+    const bundle = deps.tenantPlugins.bundle(pluginId, user.id)
+    if (!bundle.ok) return errorReply(bundle.status, bundle.status === 403 ? '无权访问' : 'not found')
+    return {
+      status: 200,
+      headers: [
+        ['content-type', 'text/javascript; charset=utf-8'],
+        ['cache-control', 'no-store'],
+        ['x-content-type-options', 'nosniff'],
+        ['cross-origin-resource-policy', 'same-origin'],
+      ],
+      body: bundle.body,
+    }
+  }
   // 参谋面板的异步端点不在这里:handleAccessRequest 是纯同步契约(既有 20+ 测试
   // 直取 reply.status),故参谋面走独立入口 handleAdviserRequest(见下),
   // 由 createNodeHandler 在同步路由之前分流。
@@ -234,8 +357,51 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
 /** 参谋端点是否属于本路由面(createNodeHandler 用它决定走异步入口)。 */
 export const ADVISER_ROUTE_PREFIX = '/access/api/adviser/'
 
+/** 个人/共享 UI 插件清单(浏览器宿主拉取;同源 cookie 鉴权)。 */
+export const TENANT_PLUGIN_UI_ROUTE = '/access/api/my-plugins/ui'
+
+/** 个人/共享 UI 插件客户端工件(script src;同源 cookie 鉴权 + 属主判定)。 */
+export const TENANT_PLUGIN_BUNDLE_ROUTE = '/access/api/my-plugins/client.js'
+
+/** 个人插件数据面(异步入口;body {plugin,path,args})。 */
+export const TENANT_PLUGIN_HTTP_ROUTE = '/access/api/my-plugins/http'
+
 /**
- * 参谋面板异步入口(2026-11-24):三条端点全部异步(服务面本身是 Promise)。
+ * 个人/共享插件数据面入口(2026-11-30)。
+ *
+ * 与 handleAccessRequest 分离的原因:插件 handler 可 async,而前者是既有 20+
+ * 测试直接取 `.status` 的同步纯函数(adviser 同款边界)。身份/归属全部在这里
+ * 解析——插件 handler 只拿到已确认的 user,不得自行解释请求身份。
+ * @param deps - access 依赖面。
+ * @param req - 已解析请求。
+ * @returns 应答(handler 异常折成 500;永不 reject)。
+ */
+export async function handleTenantPluginHttpRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const method = req.method.toUpperCase()
+  if (method !== 'POST') return methodNotAllowed()
+  const ip = clientIp(req.xff)
+  if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) return errorReply(403, '跨源请求被拒绝')
+  if (!deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
+  const body = parseJsonBody(req.body)
+  const pluginId = typeof body?.plugin === 'string' ? body.plugin : ''
+  const path = typeof body?.path === 'string' ? body.path : ''
+  if (pluginId === '' || path === '') return errorReply(400, '缺少 plugin/path 参数')
+  const result = await deps.tenantPlugins.http(pluginId, path, body?.args, { id: user.id, account: user.account })
+  if (result.ok) {
+    return jsonResponse(200, { ok: true, value: result.value === undefined ? null : result.value }, [['cache-control', 'no-store']])
+  }
+  const status = result.code === 'tenant/not-found' ? 404 : result.code === 'tenant/denied' ? 403 : 500
+  return jsonResponse(status, { ok: false, error: result.message }, [['cache-control', 'no-store']])
+}
+
+/** 评测端点前缀(createNodeHandler 用它决定走异步入口). */
+export const SESSION_EVAL_ROUTE_PREFIX = '/access/api/session-eval/'
+
+/**
+ * 参谋面板异步入口(2026-11-24):五条端点全部异步(服务面本身是 Promise)。
  * 与 {@link handleAccessRequest} 分离的原因:后者被既有测试当作同步纯函数
  * 直接取 `.status`,改成 union 会连带改 20+ 处测试,得不偿失。
  * @param deps - access 依赖面。
@@ -252,18 +418,22 @@ export async function handleAdviserRequest(deps: AccessDeps, req: AccessRequest)
   if (action === 'list') return handleAdviserList(deps, req, readBodyParent(req))
   if (action === 'create') return handleAdviserCreate(deps, req, ip)
   if (action === 'deliver') return handleAdviserDeliver(deps, req, ip)
+  if (action === 'model/read') return handleAdviserModelRead(deps, req)
+  if (action === 'model') return handleAdviserModelSet(deps, req, ip)
   return errorReply(404, 'not found')
 }
 
 // ── 参谋面板(2026-11-24)────────────────────────────────────────────
-// 三条端点,全部要求登录 + 父会话归属本人(跨租户一律 404 不泄漏存在性):
-//   POST /access/api/adviser/list     {parent}
-//   POST /access/api/adviser/create   {parent, seed}
-//   POST /access/api/adviser/deliver  {parent, text, delivery:'inject'|'followup'}
+// 五条端点,全部要求登录 + 父会话归属本人(跨租户一律 404 不泄漏存在性):
+//   POST /access/api/adviser/list       {parent}
+//   POST /access/api/adviser/create     {parent, seed}
+//   POST /access/api/adviser/deliver    {parent, text, delivery:'inject'|'followup'}
+//   POST /access/api/adviser/model/read {parent, child}                    ← 2026-11-25
+//   POST /access/api/adviser/model      {parent, child, provider, model, reasoningEffort?}
 // 归属判定 = store.sessionOwner(子代理父链回退已内置,参谋会话也判到它的父会话)。
-// 三端点都用 POST + JSON body:createNodeHandler 的 pathname 已剥掉 query
+// 五端点都用 POST + JSON body:createNodeHandler 的 pathname 已剥掉 query
 // (new URL(...).pathname),GET 读不到 parent;POST 顺带吃到同源闸(CSRF)与全局限速。
-// no-store:列表含实时 activity,缓存会让人对着已结束的参谋点按钮。
+// no-store:列表含实时 activity、模型读面含实时选择,缓存会让面板显示过期状态。
 
 /** 参谋端点须登录+归属本人;越权/不存在统一 404(不泄漏会话是否存在)。 */
 function authorizeAdviser(deps: AccessDeps, req: AccessRequest, parent: string):
@@ -328,6 +498,317 @@ function handleAdviserDeliver(deps: AccessDeps, req: AccessRequest, ip: string):
     if (!result.ok) return adviserFailureReply(result.code, result.message)
     return jsonResponse(200, { ok: true, delivery: result.delivery, sessionId: result.sessionId })
   })
+}
+
+/**
+ * 读参谋模型(2026-11-25):只读面,不出审计(与 list 同口径)。
+ * 服务面缺席 503;子父关系不符由服务面回 forbidden → 404。
+ */
+function handleAdviserModelRead(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const body = parseJsonBody(req.body)
+  const parent = typeof body?.parent === 'string' ? body.parent : ''
+  const child = typeof body?.child === 'string' ? body.child : ''
+  const authorized = authorizeAdviser(deps, req, parent)
+  if (!authorized.ok) return Promise.resolve(authorized.reply)
+  if (child === '') return Promise.resolve(errorReply(400, '参数不合法：缺少参谋会话 id'))
+  return runAdviser(authorized.face.model(parent, child), (result) => {
+    if (!result.ok) return adviserFailureReply(result.code, result.message)
+    return jsonResponse(200, { ok: true, selection: result.selection ?? null }, [['cache-control', 'no-store']])
+  })
+}
+
+/**
+ * 切参谋模型(2026-11-25):写面出审计(只记路由,不记请求正文以外的东西)。
+ * 成功回服务面确认后的选择(标准化过的 provider/model/effort)。
+ */
+function handleAdviserModelSet(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
+  const body = parseJsonBody(req.body)
+  const parent = typeof body?.parent === 'string' ? body.parent : ''
+  const child = typeof body?.child === 'string' ? body.child : ''
+  const provider = typeof body?.provider === 'string' ? body.provider.trim() : ''
+  const model = typeof body?.model === 'string' ? body.model.trim() : ''
+  const reasoningEffort = typeof body?.reasoningEffort === 'string' ? body.reasoningEffort.trim() : ''
+  const authorized = authorizeAdviser(deps, req, parent)
+  if (!authorized.ok) return Promise.resolve(authorized.reply)
+  if (child === '' || provider === '' || model === '') {
+    return Promise.resolve(errorReply(400, '参数不合法：缺少参谋会话或模型'))
+  }
+  const selection: AdviserModelChoice = {
+    provider, model, ...reasoningEffort === '' ? {} : { reasoningEffort },
+  }
+  const { face, user } = authorized
+  return runAdviser(face.model(parent, child, selection), (result) => {
+    deps.audit({
+      kind: 'access.adviser.model', account: user.account, ip, ok: result.ok,
+      detail: {
+        parent, child, provider, model,
+        ...reasoningEffort === '' ? {} : { reasoningEffort },
+        ...result.ok ? {} : { code: result.code },
+      },
+    })
+    if (!result.ok) return adviserFailureReply(result.code, result.message)
+    return jsonResponse(200, { ok: true, selection: result.selection ?? selection })
+  })
+}
+
+/**
+ * 评测端点(2026-11-25,56 号 P0/P1):
+ * - `POST …/snapshot {session}`:当前会话确定性快照(含裁判区);
+ * - `POST …/evaluate {session, scope?, turn?}`:手动触发裁判(「立即评测」);
+ * - `POST …/settings`:设置分区读面(配置 + 指标目录 + 模型目录,任何登录用户可读);
+ * - `POST …/config/save {config}`:保存裁判配置(**仅管理员**;全局配置影响所有用户)。
+ *
+ * 权限与 adviser 同口径——登录 + 会话归属本人;越权/不存在统一 404(不泄漏存在性);
+ * 服务面缺席 503(fail-closed)。no-store:载荷含实时数字与生成时刻,缓存会让面板
+ * 对着过期结果。评测是显式动作与只读面,不改变会话内容。
+ */
+export async function handleSessionEvalRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const method = req.method.toUpperCase()
+  const ip = clientIp(req.xff)
+  if (method !== 'POST') return errorReply(405, 'method not allowed')
+  if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) return errorReply(403, '跨源请求被拒绝')
+  if (!deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
+  const action = req.pathname.slice(SESSION_EVAL_ROUTE_PREFIX.length)
+  const knownActions = [
+    'snapshot', 'evaluate', 'settings', 'config/save', 'metrics/save', 'metrics/parse', 'labels/save', 'trial',
+    'overview',
+  ]
+  if (!knownActions.includes(action)) {
+    return errorReply(404, 'not found')
+  }
+  const body = parseJsonBody(req.body)
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  const face = deps.sessionEval?.()
+  if (face === undefined) return errorReply(503, '评测内核未就绪')
+
+  // 设置读面:不绑会话(裁判配置是部署级、只读给非管理员;业务指标层按账号)。
+  if (action === 'settings') {
+    try {
+      const settings = await face.settings(user.account)
+      return jsonResponse(200, { ok: true, settings, admin: user.role === 'admin' }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 评测总览:只聚合**当前账号名下**的会话(登记册过滤;不自行枚举租户数据)。
+  if (action === 'overview') {
+    try {
+      const result = await face.overview(deps.store.sessionIdsOwned(user.id)) as {
+        readonly ok?: unknown
+        readonly overview?: unknown
+        readonly error?: unknown
+      }
+      if (result.ok !== true) {
+        return errorReply(503, typeof result.error === 'string' ? result.error : '总览读取失败')
+      }
+      return jsonResponse(200, { ok: true, overview: result.overview ?? null }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 业务指标保存:只写**当前账号自己的**覆盖层(账号来自会话身份,不从 body 收)。
+  if (action === 'metrics/save') {
+    const baseVersion = body?.baseVersion
+    if (typeof baseVersion !== 'number' || !Number.isInteger(baseVersion) || baseVersion < 0) {
+      return errorReply(400, '参数不合法：baseVersion 必须是非负整数')
+    }
+    try {
+      const result = await face.saveBusinessMetric(user.account, body?.metric, baseVersion) as {
+        readonly ok?: unknown
+        readonly code?: unknown
+        readonly error?: unknown
+        readonly version?: unknown
+        readonly metric?: unknown
+        readonly yaml?: unknown
+      }
+      if (result.ok !== true) {
+        const code = typeof result.code === 'string' ? result.code : 'invalid'
+        const message = typeof result.error === 'string' ? result.error : '业务指标保存失败'
+        deps.audit({ kind: 'access.session-eval.metrics', account: user.account, ip, ok: false, detail: { code } })
+        // 版本冲突 = 409(前端刷新后重试);校验失败 = 400;存储失败 = 503。
+        return errorReply(code === 'conflict' ? 409 : code === 'io' ? 503 : 400, message)
+      }
+      deps.audit({ kind: 'access.session-eval.metrics', account: user.account, ip, ok: true, detail: { version: result.version ?? 0 } })
+      return jsonResponse(200, {
+        ok: true,
+        version: result.version ?? 0,
+        metric: result.metric ?? null,
+        yaml: result.yaml ?? '',
+      }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 业务指标 YAML 导入解析:登录即可用(纯解析不落盘,结果只回给当前用户)。
+  if (action === 'metrics/parse') {
+    const text = body?.text
+    if (typeof text !== 'string') return errorReply(400, '参数不合法：text 必须是字符串')
+    if (text.length > 200_000) return errorReply(400, '参数不合法：text 超过 200000 字符上限')
+    try {
+      const result = await face.parseBusinessMetrics(text) as {
+        readonly ok?: unknown
+        readonly error?: unknown
+        readonly version?: unknown
+        readonly updatedAt?: unknown
+        readonly updatedBy?: unknown
+        readonly metrics?: unknown
+      }
+      if (result.ok !== true) {
+        const message = typeof result.error === 'string' ? result.error : 'YAML 解析失败'
+        deps.audit({ kind: 'access.session-eval.parse', account: user.account, ip, ok: false })
+        return errorReply(400, message)
+      }
+      deps.audit({ kind: 'access.session-eval.parse', account: user.account, ip, ok: true, detail: { version: result.version ?? 0 } })
+      return jsonResponse(200, {
+        ok: true,
+        version: result.version ?? 0,
+        updatedAt: result.updatedAt ?? '',
+        updatedBy: result.updatedBy ?? '',
+        metrics: Array.isArray(result.metrics) ? result.metrics : [],
+      }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 配置保存:仅管理员(全局模型/预算会影响所有用户的评测口径)。
+  if (action === 'config/save') {
+    if (user.role !== 'admin') return errorReply(403, '评测配置仅管理员可修改')
+    const config = body?.config
+    try {
+      const result = await face.saveConfig(config) as { readonly ok?: unknown; readonly error?: unknown; readonly config?: unknown }
+      if (result.ok !== true) {
+        const message = typeof result.error === 'string' ? result.error : '配置保存失败'
+        deps.audit({ kind: 'access.session-eval.config', account: user.account, ip, ok: false, detail: { error: message } })
+        return errorReply(400, message)
+      }
+      deps.audit({
+        kind: 'access.session-eval.config', account: user.account, ip, ok: true,
+        detail: { route: (result.config as { route?: unknown } | undefined)?.route ?? null },
+      })
+      return jsonResponse(200, { ok: true, config: result.config }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 会话级动作:snapshot / evaluate —— 登录 + 归属校验。
+  const session = typeof body?.session === 'string' ? body.session.trim() : ''
+  if (session === '') return errorReply(400, '参数不合法：缺少会话 id')
+  const owner = deps.store.sessionOwner(session)
+  if (owner !== user.id) return errorReply(404, '会话不存在或不属于你')
+
+  // 人工复核:标注人只认登录身份;评分存在性/可复核性由服务面判。
+  if (action === 'labels/save') {
+    const metric = typeof body?.metric === 'string' ? body.metric.trim() : ''
+    if (metric === '' || typeof body?.agrees !== 'boolean') {
+      return errorReply(400, '参数不合法：metric 与 agrees 必填')
+    }
+    if (body.turn !== undefined && (typeof body.turn !== 'number' || !Number.isInteger(body.turn) || body.turn < 1)) {
+      return errorReply(400, '参数不合法：turn 必须是正整数')
+    }
+    try {
+      const result = await face.label(session, {
+        metric,
+        agrees: body.agrees,
+        ...typeof body.turn === 'number' ? { turn: body.turn } : {},
+      }, user.account) as { readonly ok?: unknown; readonly code?: unknown; readonly error?: unknown; readonly label?: unknown }
+      if (result.ok !== true) {
+        const code = typeof result.code === 'string' ? result.code : 'invalid'
+        const message = typeof result.error === 'string' ? result.error : '人工复核保存失败'
+        deps.audit({ kind: 'access.session-eval.label', account: user.account, ip, ok: false, detail: { session, metric, code } })
+        return errorReply(code === 'not_found' ? 409 : code === 'io' ? 503 : 400, message)
+      }
+      deps.audit({ kind: 'access.session-eval.label', account: user.account, ip, ok: true, detail: { session, metric, agrees: body.agrees } })
+      return jsonResponse(200, { ok: true, label: result.label ?? null }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // 单指标试跑:一条指标走真实模型,原始输出原样回给面板(不落评分行)。
+  if (action === 'trial') {
+    const metric = typeof body?.metric === 'string' ? body.metric.trim() : ''
+    if (metric === '') return errorReply(400, '参数不合法：缺少指标键')
+    if (body?.turn !== undefined && (typeof body.turn !== 'number' || !Number.isInteger(body.turn) || body.turn < 1)) {
+      return errorReply(400, '参数不合法：turn 必须是正整数')
+    }
+    try {
+      const reply = await face.trial(session, metric, typeof body?.turn === 'number' ? body.turn : undefined, user.account) as {
+        readonly ok?: unknown
+        readonly trial?: unknown
+        readonly code?: unknown
+        readonly error?: unknown
+      }
+      if (reply.ok !== true) {
+        const code = typeof reply.code === 'string' ? reply.code : 'invalid'
+        const message = typeof reply.error === 'string' ? reply.error : '试跑被拒绝'
+        deps.audit({ kind: 'access.session-eval.trial', account: user.account, ip, ok: false, detail: { session, metric, code } })
+        const status = code === 'budget' ? 429 : code === 'not_loaded' || code === 'not_found' ? 404 : code === 'io' ? 503 : 400
+        return errorReply(status, message)
+      }
+      deps.audit({ kind: 'access.session-eval.trial', account: user.account, ip, ok: true, detail: { session, metric } })
+      return jsonResponse(200, { ok: true, trial: reply.trial ?? null }, [['cache-control', 'no-store']])
+    } catch {
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  if (action === 'snapshot') {
+    try {
+      const snapshot = await face.snapshot(session)
+      return jsonResponse(200, { ok: true, snapshot }, [['cache-control', 'no-store']])
+    } catch {
+      // 服务面内部异常不把堆栈递给浏览器(与 adviser 的 runAdviser 同口径)。
+      return errorReply(503, '评测服务异常')
+    }
+  }
+
+  // evaluate:scope/turn 只做形状校验,业务含义由服务面判(不合法给中文原因)。
+  const scope = body?.scope === 'all' || body?.scope === 'outcome' || body?.scope === 'process' ? body.scope : undefined
+  if (body?.scope !== undefined && scope === undefined) {
+    return errorReply(400, '参数不合法：scope 只能是 all / outcome / process')
+  }
+  if (body?.turn !== undefined && (typeof body.turn !== 'number' || !Number.isInteger(body.turn) || body.turn < 1)) {
+    return errorReply(400, '参数不合法：turn 必须是正整数')
+  }
+  try {
+    const reply = await face.evaluate(session, {
+      ...scope === undefined ? {} : { scope },
+      ...typeof body?.turn === 'number' ? { turn: body.turn } : {},
+      account: user.account,
+    }) as {
+      readonly ok?: unknown
+      readonly accepted?: unknown
+      readonly pending?: unknown
+      readonly skipped?: unknown
+      readonly code?: unknown
+      readonly message?: unknown
+    }
+    if (reply.ok !== true) {
+      const code = typeof reply.code === 'string' ? reply.code : 'invalid'
+      const message = typeof reply.message === 'string' ? reply.message : '评测请求被拒绝'
+      // 预算用尽 = 临时配额(429);在途冲突 = 409;其余为业务拒绝(400)。
+      const status = code === 'budget' ? 429 : code === 'busy' ? 409 : 400
+      return errorReply(status, message)
+    }
+    deps.audit({
+      kind: 'access.session-eval.evaluate', account: user.account, ip, ok: true,
+      detail: { session, accepted: reply.accepted ?? 0 },
+    })
+    return jsonResponse(200, {
+      ok: true,
+      accepted: reply.accepted ?? 0,
+      pending: reply.pending ?? 0,
+      skipped: reply.skipped ?? [],
+    }, [['cache-control', 'no-store']])
+  } catch {
+    return errorReply(503, '评测服务异常')
+  }
 }
 
 /** adviser 失败码 → HTTP(与既有端点同口径:404 不泄漏存在性、503 内核缺席、400 参数)。 */
@@ -853,6 +1334,17 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
     deps.store.deleteUser(id, admin.id)
   } catch (error) {
     return storeErrorToReply(error)
+  }
+  try {
+    deps.onUserDeleted?.({ id: target.id, account: target.account })
+  } catch (error) {
+    deps.audit({
+      kind: 'access.user.delete',
+      account: target.account,
+      ok: false,
+      ip,
+      detail: { cleanup: error instanceof Error ? error.message : String(error) },
+    })
   }
   deps.audit({ kind: 'access.user.delete', account: target.account, ip })
   return jsonResponse(200, { ok: true })

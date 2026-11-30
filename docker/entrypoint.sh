@@ -255,6 +255,9 @@ render_profile() {
       // 家族行展开(M-M3 T12,2026-11-14):双面包插件拆成 载具行+数据面行 后,
       // 停用主 id 必须连带裁掉家族行,否则浏览器半边仍在(设置分区空转)。
       const family = { "eterna-memory": ["eterna-memory-client", "eterna-memory-admin"] }
+      // 领域专家开发助手(58 号,2026-11-30):停用主行连带裁掉产品预设行——预设
+      // 直接取消;存量会话恢复由 access 的 mount 回退切到部署默认(标准模式)。
+      family["eterna-domain-expert"] = ["preset-domain-expert-builder"]
       for (const [main, rows] of Object.entries(family)) {
         if (disabled.has(main)) for (const row of rows) disabled.add(row)
       }
@@ -302,7 +305,9 @@ render_profile() {
   else
     # adviser(2026-11-24 54 号 P9):参谋面板双面插件,行在 insert 块末;缺链即整行静默
     # disable(右栏 tab 类型/导引卡/三入口全不出现,access 的 /access/api/adviser/* 恒 503)。
-    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser"
+    # domain-expert(2026-11-30 58 号规范):访谈式创建器 + 产品级预设。缺链即 insert 行
+    # 静默 disable;预设的 persona/技能目录用 createRequire(baseUrl) 解析本包,故必须建链。
+    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert"
   fi
   for pkg in $ETERNA_PKGS; do
     ln -sfn "$REPO/packages/$pkg" "$PROFILE_DIR/node_modules/@eterna/$pkg"

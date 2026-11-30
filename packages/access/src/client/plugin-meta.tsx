@@ -20,6 +20,12 @@ function Artwork({ name, size = 36 }: ArtworkProps & { readonly name: PluginArtN
   )
 }
 
+/** 单枚插件图标(36 网格双色线稿)。个人插件卡片也走同一集合,
+ *  不另写一次性 SVG(iconography §3)。 */
+export function PluginArt(props: ArtworkProps & { readonly name: PluginArtName }): React.JSX.Element {
+  return <Artwork name={props.name} size={props.size ?? 36} />
+}
+
 function artworkFor(name: PluginArtName): (props: ArtworkProps) => React.JSX.Element {
   return function PluginArtwork(props: ArtworkProps): React.JSX.Element {
     return <Artwork name={name} size={props.size ?? 36} />
@@ -83,5 +89,15 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
     title: '提示词工作室',
     desc: 'persona 查看与受治理的编辑、版本回滚与导入导出。',
     Artwork: artworkFor('prompt'),
+  },
+  'eterna-board': {
+    title: '任务看板',
+    desc: '看板/日历/清单三视图管理任务与日程;跨租户共享看板,一句话创建,到期提醒。',
+    Artwork: artworkFor('board'),
+  },
+  'eterna-domain-expert': {
+    title: '领域专家开发助手',
+    desc: '访谈式创建领域专家插件包:预设+工具+技能+MCP 一键装入个人插件列表;停用后个人预设随之取消。',
+    Artwork: artworkFor('expert'),
   },
 }

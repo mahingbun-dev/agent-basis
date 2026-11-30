@@ -14,16 +14,19 @@ import { ManageTab } from './plugins-manager.tsx'
 import { DirectoryTreeFlow } from './directory-tree.tsx'
 import { ModelMenu } from './model-menu.tsx'
 import { ThinkingFeedbackActions, type ThinkingFeedbackInjected } from './thinking-feedback.tsx'
-import { SessionBindingProbe } from './session-probe.tsx'
-import { activeSessionId } from './session-bridge.ts'
+import { SessionBindingProbe, type SessionProbeProps } from './session-probe.tsx'
+import { activeSessionId, isSubagentSession } from './session-bridge.ts'
 import { AccountLauncher, type AccountLauncherInjected } from './account-menu.tsx'
 import { installLinkOpeningDefault } from './link-opening.ts'
 import { applyPluginPageRole } from './plugin-page-guard.ts'
 import { ApprovalCards } from './approval-card.tsx'
 import { QuestionCards } from './question-card.tsx'
-import { McpServersSection } from './mcp-servers-section.tsx'
+import { McpNavIcon, McpServersPage } from './mcp-servers-section.tsx'
 import { MCP_LOCALES } from './mcp-servers-locales.ts'
+import { SkillsNavIcon, SkillsPage } from './skills-section.tsx'
+import { SKILL_LOCALES } from './skills-locales.ts'
 import { openSettingsSection } from './settings-nav.ts'
+import { startTenantUi, type TenantUiContext } from './tenant-ui-host.ts'
 import { RELEASE_NOTES_SECTION_ID, ReleaseNotesOverlay, ReleaseNotesSection, type ReleaseNotesInjected } from './release-notes.tsx'
 /* React 基础件走 /react 子路径：根入口必须留纯 .ts（服务端 strip-only） */
 import { DecisionLayer } from '@eterna/ui/react'
@@ -42,6 +45,13 @@ const USAGE_PANEL_ID = 'eterna-usage-stats'
 export const inject = ['slots', 'locale', 'theme', 'layout', 'uiWorkspace', 'sessions', 'configForms']
 
 const NS = 'eterna-access'
+
+/**
+ * 「技能」/「MCP 服务器」页 id(sidebar.panellist 条目 id = main keyed 槽 key)。
+ * 2026-11-26 用户裁定:两页从设置分区迁到左侧入口(与「插件」同级的整页形态)。
+ */
+const SKILLS_PANEL_ID = `${NS}.skills`
+const MCP_PANEL_ID = `${NS}.mcp-servers`
 const LOCALES: Record<string, Record<string, string>> = {
   zh: {
     'section.account': '账号',
@@ -134,14 +144,17 @@ const LOCALES: Record<string, Record<string, string>> = {
     'users.roleChangeFailed': '角色变更失败',
     'users.deleted': '用户已删除，其会话已失效',
     'users.deleteFailed': '删除失败',
-    'plugins.title': '我的插件',
     'plugins.hint': '个人插件仅本人可见可用;启停与安装即时生效,无需重启。创造模式里开发的插件,点「扫描 plugins 目录」即可导入;好用的插件可发起「转内置」给全团队使用(管理员审批,即刻生效)。',
     'plugins.empty': '还没有安装个人插件',
+    'plugins.groupInstalled': '已安装',
+    'plugins.groupInstall': '安装新插件',
+    'plugins.groupInstallHint': '扫描个人目录,或按名称安装',
+    'plugins.count': '{count} 个',
     'plugins.enabled': '已启用',
     'plugins.disabled': '已停用(未装载)',
+    'plugins.pillEnabled': '已启用',
+    'plugins.pillDisabled': '已停用',
     'plugins.promoted': '已转内置',
-    'plugins.disable': '停用',
-    'plugins.enable': '启用',
     'plugins.promote': '转内置',
     'plugins.delete': '删除',
     'plugins.deleteConfirm': '确认删除?',
@@ -153,6 +166,9 @@ const LOCALES: Record<string, Record<string, string>> = {
     'plugins.actionFailed': '操作失败',
     'plugins.mountedTools': '已装载 {count} 个工具',
     'plugins.mountFailed': '装载失败',
+    'plugins.ui': '含界面',
+    'plugins.uiLoaded': '界面已加载',
+    'plugins.uiFailed': '界面加载失败',
     'plugins.scan': '扫描 plugins 目录',
     'plugins.scanEmpty': '未发现待安装的插件目录',
     'notifications.title': '消息与审批',
@@ -189,6 +205,7 @@ const LOCALES: Record<string, Record<string, string>> = {
     'menu.copied': '已复制',
     'menu.admin': '管理员',
     ...MCP_LOCALES.zh,
+    ...SKILL_LOCALES.zh,
   },
   en: {
     'section.account': 'Account',
@@ -273,14 +290,17 @@ const LOCALES: Record<string, Record<string, string>> = {
     'users.roleChangeFailed': 'Could not change role',
     'users.deleted': 'User deleted; their sessions were revoked',
     'users.deleteFailed': 'Could not delete user',
-    'plugins.title': 'My plugins',
     'plugins.hint': 'Personal plugins are visible only to you; install, enable and disable take effect immediately without restart. Plugins developed in creator mode can be imported via "Scan plugins directory"; useful ones can be promoted for the whole team (admin approval, immediate).',
     'plugins.empty': 'No personal plugins installed',
+    'plugins.groupInstalled': 'Installed',
+    'plugins.groupInstall': 'Install a plugin',
+    'plugins.groupInstallHint': 'Scan your plugins directory or install by name',
+    'plugins.count': '{count}',
     'plugins.enabled': 'Enabled',
     'plugins.disabled': 'Disabled (not mounted)',
+    'plugins.pillEnabled': 'Enabled',
+    'plugins.pillDisabled': 'Disabled',
     'plugins.promoted': 'Promoted',
-    'plugins.disable': 'Disable',
-    'plugins.enable': 'Enable',
     'plugins.promote': 'Promote',
     'plugins.delete': 'Delete',
     'plugins.deleteConfirm': 'Confirm delete?',
@@ -292,6 +312,9 @@ const LOCALES: Record<string, Record<string, string>> = {
     'plugins.actionFailed': 'Action failed',
     'plugins.mountedTools': '{count} tools mounted',
     'plugins.mountFailed': 'Mount failed',
+    'plugins.ui': 'With UI',
+    'plugins.uiLoaded': 'UI loaded',
+    'plugins.uiFailed': 'UI failed to load',
     'plugins.scan': 'Scan plugins directory',
     'plugins.scanEmpty': 'No unregistered plugin directories found',
     'notifications.title': 'Notifications & approvals',
@@ -328,6 +351,7 @@ const LOCALES: Record<string, Record<string, string>> = {
     'menu.copied': 'Copied',
     'menu.admin': 'Admin',
     ...MCP_LOCALES.en,
+    ...SKILL_LOCALES.en,
   },
 }
 
@@ -364,6 +388,11 @@ interface AccessClientContext {
     projectionStore?(sessionId: string): {
       apply?(key: string, value: unknown, seq: number): void
     } | undefined
+    /**
+     * 上游 ClientSessions:解析 subagent 地址(参谋/子代理子会话非普通会话)。
+     * 与 ui-model-selection 的可用性门同源;旧壳缺席=不判。
+     */
+    subagentAddress?(sessionId: string): unknown
   }
   /** 设置域基础服务结构子集(link-opening.ts 消费面;服务缺席=联动跳过)。 */
   readonly configForms?: {
@@ -417,11 +446,17 @@ export function apply(ctx: AccessClientContext): () => void {
   // 会话绑定探针(2026-11-18 收尾):conversation.input.overlay(session 作用域 list)
   // 渲染 null,只把标准席位的 sessionId 写入会话桥——模型菜单/动作条据此取
   // 「真正渲染当前对话」的会话,不再只依赖 localStorage 导航快照。
+  // 2026-11-25:按上游 subagentAddress 注入子会话判定——参谋面板等**子会话**
+  // 的输入区同样渲染本槽位,若让它覆盖桥,主会话切模型会被宿主以
+  // `session/agent-busy`(owned by subagent routing)拒绝。
   const registerSessionProbe = (): void => {
     ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({
       name: 'conversation.input.overlay',
       id: `${NS}.session-probe`,
       order: 70,
+      inject: (sessionId?: string): Pick<SessionProbeProps, 'subagent'> => ({
+        subagent: isSubagentSession(ctx.sessions, sessionId),
+      }),
     }, SessionBindingProbe))
   }
   registerSessionProbe()
@@ -489,17 +524,36 @@ export function apply(ctx: AccessClientContext): () => void {
       inject: () => ({ t }),
       label: () => t('section.releaseNotes'),
     }, ReleaseNotesSection))
-    // T28(B14 个人层 UI):MCP 服务器分区——admin 见「全局/管理员目录」,
-    // 普通用户见「我的服务器」(列表/新增/编辑/删除/测试);密钥 write-only。
-    // 全局表在上游内置插件设置里,故 admin 的「全局」页签只做说明 + 原生跳转。
-    ctx.slots.inject('settings.section', () => ctx.slots.register({
-      name: 'settings.section',
-      id: `${NS}.mcp-servers`,
-      order: 42,
+    // T28(B14 个人层 UI):MCP 服务器页——admin 见「全局/管理员目录/我的服务器」,
+    // 普通用户只见「我的服务器」;密钥 write-only。2026-11-26 用户裁定从设置分区
+    // 迁到左侧入口(main + sidebar.panellist 同 key),页面形态与插件页一致。
+    ctx.slots.inject('main', () => ctx.slots.register({
+      name: 'main',
+      key: MCP_PANEL_ID,
       locale: NS,
-      inject: () => ({ t, role, openSection: (id: string) => openSettingsSection(ctx.slots, id) }),
+      inject: () => ({ t, role, configForms: ctx.configForms }),
+    }, McpServersPage))
+    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+      name: 'sidebar.panellist',
+      id: MCP_PANEL_ID,
+      order: 26,
+      locale: NS,
       label: () => t('section.mcpServers'),
-    }, McpServersSection))
+    }, McpNavIcon))
+    // 技能页(个人/共享):全员可见;个人可写,共享仅 admin 可写。同批复用左侧入口。
+    ctx.slots.inject('main', () => ctx.slots.register({
+      name: 'main',
+      key: SKILLS_PANEL_ID,
+      locale: NS,
+      inject: () => ({ t, role }),
+    }, SkillsPage))
+    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+      name: 'sidebar.panellist',
+      id: SKILLS_PANEL_ID,
+      order: 25,
+      locale: NS,
+      label: () => t('section.skills'),
+    }, SkillsNavIcon))
     // P4-T6.4/T7A(2026-11-11):消息与审批(全员);审批队列(admin)。
     // 「我的插件」(2026-11-11 第三轮)移入侧栏插件页 plugins.tab——插件管理统一入口。
     ctx.slots.inject('settings.section', () => ctx.slots.register({
@@ -597,8 +651,13 @@ export function apply(ctx: AccessClientContext): () => void {
   // - 「+ 新建会话」常驻可见(上游 hover-only CSS;access 全局样式强制)
   registerModelDrawer(ctx)
 
+  // 个人/共享 UI 插件宿主(2026-11-30):惰性等 loader/modules 服务,再拉清单热加载。
+  // 不写进静态 inject——服务缺席会让本插件整体等待激活(L10 教训)。
+  const disposeTenantUi = startTenantUi(ctx as unknown as TenantUiContext)
+
   const disposeLocaleOriginal = disposeLocale
   return () => {
+    try { disposeTenantUi() } catch { /* 尽力而为 */ }
     try { disposePluginPageRole?.() } catch { /* 尽力而为 */ }
     disposeLocaleOriginal()
   }
@@ -694,13 +753,28 @@ function registerModelDrawer(ctx: AccessClientContext): void {
     } catch { return null }
   }
 
+  /**
+   * 取触发按钮**自己所属对话**的会话 id(2026-11-25):
+   * 上游 ConversationContent 在每段对话的 body 上带 `data-conversation-session`,
+   * 模型按钮就在该 body 的 composer 里。按 DOM 最近祖先解析,参谋面板/子代理聊天
+   * 这类**嵌在同一页里的第二段对话**再怎么挂载都不会让主会话菜单拿错会话
+   * (只靠会话桥的「最后写入者」时,子会话会把桥覆盖成 `…--adviser-N`)。
+   * @param btn - 被劫持的模型触发按钮。
+   * @returns 按钮所属对话的会话 id;结构不符(旧壳/浮层外挂)时 null。
+   */
+  const sessionIdOfComposer = (btn: Element): string | null => {
+    const owner = btn.closest('[data-conversation-session]')
+    const id = owner?.getAttribute('data-conversation-session') ?? null
+    return id === '' ? null : id
+  }
+
   const attach = (): void => {
     const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '').startsWith('选择模型'))
     if (btn === undefined || btn.getAttribute('data-eterna-drawer-bound') === '1') return
     btn.setAttribute('data-eterna-drawer-bound', '1')
     btn.addEventListener('click', (e: MouseEvent) => {
       if (e.shiftKey) return // shift+click 保留上游菜单
-      const sessionId = activeSessionId() ?? readCurrentSession()
+      const sessionId = sessionIdOfComposer(btn) ?? activeSessionId() ?? readCurrentSession()
       if (sessionId === null) return
       e.stopImmediatePropagation()
       e.preventDefault()

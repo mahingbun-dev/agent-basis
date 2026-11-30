@@ -147,6 +147,7 @@ describe('T6:装载器接入后的端点即时语义', () => {
       store,
       sessionOwnerOf: () => undefined,
       readTools: () => toolsFace,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
     loader = realLoader

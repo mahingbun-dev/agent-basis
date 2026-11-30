@@ -17,8 +17,8 @@ export type IconName =
   | 'trace'
   | 'folder'
   | 'chevron-right'
-  | 'chevron-down'
   | 'chevron-left'
+  | 'chevron-down'
   | 'eye'
   | 'eye-off'
   | 'search'
@@ -53,6 +53,7 @@ export type IconName =
   | 'list'
   | 'panel-left'
   | 'panel-right'
+  | 'users'
 
 export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   /* 基座面板:半环仪表 + 指针,表达「观测/控制台」而非通用齿轮。 */
@@ -88,13 +89,12 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M9.5 6.5l5.5 5.5-5.5 5.5' } },
   ],
 
-  'chevron-down': [
-    { tag: 'path', attrs: { d: 'M6.5 9.5L12 15l5.5-5.5' } },
-  ],
-
-  /* 移动端:返回(chevron-right 的镜像;全屏面板与二级页的左上角)。 */
   'chevron-left': [
     { tag: 'path', attrs: { d: 'M14.5 6.5L9 12l5.5 5.5' } },
+  ],
+
+  'chevron-down': [
+    { tag: 'path', attrs: { d: 'M6.5 9.5L12 15l5.5-5.5' } },
   ],
 
   eye: [
@@ -216,6 +216,13 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   bell: [
     { tag: 'path', attrs: { d: 'M12 3.8a5.6 5.6 0 0 0-5.6 5.6c0 4.6-1.9 6.1-1.9 6.1h15s-1.9-1.5-1.9-6.1A5.6 5.6 0 0 0 12 3.8z' } },
     { tag: 'path', attrs: { d: 'M10.3 18.9a1.9 1.9 0 0 0 3.4 0' } },
+  ],
+  /* 任务看板·成员与邀请(57 号,2026-11-30;与 kanban 同族双人轮廓)。 */
+  users: [
+    { tag: 'circle', attrs: { cx: 9, cy: 8.5, r: 3.2 } },
+    { tag: 'path', attrs: { d: 'M3.5 19.5c0-3.1 2.5-5.2 5.5-5.2s5.5 2.1 5.5 5.2' } },
+    { tag: 'path', attrs: { d: 'M15.5 6.1a3.2 3.2 0 0 1 0 6.1' } },
+    { tag: 'path', attrs: { d: 'M17 14.6c2.1.4 3.5 2.1 3.5 4.4' } },
   ],
   /* 工作台侧栏入口(38 号 T3;原型 03 内联 SVG 落库提案)。 */
   kanban: [

@@ -1,0 +1,15 @@
+{
+  "version": "0.2.7",
+  "form": "base",
+  "capturedAt": "2026-11-29T15:29:09.055Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-market.webp": "c89ea13f24c5bd0fd25c6edb1d6f6b386746b966d456f9349836ea838b742dbe",
+    "02-market-more.webp": "3872685a39c49320f64d874b2960538f4ea59a02eace67e862011f1d250a2cb7"
+  },
+  "skipped": []
+}

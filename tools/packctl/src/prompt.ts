@@ -86,6 +86,10 @@ export const PROMPT_SCAN_WHITELIST: readonly PromptWhitelistEntry[] = [
     path: 'profiles/eterna-super/cordis.patch.yml',
     reason: 'super 双形态档(40 号 S-5)的 patch 是 base 档(eterna-web)同名提示词块的超集镜像:persona prefix 与 planning/plan-mode section 在 preset-cordis/preset-standard 两行同文复制;B13 后登记真值统一锚定 docker/profile/cordis.super.patch.yml.template(web 同源块对应 docker/profile/cordis.patch.yml.template 的注册表条目),super 侧不另立条目以免同一提示词在注册表出现双条目,两模板成对漂移由双形态同步纪律(40 号 S-5)与 form-check FORM001 挂载面看护',
   },
+  {
+    path: 'packages/domain-expert/cordis.patch.yml',
+    reason: '包内 bundle patch 是四个 profile patch 装配行的同源副本(本部署不从 dsh.profile.bundles 加载 @eterna 包):persona 真值登记 preset.domain-expert-builder.persona(锚定 docker/profile/cordis.patch.yml.template + packages/domain-expert/persona.md),此处不重复登记',
+  },
 ]
 
 /** promptScan 选项:登记真值、模板键登记与白名单均可注入(测试用;缺省=仓内既知事实)。 */

@@ -67,11 +67,12 @@ describe('T6 装载器:契约 fail-closed', () => {
       store: { allEnabledUserPlugins: () => [], sharedPlugins: () => [], getUserById: () => undefined },
       sessionOwnerOf: () => undefined,
       readTools: () => face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
   }
 
-  it('缺 package.json / 入口缺失 / main 非 JS / UI manifest / bundle manifest 全部拒载', async () => {
+  it('缺 package.json / 入口缺失 / main 非 JS / UI 工件不全 / bundle manifest 全部拒载', async () => {
     const loader = mkLoader()
     const noManifest = join(dir, 'p1'); mkdirSync(noManifest)
     expect((await loader.mount('x1', { dir: noManifest })).ok).toBe(false)
@@ -81,9 +82,16 @@ describe('T6 装载器:契约 fail-closed', () => {
     const tsMain = writeManifestOnly(join(dir, 'p3'), { main: 'index.ts' })
     const r3 = await loader.mount('x3', { dir: tsMain })
     expect(r3.ok).toBe(false); expect(r3.error).toContain('纯 JS')
-    const ui = writeManifestOnly(join(dir, 'p4'), { dsh: { client: { platform: 'web' } } })
-    const r4 = await loader.mount('x4', { dir: ui })
-    expect(r4.ok).toBe(false); expect(r4.error).toContain('dsh.client')
+    // UI 半边自 2026-11-30 起可装载;声明了但工件契约不全仍 fail-closed。
+    const uiNoExport = writeManifestOnly(join(dir, 'p4'), { dsh: { client: { platform: 'web' } } })
+    const r4 = await loader.mount('x4', { dir: uiNoExport })
+    expect(r4.ok).toBe(false); expect(r4.error).toContain('exports["./client"]')
+    const uiBadPlatform = writeManifestOnly(join(dir, 'p4b'), { dsh: { client: { platform: 'node' } } })
+    const r4b = await loader.mount('x4b', { dir: uiBadPlatform })
+    expect(r4b.ok).toBe(false); expect(r4b.error).toContain('platform')
+    const uiBadInject = writeManifestOnly(join(dir, 'p4c'), { dsh: { client: { platform: 'web', inject: 'slots' } } })
+    const r4c = await loader.mount('x4c', { dir: uiBadInject })
+    expect(r4c.ok).toBe(false); expect(r4c.error).toContain('inject')
     const bundle = writeManifestOnly(join(dir, 'p5'), { dsh: { bundle: { patch: './cordis.patch.yml' } } })
     const r5 = await loader.mount('x5', { dir: bundle })
     expect(r5.ok).toBe(false); expect(r5.error).toContain('dsh.bundle')
@@ -94,13 +102,25 @@ describe('T6 装载器:契约 fail-closed', () => {
     expect(r6.ok).toBe(false); expect(r6.error).toContain('apply')
   })
 
-  it('inject 越权拒载(仅允许缺省或 [tools])', async () => {
+  it('inject 越权拒载(仅允许 tools/http 子集)', async () => {
     const loader = mkLoader()
     const bad = join(dir, 'bad'); mkdirSync(bad)
     writeFileSync(join(bad, 'package.json'), JSON.stringify({ name: 'f', type: 'module', main: 'index.js' }))
     writeFileSync(join(bad, 'index.js'), 'export const inject = ["tools", "webServer"]\nexport function apply() {}')
     const r = await loader.mount('xb', { dir: bad })
     expect(r.ok).toBe(false); expect(r.error).toContain('inject 越权')
+    // 合法:tools/http 任意子集
+    const ok = join(dir, 'ok'); mkdirSync(ok)
+    writeFileSync(join(ok, 'package.json'), JSON.stringify({ name: 'ok', type: 'module', main: 'index.js' }))
+    writeFileSync(join(ok, 'index.js'), 'export const inject = ["tools", "http"]\nexport function apply() {}')
+    const rok = await loader.mount('xok', { dir: ok })
+    expect(rok.ok).toBe(true)
+    // 重复项也按越权拒(不静默归一)
+    const dup = join(dir, 'dup'); mkdirSync(dup)
+    writeFileSync(join(dup, 'package.json'), JSON.stringify({ name: 'dup', type: 'module', main: 'index.js' }))
+    writeFileSync(join(dup, 'index.js'), 'export const inject = ["tools", "tools"]\nexport function apply() {}')
+    const rdup = await loader.mount('xdup', { dir: dup })
+    expect(rdup.ok).toBe(false); expect(rdup.error).toContain('inject 越权')
   })
 
   it('tools 服务未就绪 = 装载器惰性(明确报错不炸)', async () => {
@@ -108,6 +128,7 @@ describe('T6 装载器:契约 fail-closed', () => {
       store: { allEnabledUserPlugins: () => [], sharedPlugins: () => [], getUserById: () => undefined },
       sessionOwnerOf: () => undefined,
       readTools: () => undefined,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
     const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
@@ -140,6 +161,7 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
       },
       sessionOwnerOf: sessionId => owners.get(sessionId),
       readTools: () => rec.face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
   })
@@ -256,6 +278,43 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     expect(loader.stateOf('user:alice:broken').mounted).toBe(false)
   })
 
+  it('同一键并发 mount 串行化:两次都成功、不留撞名残留(2026-11-30 缺陷回归)', async () => {
+    // 事故形态:bootScan 在 agentPresets 就绪时被复位重跑(plugin.ts),与上一次
+    // 仍在 await import() 的 mount 并发;两者都先 unmountKey 清账 → 后到者撞名,
+    // failMount 又用「失败记录(names 空)」覆盖成功记录 → 工具名永久泄漏
+    // (卸载/重装/重启都救不回来;本地实例实测)。
+    const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
+    const [r1, r2] = await Promise.all([
+      loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 }),
+      loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 }),
+    ])
+    expect(r1.ok, r1.error ?? '').toBe(true)
+    expect(r2.ok, r2.error ?? '').toBe(true)
+    // 只留一份活装载;旧记录的工具已被注销(不泄漏)
+    expect(registered.filter(t => !t.disposed)).toHaveLength(1)
+    expect(loader.stateOf('user:alice:hello').mounted).toBe(true)
+    // 泄漏会让后续 mount 恒撞名——这里必须能继续卸载与重装
+    loader.unmount('user:alice:hello')
+    expect(registered.filter(t => !t.disposed)).toHaveLength(0)
+    const again = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
+    expect(again.ok, again.error ?? '').toBe(true)
+  })
+
+  it('失败状态覆盖旧装载时先还账:不泄漏 takenNames(2026-11-30 回归)', async () => {
+    // 先成功装一次,再让同键 mount 因契约不合法失败——失败记录必须先把旧装载
+    // 完整回收,否则工具名永久占位,后续任何 mount 都撞名。
+    const good = writeToolPlugin(join(dir, 'good'), 'greet')
+    const first = await loader.mount('user:alice:hello', { dir: good, ownerUserId: 1 })
+    expect(first.ok, first.error ?? '').toBe(true)
+    const noManifest = join(dir, 'empty'); mkdirSync(noManifest)
+    const failed = await loader.mount('user:alice:hello', { dir: noManifest, ownerUserId: 1 })
+    expect(failed.ok).toBe(false)
+    // 旧装载已回收(disposer 执行),名字释放 → 再装合法目录可成功
+    expect(registered.every(t => t.disposed)).toBe(true)
+    const retry = await loader.mount('user:alice:hello', { dir: good, ownerUserId: 1 })
+    expect(retry.ok, retry.error ?? '').toBe(true)
+  })
+
   it('bootScan:个人 enabled 行按 owner 挂、共享 enabled 行全局挂;单插件失败不炸', async () => {
     const good = writeToolPlugin(join(dir, 'good'), 'greet')
     const bad = join(dir, 'bad'); mkdirSync(bad)
@@ -267,6 +326,7 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
       },
       sessionOwnerOf: () => undefined,
       readTools: () => recorderTools().face,
+      readAgentPresets: () => undefined,
       audit: () => {},
     })
     await expect(scanLoader.bootScan()).resolves.toBeUndefined()
@@ -281,5 +341,127 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     writeFileSync(join(weird, 'index.js'), 'export function apply(ctx) { ctx.tools.register({ name: "bad name!", execute() {} }) }')
     const r = await loader.mount('user:alice:weird', { dir: weird, ownerUserId: 1 })
     expect(r.ok).toBe(false); expect(r.error).toContain('工具名非法')
+  })
+})
+
+// ── UI 半边 + 数据面(2026-11-30)─────────────────────────────────────────────
+
+const MODULE_TOKEN = '__ETERNA_TENANT_MODULE_ID__'
+
+/** UI 插件夹具:合法客户端工件(含注册键占位符)+ 工具 + ctx.http 数据面。 */
+function writeUiPlugin(root: string, name: string, options?: {
+  clientCode?: string
+  applyBody?: string
+  manifest?: Record<string, unknown>
+}): string {
+  const dir = join(root, name)
+  mkdirSync(join(dir, 'lib'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    name,
+    version: '0.0.0',
+    type: 'module',
+    main: 'index.js',
+    exports: { '.': './index.js', './client': './lib/client.js' },
+    dsh: { client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-slots'] } },
+    ...options?.manifest,
+  }))
+  writeFileSync(join(dir, 'index.js'), [
+    'export const inject = ["tools", "http"]',
+    'export function apply(ctx) {',
+    '  ctx.tools.register({ name: "hello", execute: () => "ok" })',
+    options?.applyBody ?? '  ctx.http.register("items", async ({ args }) => ({ echo: args }))',
+    '}',
+  ].join('\n'))
+  writeFileSync(join(dir, 'lib', 'client.js'),
+    options?.clientCode ?? `window.__ModuleLoader__.load({ id: "${MODULE_TOKEN}", factory: (require) => ({ apply() {} }) })`)
+  return dir
+}
+
+describe('装载器:UI 半边与 ctx.http 数据面', () => {
+  let dir: string
+  let loader: ReturnType<typeof createTenantPluginLoader>
+
+  const store = {
+    allEnabledUserPlugins: () => [],
+    sharedPlugins: () => [],
+    getUserById: (id: number) => (id === 1
+      ? { id: 1, account: 'alice', nickname: 'alice', role: 'user' as const, passwordVersion: 1 }
+      : id === 2
+        ? { id: 2, account: 'bob', nickname: 'bob', role: 'user' as const, passwordVersion: 1 }
+        : undefined),
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'eterna-tpl-ui-'))
+    loader = createTenantPluginLoader({
+      store, sessionOwnerOf: () => undefined, readTools: () => recorderTools().face,
+      readAgentPresets: () => undefined, audit: () => {},
+    })
+  })
+  afterEach(() => { loader.dispose(); rmSync(dir, { recursive: true, force: true }) })
+
+  it('合法 UI 插件挂载:state.ui.rev / uiOf 返回工件路径', async () => {
+    const plugin = writeUiPlugin(dir, 'hello')
+    const r = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
+    expect(r.ok).toBe(true)
+    expect(r.ui?.rev).toMatch(/^[0-9a-f]{12}$/u)
+    expect(loader.stateOf('user:alice:hello').ui?.rev).toBe(r.ui?.rev)
+    const ui = loader.uiOf('user:alice:hello')
+    expect(ui?.clientPath).toBe(join(plugin, 'lib', 'client.js'))
+    expect(ui?.layer).toBe('personal')
+    expect(loader.uiOf('user:alice:hello', 'shared')).toBeUndefined()
+  })
+
+  it('UI 工件缺注册键占位符 / 路径逃逸 → 拒载', async () => {
+    const noToken = writeUiPlugin(dir, 'no-token', { clientCode: 'window.__ModuleLoader__.load({ id: "hello", factory: () => ({}) })' })
+    const r1 = await loader.mount('user:alice:no-token', { dir: noToken, ownerUserId: 1 })
+    expect(r1.ok).toBe(false); expect(r1.error).toContain(MODULE_TOKEN)
+
+    const escape = writeUiPlugin(dir, 'escape', { manifest: { exports: { '.': './index.js', './client': '../outside.js' } } })
+    writeFileSync(join(dir, 'outside.js'), `window.__ModuleLoader__.load({ id: "${MODULE_TOKEN}", factory: () => ({}) })`)
+    const r2 = await loader.mount('user:alice:escape', { dir: escape, ownerUserId: 1 })
+    expect(r2.ok).toBe(false); expect(r2.error).toContain('插件目录内')
+  })
+
+  it('数据面:属主可用、他人按不存在、共享层全员可用、卸载即 404', async () => {
+    const plugin = writeUiPlugin(dir, 'hello')
+    await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
+    const owner = { id: 1, account: 'alice' }
+    const other = { id: 2, account: 'bob' }
+
+    const mine = await loader.dispatchHttp('user:alice:hello', 'items', { a: 1 }, owner)
+    expect(mine).toEqual({ ok: true, value: { echo: { a: 1 } } })
+    expect(await loader.dispatchHttp('user:alice:hello', 'items', {}, other))
+      .toEqual({ ok: false, code: 'tenant/not-found', message: '插件未装载' })
+    expect((await loader.dispatchHttp('user:alice:hello', 'missing', {}, owner)).ok).toBe(false)
+    expect((await loader.dispatchHttp('user:alice:hello', 'items', {}, other)).ok).toBe(false)
+
+    // 转内置共享副本:任何登录用户可调
+    await loader.mount('user:alice:hello', { dir: plugin })
+    expect(await loader.dispatchHttp('user:alice:hello', 'items', { b: 2 }, other))
+      .toEqual({ ok: true, value: { echo: { b: 2 } } })
+
+    loader.unmount('user:alice:hello', 'shared')
+    loader.unmount('user:alice:hello', 'personal')
+    expect((await loader.dispatchHttp('user:alice:hello', 'items', {}, owner)).ok).toBe(false)
+  })
+
+  it('数据面:重复/非法路径与 handler 抛错都有明确结果', async () => {
+    const dup = writeUiPlugin(dir, 'dup', {
+      applyBody: '  ctx.http.register("items", () => 1)\n  ctx.http.register("items", () => 2)',
+    })
+    const rd = await loader.mount('user:alice:dup', { dir: dup, ownerUserId: 1 })
+    expect(rd.ok).toBe(false); expect(rd.error).toContain('重复注册')
+
+    const badPath = writeUiPlugin(dir, 'bad-path', { applyBody: '  ctx.http.register("../escape", () => 1)' })
+    const rb = await loader.mount('user:alice:bad-path', { dir: badPath, ownerUserId: 1 })
+    expect(rb.ok).toBe(false); expect(rb.error).toContain('路径非法')
+
+    const thrower = writeUiPlugin(dir, 'thrower', {
+      applyBody: '  ctx.http.register("boom", () => { throw new Error("kaboom") })',
+    })
+    expect((await loader.mount('user:alice:thrower', { dir: thrower, ownerUserId: 1 })).ok).toBe(true)
+    expect(await loader.dispatchHttp('user:alice:thrower', 'boom', {}, { id: 1, account: 'alice' }))
+      .toEqual({ ok: false, code: 'tenant/internal', message: 'kaboom' })
   })
 })

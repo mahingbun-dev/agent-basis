@@ -26,9 +26,12 @@ import type { Context } from '@deepseek-ai/cordis'
 // 下方 companion 身份注入钩子的监听签名依赖该声明文件进入本包 tsc 程序。
 import type {} from '@deepseek-ai/dsh-tools'
 import {
-  ADVISER_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
-  type AccessDeps, type AdviserFace, type TasksSettingsFace,
+  ADVISER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
+  handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
+  type AccessDeps, type AdviserFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
+import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
+import { handleBoardRequest, BOARD_ROUTE_PREFIX, type BoardFace } from './board-routes.ts'
 import { loadOrCreateSecret, SessionService } from './session.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
@@ -37,7 +40,14 @@ import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
-import { createTenantPluginLoader, type TenantPluginToolsFace } from './tenant-plugins.ts'
+import { installSkillsFetchRoutes } from './skills-routes.ts'
+import { mountAccessSkills } from './skills-provider.ts'
+import { SkillMarket } from './skill-market.ts'
+import { SkillStore } from './skills-store.ts'
+import { createTenantPluginLoader, type TenantPluginPresetsFace, type TenantPluginToolsFace } from './tenant-plugins.ts'
+import { listTenantUi, readTenantUiBundle } from './tenant-plugin-ui.ts'
+import { createTenantArtifacts } from './artifacts-service.ts'
+import { DOMAIN_EXPERT_PLUGIN_ID, DOMAIN_EXPERT_PRESET_ID, installPresetGuard } from './preset-guard.ts'
 import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
@@ -150,10 +160,18 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
       body: collected.data,
     }
     try {
-      // 参谋面是唯一异步路由面(服务面 Promise),走独立入口;其余全部同步。
+      // 参谋面与评测面是异步路由面(服务面 Promise),走独立入口;其余全部同步。
       const reply = pathname.startsWith(ADVISER_ROUTE_PREFIX)
         ? await handleAdviserRequest(deps, request)
-        : handleAccessRequest(deps, request)
+        : pathname.startsWith(PRESENCE_ROUTE_PREFIX)
+          ? await handlePresenceRequest(deps, request)
+          : pathname.startsWith(BOARD_ROUTE_PREFIX)
+            ? handleBoardRequest(deps, request)
+            : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
+              ? await handleSessionEvalRequest(deps, request)
+              : pathname === TENANT_PLUGIN_HTTP_ROUTE
+                ? await handleTenantPluginHttpRequest(deps, request)
+                : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       for (const [name, value] of reply.headers) res.setHeader(name, value)
       if (reply.body === undefined) res.end()
@@ -200,6 +218,34 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const mcpPersonalConfig = resolveMcpPersonalConfig(config.mcpPersonal)
       const mcpMasterKeyState = loadMcpMasterKey()
       const mcpMasterKey = mcpMasterKeyState.key
+      // ── Skill 个人/共享(2026-11-26)──────────────────────────────────────
+      // 文件系统即事实源;provider 按 cwd 解析账号挂进 ctx.skills(见 skills-provider.ts)。
+      // 初始化失败只降级(管理面 503 帧、provider 不挂),绝不阻断 boot。
+      const skillLogger = { warn: (message: string): void => { console.warn(message) } }
+      const skillStore = new SkillStore({ tenantRoot, accessDir: dir, logger: skillLogger })
+      // 技能市场(2026-11-26):来源表落 access 数据目录;内置 SkillHub 恒在。
+      // ETERNA_SKILL_MARKET_HTTP_HOSTS = http 来源白名单(内网/测试;缺省只允许 https)。
+      const skillMarket = new SkillMarket({
+        accessDir: dir,
+        httpHosts: (process.env.ETERNA_SKILL_MARKET_HTTP_HOSTS ?? '')
+          .split(',').map(item => item.trim().toLowerCase()).filter(item => item !== ''),
+        logger: skillLogger,
+      })
+      // 共享目录不可用(只读卷/权限)时管理面返回 503,provider 不挂——绝不把自己的
+      // "空观测"当成权威目录覆盖模型侧 last-good catalog(见 skills-provider list)。
+      const skillsRuntime = skillStore.available
+        ? mountAccessSkills(ctx, {
+          store: skillStore,
+          tenantRoot,
+          isAccount: (account: string): boolean => store.userIdByAccount(account) !== undefined,
+          // 活会话硬身份:scope 里的 sessionId → 账本归属账号;冷会话回退 cwd。
+          accountOfSession: (sessionId: string): string | undefined => {
+            const owner = store.sessionOwner(sessionId)
+            return owner === undefined ? undefined : store.getUserById(owner)?.account
+          },
+          logger: skillLogger,
+        })
+        : { invalidate(): void { /* 存储不可用:无 provider 可失效 */ }, mounted: false }
       const mcpRuntime = mountPersonalMcp(ctx, {
         store,
         sessionOwnerOf: (id: string) => store.sessionOwner(id),
@@ -243,6 +289,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // register 面(区别于 companion 的 executable 面):本插件已 inject 'tools',
         // 属性直取不触发 get trap;仍留 undefined 兜底(companion readToolsService 同款宽松)。
         readTools: () => (ctx as unknown as { readonly tools?: TenantPluginToolsFace }).tools,
+        // 个人预设注册表(2026-11-30):声明 dsh.presets 的包必需;未就绪时拒载并
+        // 由补扫钩子重试(bootScan 在 agentPresets 就绪后再跑一次)。
+        readAgentPresets: () => ctx.reflect.get('agentPresets', false) as TenantPluginPresetsFace | undefined,
         audit,
       })
       let bootScanStarted = false
@@ -302,6 +351,36 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         approvalBridge,
         questionBridge,
         releaseNotes,
+        // 个人/共享 UI 插件接入面(2026-11-30):清单/工件/数据面。归属判定统一在
+        // access(会话 → 用户);装载器只认已确认身份(见 tenant-plugin-ui.ts 头注)。
+        tenantPlugins: {
+          list: (userId: number) => {
+            // UI-only 插件没有工具调用可触发补扫;清单请求本身就是「tools 已就绪」的
+            // 明确信号(浏览器已登录取数据),补一次 bootScan(幂等、异步,首次可能空表)。
+            ensureBootScan()
+            return listTenantUi(
+              {
+                userPluginsOfOwner: ownerId => store.userPluginsOfOwner(ownerId),
+                userPluginOwner: target => store.userPluginOwner(target),
+                sharedPlugins: () => store.sharedPlugins(),
+              },
+              { uiOf: (pluginId, layer) => pluginLoader.uiOf(pluginId, layer) },
+              userId,
+            )
+          },
+          bundle: (pluginId: string, userId: number) => readTenantUiBundle(
+            {
+              userPluginsOfOwner: ownerId => store.userPluginsOfOwner(ownerId),
+              userPluginOwner: target => store.userPluginOwner(target),
+              sharedPlugins: () => store.sharedPlugins(),
+            },
+            { uiOf: (pluginId2, layer) => pluginLoader.uiOf(pluginId2, layer) },
+            pluginId,
+            userId,
+          ),
+          http: (pluginId: string, path: string, args: unknown, user: { readonly id: number; readonly account: string }) =>
+            pluginLoader.dispatchHttp(pluginId, path, args, user),
+        },
         // tasks 设置面(2026-11-19 任务设置分区):反射键 'tasks' 现读(ctx.provide('tasks', runtime)
         // 的服务;ephemeral/装配竞态下缺席 → 端点 503)。三键齐备才算就绪(结构校验 fail-closed,
         // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。
@@ -324,9 +403,41 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             ? raw as unknown as AdviserFace
             : undefined
         },
+        // 实时评测服务面(2026-11-25,56 号 P0):反射键 'eternaSessionEval' 现读
+        // (@eterna/session-eval 的 mountSessionEval provide 的 SessionEvalService;
+        // 插件未装载 → 端点 503)。只认 snapshot 一个方法(结构校验 fail-closed;
+        // access 不 import session-eval)。
+        sessionEval: (): SessionEvalFace | undefined => {
+          const raw = ctx.reflect.get('eternaSessionEval', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.snapshot === 'function'
+            ? raw as unknown as SessionEvalFace
+            : undefined
+        },
+        // 会话协作服务面(2026-11-27 P2):反射键 'eternaPresence' 现读
+        // (@eterna/presence 的 provide;插件未装载 → 端点 503)。只认 roster/
+        // sendMessage 两个方法做结构校验(fail-closed;access 不 import presence)。
+        presence: (): PresenceFace | undefined => {
+          const raw = ctx.reflect.get('eternaPresence', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.roster === 'function' && typeof raw.sendMessage === 'function'
+            ? raw as unknown as PresenceFace
+            : undefined
+        },
+        // 任务看板服务面(2026-11-30):反射键 'eternaBoard' 现读(插件未装载 → 503)。
+        // 只认 snapshot/quickAdd 两个方法做结构校验(fail-closed;access 不 import board)。
+        board: (): BoardFace | undefined => {
+          const raw = ctx.reflect.get('eternaBoard', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.snapshot === 'function' && typeof raw.quickAdd === 'function'
+            ? raw as unknown as BoardFace
+            : undefined
+        },
         // B14:登出即摘除个人 MCP live scope(50 §3.4.3 生命周期接线;失败由
         // routes 侧 try/catch 吃掉,不影响登出)。
         onLogout: (user): void => { void mcpRuntime.disposeUser(user.id) },
+        // Skill:删除用户时清掉其个人技能与共享资源缓存(避免同账号重建继承旧技能)。
+        onUserDeleted: (user): void => { skillStore.removeUserRoots(user.account) },
       }
       // 答者随插件卸载解除;disposers 数组在下方 createNodeHandler 后才初始化(TDZ),
       // 故先留柄、落数组时统一收编。on 注册面走结构面 cast(cordis on 具体重载不进桥)。
@@ -582,6 +693,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             store.recordSession(sessionId, ownerId, workspaceId)
           },
           userIdByAccount: (account: string) => store.userIdByAccount(account),
+          // A3(2026-11-30):站内通知窄写面——任务看板的到期/逾期提醒落在这里
+          // (通知中心在设置分区,产品不新建第二套 toast/通知系统)。
+          notify: (userId: number, kind: string, message: string): void => {
+            store.notificationInsert(userId, kind, message)
+          },
         }))
       }
       // 历史首屏窗口钳制(2026-11-24):上游客户端把每次历史请求写死在 500 条消息 /
@@ -624,6 +740,48 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
         ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
       }, ctx.connection))
+      // ── 租户产物服务(2026-11-30):domain-expert 等 Tier1 插件经进程内服务面消费
+      // 「会话 → 用户根/插件根 / 安装个人插件 / 我的插件列表」,不 import access 内部
+      // 模块(铁律 T2 的服务面口径;presence 的 eternaPresence 同款)。
+      try {
+        const disposeArtifacts = ctx.provide('eternaTenantArtifacts', createTenantArtifacts({
+          tenantDeps: {
+            store,
+            session,
+            reflect: ctx.reflect,
+            tenantRoot,
+            audit,
+            pluginLoader,
+            ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
+          },
+          loader: pluginLoader,
+          audit,
+        }))
+        if (typeof disposeArtifacts === 'function') disposers.push(disposeArtifacts)
+      } catch (error) {
+        audit({
+          kind: 'access.tenant',
+          detail: { action: 'artifacts.provide.failed', error: error instanceof Error ? error.message : String(error) },
+        })
+      }
+      // ── 个人预设租户守卫(2026-11-30):上游 agentPresets 的 roster 是全局的,
+      // 个人包注册的 user:<userId>:<slug> 必须在这里过滤/拒选/拒读(见 preset-guard.ts)。
+      // agentPresets 就绪后再跑一次 bootScan(声明 dsh.presets 的包需要它)。
+      ctx.inject(['agentPresets'], (inner) => {
+        const face: unknown = inner.reflect.get('agentPresets', false)
+        disposers.push(installPresetGuard(face, {
+          sessionOwnerOf: (id: string) => store.sessionOwner(id),
+          // 领域专家开发助手在恒灵插件页签被停用/删除 → 预设取消(58 号 §9):
+          // roster 隐藏 + select/mount 回退部署默认,存量会话恢复切标准模式。
+          presetUnavailable: (presetId: string) => presetId === DOMAIN_EXPERT_PRESET_ID
+            && (store.isPluginDisabled(DOMAIN_EXPERT_PLUGIN_ID) || store.isPluginRemoved(DOMAIN_EXPERT_PLUGIN_ID)),
+          audit,
+        }))
+        // 注册表后到:重跑 bootScan,补挂声明 dsh.presets 的包(首次扫描时可能因
+        // 注册表缺席被记为失败;bootScanStarted 一次性闸门必须在这里复位)。
+        bootScanStarted = false
+        ensureBootScan()
+      })
       // ── B14 个人 MCP 五端点(2026-11-20,T26/T27 接线;54 §13.4 第 4 条):
       // 与租户守卫同一登录门/信封/401 帧(installMcpPersonalFetchRoutes 内部实现,
       // 不 import tenant.ts——tenant 属 T25 车道)。serverName 保留面取当前工具名
@@ -658,6 +816,23 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           const account = store.getUserById(userId)?.account
           return account === undefined ? undefined : join(tenantRoot, account)
         },
+      }, {
+        fetch: ctx.connection.fetch,
+        onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
+      }))
+      // ── Skill 七端点(2026-11-26):个人+共享管理;同登录门/信封/401 帧,
+      // 前缀 /api/skills-manage(不遮蔽上游 session 级 skills/list Remote)。
+      disposers.push(installSkillsFetchRoutes({
+        skills: skillStore,
+        session,
+        audit,
+        runtime: skillsRuntime,
+        userOf: (userId: number) => {
+          const user = store.getUserById(userId)
+          return user === undefined ? undefined : { account: user.account, role: user.role }
+        },
+        passwordVersionOf: (userId: number) => store.getPasswordVersion(userId),
+        market: skillMarket,
       }, {
         fetch: ctx.connection.fetch,
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },

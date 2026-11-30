@@ -16,26 +16,33 @@
  * `启用 {name}`),以及页面根 `[data-plugin-panel]`。样式同口径见 styles.ts。
  *
  * 只读白名单要放过的:「刷新」(纯读,aria-label=`刷新`);「我的插件」页签是
- * 我方自绘内容,不在 `[data-plugin-panel]` 内,天然不受影响。
+ * 我方自绘内容,但页签内容**渲染在 `[data-plugin-panel]` 内**,所以它上面
+ * 本人可操作的写控件(个人层启停开关)必须带 `data-eterna-personal-control`
+ * 显式豁免,否则会被当成上游写控件拦掉(2026-11-30 卡片化时踩中)。
  */
 
 /** 角色标记属性(写在 `<html>` 上;样式表按它分流)。 */
 export const ROLE_ATTRIBUTE = 'data-eterna-access-role'
 
+/** 本人可操作控件的豁免标记(个人层启停开关;switch.tsx 直接引用本常量)。 */
+export const OWN_CONTROL_ATTRIBUTE = 'data-eterna-personal-control'
+
 /** 写控件选择器(非 admin 一律拦截)。`[data-plugin-panel]` 限定在插件页主面板内,
- *  不误伤 sidebar/settings 里的其它 role=switch(例如记忆/任务设置的自绘开关)。 */
-const WRITE_CONTROLS: readonly string[] = [
-  '[data-plugin-panel] button[role="switch"]',
-  '[data-plugin-panel] button[aria-label^="添加插件"]',
-  '[data-plugin-panel] button[aria-label^="选择添加插件方式"]',
-  '[data-plugin-panel] button[aria-label^="卸载 "]',
-  '[data-plugin-panel] button[aria-label^="更新 "]',
+ *  不误伤 sidebar/settings 里的其它 role=switch(例如记忆/任务设置的自绘开关);
+ *  带本人豁免标记的控件一并排除(「我的插件」页签的启停开关)。
+ *  导出供测试与样式表同源对账,避免选择器各写一份后漂移。 */
+export const WRITE_CONTROL_SELECTORS: readonly string[] = [
+  `[data-plugin-panel] button[role="switch"]:not([${OWN_CONTROL_ATTRIBUTE}])`,
+  `[data-plugin-panel] button[aria-label^="添加插件"]:not([${OWN_CONTROL_ATTRIBUTE}])`,
+  `[data-plugin-panel] button[aria-label^="选择添加插件方式"]:not([${OWN_CONTROL_ATTRIBUTE}])`,
+  `[data-plugin-panel] button[aria-label^="卸载 "]:not([${OWN_CONTROL_ATTRIBUTE}])`,
+  `[data-plugin-panel] button[aria-label^="更新 "]:not([${OWN_CONTROL_ATTRIBUTE}])`,
 ]
 
 /** 一次点击/按键的目标是否落在写控件上。 */
 export function isWriteControl(target: EventTarget | null): boolean {
   if (target === null || typeof (target as Element).closest !== 'function') return false
-  return WRITE_CONTROLS.some(selector => (target as Element).closest(selector) !== null)
+  return WRITE_CONTROL_SELECTORS.some(selector => (target as Element).closest(selector) !== null)
 }
 
 /** 安装只读守卫;返回卸载函数(幂等:重复安装只在最后 dispose 时摘除)。

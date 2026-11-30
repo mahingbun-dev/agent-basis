@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(18 条:preset 层 6 / 领域层 4 / 运行时层 6 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline)
+## 对账清单(22 条:preset 层 7 / 领域层 4 / 运行时层 9 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)与 preset.domain-expert-builder.persona)
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -42,6 +42,7 @@
 | preset.cordis.agent-instructions | preset 层 | patch 值型 | @deepseek-ai/dsh-agent-instructions | docker/profile/cordis.patch.yml.template:228 | exempt | immediate-new-session |
 | preset.cordis.plan-mode.section | preset 层 | patch 值型 | @deepseek-ai/dsh-plan-mode | docker/profile/cordis.patch.yml.template:262-273 | exempt | immediate-new-session |
 | preset.cordis.time-context | preset 层 | **不登记**(2026-11-11 用户裁定:工作室只展示拥有提示词文本的插件;原行锚点只读型行保留注记) | @deepseek-ai/dsh-time-context | docker/profile/cordis.patch.yml.template:229-230 | — | — |
+| preset.domain-expert-builder.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:845 packages/domain-expert/persona.md:1 | exempt | immediate-new-session |
 | domain.event-planning.persona-prefix | 领域层 | patch 值型 | @event/pack | packs/event-planning/cordis.patch.yml:12-17 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.event-planning.persona-md | 领域层 | patch 值型 | @event/pack | packs/event-planning/persona.md:1-31 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.industrial-analysis.persona-prefix | 领域层 | patch 值型 | @industrial-analysis/pack | packs/industrial-analysis/cordis.patch.yml:12-19 | required(eterna.red-lines.industrial-analysis) | not-composed-anywhere |
@@ -50,8 +51,11 @@
 | runtime.memory.search-prefix | 运行时层 | 运行时注入型 | @eterna/memory | packages/memory/src/tools.ts:59,223,409 | exempt | runtime-rebuilt |
 | runtime.glue.memory-plugin | 运行时层 | 运行时注入型 | @eterna/glue | packages/glue/src/plugins/memory-plugin.ts:112,177 | exempt | runtime-rebuilt |
 | runtime.tasks.active-tickets | 运行时层 | 运行时注入型 | @eterna/tasks | packages/tasks/src/session/sections.ts:44,50 packages/tasks/src/plugin.ts:1054 | exempt | runtime-rebuilt |
-| runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:56,58 | exempt | runtime-rebuilt |
+| runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:60,62 | exempt | runtime-rebuilt |
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
+| runtime.basis.skills-catalog | 运行时层 | 运行时注入型 | @basis/skills | packages/skills/src/plugin.ts:23,79,82 | exempt | runtime-rebuilt |
+| runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
+| runtime.board.discipline | 运行时层 | 运行时注入型 | @eterna/board | packages/board/src/section.ts:16,19,24 packages/board/src/plugin.ts:156 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
 | meta.studio.ai-review | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/review.md:1-34 | exempt | not-composed-anywhere |
 
@@ -157,10 +161,10 @@
 
 - **required(6 条)**:全部 persona 类条目(两预设 persona、两包 personaPrefix
   与 persona.md)——写链路必检红线锚点,防「编辑把 safety rails 删掉」。
-- **exempt(11 条)**:plan-mode.section×2、agent-instructions×2、运行时 section×2
-  (memory index / tasks active-tickets)、glue 装载点×1、召回前缀×1(M-M1 T5 新增,
-  非 persona 读取纪律行)、v1 agent-loop×1(rc.5 B13 新增,非 persona 装配消费点)、
-  元提示词×2——非 persona
+- **exempt(13 条)**:plan-mode.section×2、agent-instructions×2、运行时 section×4
+  (memory index / tasks active-tickets / board discipline)、glue 装载点×1、召回前缀×1
+  (M-M1 T5 新增,非 persona 读取纪律行)、v1 agent-loop×1(rc.5 B13 新增,非 persona
+  装配消费点)、元提示词×2——非 persona
   条目不做红线检查,防止 T1.6 把 `RED_LINE_RULES` 错配到
   全部条目。(原 time-context×2 随 2026-11-11 不登记裁定移出本清单。)
 - required 条目带规则集 id:`eterna.red-lines.standard` = `validator.ts`
