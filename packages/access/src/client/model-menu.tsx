@@ -29,6 +29,7 @@ import { Icon } from '@eterna/ui/icons'
 import { biasLabel, biasVisible } from './bias-view.ts'
 import { TwoClickButton } from './confirm-button.tsx'
 import { fuzzyMatch, normalizeQuery, stepIndex } from './model-search.ts'
+import { findModelTrigger } from './model-trigger.ts'
 import { IMAGE_GEN_PRESET_ID, VIDEO_GEN_PRESET_ID, filterModelCatalogForPreset } from '../model-catalog.ts'
 
 /** typert RPC 同构信封(POST /api/session/<method>)。 */
@@ -294,7 +295,10 @@ export function ModelMenu(props: ModelMenuOwner): React.JSX.Element {
         : (value ?? {})
       const gs = filtered.groups ?? []
       setGroups(gs)
-      const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') || '').startsWith('选择模型'))
+      // 回填当前项:按钮 aria 的「当前 X」只在已选模型时存在;空会话是「请选择模型」
+      // 无当前项 ⇒ modelMatch 为空串,下面按过滤后首个模型定位(顶栏 chip 文案同步
+      // 由上游负责)。谓词走 model-trigger.ts,与劫持挂载同一口径(2026-12-01)。
+      const btn = findModelTrigger()
       const aria = btn?.getAttribute('aria-label') ?? ''
       const modelMatch = /当前 ([^，]+)/.exec(aria)?.[1]?.trim() ?? ''
       const effortMatch = /推理等级 ([^，\s]+)/.exec(aria)?.[1]?.trim() ?? ''
