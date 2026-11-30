@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>恒灵</title>
+<!--
+  占位本地包(cap sync 要求 webDir 存在)。
+
+  原生壳的实际内容是远端产品源(capacitor.config.ts 的 server.url)——本文件
+  只在两种情况下被看到:server.url 未配置(错误构建)或 WebView 首次导航前的一瞬。
+
+  刻意保持极简:它不实现任何产品功能(铁律:功能一律走产品内的 dsh 插件),
+  只说明「请通过产品地址使用」,避免在壳里长出第二套 UI。
+-->
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; place-items: center; padding: 24px;
+    background: #f4f2ec; color: #1b1e1c;
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+    text-align: center;
+  }
+  @media (prefers-color-scheme: dark) { body { background: #14171a; color: #e9e6dd; } }
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 8px; }
+  p { margin: 0; max-width: 30em; opacity: .7; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>恒灵</h1>
+    <p>正在连接产品服务。若长时间停留在此页,请确认已通过正确地址构建安装包。</p>
+  </main>
+</body>
+</html>

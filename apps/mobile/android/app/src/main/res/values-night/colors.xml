@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  深色模式的基础色(56 号 §10)。
+
+  与 packages/ui/src/tokens.ts 深色块同值:et-bg #14171a / et-surface #1d211f /
+  et-accent #7fb2bd。系统处于深色时,启动画面与状态栏用这组,避免亮底闪一下
+  再变深(v4 温润如玉的深色是墨玉,不是纯黑)。
+
+  注意:XML 注释内不能出现双连字符,故注释以令牌名(不带前缀)指代。
+-->
+<resources>
+    <color name="eternaCanvas">#14171a</color>
+    <color name="eternaSurface">#1d211f</color>
+    <color name="eternaAccent">#7fb2bd</color>
+
+    <color name="colorPrimary">#7fb2bd</color>
+    <color name="colorPrimaryDark">#14171a</color>
+    <color name="colorAccent">#7fb2bd</color>
+</resources>

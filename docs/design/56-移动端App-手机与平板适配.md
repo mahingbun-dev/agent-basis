@@ -201,3 +201,45 @@
 - **门禁**：`mobile-baseline` 并入 CI 证据链（视口矩阵 + 44 探针 + 溢出断言）。
 - **原生壳 `apps/mobile`（Capacitor，内部分发）**：内置服务器地址、品牌图标 / 启动图、
   状态栏与键盘配置、文件选择与相机、返回键桥接。需本机装 Xcode + Android Studio 后验收。
+
+## 11. 阶段 4 实施记录（原生壳，2026-11-30）
+
+`apps/mobile`（`@eterna/app-mobile`）**刻意不加入 pnpm workspace**：Capacitor 的 iOS 侧
+用 SPM 引用 `node_modules` 里的本地包（相对路径），Android 侧 Gradle 需要真实目录，pnpm
+的符号链接布局会让两套原生构建系统解析错乱。该目录用独立 npm 与 `package-lock.json`。
+
+**形态 = WebView 直接加载产品源**（`server.url`），不打包 Web 客户端。这是「功能完全
+一致」的唯一实现路径：产品是同一套 Web 客户端（约 50 个上游 UI 插件 + 13 个自研插件面），
+原生重写承载不了；打包进壳则服务端每次升级、插件每次装卸都要重发 App。同源加载让 Cookie
+是第一方上下文，WebSocket 与鉴权链路零改造（服务端没有 CORS，跨域方案不成立）。
+
+构建实测（2026-11-30，macOS 27.2 / Xcode 27.2 / JDK 21 / Android SDK 36）：
+
+| 平台 | 产物 | 结果 |
+| --- | --- | --- |
+| Android | `app-debug.apk` 4.5 MB | ✅ BUILD SUCCESSFUL |
+| iOS | `App.app` 5.6 MB（arm64 + x86_64） | ✅ BUILD SUCCEEDED |
+| 模拟器启动（iOS 18 Pro / Android medium_phone） | v4 登录页完整渲染 | ✅ 见下方网络说明 |
+
+**本机三个工具链坑（已在 `apps/mobile/README.md` 与脚本注释中记录处置）**：
+
+1. Android Studio 自带 JBR 是 JDK 25（class file 69），Gradle 8.14.3 的 Groovy 不支持
+   → 用 Temurin JDK 21。另：`~/.gradle` 目录不存在时 Gradle wrapper 锁文件会抛
+   `IOException: Operation not supported`（报错信息误导，实际是父目录缺失）。
+2. SwiftPM 下载 Capacitor 的两个 `binaryTarget`（`Capacitor.xcframework.zip` /
+   `Cordova.xcframework.zip`，托管 GitHub Releases）**永久挂起**：无网络活动、0% CPU，
+   `xcodebuild` 表现为卡在 `Resolve Package Graph`。同一 URL 用 curl 数秒完成，是本机
+   SwiftPM/URLSession 对该重定向链的兼容问题。
+   处置 `scripts/spm-mirror.mjs`：curl 预下载（按上游 `Package.swift` 的 checksum 自检）→
+   回环 HTTP 服务 → 用 SwiftPM 官方 `SWIFTPM_MIRROR_CONFIG` 只重定向这两个 releases 直链。
+   checksum 仍由 SwiftPM 校验，内容无法替换；不修改任何被跟踪文件。
+3. `android.webContentsDebuggingEnabled` 刻意不写：Capacitor 缺省值是 `isDebug`
+   （`CapConfig.java:286`），显式 `false` 会把 debug 包的远程调试也关掉。
+
+**网络边界（实测结论，非缺陷）**：Android 模拟器的 WebView TLS 栈访问生产源
+`https://eternity-electricity.cn:3210` 报 `ERR_CONNECTION_CLOSED`，同机 curl 也出现
+`TLS unexpected eof`（TCP 可连、模拟器与 iOS 均正常）。把包改为指向本地实例
+（`http://10.0.2.2:3237`，`ETERNA_APP_ALLOW_CLEARTEXT=1` 仅联调）后登录页完整渲染，
+证明壳链路本身无问题。**真机验收时需确认生产源在该网络下可达**。
+
+未做（56 号 §12 的待决定项，均不阻塞分发）：推送通知、保持登录、生物锁、系统分享。

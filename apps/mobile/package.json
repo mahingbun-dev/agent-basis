@@ -1,0 +1,31 @@
+{
+  "name": "@eterna/app-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "恒灵·EternaAgent 移动端原生壳(Capacitor)。内部分发:WebView 直接加载产品源,保持同源,Cookie 与 WebSocket 鉴权链路不变(56 号 §10)。本目录刻意不加入 pnpm workspace——Gradle 与 CocoaPods 无法在 pnpm 的符号链接布局下工作(详见 README.md)。",
+  "type": "module",
+  "scripts": {
+    "config:check": "node scripts/check-config.mjs",
+    "assets": "capacitor-assets generate --iconBackgroundColor '#f4f2ec' --splashBackgroundColor '#f4f2ec'",
+    "sync": "npm run config:check && cap sync",
+    "build:android": "npm run config:check && cap sync android && cd android && ./gradlew assembleDebug",
+    "build:ios": "node scripts/build-ios.mjs",
+    "run:android": "npm run config:check && cap run android",
+    "run:ios": "npm run config:check && cap run ios",
+    "spm:mirror": "node scripts/spm-mirror.mjs serve"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.3",
+    "@capacitor/app": "8.1.2",
+    "@capacitor/core": "8.6.3",
+    "@capacitor/haptics": "8.0.2",
+    "@capacitor/ios": "8.6.3",
+    "@capacitor/keyboard": "8.0.6",
+    "@capacitor/status-bar": "8.0.4"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "4.0.0",
+    "@capacitor/cli": "8.6.3",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Base application theme. -->
+    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+        <!-- Customize your theme here. -->
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
+    </style>
+
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:background">@null</item>
+        <!-- 状态栏:与页面画布同色,内容延伸到状态栏下由 Web 层
+             env(safe-area-inset-top) 承担内距(56 号 §3)。深色资源在
+             values-night 同键覆盖,DayNight 主题自动跟随系统。 -->
+        <item name="android:statusBarColor">@color/eternaCanvas</item>
+        <item name="android:navigationBarColor">@color/eternaCanvas</item>
+        <!-- 浅色画布配深色图标;深色模式由 StatusBar 插件在运行时翻转
+             (Web 层不感知系统主题变化,只在页面加载时发一次)。 -->
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">@drawable/splash</item>
+        <!-- 启动画面窗口背景必须与首屏画布同色:否则冷启会先白闪再变宣纸。 -->
+        <item name="windowSplashScreenBackground">@color/eternaCanvas</item>
+    </style>
+</resources>

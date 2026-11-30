@@ -1,0 +1,30 @@
+# 原生壳的构建产物与依赖(不进仓库)
+#
+# 本目录刻意不在 pnpm workspace 内,所以根 .gitignore 的 node_modules/ 与 lib/
+# 规则在这里同样生效,但原生工具链会产生自己的一批目录,需要单独声明。
+
+node_modules/
+package-lock.json
+
+# Capacitor / Xcode / Gradle 产物
+build/
+.build/
+DerivedData/
+Podfile.lock
+Pods/
+.gradle/
+local.properties
+*.xcuserstate
+xcuserdata/
+
+# cap sync 会把 web-dist 复制进各平台工程(源在 web-dist/,复制品不入库)
+android/app/src/main/assets/public/
+ios/App/App/public/
+android/app/src/main/assets/capacitor.config.json
+ios/App/App/capacitor.config.json
+
+# 图标生成器的中间产物(源图在 assets/,生成结果已落到各平台资源目录)
+icons/
+
+# SPM 本地镜像(内容寻址工件,由 scripts/spm-mirror.mjs 预下载)
+.swiftpm/
