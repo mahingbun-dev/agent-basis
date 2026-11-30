@@ -1,0 +1,154 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "release-notes",
+      "file": "01-release-notes.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "waitFor": "[data-eterna-release-notes] .ern-scrim",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "evalJs": "(() => { const d = document.querySelector('[data-eterna-release-notes] .ern-dialog'); const f = document.querySelector('[data-eterna-release-notes] .ern-foot'); const c = document.querySelector('[data-eterna-release-notes] .ern-close'); const r = el => { if (el === null) return null; const b = el.getBoundingClientRect(); return { y: Math.round(b.y), bottom: Math.round(b.bottom), w: Math.round(b.width) } }; return JSON.stringify({ vh: innerHeight, dialog: r(d), foot: r(f), close: r(c), footVisible: f !== null && f.getBoundingClientRect().bottom <= innerHeight + 1 }) })()"
+        }
+      ]
+    },
+    {
+      "id": "promote",
+      "file": "02-promote.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "seedPlugin": {
+            "name": "weekly-report",
+            "template": "packages/brand/skills/dsh-doc/templates/personal-ui"
+          }
+        },
+        {
+          "evalJs": "(async () => { const r = await fetch('/api/my-plugins/install', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/install', payload: { args: { request: { name: 'weekly-report', dir: 'weekly-report' } } } }) }); const b = await r.json(); return JSON.stringify({ install: b?.result?.ok ?? false }) })()"
+        },
+        {
+          "evalJs": "(async () => { const frame = await fetch('/api/my-plugins/list', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/list', payload: { args: {} } }) }).then(r => r.json()); const items = frame?.result?.value?.items ?? []; const hit = items.find(i => (i.pluginId ?? '').includes('weekly-report')); if (hit === undefined) return JSON.stringify({ found: false, ids: items.map(i => i.pluginId) }); const res = await fetch('/api/my-plugins/promote-direct', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/promote-direct', payload: { args: { request: { pluginId: hit.pluginId } } } }) }).then(r => r.json()); return JSON.stringify({ found: true, pluginId: hit.pluginId, promoteOk: res?.result?.ok ?? false, promoteErr: res?.result?.error?.message ?? null }) })()"
+        },
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"插件\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "click": {
+            "role": "tab",
+            "name": "我的插件"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-plugin-promoted=\"true\"]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "已转内置",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1200
+        }
+      ]
+    },
+    {
+      "id": "safe-copy",
+      "file": "03-safe-copy.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "seedPlugin": {
+            "name": "meeting-notes",
+            "template": "packages/brand/skills/dsh-doc/templates/personal-ui"
+          }
+        },
+        {
+          "evalJs": "(async () => { const r = await fetch('/api/my-plugins/install', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'shots-' + Math.random().toString(36).slice(2), method: 'my-plugins/install', payload: { args: { request: { name: 'meeting-notes', dir: 'meeting-notes' } } } }) }); const b = await r.json(); return JSON.stringify({ install: b?.result?.ok ?? false }) })()"
+        },
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "nav button[aria-label=\"插件\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "click": {
+            "role": "tab",
+            "name": "我的插件"
+          }
+        },
+        {
+          "waitFor": "[data-eterna-my-plugins]",
+          "timeout": 20000
+        },
+        {
+          "waitForText": "转内置",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1200
+        }
+      ]
+    }
+  ]
+}
