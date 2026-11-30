@@ -35,15 +35,15 @@ import type {
   TaskSource,
   TaskStatus,
 } from './types.ts'
-import { addDays, isValidYmd, parseQuickAdd, ymd } from './parse.ts'
-import { dueReminders, occurrenceDates } from './recurring.ts'
+import { addDays, isValidTime, isValidYmd, parseQuickAdd, ymd } from './parse.ts'
+import { dueReminders, nextOccurrence } from './recurring.ts'
 import { openBoardDb } from './store/schema.ts'
 import { assertAccountName, defaultTenantRoot, personalDbPath, sharedDbPath } from './store/paths.ts'
 import { SharedStore, INVITE_TTL_MS } from './store/shared.ts'
 import { TaskStore } from './store/tasks.ts'
 
-/** 重复物化窗口(天)。 */
-export const OCCURRENCE_WINDOW_DAYS = 60
+/** 快照窗口(天;只影响日程读取,重复任务不再物化)。 */
+export const SNAPSHOT_WINDOW_DAYS = 60
 
 /** 个人库连接缓存上限(超出关最久未用)。 */
 const PERSONAL_STORE_CAP = 8
@@ -85,6 +85,26 @@ function normalizeDay(value: string | null | undefined, field: string): string |
   if (value === undefined || value === null || value === '') return null
   if (!isValidYmd(value)) throw new BoardFailure('invalid', `${field}不是合法日期(需要 YYYY-MM-DD)`)
   return value
+}
+
+/** 校验时刻字段(空串归一为 null;必须 `HH:MM`)。 */
+function normalizeTime(value: string | null | undefined, field: string): string | null {
+  if (value === undefined || value === null || value === '') return null
+  if (!isValidTime(value)) throw new BoardFailure('invalid', `${field}不是合法时刻(需要 HH:MM)`)
+  return value
+}
+
+/** 两个日期相差的天数(a − b)。 */
+function dayGap(a: string, b: string): number {
+  return Math.round((Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000)
+}
+
+/** 日期平移(保持"排期 → 截止"跨度时用;输入非法抛 invalid)。 */
+function shiftDay(value: string, days: number): string {
+  const date = new Date(`${value}T00:00:00Z`)
+  if (Number.isNaN(date.getTime())) throw new BoardFailure('invalid', `${value}不是合法日期`)
+  date.setUTCDate(date.getUTCDate() + days)
+  return date.toISOString().slice(0, 10)
 }
 
 /** 校验标题。 */
@@ -258,7 +278,7 @@ export class BoardService {
    *
    * @param actor - 操作者。
    * @param input.boardId - null = 个人空间。
-   * @param input.from / input.to - 窗口(日程与重复物化);缺省今天起 60 天。
+   * @param input.from / input.to - 窗口(只影响日程读取);缺省今天起 60 天。
    */
   snapshot(actor: Actor, input: {
     readonly boardId?: string | null
@@ -267,11 +287,11 @@ export class BoardService {
   } = {}): BoardSnapshot {
     const today = this.today()
     const from = normalizeDay(input.from, '窗口起点') ?? today
-    const to = normalizeDay(input.to, '窗口终点') ?? ymd(addDays(new Date(this.#now()), OCCURRENCE_WINDOW_DAYS))
+    const to = normalizeDay(input.to, '窗口终点') ?? ymd(addDays(new Date(this.#now()), SNAPSHOT_WINDOW_DAYS))
     if (from > to) throw new BoardFailure('invalid', '窗口起点晚于终点')
 
     const scope = this.#scope(actor, input.boardId, false)
-    this.#ensureOccurrences(scope, from, to)
+    // 重复任务不再物化:库里一行就是一行,未来周期由客户端按规则读时投影。
     const tasks = scope.store.listTasks()
     const events = scope.store.listEvents(from, to)
     const overdue = dueReminders(tasks, today)
@@ -290,42 +310,6 @@ export class BoardService {
       tasks,
       events,
       overdue: overdue.map(item => ({ taskId: item.taskId, days: item.days })),
-    }
-  }
-
-  /**
-   * 重复物化:把窗口内缺失的实例补上(幂等)。
-   *
-   * 模板自身(first occurrence)不再生成实例;唯一索引兜重复。
-   */
-  #ensureOccurrences(scope: Scope, from: string, to: string): void {
-    const templates = scope.store.listTasks().filter(task =>
-      task.repeat !== 'none' && task.repeatOf === null && (task.scheduledOn !== null || task.dueOn !== null))
-    for (const template of templates) {
-      const anchor = template.scheduledOn ?? template.dueOn
-      if (anchor === null) continue
-      const dates = occurrenceDates({ repeat: template.repeat, startOn: anchor, until: template.repeatUntil, from, to })
-      for (const date of dates) {
-        if (date === template.scheduledOn) continue
-        try {
-          scope.store.insertTask({
-            id: this.#newId(),
-            title: template.title,
-            notes: template.notes,
-            priority: template.priority,
-            scheduledOn: date,
-            dueOn: template.dueOn === null ? null : date,
-            repeat: 'none',
-            repeatOf: template.id,
-            source: template.source,
-            assignee: template.assignee,
-            createdBy: template.createdBy,
-            sortOrder: template.sortOrder,
-          })
-        } catch {
-          // 唯一索引命中 = 已物化过;其它存储故障留给下一次读。
-        }
-      }
     }
   }
 
@@ -390,14 +374,19 @@ export class BoardService {
       return { parsed, event }
     }
 
+    // 重复任务的种子日 = 它第一次落的那一天(每月按号对齐的锚点)。
+    const anchorOn = parsed.scheduledOn ?? parsed.dueOn
     const task = scope.store.insertTask({
       id: this.#newId(),
       title: parsed.title,
       status: 'todo',
       priority: parsed.priority,
       scheduledOn: parsed.scheduledOn,
+      scheduledTime: parsed.scheduledTime,
       dueOn: parsed.dueOn,
+      dueTime: parsed.dueTime,
       repeat: parsed.repeat,
+      repeatAnchorOn: parsed.repeat === 'none' ? null : anchorOn,
       source: 'quick_add',
       captureText: text,
       assignee: actor.account,
@@ -408,7 +397,57 @@ export class BoardService {
   }
 
   /**
+   * 重复任务完成一次:同一条滚到下一期(2026-11-30 重设计,业界口径)。
+   *
+   * ## 为什么不是新建一行
+   * Todoist / Google Tasks / Things 都是「一条任务 + 完成即滚到下一次」:
+   * 库里永远一条,历史靠计数与"最近完成日"表达。按天重复物化会让库无界增长,
+   * 也无法回答"这条任务我到底完成了几次"。
+   *
+   * ## 逾期完成不补历史
+   * 下一期从 `max(当前日期, 今天)` 之后算:逾期三天完成,直接跳到下一个周期,
+   * 不生成三个"补做"任务——那是永远清不掉的债务。
+   *
+   * @returns 滚动后的任务;重复已结束(越过 repeatUntil)时返回 undefined,
+   *   调用方按普通完成收口(状态保持 done)。
+   */
+  #rollRepeatAfterDone(scope: Scope, actor: Actor, task: Task): Task | undefined {
+    if (task.repeat === 'none') return undefined
+    const currentOn = task.scheduledOn ?? task.dueOn
+    const anchorOn = task.repeatAnchorOn ?? currentOn
+    if (currentOn === null || anchorOn === null) return undefined
+    const today = this.today()
+    const next = nextOccurrence({
+      repeat: task.repeat,
+      anchorOn,
+      currentOn,
+      after: today,
+      until: task.repeatUntil,
+    })
+    if (next === null) return undefined
+    // 有截止日时保持"排期 → 截止"的天数跨度(例:周一排期、周三截止,滚到下周一同跨两天)。
+    const shift = dayGap(next, currentOn)
+    const nextScheduled = task.scheduledOn === null ? null : shiftDay(task.scheduledOn, shift)
+    const nextDue = task.dueOn === null ? null : shiftDay(task.dueOn, shift)
+    const rolled = scope.store.rollRepeat(task.id, {
+      scheduledOn: nextScheduled,
+      dueOn: nextDue,
+      doneOn: today,
+    })
+    this.#activity(scope.board, actor, 'task.repeat', 'task', task.id, {
+      from: currentOn,
+      next,
+      count: rolled.repeatDoneCount,
+    })
+    return rolled
+  }
+
+  /**
    * 新建/更新任务(合并保存语义:只改传入字段)。
+   *
+   * ## 完成即滚动(重复任务)
+   * 状态迁到 `done` 且任务在重复 → 不真的停在 done,而是滚到下一期并回 todo,
+   * 计数 +1。越过 `repeatUntil` 则按真正完成收口(UI 显示「重复已结束」)。
    *
    * @param actor - 操作者。
    * @param input.id - 缺省 = 新建。
@@ -433,8 +472,14 @@ export class BoardService {
           throw new BoardFailure('invalid', '负责人必须是这个看板的成员')
         }
       }
-      const scheduledOn = normalizeDay(patch.scheduledOn, '排期日')
+      const repeat = patch.repeat === undefined ? 'none' : normalizeRepeat(patch.repeat)
+      let scheduledOn = normalizeDay(patch.scheduledOn, '排期日')
       const dueOn = normalizeDay(patch.dueOn, '截止日')
+      // 重复任务必须有一条"下一次":没给起点就落今天(Todoist 同口径)。
+      if (repeat !== 'none' && scheduledOn === null && dueOn === null) scheduledOn = this.today()
+      // 时刻只在有日期时有意义(否则是孤立时刻,静默归一为 null)。
+      const scheduledTime = scheduledOn === null ? null : normalizeTime(patch.scheduledTime, '排期时刻')
+      const dueTime = dueOn === null ? null : normalizeTime(patch.dueTime, '截止时刻')
       const task = scope.store.insertTask({
         id: this.#newId(),
         title,
@@ -442,8 +487,11 @@ export class BoardService {
         status: patch.status === undefined ? 'todo' : normalizeStatus(patch.status),
         priority: patch.priority === undefined ? 0 : normalizePriority(patch.priority),
         scheduledOn,
+        scheduledTime,
         dueOn,
-        repeat: patch.repeat === undefined ? 'none' : normalizeRepeat(patch.repeat),
+        dueTime,
+        repeat,
+        repeatAnchorOn: repeat === 'none' ? null : normalizeDay(patch.repeatAnchorOn, '重复种子日') ?? scheduledOn ?? dueOn,
         repeatUntil: normalizeDay(patch.repeatUntil, '重复结束日'),
         source: 'manual',
         assignee: patch.assignee ?? actor.account,
@@ -451,16 +499,22 @@ export class BoardService {
         createdBy: actor.account,
       })
       this.#activity(scope.board, actor, 'task.create', 'task', task.id, { title: task.title })
-      return task
+      const rolled = task.status === 'done' ? this.#rollRepeatAfterDone(scope, actor, task) : undefined
+      return rolled ?? task
     }
 
-    const next: TaskPatch = {
+    const before = scope.store.getTask(input.id)
+    if (before === undefined) throw new BoardFailure('not-found', '任务不存在或不属于这个看板')
+    // 可变的字段集合:下面要按"合成后的日期形态"回填时刻与重复锚点。
+    const next: { -readonly [K in keyof TaskPatch]: TaskPatch[K] } = {
       ...patch.title === undefined ? {} : { title: normalizeTitle(patch.title) },
       ...patch.notes === undefined ? {} : { notes: patch.notes },
       ...patch.status === undefined ? {} : { status: normalizeStatus(patch.status) },
       ...patch.priority === undefined ? {} : { priority: normalizePriority(patch.priority) },
       ...patch.scheduledOn === undefined ? {} : { scheduledOn: normalizeDay(patch.scheduledOn, '排期日') },
+      ...patch.scheduledTime === undefined ? {} : { scheduledTime: normalizeTime(patch.scheduledTime, '排期时刻') },
       ...patch.dueOn === undefined ? {} : { dueOn: normalizeDay(patch.dueOn, '截止日') },
+      ...patch.dueTime === undefined ? {} : { dueTime: normalizeTime(patch.dueTime, '截止时刻') },
       ...patch.repeat === undefined ? {} : { repeat: normalizeRepeat(patch.repeat) },
       ...patch.repeatUntil === undefined ? {} : { repeatUntil: normalizeDay(patch.repeatUntil, '重复结束日') },
       ...patch.assignee === undefined ? {} : { assignee: patch.assignee },
@@ -473,9 +527,30 @@ export class BoardService {
         throw new BoardFailure('invalid', '负责人必须是这个看板的成员')
       }
     }
-    const before = scope.store.getTask(input.id)
+
+    // 合成后的日期形态:改期/改重复/清空日期都要重新确认"重复任务总有一条下一次"。
+    const mergedScheduled = next.scheduledOn === undefined ? before.scheduledOn : next.scheduledOn
+    const mergedDue = next.dueOn === undefined ? before.dueOn : next.dueOn
+    const mergedRepeat = next.repeat ?? before.repeat
+    if (mergedRepeat !== 'none' && mergedScheduled === null && mergedDue === null) {
+      throw new BoardFailure('invalid', '重复任务需要排期日或截止日;要停止重复请把重复设为「不重复」')
+    }
+    // 时刻跟随日期:日期被清空时时刻一并清空(避免孤立的 20:00)。
+    if (mergedScheduled === null) next.scheduledTime = null
+    if (mergedDue === null) next.dueTime = null
+    // 改期即改锚点(相对规则,与 Todoist 一致):拖到周五就把每周锚点挪到周五。
+    // 从"不重复"切到"重复"也走这里(锚点取当前日期)。
+    if (mergedRepeat === 'none') next.repeatAnchorOn = null
+    else if (next.scheduledOn !== undefined || next.dueOn !== undefined || before.repeat === 'none') {
+      next.repeatAnchorOn = mergedScheduled ?? mergedDue
+    }
+
     const task = scope.store.updateTask(input.id, next, input.expectedRev)
-    this.#activity(scope.board, actor, 'task.update', 'task', task.id, { fields: Object.keys(next), before: before?.title })
+    this.#activity(scope.board, actor, 'task.update', 'task', task.id, { fields: Object.keys(next), before: before.title })
+    if (task.status === 'done' && before.status !== 'done') {
+      const rolled = this.#rollRepeatAfterDone(scope, actor, task)
+      return rolled ?? task
+    }
     return task
   }
 

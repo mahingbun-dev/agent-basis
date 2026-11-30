@@ -591,8 +591,8 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
       { file: 'packages/board/src/section.ts', line: 24, contains: "'## 任务看板(board_*)'" },
       { file: 'packages/board/src/plugin.ts', line: 156, contains: 'systemPrompt.section(createBoardSection())' },
     ],
-    note: '运行时注入型:任务看板纪律段(section 名 eterna-board:discipline,order 9080,紧随 [presence] 9070)。board_* 八工具在根 ctx 注册(inject 而成全局可见)。文本钉住四条边界:用户的任务不是模型步骤清单(步骤用 todo_write)、回答"今天有什么"前先 board_list 现读、只做日期级要如实告知、拿不准日期不替用户填。',
-    description: '任务看板纪律段(运行时注入):每次会话装配系统提示时追加一段 [board] 说明——用户说"记一下/提醒我/排一下/共享给某人"时用 board_capture 把原话落成任务或日程;改单条用 board_update、拖列改期用 board_move、批量填空闲日用 board_schedule;并划清边界(不把执行步骤写进看板、只做日期级、不猜日期、成员管理只有所有者能做)。没有它,模型会把用户任务写进自己的 todo 清单,或反过来把步骤清单塞进看板。',
+    note: '运行时注入型:任务看板纪律段(section 名 eterna-board:discipline,order 9080,紧随 [presence] 9070)。board_* 八工具在根 ctx 注册(inject 而成全局可见)。文本钉住四条边界:用户的任务不是模型步骤清单(步骤用 todo_write)、回答"今天有什么"前先 board_list 现读、时刻说了才落 HH:MM 没说只到日期、重复任务完成即滚动不手动新建下一条。',
+    description: '任务看板纪律段(运行时注入):每次会话装配系统提示时追加一段 [board] 说明——用户说"记一下/提醒我/排一下/共享给某人"时用 board_capture 把原话落成任务或日程;改单条用 board_update、拖列改期用 board_move、批量填空闲日用 board_schedule;并划清边界(不把执行步骤写进看板、说了时刻才落分钟级、不猜日期、重复任务只有一条且完成即滚动、成员管理只有所有者能做)。没有它,模型会把用户任务写进自己的 todo 清单,或反过来把步骤清单塞进看板。',
     risks: [
       '文本是行为约束不是建议:删掉「不是步骤清单」会让模型把 todo_write 的内容同步进用户看板,污染用户数据。',
       '纪律只覆盖提示词面:代码层 BoardService 另有 ACL 硬拒(非成员 404、只读 403),提示词删除不会导致越权,但会导致反复失败重试。',

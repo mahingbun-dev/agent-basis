@@ -39,13 +39,17 @@ import {
   dayLabel,
   monthCursor,
   parseYmd,
+  repeatText,
   shiftMonth,
   today,
+  whenLabel,
   ymd,
 } from './date.ts'
 import { useBoardDrag } from './dnd.ts'
 import type { DropTarget } from './dnd.ts'
+import { TaskComposer } from './composer.tsx'
 import { MembersDrawer, TaskDrawer, errorTextOf } from './drawers.tsx'
+import { parseQuickAdd } from '../parse.ts'
 import { STATUS_ORDER, type BoardActions } from './ui-types.ts'
 import { CalendarView, KanbanView, ListView } from './views.tsx'
 
@@ -63,6 +67,12 @@ interface QuickResult {
   readonly parsed: ParsedCaptureView
   readonly id: string
   readonly kind: 'task' | 'event'
+}
+
+/** 页内成功提示(完成滚动/新建成功;不是 toast)。 */
+interface Flash {
+  readonly text: string
+  readonly tone: 'ok' | 'note'
 }
 
 /** 页面 props(宿主标准面;侧栏页拿不到会话绑定,故全部可选)。 */
@@ -88,6 +98,9 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
   const [quick, setQuick] = useState<QuickResult | null>(null)
   const [pickedId, setPickedId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
+  const [composerOpen, setComposerOpen] = useState(false)
+  const [preview, setPreview] = useState<ParsedCaptureView | null>(null)
+  const [flash, setFlash] = useState<Flash | null>(null)
   const [newBoard, setNewBoard] = useState('')
   const [busy, setBusy] = useState(false)
   const textRef = useRef<HTMLInputElement>(null)
@@ -249,6 +262,7 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
     try {
       const result = await quickAdd({ text, board: boardId })
       if (input !== null) input.value = ''
+      setPreview(null)
       setQuick({
         parsed: result.parsed,
         id: result.task?.id ?? result.event?.id ?? '',
@@ -263,6 +277,18 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
     }
   }, [announceChange, boardId, refresh])
 
+  /**
+   * 输入即预览:与服务面同一份解析器(客户端直跑,零网络)。
+   *
+   * 用户实证的痛点:一句话添加后才知道解析错(标题少了字、日期没落)。
+   * 预览让"回车"之前就能看见 title / 日期 / 时刻 / 重复 四个决定。
+   */
+  const onQuickInput = useCallback((): void => {
+    const text = textRef.current?.value.trim() ?? ''
+    if (text === '') { setPreview(null); return }
+    setPreview(parseQuickAdd(text, { now: new Date() }))
+  }, [])
+
   /** 撤销刚建的一条。 */
   const undoQuick = useCallback(async (): Promise<void> => {
     if (quick === null || quick.id === '') return
@@ -271,6 +297,52 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
     if (created.kind !== 'task') return
     await mutate(() => deleteTask({ id: created.id, board: boardId }))
   }, [boardId, mutate, quick])
+
+  /**
+   * 重复任务滚动的页内提示(完成一次 / 重复已结束)。
+   *
+   * @returns 是否确实发生了滚动(调用方据此决定是否额外提示)。
+   */
+  const flashRepeatRoll = useCallback((before: TaskView, saved: TaskView): boolean => {
+    if (before.repeat === 'none') return false
+    if (saved.repeatDoneCount <= before.repeatDoneCount) {
+      if (saved.status === 'done') {
+        setFlash({ text: `「${saved.title}」已完成——这一次是重复的最后一期(已到结束日)。`, tone: 'note' })
+        return true
+      }
+      return false
+    }
+    const when = saved.scheduledOn !== null
+      ? whenLabel(saved.scheduledOn, saved.scheduledTime, now)
+      : saved.dueOn !== null
+        ? whenLabel(saved.dueOn, saved.dueTime, now)
+        : '下一次'
+    setFlash({
+      text: `已完成本次(${repeatText(before)});下一次 ${when},累计 ${saved.repeatDoneCount} 次。`,
+      tone: 'ok',
+    })
+    return true
+  }, [now])
+
+  /** 勾完成(重复任务会滚动到下一次)。 */
+  const toggleDone = useCallback((task: TaskView): void => {
+    const next: TaskStatusView = task.status === 'done' ? 'todo' : 'done'
+    setSnapshot(current => current === null ? current : { ...current, tasks: patchTask(current.tasks, task.id, { status: next }) })
+    setBusy(true)
+    void (async () => {
+      try {
+        const saved = await moveTask({ id: task.id, board: boardId, status: next })
+        if (next === 'done') flashRepeatRoll(task, saved)
+        await refresh()
+        announceChange()
+      } catch (caught) {
+        setError(errorTextOf(caught))
+        await refresh()
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }, [announceChange, boardId, flashRepeatRoll, refresh])
 
   const actions: BoardActions = useMemo(() => ({
     me: snapshot?.me ?? '',
@@ -282,11 +354,7 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
     onPick: setPickedId,
     onNudge: () => {},
     onOpenTask: task => { setEditing(task) },
-    onToggleDone: (task) => {
-      const next: TaskStatusView = task.status === 'done' ? 'todo' : 'done'
-      setSnapshot(current => current === null ? current : { ...current, tasks: patchTask(current.tasks, task.id, { status: next }) })
-      void mutate(() => moveTask({ id: task.id, board: boardId, status: next }))
-    },
+    onToggleDone: toggleDone,
     month,
     onShiftMonth: (delta) => { setMonth(current => shiftMonth(current, delta)) },
     onToday: () => { setMonth(monthCursor(new Date())) },
@@ -295,7 +363,7 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
       if (linked !== undefined) setEditing(linked)
       else setError(`「${event.title}」是日程(${dayLabel(event.startOn, now)});v1 在日历上只读,改日期请拖动它。`)
     },
-  }), [boardId, month, mutate, now, onDrop, pickedId, snapshot])
+  }), [boardId, month, now, onDrop, pickedId, snapshot, toggleDone])
 
   const boards = snapshot?.boards ?? []
   const tasks = snapshot?.tasks ?? []
@@ -332,7 +400,8 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
   }
 
   /** 抽屉已提交成功:关掉并拉一次真值。 */
-  const afterDrawerSave = (): void => {
+  const afterDrawerSave = (saved?: TaskView): void => {
+    if (saved !== undefined && editing !== null) flashRepeatRoll(editing, saved)
     setEditing(null)
     announceChange()
     void refresh()
@@ -424,35 +493,72 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
         </div>
       ))}
 
+      {flash === null ? null : (
+        <div data-flash="" data-tone={flash.tone} role="status">
+          <span aria-hidden="true"><Icon name={flash.tone === 'ok' ? 'check' : 'bell'} size={16} /></span>
+          <span data-grow="">{flash.text}</span>
+          <button className="eb-btn" data-kind="ghost" data-size="sm" type="button" onClick={() => { setFlash(null) }}>知道了</button>
+        </div>
+      )}
+
       <div data-quickadd="">
         <form data-quick-field="" onSubmit={(event) => { void submitQuick(event) }} autoComplete="off">
           <input
             ref={textRef}
             type="text"
-            placeholder="一句话添加:明天下午三点 交周报 重要 · 或「日程:周五 发布评审」"
+            placeholder="一句话添加:每周五晚上 复盘周进度 · 明天下午三点 交周报 重要"
             aria-label="一句话添加任务或日程"
+            onChange={onQuickInput}
           />
           <button className="eb-btn" data-kind="primary" type="submit" disabled={busy}>
             <Icon name="plus" size={16} />
             <span>添加</span>
           </button>
+          <button className="eb-btn" data-kind="ghost" type="button" disabled={busy} onClick={() => { setComposerOpen(true); setPreview(null) }}>
+            详细
+          </button>
         </form>
-        <p data-hint="">支持:今天 / 明天 / 后天 / 周五 / 下周三 / 11月5日 / 5号 / 3天后 / 每天 · 每周 · 每月 · 急 / 重要</p>
+        <p data-hint="">支持:今天 / 明天 / 周五 / 下周三 / 11月5日 / 5号 / 每天 · 每周五 · 每月5号 / 时刻(晚上、三点、15:00)/ 急 · 重要</p>
+        {preview !== null && preview.title !== '' ? (
+          <div data-parse="" data-preview="true" aria-live="polite">
+            <span>将创建:</span>
+            <span className="eb-chip">{`${preview.kind === 'event' ? '日程' : '任务'} · ${preview.title}`}</span>
+            <span className="eb-chip">
+              {preview.scheduledOn === null
+                ? preview.repeat === 'none' ? '无日期 → 清单「无日期」' : '从今天开始'
+                : `已排 ${whenLabel(preview.scheduledOn, preview.scheduledTime, now)}`}
+            </span>
+            {preview.dueOn === null ? null : <span className="eb-chip">{`截止 ${whenLabel(preview.dueOn, preview.dueTime, now)}`}</span>}
+            {preview.priority === 0 ? null : (
+              <span className="eb-chip" data-tone={preview.priority === 2 ? 'danger' : 'warn'}>
+                {preview.priority === 2 ? '紧急' : '重要'}
+              </span>
+            )}
+            {preview.repeat === 'none' ? null : (
+              <span className="eb-chip" data-tone="jade">{`${repeatText({ repeat: preview.repeat, repeatAnchorOn: preview.scheduledOn ?? preview.dueOn })} · 单条滚动`}</span>
+            )}
+            {preview.ignoredTime === null ? null : (
+              <span className="eb-chip" data-tone="mono">{`已忽略时刻 ${preview.ignoredTime}`}</span>
+            )}
+          </div>
+        ) : null}
         {quick === null ? null : (
           <div data-parse="">
-            <span>已解析:</span>
+            <span>已创建:</span>
             <span className="eb-chip">{`${quick.kind === 'event' ? '日程' : '任务'} · ${quick.parsed.title}`}</span>
             <span className="eb-chip">
-              {quick.parsed.scheduledOn === null ? '无日期 → 清单「无日期」' : `已排 ${dayLabel(quick.parsed.scheduledOn, now)}`}
+              {quick.parsed.scheduledOn === null
+                ? quick.parsed.repeat === 'none' ? '无日期 → 清单「无日期」' : '从今天开始'
+                : `已排 ${whenLabel(quick.parsed.scheduledOn, quick.parsed.scheduledTime, now)}`}
             </span>
-            {quick.parsed.dueOn === null ? null : <span className="eb-chip">{`截止 ${dayLabel(quick.parsed.dueOn, now)}`}</span>}
+            {quick.parsed.dueOn === null ? null : <span className="eb-chip">{`截止 ${whenLabel(quick.parsed.dueOn, quick.parsed.dueTime, now)}`}</span>}
             {quick.parsed.priority === 0 ? null : (
               <span className="eb-chip" data-tone={quick.parsed.priority === 2 ? 'danger' : 'warn'}>
                 {quick.parsed.priority === 2 ? '紧急' : '重要'}
               </span>
             )}
             {quick.parsed.repeat === 'none' ? null : (
-              <span className="eb-chip">{quick.parsed.repeat === 'daily' ? '每天' : quick.parsed.repeat === 'weekly' ? '每周' : '每月'}</span>
+              <span className="eb-chip" data-tone="jade">{`${repeatText({ repeat: quick.parsed.repeat, repeatAnchorOn: quick.parsed.scheduledOn ?? quick.parsed.dueOn })} · 单条滚动`}</span>
             )}
             {quick.parsed.ignoredTime === null ? null : (
               <span className="eb-chip" data-tone="mono">{`已忽略时刻 ${quick.parsed.ignoredTime}`}</span>
@@ -492,11 +598,42 @@ export function BoardPage(_props: BoardPageProps): ReactElement {
           me={snapshot?.me ?? ''}
           members={snapshot?.members ?? []}
           onClose={() => { setEditing(null) }}
-          onSaved={() => { afterDrawerSave() }}
+          onSaved={(saved) => { afterDrawerSave(saved) }}
           onDeleted={() => { setEditing(null); void mutate(async () => {}) }}
           onError={(message) => { setError(message) }}
         />
       )}
+
+      {composerOpen ? (
+        <TaskComposer
+          boardId={boardId}
+          me={snapshot?.me ?? ''}
+          members={snapshot?.members ?? []}
+          onClose={() => { setComposerOpen(false) }}
+          onCreated={(result) => {
+            setComposerOpen(false)
+            if (result.kind === 'event') {
+              setFlash({ text: '日程已创建。', tone: 'ok' })
+              setView('calendar')
+            } else {
+              const when = result.task.scheduledOn !== null
+                ? whenLabel(result.task.scheduledOn, result.task.scheduledTime, now)
+                : result.task.dueOn !== null
+                  ? `截止 ${whenLabel(result.task.dueOn, result.task.dueTime, now)}`
+                  : '无日期'
+              setFlash({
+                text: result.task.repeat === 'none'
+                  ? `已创建「${result.task.title}」(${when})。`
+                  : `已创建「${result.task.title}」(${repeatText(result.task)},${when});完成一次会自动滚到下一次。`,
+                tone: 'ok',
+              })
+            }
+            announceChange()
+            void refresh()
+          }}
+          onError={(message) => { setError(message) }}
+        />
+      ) : null}
 
       {membersOpen && activeBoard !== null ? (
         <MembersDrawer

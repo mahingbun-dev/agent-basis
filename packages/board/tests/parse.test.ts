@@ -15,7 +15,8 @@ describe('parseQuickAdd', () => {
     expect(result.title).toBe('交周报')
     expect(result.scheduledOn).toBe('2026-12-01')
     expect(result.priority).toBe(1)
-    expect(result.ignoredTime).toBe('下午三点')
+    expect(result.scheduledTime).toBe('15:00')
+    expect(result.ignoredTime).toBeNull()
   })
 
   it('今天/后天/大后天', () => {
@@ -88,9 +89,10 @@ describe('parseQuickAdd', () => {
     expect(result.title).toBe('修复漏洞')
   })
 
-  it('15:00 也剥离', () => {
+  it('15:00 落成时刻(不再丢弃)', () => {
     const result = parseQuickAdd('明天 15:00 开会', { now: NOW })
-    expect(result.ignoredTime).toBe('15:00')
+    expect(result.scheduledTime).toBe('15:00')
+    expect(result.ignoredTime).toBeNull()
     expect(result.title).toBe('开会')
     expect(result.scheduledOn).toBe('2026-12-01')
   })
@@ -98,6 +100,95 @@ describe('parseQuickAdd', () => {
   it('标题为空时回退原话', () => {
     const result = parseQuickAdd('明天', { now: NOW })
     expect(result.title).toBe('明天')
+  })
+})
+
+describe('重复词整体识别(2026-11-30 修复)', () => {
+  it('「每周五晚上复盘周进度」:标题干净、排期周五、时刻 20:00、重复每周五', () => {
+    const result = parseQuickAdd('每周五晚上复盘周进度', { now: NOW })
+    expect(result.title).toBe('复盘周进度')
+    expect(result.scheduledOn).toBe('2026-12-04')
+    expect(result.scheduledTime).toBe('20:00')
+    expect(result.dueOn).toBeNull()
+    expect(result.repeat).toBe('weekly')
+    expect(result.ignoredTime).toBeNull()
+    expect(result.matched).toContain('每周五')
+  })
+
+  it('每周X 带星期锚点:今天就是周五时含今天', () => {
+    const friday = new Date(2026, 11, 4) // 2026-12-04 周五
+    const result = parseQuickAdd('每周五 复盘', { now: friday })
+    expect(result.scheduledOn).toBe('2026-12-04')
+  })
+
+  it('每月D号 带号数锚点;本月已过取下一月', () => {
+    expect(parseQuickAdd('每月5号 对账', { now: NOW }).scheduledOn).toBe('2026-12-05')
+    expect(parseQuickAdd('每月5号 对账', { now: new Date(2026, 11, 3) }).scheduledOn).toBe('2026-12-05')
+  })
+
+  it('裸重复词没有锚点:落今天(重复任务总有一条下一次)', () => {
+    const result = parseQuickAdd('每周 同步', { now: NOW })
+    expect(result.repeat).toBe('weekly')
+    expect(result.scheduledOn).toBe('2026-11-30')
+    expect(result.title).toBe('同步')
+  })
+})
+
+describe('时刻解析(2026-11-30 起是一等字段)', () => {
+  it('时段+点 + 日期', () => {
+    const result = parseQuickAdd('明天下午三点 交周报', { now: NOW })
+    expect(result.scheduledOn).toBe('2026-12-01')
+    expect(result.scheduledTime).toBe('15:00')
+  })
+
+  it('HH:MM', () => {
+    expect(parseQuickAdd('明天 15:30 开会', { now: NOW }).scheduledTime).toBe('15:30')
+  })
+
+  it('半', () => {
+    expect(parseQuickAdd('今天晚上八点半 跑步', { now: NOW }).scheduledTime).toBe('20:30')
+  })
+
+  it('裸时段词用默认小时(晚上 → 20:00)', () => {
+    const result = parseQuickAdd('每天早上 跑步', { now: NOW })
+    expect(result.scheduledTime).toBe('08:00')
+    expect(result.title).toBe('跑步')
+  })
+
+  it('口语「今晚」拆成日期 + 时段', () => {
+    const result = parseQuickAdd('今晚 洗澡', { now: NOW })
+    expect(result.scheduledOn).toBe('2026-11-30')
+    expect(result.scheduledTime).toBe('20:00')
+  })
+
+  it('截止语义带时刻 → dueTime', () => {
+    const result = parseQuickAdd('截止 12月5日晚上 交材料', { now: NOW })
+    expect(result.dueOn).toBe('2026-12-05')
+    expect(result.dueTime).toBe('20:00')
+    expect(result.scheduledTime).toBeNull()
+  })
+
+  it('有重复无日期时,时刻仍跟着"从今天开始"落', () => {
+    const result = parseQuickAdd('每天早上八点 打卡', { now: NOW })
+    expect(result.repeat).toBe('daily')
+    expect(result.scheduledOn).toBe('2026-11-30')
+    expect(result.scheduledTime).toBe('08:00')
+  })
+
+  it('没日期又没重复:时刻诚实忽略(不假装支持)', () => {
+    const result = parseQuickAdd('晚上八点半 读书', { now: NOW })
+    expect(result.scheduledOn).toBeNull()
+    expect(result.scheduledTime).toBeNull()
+    expect(result.ignoredTime).toBe('晚上八点半')
+    expect(result.title).toBe('读书')
+  })
+
+  it('日程是日期级:时刻进 ignoredTime', () => {
+    const result = parseQuickAdd('日程:周五下午两点 发布评审', { now: NOW })
+    expect(result.kind).toBe('event')
+    expect(result.scheduledOn).toBe('2026-12-04')
+    expect(result.ignoredTime).toBe('下午两点')
+    expect(result.title).toBe('发布评审')
   })
 })
 

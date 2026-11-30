@@ -162,20 +162,104 @@ describe('跨租户共享看板', () => {
   })
 })
 
-describe('重复物化', () => {
-  it('每周任务在窗口内补出实例,重复读不重复建', () => {
+describe('重复任务:一条 + 完成即滚动', () => {
+  it('每周任务库里永远只有一条,读多少次都不物化', () => {
     service.saveTask(A, { patch: { title: '同步进度', scheduledOn: '2026-11-30', repeat: 'weekly' } })
-    const first = service.snapshot(A, { from: '2026-11-30', to: '2026-12-21' })
-    expect(first.tasks).toHaveLength(4) // 11-30 模板 + 12-07 + 12-14 + 12-21
-    const second = service.snapshot(A, { from: '2026-11-30', to: '2026-12-21' })
-    expect(second.tasks).toHaveLength(4)
-    expect(second.tasks.filter(task => task.repeatOf !== null)).toHaveLength(3)
+    const first = service.snapshot(A, { from: '2026-11-30', to: '2027-06-30' })
+    expect(first.tasks).toHaveLength(1)
+    const second = service.snapshot(A, { from: '2026-11-30', to: '2027-06-30' })
+    expect(second.tasks).toHaveLength(1)
+    expect(second.tasks[0]?.repeatAnchorOn).toBe('2026-11-30')
   })
 
-  it('模板本身不重复生成', () => {
-    service.saveTask(A, { patch: { title: '对账', scheduledOn: '2026-12-01', repeat: 'monthly' } })
-    const snapshot = service.snapshot(A, { from: '2026-12-01', to: '2026-12-31' })
-    expect(snapshot.tasks).toHaveLength(1)
+  it('勾完成:同一条滚到下一次,计数 +1,不新增行', () => {
+    const created = service.saveTask(A, { patch: { title: '复盘周进度', scheduledOn: '2026-11-27', repeat: 'weekly' } })
+    // 固定时钟是 11-30(周一):11-27 已逾期,完成 → 滚到 12-04 而不是 11-27+7=12-04(巧合同值),再看下一次。
+    const rolled = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    expect(rolled.status).toBe('todo')
+    expect(rolled.repeatDoneCount).toBe(1)
+    expect(rolled.repeatLastDone).toBe('2026-11-30')
+    expect(rolled.scheduledOn).toBe('2026-12-04')
+    expect(service.snapshot(A, {}).tasks).toHaveLength(1)
+
+    const again = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    expect(again.repeatDoneCount).toBe(2)
+    expect(again.scheduledOn).toBe('2026-12-11')
+  })
+
+  it('逾期多期完成只滚一期(不补历史)', () => {
+    const created = service.saveTask(A, { patch: { title: '每日站会', scheduledOn: '2026-11-01', repeat: 'daily' } })
+    const rolled = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    // 今天 11-30;严格晚于 11-30 的第一个规则日 = 12-01。
+    expect(rolled.scheduledOn).toBe('2026-12-01')
+    expect(rolled.repeatDoneCount).toBe(1)
+  })
+
+  it('重复任务保持"排期 → 截止"跨度', () => {
+    const created = service.saveTask(A, {
+      patch: { title: '周报', scheduledOn: '2026-11-30', dueOn: '2026-12-02', repeat: 'weekly' },
+    })
+    const rolled = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    // 下一次排期 12-07,截止保持 +2 天 = 12-09。
+    expect(rolled.scheduledOn).toBe('2026-12-07')
+    expect(rolled.dueOn).toBe('2026-12-09')
+  })
+
+  it('越过 repeatUntil:真正完成,不再滚动', () => {
+    const created = service.saveTask(A, {
+      patch: { title: '临时盘点', scheduledOn: '2026-11-30', repeat: 'daily', repeatUntil: '2026-11-30' },
+    })
+    const done = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    expect(done.status).toBe('done')
+    expect(done.repeatDoneCount).toBe(0)
+  })
+
+  it('重复任务没有锚点:新建时自动落今天', () => {
+    const created = service.saveTask(A, { patch: { title: '喝水', repeat: 'daily' } })
+    expect(created.scheduledOn).toBe('2026-11-30')
+    expect(created.repeatAnchorOn).toBe('2026-11-30')
+  })
+
+  it('把重复任务的日期清空 → 报错(要停重复须显式设 none)', () => {
+    const created = service.saveTask(A, { patch: { title: '复盘', scheduledOn: '2026-11-30', repeat: 'weekly' } })
+    expect(() => service.saveTask(A, { id: created.id, patch: { scheduledOn: null } }))
+      .toThrow(/重复任务需要排期日或截止日/)
+    const stopped = service.saveTask(A, { id: created.id, patch: { repeat: 'none', scheduledOn: null } })
+    expect(stopped.repeatAnchorOn).toBeNull()
+  })
+
+  it('改期即改锚点(拖到周五,下一次仍是周五)', () => {
+    const created = service.saveTask(A, { patch: { title: '复盘', scheduledOn: '2026-11-30', repeat: 'weekly' } })
+    const moved = service.saveTask(A, { id: created.id, patch: { scheduledOn: '2026-12-04' } })
+    expect(moved.repeatAnchorOn).toBe('2026-12-04')
+    const rolled = service.saveTask(A, { id: created.id, patch: { status: 'done' } })
+    expect(rolled.scheduledOn).toBe('2026-12-11')
+  })
+})
+
+describe('时刻', () => {
+  it('新建可带时刻,无日期时时刻被归一为空', () => {
+    const withDate = service.saveTask(A, { patch: { title: '复盘', scheduledOn: '2026-12-04', scheduledTime: '20:00' } })
+    expect(withDate.scheduledTime).toBe('20:00')
+    const withoutDate = service.saveTask(A, { patch: { title: '随便', scheduledTime: '20:00' } })
+    expect(withoutDate.scheduledTime).toBeNull()
+  })
+
+  it('非法时刻被拒绝', () => {
+    expect(() => service.saveTask(A, { patch: { title: 'x', scheduledOn: '2026-12-04', scheduledTime: '25:00' } }))
+      .toThrow(/合法时刻/)
+    expect(() => service.saveTask(A, { patch: { title: 'x', scheduledOn: '2026-12-04', scheduledTime: '8:00' } }))
+      .toThrow(/合法时刻/)
+  })
+
+  it('一句话落时刻:「每周五晚上复盘周进度」', () => {
+    const result = service.quickAdd(A, { text: '每周五晚上复盘周进度' })
+    expect(result.parsed.title).toBe('复盘周进度')
+    expect(result.parsed.repeat).toBe('weekly')
+    expect(result.parsed.scheduledTime).toBe('20:00')
+    expect(result.task?.scheduledOn).toBe('2026-12-04')
+    expect(result.task?.scheduledTime).toBe('20:00')
+    expect(result.task?.repeatAnchorOn).toBe('2026-12-04')
   })
 })
 

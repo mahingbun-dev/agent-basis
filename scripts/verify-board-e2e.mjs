@@ -15,11 +15,12 @@
  *   BOARD-006  移除成员后立即 404
  *   BOARD-007  邀请链接单次使用（第二次 400）
  *   BOARD-008  一句话解析落库（日期/优先级/标题）
- *   BOARD-009  重复物化幂等（两次快照实例数一致）
+ *   BOARD-009  重复任务只有一条 + 完成即滚到下一次(不新增行)
  *   BOARD-010  到期提醒按天去重（同一天最多一条站内通知）
  *   BOARD-011  拖拽端点（改状态 / 改排期日）
  *   BOARD-012  无 eterna_session cookie → 401
  *   BOARD-013  乐观锁冲突 → 409
+ *   BOARD-014  一句话解析时刻与重复锚点(「每周五晚上复盘周进度」)
  *
  * ## 明明不做
  *   - 模型是否「先 board_list 再改」（提示词纪律，非数据面）
@@ -198,15 +199,24 @@ async function main() {
     return verdict(ok, '日期/优先级/标题正确', JSON.stringify(parsed.body?.parsed ?? null))
   })
 
-  await report.run('BOARD-009', 'P1', '重复物化幂等', async () => {
+  await report.run('BOARD-009', 'P1', '重复任务只有一条 + 完成即滚动', async () => {
     const recurring = await call(base, A, 'task-save', {
       board: null,
       fields: { title: '每周同步', scheduledOn: today, repeat: 'weekly' },
     })
     const first = await call(base, A, 'snapshot', { board: null })
+    const countOf = snapshot => (snapshot.body?.tasks ?? []).filter(item => item.title === '每周同步').length
+    const rolled = await call(base, A, 'task-move', { id: recurring.body?.id, board: null, status: 'done' })
     const second = await call(base, A, 'snapshot', { board: null })
-    const countOf = snapshot => (snapshot.body?.tasks ?? []).filter(item => item.repeatOf === recurring.body?.id).length
-    return verdict(countOf(first) > 0 && countOf(first) === countOf(second), '两次一致', `first=${countOf(first)} second=${countOf(second)}`)
+    const ok = countOf(first) === 1
+      && countOf(second) === 1
+      && rolled.body?.status === 'todo'
+      && rolled.body?.repeatDoneCount === 1
+      && rolled.body?.scheduledOn > today
+    return verdict(ok, '两次快照各 1 条;完成后仍 1 条且滚到未来', JSON.stringify({
+      before: countOf(first), after: countOf(second), status: rolled.body?.status,
+      next: rolled.body?.scheduledOn, count: rolled.body?.repeatDoneCount,
+    }))
   })
 
   await report.run('BOARD-010', 'P1', '到期提醒按天去重', async () => {
@@ -249,6 +259,18 @@ async function main() {
       fields: { title: '过期版本写' },
     })
     return verdict(conflict.status === 409, '409', `status=${conflict.status}`)
+  })
+
+  await report.run('BOARD-014', 'P0', '一句话解析时刻与重复锚点', async () => {
+    const parsed = await call(base, A, 'quick-add', { text: '每周五晚上复盘周进度', board: null })
+    const body = parsed.body ?? {}
+    const ok = parsed.status === 200
+      && body.parsed?.title === '复盘周进度'
+      && body.parsed?.repeat === 'weekly'
+      && body.parsed?.scheduledTime === '20:00'
+      && body.task?.scheduledOn === body.parsed?.scheduledOn
+      && body.task?.repeatAnchorOn === body.parsed?.scheduledOn
+    return verdict(ok, '标题干净/每周五/20:00/锚点落库', JSON.stringify({ parsed: body.parsed ?? null, task: body.task ?? null }))
   })
 
   report.add('INFO', 'P3', STATUS.SKIP, '模型是否按纪律先 board_list(提示词工程,非数据面)')

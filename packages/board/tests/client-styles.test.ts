@@ -53,6 +53,11 @@ describe('BOARD_CSS', () => {
       "[data-pill][data-kind='event']",
       "[data-pill][data-overdue='true']",
       "[data-pill][data-done='true']",
+      "[data-pill][data-virtual='true']",
+      "[data-day-dots] i[data-kind='virtual']",
+      "[data-flash][data-tone='note']",
+      "[data-parse][data-preview='true']",
+      "[data-eterna-board='drawer'] [data-tabs] button[aria-selected='true']",
       "[data-row][data-done='true']",
       "[data-check][aria-pressed='true']",
     ]

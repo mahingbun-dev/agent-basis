@@ -120,6 +120,25 @@ ${PAGE} [data-parse] {
   border-radius: var(--et-radius-md); background: var(--et-surface-2);
   color: var(--et-muted); font-size: var(--et-text-meta);
 }
+${PAGE} [data-parse][data-preview='true'] {
+  border: 1px dashed var(--et-border);
+  background: transparent;
+}
+/* 页内成功提示(完成滚动/新建成功;与逾期提醒条同形不同色,不是 toast) */
+${PAGE} [data-flash] {
+  display: flex; align-items: center; gap: var(--et-space-3);
+  padding: var(--et-space-3) var(--et-space-4);
+  border: 1px solid color-mix(in oklab, var(--et-jade), transparent 70%);
+  border-radius: var(--et-radius-md);
+  background: color-mix(in oklab, var(--et-jade), transparent 92%);
+  color: var(--et-fg-2); font-size: var(--et-text-caption);
+}
+${PAGE} [data-flash][data-tone='note'] {
+  border-color: var(--et-border);
+  background: var(--et-surface-2);
+  color: var(--et-muted);
+}
+${PAGE} [data-flash] [data-grow] { flex: 1; min-width: 0; }
 ${PAGE} .eb-chip {
   display: inline-flex; align-items: center; gap: var(--et-space-1);
   min-height: 28px; padding: 0 var(--et-space-3);
@@ -241,6 +260,13 @@ ${PAGE} [data-pill] {
 ${PAGE} [data-pill]:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 ${PAGE} [data-pill][data-done='true'] { color: var(--et-meta); text-decoration: line-through; }
 ${PAGE} [data-pill][data-overdue='true'] { border-color: color-mix(in oklab, var(--et-danger), transparent 70%); color: var(--et-danger); }
+/* 重复任务的未来周期:虚线 = 计划中、还没到(只读,不可拖) */
+${PAGE} [data-pill][data-virtual='true'] {
+  border-style: dashed;
+  border-color: var(--et-border);
+  background: transparent;
+  color: var(--et-meta);
+}
 /* 日程:青玉浅底;跨天段左侧 3px 竖条(竖条只出现在无圆角的段上) */
 ${PAGE} [data-pill][data-kind='event'] {
   border-color: color-mix(in oklab, var(--et-jade), transparent 62%);
@@ -252,6 +278,7 @@ ${PAGE} [data-day-more] { color: var(--et-meta); font-size: var(--et-text-micro)
 ${PAGE} [data-day-dots] { display: none; }
 ${PAGE} [data-day-dots] i { width: 6px; height: 6px; border-radius: var(--et-radius-pill); background: var(--et-meta); }
 ${PAGE} [data-day-dots] i[data-kind='event'] { background: var(--et-jade); }
+${PAGE} [data-day-dots] i[data-kind='virtual'] { background: transparent; border: 1px solid var(--et-meta); }
 ${PAGE} [data-day-dots] i[data-overdue='true'] { background: var(--et-danger); }
 
 /* ── 清单 ── */
@@ -306,6 +333,25 @@ ${PAGE} [data-empty] {
 [data-eterna-board='drawer'] [data-drawer-head] [data-titles] { flex: 1; min-width: 0; }
 [data-eterna-board='drawer'] h2 { margin: 0; font-family: var(--et-font-display); font-size: var(--et-text-h3); font-weight: 600; line-height: var(--et-leading-snug); }
 [data-eterna-board='drawer'] [data-sub] { color: var(--et-meta); font-size: var(--et-text-meta); }
+[data-eterna-board='drawer'] [data-tabs] {
+  display: inline-flex; gap: var(--et-space-1); padding: var(--et-space-1);
+  border: 1px solid var(--et-border); border-radius: var(--et-radius-pill);
+  background: var(--et-surface);
+}
+[data-eterna-board='drawer'] [data-tabs] button {
+  min-height: 32px; padding: 0 var(--et-space-4);
+  border: 0; border-radius: var(--et-radius-pill);
+  background: transparent; color: var(--et-muted); font-size: var(--et-text-caption); cursor: pointer;
+}
+[data-eterna-board='drawer'] [data-tabs] button[aria-selected='true'] { background: var(--et-surface-3); color: var(--et-fg); }
+[data-eterna-board='drawer'] [data-tabs] button:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
+[data-eterna-board='drawer'] [data-composer] { display: flex; flex-direction: column; gap: var(--et-space-4); }
+[data-eterna-board='drawer'] [data-when] { display: grid; grid-template-columns: 1fr auto; gap: var(--et-space-2); }
+[data-eterna-board='drawer'] [data-when] input[type='time'] { width: auto; min-width: 112px; }
+[data-eterna-board='drawer'] [data-field] > [data-hint],
+[data-eterna-board='drawer'] [data-repeat-note] {
+  margin: 0; color: var(--et-meta); font-size: var(--et-text-meta); line-height: var(--et-leading-body);
+}
 [data-eterna-board='drawer'] [data-field] { display: flex; flex-direction: column; gap: var(--et-space-1); }
 [data-eterna-board='drawer'] [data-field] > label { color: var(--et-muted); font-size: var(--et-text-meta); }
 [data-eterna-board='drawer'] [data-pair] { display: grid; grid-template-columns: 1fr 1fr; gap: var(--et-space-3); }

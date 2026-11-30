@@ -40,12 +40,20 @@ export interface Task {
   readonly priority: Priority
   /** 排期日(日历上落在哪一天);null = 未排期。 */
   readonly scheduledOn: string | null
+  /** 排期时刻 `HH:MM`(可空 = 只有日期)。 */
+  readonly scheduledTime: string | null
   /** 截止日;null = 无截止。 */
   readonly dueOn: string | null
+  /** 截止时刻 `HH:MM`(可空)。 */
+  readonly dueTime: string | null
   readonly repeat: Repeat
+  /** 重复种子日(每月按它的号对齐,不随完成漂移);null = 不重复。 */
+  readonly repeatAnchorOn: string | null
   readonly repeatUntil: string | null
-  /** 重复实例指向模板任务 id;null = 本身是模板/普通任务。 */
-  readonly repeatOf: string | null
+  /** 已完成次数(重复任务每完成一次 +1;单次任务恒 0)。 */
+  readonly repeatDoneCount: number
+  /** 最近一次完成本重复的日期 `YYYY-MM-DD`。 */
+  readonly repeatLastDone: string | null
   readonly doneAt: string | null
   readonly createdAt: string
   readonly updatedAt: string
@@ -132,10 +140,14 @@ export interface ParsedCapture {
   readonly kind: 'task' | 'event'
   readonly title: string
   readonly scheduledOn: string | null
+  /** 解析出的排期时刻 `HH:MM`;null = 只有日期。 */
+  readonly scheduledTime: string | null
   readonly dueOn: string | null
+  /** 解析出的截止时刻 `HH:MM`;null = 只有日期。 */
+  readonly dueTime: string | null
   readonly priority: Priority
   readonly repeat: Repeat
-  /** 被剥离并忽略的时刻原文(本版只做日期级)。 */
+  /** 被剥离并忽略的时刻原文(日程或没日期时,时刻无处可落)。 */
   readonly ignoredTime: string | null
   /** 被识别并剥离的片段(按出现顺序),供 UI 显示 chips。 */
   readonly matched: readonly string[]
@@ -175,8 +187,11 @@ export interface TaskPatch {
   readonly status?: TaskStatus
   readonly priority?: Priority
   readonly scheduledOn?: string | null
+  readonly scheduledTime?: string | null
   readonly dueOn?: string | null
+  readonly dueTime?: string | null
   readonly repeat?: Repeat
+  readonly repeatAnchorOn?: string | null
   readonly repeatUntil?: string | null
   readonly assignee?: string | null
   readonly sortOrder?: number

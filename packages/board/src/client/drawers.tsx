@@ -55,7 +55,9 @@ interface TaskForm {
   status: TaskStatusView
   priority: PriorityView
   scheduledOn: string
+  scheduledTime: string
   dueOn: string
+  dueTime: string
   repeat: RepeatView
   repeatUntil: string
   assignee: string
@@ -69,7 +71,9 @@ function formOf(task: TaskView): TaskForm {
     status: task.status,
     priority: task.priority,
     scheduledOn: task.scheduledOn ?? '',
+    scheduledTime: task.scheduledTime ?? '',
     dueOn: task.dueOn ?? '',
+    dueTime: task.dueTime ?? '',
     repeat: task.repeat,
     repeatUntil: task.repeatUntil ?? '',
     assignee: task.assignee ?? '',
@@ -119,6 +123,12 @@ export function TaskDrawer(props: {
 
   const save = async (): Promise<void> => {
     if (form.title.trim() === '') { onError('标题不能为空'); return }
+    if (form.repeat !== 'none' && form.scheduledOn === '' && form.dueOn === '') {
+      onError('重复任务需要排期日或截止日;要停止重复请把重复设为「不重复」')
+      return
+    }
+    if (form.scheduledTime !== '' && form.scheduledOn === '') { onError('填了排期时刻就要选排期日'); return }
+    if (form.dueTime !== '' && form.dueOn === '') { onError('填了截止时刻就要选截止日'); return }
     setBusy(true)
     try {
       const saved = await saveTask({
@@ -131,7 +141,9 @@ export function TaskDrawer(props: {
           status: form.status,
           priority: form.priority,
           scheduledOn: form.scheduledOn === '' ? null : form.scheduledOn,
+          scheduledTime: form.scheduledTime === '' ? null : form.scheduledTime,
           dueOn: form.dueOn === '' ? null : form.dueOn,
+          dueTime: form.dueTime === '' ? null : form.dueTime,
           repeat: form.repeat,
           repeatUntil: form.repeatUntil === '' ? null : form.repeatUntil,
           assignee: form.assignee === '' ? null : form.assignee,
@@ -203,8 +215,31 @@ export function TaskDrawer(props: {
           <input id="eb-d-scheduled" type="date" value={form.scheduledOn} onChange={(event) => { set('scheduledOn', event.target.value) }} />
         </div>
         <div data-field="">
+          <label htmlFor="eb-d-scheduled-time">排期时刻</label>
+          <input
+            id="eb-d-scheduled-time"
+            type="time"
+            value={form.scheduledTime}
+            disabled={form.scheduledOn === ''}
+            onChange={(event) => { set('scheduledTime', event.target.value) }}
+          />
+        </div>
+      </div>
+
+      <div data-pair="">
+        <div data-field="">
           <label htmlFor="eb-d-due">截止日</label>
           <input id="eb-d-due" type="date" value={form.dueOn} onChange={(event) => { set('dueOn', event.target.value) }} />
+        </div>
+        <div data-field="">
+          <label htmlFor="eb-d-due-time">截止时刻</label>
+          <input
+            id="eb-d-due-time"
+            type="time"
+            value={form.dueTime}
+            disabled={form.dueOn === ''}
+            onChange={(event) => { set('dueTime', event.target.value) }}
+          />
         </div>
       </div>
 
@@ -231,10 +266,19 @@ export function TaskDrawer(props: {
       </div>
 
       {form.repeat === 'none' ? null : (
-        <div data-field="">
-          <label htmlFor="eb-d-until">重复到哪天为止(可不填)</label>
-          <input id="eb-d-until" type="date" value={form.repeatUntil} onChange={(event) => { set('repeatUntil', event.target.value) }} />
-        </div>
+        <>
+          <div data-field="">
+            <label htmlFor="eb-d-until">重复到哪天为止(可不填)</label>
+            <input id="eb-d-until" type="date" value={form.repeatUntil} onChange={(event) => { set('repeatUntil', event.target.value) }} />
+          </div>
+          <p data-repeat-note="">
+            {`重复任务只保留一条:勾「已完成」会自动滚到下个周期。${
+              task.repeatDoneCount > 0
+                ? `已完成 ${task.repeatDoneCount} 次${task.repeatLastDone === null ? '' : `,最近 ${task.repeatLastDone}`}。`
+                : ''
+            }改期即改重复锚点。`}
+          </p>
+        </>
       )}
 
       <div data-field="">
