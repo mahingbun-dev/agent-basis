@@ -362,6 +362,14 @@ describe('tenant 守卫', () => {
     expect(stdGroups.map(g => g.id)).toEqual(['opendesign'])
     expect(stdGroups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4'])
 
+    // 空会话(新建会话的模型选择器:既无 sessionId 也无 agentPreset)同样按普通对话
+    // 口径隐藏纯生成模型——2026-11-30 部署实测漏洞:原先此分支纯透传,12 个纯生成
+    // 模型漏进普通菜单(空会话是用户最常见的入口,漏这里等于过滤没做)。
+    const blankCat = await call('/api/session/modelCatalog', 'alice', {})
+    const blankGroups = groupsOf(blankCat)
+    expect(blankGroups.map(g => g.id)).toEqual(['opendesign'])
+    expect(blankGroups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4'])
+
     // 他人会话的 sessionId 查 modelCatalog 被租户守卫拒绝
     const foreignCat = await call('/api/session/modelCatalog', 'bob', { request: { sessionId: 's-img' } })
     expect(JSON.stringify(foreignCat.result)).toContain('tenant/denied')

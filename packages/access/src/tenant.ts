@@ -581,10 +581,14 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
         if (typeof rawPreset === 'string' && rawPreset !== '') filterPreset = rawPreset
       } catch { /* 读取失败退回普通对话视图 */ }
     }
+    // 过滤恒开(2026-11-30 部署实测补漏):原先只在「带 sessionId 或 agentPreset」时
+    // 过滤,空会话的模型选择器(新建会话/未绑定时)两者都没有 → 纯透传,12 个纯生成
+    // 模型漏进普通对话菜单。普通对话口径本身就是「隐藏纯生成模型」,故缺省即按普通
+    // 预设过滤;preset 只在能从请求或会话投影解析出来时才覆盖缺省。
     if (filterPreset !== undefined || reqSessionId !== undefined) {
       return okFrame(rpcId, filterModelCatalogForPreset(enriched, filterPreset))
     }
-    return okFrame(rpcId, enriched)
+    return okFrame(rpcId, filterModelCatalogForPreset(enriched, undefined))
   })
 
   // ── session/thinkingAuto 专路(2026-11-18,思考强度自动模式开关)──
