@@ -93,7 +93,7 @@ export {
   resolveSubagentPolicy, validateSubagentPolicies,
   type ConstrainedSpawn, type SubagentPolicies, type SubagentPolicy, type SubagentSpawnIntent,
 } from './executor/subagent-policies.ts'
-export { Sessions, messageId, masterSessionId, MASTER_SESSION_TITLE, type SessionHostPorts, type SessionRole, type SessionsHost } from './session/sessions.ts'
+export { Sessions, messageId, masterSessionId, MASTER_SESSION_TITLE, type SessionHostPorts, type SessionRole, type SessionsHost, type WorkerLaunchSpec } from './session/sessions.ts'
 // 60 号 WP1:账号隔离内核(AccountContext 收敛解析 + 每账号唯一主会话归属台账)。
 export {
   MasterRegistry, MemoryMasterLedger, accountFailureMessage, guardSessionCreate, resolveAccount,
@@ -102,7 +102,7 @@ export {
 } from './session/account.ts'
 // 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
 export {
-  WorkerProfileRegistry, capabilityCatalog, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
+  WorkerProfileRegistry, capabilityCatalog, capabilitySection, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
   PLATFORM_WORKER_PROFILES, SHARED_WORKER_PRESET_ID, IMAGE_GEN_WORKER_PRESET_ID, VIDEO_GEN_WORKER_PRESET_ID,
   type DeliverableKind, type ToolPolicy, type WorkerAcceptValidation,
   type WorkerProfile, type WorkerSubagentPolicy, type WorkEffort, type WorkType,
@@ -110,7 +110,7 @@ export {
 // 60 号 WP4/WP5:账号级模型策略(七角色 primary/fallback + 能力校验 + 同步解析)。
 export {
   ModelPolicyDocumentSchema, MODEL_ROLES, AUTO_REASONING, checkModelCapability, emptyModelPolicy,
-  modelResolutionMessage, resolveModelRole,
+  executionModelSnapshot, modelResolutionMessage, resolveExecutionModel, resolveModelRole,
   type CapabilityVerdict, type MediaPreference, type ModelCapabilities, type ModelCatalogPort,
   type ModelChoice, type ModelPolicyDocument, type ModelResolution, type ModelRole, type ResolvedModel,
   type RolePolicy,

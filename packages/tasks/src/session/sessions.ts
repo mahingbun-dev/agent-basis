@@ -40,6 +40,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type ContextFormed } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { key } from '../core/ids.ts'
+import type { ModelRef } from '../core/model.ts'
 import type { Effects } from '../effects/effects.ts'
 import type { RoleModel } from '../policy/settings.ts'
 
@@ -111,6 +112,18 @@ export const MASTER_SESSION_TITLE = 'eterna-tasks orchestrator'
 
 /** 会话角色:orchestrator(主会话)或 worker(工单的 Executor session)。 */
 export type SessionRole = 'orchestrator' | 'worker'
+
+/**
+ * ★60 号 WP5(60 §8.2):worker 会话的启动规格——由工单 `Execution` 派生。
+ * `presetId` 来自 WorkerProfile 注册表(平台资产),`model` 是 accept 时冻结的快照,
+ * `profileSection` 是工作类型专属能力段文本。三者都由 executor 显式传入,
+ * 不靠 `agent/created` 事后静默补选(60 §8.2 明令)。
+ */
+export interface WorkerLaunchSpec {
+  readonly presetId?: string
+  readonly model?: ModelRef
+  readonly profileSection?: string
+}
 
 /** Sessions 的宿主依赖。 */
 export interface SessionsHost {
@@ -221,9 +234,14 @@ export class Sessions {
    * 区内」——cwd 由调用方(executor)从 store.workspaceDir 派生 R4 目录):
    * resolveAgent 已有即取(宿主重启后由它 resume 持久化的会话);`session/not-found`
    * 则建 workspace → create(sessionId + agentPreset) → 复解析;再写权限 preset 与标题。
+   *
+   * ★60 号 WP5:可选 `spec` 让调用方(executor)按工单的 `Execution` 指定本会话的
+   * preset 与冻结模型——媒体类工单必须用 `eterna-image-gen`/`eterna-video-gen` 起会话,
+   * 不能继承通用 worker preset 再靠 `agent/created` 事后静默改选(60 §8.2 末三条)。
+   * 缺席时行为与旧形态完全一致(角色缺省 preset + settings 角色模型播种)。
    * @throws resolveAgent/create 的宿主错误(仅 'session/not-found' 被新建路径消费)。
    */
-  async ensure(id: string, cwd: string, title: string, role: SessionRole): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: SessionRole, spec?: WorkerLaunchSpec): Promise<Agent> {
     const { controller, workspaces, permissions } = this.host.ports
     let result = await controller.resolveAgent(SessionId(id))
     if ('error' in result && result.error.code === 'session/not-found') {
@@ -231,7 +249,9 @@ export class Sessions {
       // create 同 canonical path 幂等复用且 title 仅新建时生效,这里只登记 cwd——
       // workspace 标题回落宿主缺省(目录末段);会话标题照旧走下方 rename。
       const workspace = await workspaces.create(cwd)
-      const preset = this.host.presets?.[role]
+      // ★60 号 WP5:工单执行面指定的 preset 优先(媒体类按 profile 起会话);
+      // 缺席回角色缺省 preset(旧形态)。
+      const preset = spec?.presetId ?? this.host.presets?.[role]
       await controller.create({ sessionId: SessionId(id), workspaceId: workspace.id,
         ...(preset !== undefined ? { agentPreset: preset } : {}) })
       result = await controller.resolveAgent(SessionId(id))
@@ -240,11 +260,12 @@ export class Sessions {
     // 角色模型播种(46 号):新建与复用(重启 resume)同走此处——设置在场即该角色恒用
     // 此模型(每次 ensure 现读,热改下一次 ensure 生效);select 早于任何投递,首轮第一步
     // 即捕获该选择(宿主 pre-step 的 model.current() 捕获时点,thinking-auto 同款纪律)。
-    this.seedModel(result.agent, role)
+    // ★60 号 WP5:执行面冻结了模型快照时以快照为准(旧工单不因账号策略热改而换模)。
+    this.seedModel(result.agent, role, spec?.model)
     // 角色 prompt section(R22):新建与复用同走此处,每 agent 恰一次——主会话按标准
     // preset 创建/复用时(工单 worker 每票新建天然带角色 preset),角色纪律以 additive
     // section 投递,主会话不再缺「你是 orchestrator/## dispatch」而自行派 subagent。
-    this.registerRoleSection(result.agent, role)
+    this.registerRoleSection(result.agent, role, spec?.profileSection)
     permissions.set(result.agent.session, this.host.permissionPreset ?? 'workspace-write')
     await controller.rename({ sessionId: SessionId(id), title })
     return result.agent
@@ -260,8 +281,9 @@ export class Sessions {
    *   记一条 warn 跳过,不阻断 ensure(权限/标题半边照旧)——角色模型是增强面,
    *   不能成为建会话的硬依赖。
    */
-  private seedModel(agent: Agent, role: SessionRole): void {
-    const model = this.host.roleModel?.(role)
+  private seedModel(agent: Agent, role: SessionRole, frozen?: ModelRef): void {
+    // ★60 号 WP5:执行面快照优先——旧工单重启/resume 用它自己的快照,不随账号策略热改。
+    const model = frozen ?? this.host.roleModel?.(role)
     if (model === null || model === undefined) return
     const surface = (agent as unknown as {
       readonly model?: {
@@ -299,9 +321,12 @@ export class Sessions {
    * - 结构面缺席(fixture 假件/宿主未装配 system-prompt)或注册抛错:记 warn 跳过,
    *   不阻断 ensure(权限/标题半边照旧)——角色 prompt 是增强面,不是建会话硬依赖。
    */
-  private registerRoleSection(agent: Agent, role: SessionRole): void {
-    const text = this.host.rolePrompt?.(role)
-    if (text === undefined || text === '' || this.roleSections.has(agent)) return
+  private registerRoleSection(agent: Agent, role: SessionRole, extra?: string): void {
+    const composed = this.host.rolePrompt?.(role)
+    // ★60 号 WP5:工作类型专属能力段(profile 的 promptSection 文本)——与角色段同名
+    // 幂等面合并,不重复注册第二个 section(全局层同名会撞守卫)。
+    const text = [composed, extra].filter(part => part !== undefined && part !== '').join('\n\n')
+    if (text === '' || this.roleSections.has(agent)) return
     const surface = (agent as unknown as {
       readonly ctx?: {
         readonly systemPrompt?: {

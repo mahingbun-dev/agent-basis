@@ -38,6 +38,9 @@ export const USER_ERRORS = {
   notReady: ['refused', 'Ticket is not ready for delivery. Keep progress internal and wait for a verified ready report; do not relabel progress as an answer or send it through another channel.'],
   // ★本仓新增(34 §2.1 evals 行;35 号 A7):R3 委派四要素缺一即拒——码值由设计文档点名,非 SA 原样码表。
   delegationIncomplete: ['refused', 'An accept must carry complete delegation: objective, output format, tool guidance and task boundaries; complete the candidate card instead of accepting a vague request'],
+  // ★本仓新增(60 号 §8.1):accept 的 (workType, effort) 组合被拒——未知类型、媒体类带档、
+  // code/research 缺档。{problem} 是机器码,{workType}/{effort} 原样回显供改正。
+  workTypeRefused: ['refused', 'The accept\'s work type or effort is not accepted: {problem} (work type {workType}, effort {effort})'],
   notAttention: ['refused', 'Attention requires the ticket\'s current attention question in human_action. Routine unfinished work stays internal.'],
   notQuestion: ['refused', 'An answer must target the original human question, not a worker report or automated trigger'],
   noAnswer: ['refused', 'No worker answer is ready for this human trigger. Wait for the worker\'s report, or request one with orchestrator_ticket_request_status, which acts only on a worker that reported waiting; ordinary progress cannot be relabelled as an answer.'],

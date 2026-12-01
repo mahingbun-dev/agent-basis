@@ -16,7 +16,7 @@
  * 因此解析器只吃**已载入内存的策略快照**,载入由 `forAccount` 在 runtime 就绪前完成。
  */
 import { z } from 'zod'
-import type { WorkType } from './worker-profile.ts'
+import { isEffortTier, type ExecutionModelSnapshot, type ModelRef, type WorkType } from '../core/model.ts'
 
 /** 七类模型角色(60 号 §7.2)。 */
 export const MODEL_ROLES = ['orchestrator', 'simple', 'code', 'research', 'reviewer', 'image', 'video'] as const
@@ -262,4 +262,40 @@ export function modelResolutionMessage(failure: Extract<ModelResolution, { ok: f
   return failure.reason === 'unconfigured'
     ? `请先在设置「主控与执行模型」里配置 ${failure.role} 角色的模型(未配置时不会自动选择)`
     : `${failure.role} 角色没有可用模型:${failure.detail}`
+}
+
+/**
+ * ★60 号 WP5(60 §8.2):把一次解析结果冻成 `Execution.model` 快照。
+ *
+ * 快照一旦落库就不再跟随账号策略热改——旧工单重启/resume 仍读自己的快照(§8.2 末条
+ * 「配置热改只影响新 Ticket」)。`selectedAt` 由调用方给(内核不用系统时钟,Evals 的可
+ * 重放性依赖注入的 now)。
+ */
+export function executionModelSnapshot(resolved: ResolvedModel, selectedAt: string): ExecutionModelSnapshot {
+  // 三键原样复制;exactOptionalPropertyTypes 下可选档位按「在场才带」装配(zod 推断出的
+  // reasoningEffort?: string | undefined 与 ModelRef 的窄面在此收敛)。
+  const ref = (choice: ModelChoice): ModelRef => ({ provider: choice.provider, model: choice.model,
+    ...choice.reasoningEffort !== undefined ? { reasoningEffort: choice.reasoningEffort } : {} })
+  return { workType: resolved.workType ?? (resolved.role as WorkType),
+    ...(isEffortTier(resolved.effort) ? { effort: resolved.effort } : {}),
+    policyRevision: resolved.policyRevision, primary: ref(resolved.primary), fallbacks: resolved.fallbacks.map(ref),
+    selectionReason: resolved.selectionReason, selectedAt }
+}
+
+/**
+ * ★60 号 WP5:按工作类型解析并冻结执行模型;失败原样返回可行动原因(调用方决定拒绝还是
+ * 记 `failed` 报告——绝不在这种情况下猜一个部署默认模型,§13)。
+ */
+export function resolveExecutionModel(document: ModelPolicyDocument, workType: WorkType, effort: string | undefined, options: {
+  readonly catalog: ModelCatalogPort
+  readonly selectedAt: string
+  readonly executorProvider?: string | undefined
+}): { readonly ok: true; readonly snapshot: ExecutionModelSnapshot } | { readonly ok: false; readonly message: string } {
+  const resolved = resolveModelRole(document, workType, {
+    ...(effort !== undefined ? { effort } : {}), workType, catalog: options.catalog,
+    ...(options.executorProvider !== undefined ? { executorProvider: options.executorProvider } : {}),
+  })
+  return resolved.ok
+    ? { ok: true, snapshot: executionModelSnapshot(resolved.resolved, options.selectedAt) }
+    : { ok: false, message: modelResolutionMessage(resolved) }
 }

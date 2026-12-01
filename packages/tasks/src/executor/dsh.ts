@@ -26,7 +26,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { mkdir, rm, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, PolicyEffect, Ticket, TicketInput, Trigger } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, ExecutionModelSnapshot, PolicyEffect, Ticket, TicketInput, Trigger } from '../core/index.ts'
 import type { Settings } from '../policy/settings.ts'
 import type { Store } from '../store/store.ts'
 import { Later, type Effects, type HealthEntry } from '../effects/effects.ts'
@@ -36,6 +36,8 @@ import { workerToolsFor, type WorkerToolsHost } from '../tools/worker.ts'
 import { toDshTool } from '../tools/tool.ts'
 import { budgetUsage, effortGuide, ticketBudgetEntry, type TicketBudgetEntry, type TicketBudgetUsage } from './budget.ts'
 import { TicketGates, GATE_CONTRACT_CLAUSE, type GateReportResult } from './gates.ts'
+import { WorkerProfileRegistry, capabilitySection } from '../session/worker-profile.ts'
+import type { WorkerLaunchSpec } from '../session/sessions.ts'
 import { ticketDir } from './workspace.ts'
 import { WorkerSlots } from './slots.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
@@ -103,6 +105,14 @@ export interface ExecutorHost {
    * 缺省按 settings.gates 构造默认档(结构门每单必跑,replay 未接线即如实不触发)。
    */
   readonly gates?: TicketGates
+  /**
+   * ★60 号 WP5(60 §8.2):accept 时按账号模型策略解析并冻结执行模型快照。
+   *
+   * 端口形态(不由 executor 落实现):账号策略文档的载入与模型目录查询都归装配面
+   * (`AccountRuntimeManager`,WP1-b),executor 只问「这个 (workType, effort) 现在解析成
+   * 什么」。未注入 = 快照缺席(旧部署形态),launch 行为不变——不猜测、不建默认档。
+   */
+  readonly resolveModel?: (workType: string, effort: string | undefined) => ExecutionModelSnapshot | { readonly error: string }
   closing(): boolean
   /** 处理是否暂停中:暂停扣住 launch 与 input 投递。 */
   paused(): boolean
@@ -143,8 +153,13 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = (ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()) + delegationText + effort + GATE_CONTRACT_CLAUSE
+  // ★60 号 WP5:工作类型与 preset 进 Execution(60 §8.2)——工作类型决定能力面,
+  // preset 是平台资产(注册表声明,账号不可改);workType 缺席的存量/旧调用按 simple。
+  const workType = outcome.workType ?? 'simple'
+  const profile = new WorkerProfileRegistry().get(workType)
   return { name: ticket.id, directory: ticketDir(workspaceDir, ticket.id), assignment, delegation,
-    ...(outcome.effort ? { effort: outcome.effort } : {}) }
+    ...(outcome.effort ? { effort: outcome.effort } : {}),
+    workType, ...(profile ? { presetId: profile.presetId } : {}) }
 }
 /** worker 消息里内联 assignment 与 trigger 文本的字符上限;更长的经其资源读取。 */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -306,7 +321,15 @@ export class DshExecutor {
   }
   /** 为新接受的工单填 `execution`(R4 工作区目录与 assignment 文本;Engine 的 prepareTicket 钩子)。 */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.store.workspaceDir) }
+    const execution = ticketExecution(ticket, outcome, this.host.store.settings(), this.host.store.workspaceDir)
+    // ★60 号 WP5:accept 时刻冻结执行模型快照(60 §8.2)——热改只影响新工单,旧工单
+    // 重启/resume 读自己的快照。解析失败不抛(那是让整张工单凭空消失),而是把可行动
+    // 原因记进快照的 selectionReason,launch 面据此显式报错(§13「不静默跟部署默认」)。
+    const resolved = this.host.resolveModel?.(execution.workType ?? 'simple', execution.effort)
+    if (resolved === undefined) return { ...ticket, execution }
+    return 'error' in resolved
+      ? { ...ticket, execution: { ...execution, modelError: resolved.error } }
+      : { ...ticket, execution: { ...execution, model: resolved } }
   }
   /**
    * 为新工单工作区建目录;宿主注入了 prepare 钩子时先在其父目录里以工单上下文跑它。
@@ -379,7 +402,7 @@ export class DshExecutor {
         try {
           // worker session 被外部删除时重建它。
           if (!this.host.context.agents.get(SessionId(sessionId))) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', this.launchSpec(ticket))
           }
           // 每 agent 工具面安装幂等:跨重启 resume 的存量 worker 会话在此恢复工具面。
           const workerAgent = this.host.context.agents.get(SessionId(sessionId))
@@ -513,6 +536,13 @@ export class DshExecutor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    // ★60 号 WP5(60 §13):accept 时模型解析失败 → launch 直接记 failed 并给可行动原因,
+    // 不猜部署默认模型、不静默跑。这是「模型未配置或不再兼容」的唯一出口。
+    const modelError = ticket.execution?.modelError
+    if (modelError !== undefined) {
+      this.failed(ticket.id, modelError)
+      return
+    }
     // 工作区目录只预备一次;已存在的目录即算已预备(prepare 命令面世前建的也一样)。
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
@@ -522,7 +552,7 @@ export class DshExecutor {
     const sessionId = workerSessionId(ticket.id)
     // R1 预算档(35 号 A17):首次启动建档,配置 = settings.budget.caps 按工单 effort 档取用。
     this.budgetFor(ticket)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', this.launchSpec(ticket))
     if (!current()) return
     // worker 工具面每 agent 安装(launch 是新建与重启复用的公共必经点)。
     this.installWorkerTools(agent, ticket.id)
@@ -558,9 +588,27 @@ export class DshExecutor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
+  /**
+   * ★60 号 WP5:从工单 `Execution` 派生 worker 会话启动规格(60 §8.2)——preset 与冻结
+   * 模型都由 accept 时落定的字段给出,会话创建时即带上;不省略 preset 后继承父 worker,
+   * 也不靠 `agent/created` 事后静默补选。三字段全缺席时返回 undefined(旧形态)。
+   */
+  private launchSpec(ticket: Ticket): WorkerLaunchSpec | undefined {
+    const execution = ticket.execution
+    if (execution === undefined) return undefined
+    const model = execution.model
+    const profileSection = execution.workType === undefined
+      ? undefined
+      : capabilitySection(new WorkerProfileRegistry().get(execution.workType))
+    const spec: WorkerLaunchSpec = {
+      ...(execution.presetId !== undefined ? { presetId: execution.presetId } : {}),
+      ...(model !== undefined ? { model: model.primary } : {}),
+      ...(profileSection !== undefined ? { profileSection } : {}),
+    }
+    return Object.keys(spec).length === 0 ? undefined : spec
+  }
   /** `agent` 是 worker session 时返回其存储的工单;否则 undefined。 */
-  private ticketOf(agent: Agent): Ticket | undefined {
-    const ticketId = ticketOfSession(agent.id)
+  private ticketOf(agent: Agent): Ticket | undefined {    const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   /**

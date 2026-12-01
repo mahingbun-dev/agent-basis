@@ -19,9 +19,9 @@ sha256 前 32 位十六进制;装配 = 段内行以空格连接、空行分段,�
 | worker.md | runtime/worker | worker | 6c4313dba963f0571704887c4bb9a298 |
 | subscriptions.md | runtime/subscriptions | orchestrator+worker | c8c059a67d6cf96d7465eb1fdd21333e |
 | replies.md | runtime/replies | orchestrator+worker | 40e769405348a7a3ceac724ed0f0d469 |
-| dispatch.md | runtime/dispatch | orchestrator | 43d51cfd8b73650b52b65672b515b8c8 |
+| dispatch.md | runtime/dispatch | orchestrator | 1049edfd17800ee84d0d775a40ded253 |
 | work.md | runtime/work | worker | dedf7fb341c7c99b003bf4fa0b559413 |
-| admission.md | runtime/admission | orchestrator | c6d63b8b3357ebf6cd76da57495aa133 |
+| admission.md | runtime/admission | orchestrator | 149d0fcfbe0cf1e3cc2e37ada38fdbe4 |
 | handoff.md | runtime/handoff/orchestrator、runtime/handoff/worker 共用前缀 | 按角色拼接 | 4037d7050068281c94d419ac90c00298 |
 | handoff-orchestrator.md | runtime/handoff/orchestrator | orchestrator | dce785d8554c38f025eb1f1df88014d0 |
 | handoff-worker.md | runtime/handoff/worker | worker | d29a51f0473f4b6ed89f83f8b2581375 |

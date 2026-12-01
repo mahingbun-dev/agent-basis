@@ -105,11 +105,22 @@ const RouteItemSchema = z.object({
   trigger_id: z.string().describe("The candidate card's trigger_id; deciding it decides its batch."),
   ticket_id: z.string().nullish().describe('attach 和 stop:目标工单。'),
   title: z.string().nullish().describe('accept:至多 200 字符的简短标签,描述原始请求;不加要求或实现建议。'),
-  worktree_name: z.string().nullish().describe(`accept:${WorktreeNameSchema.description ?? ''}`),
+  /**
+   * ★60 号 §8.1「删除无实际执行语义的 worktree_name 必填遗留」:字段仍被接受(旧
+   * prompt 与旧调用面会带,strict schema 不能把它们变成硬错误),但不再必填、也不写入
+   * 任何执行面——工单目录名恒为工单 id,展示只用 title。新 prompt 不再要求它。
+   */
+  worktree_name: z.string().nullish().describe('accept(可省略):无执行语义的旧字段,只作兼容保留;不要为了它编造英文短名。'),
   acknowledgement: z.string().nullish().describe(`accept:一句以源语言写的简短确认,至多 ${IM_WORDS} 词,点名具体变更与预期结果。它在受理时作为对原始来源的回复发出,不要引用来源;仅当 trigger 只是确认一个更早的提案时才简要引用该提案,且句子本身已说明。不用泛泛的「我会处理」。`),
   note: z.string().nullish().describe(`accept 与 attach:${RoutingNoteSchema.description ?? ''}`),
   /** ★R3(24 §5.5-R3;35 号 A7):accept 必填的委派四要素。 */
   delegation: DelegationSchema.nullish().describe('accept 必填(仅 accept 读取);缺任一要素该裁决被拒。'),
+  /** ★60 号 WP5(60 §8.1):工作类型——决定 preset/工具边界/交付物;未给按 simple。 */
+  work_type: z.enum(['simple', 'code', 'research', 'reviewer', 'image', 'video']).nullish()
+    .describe('accept:工作类型。simple 通用小活 / code 改代码 / research 调研 / reviewer 复核 / image 生图 / video 生视频。code、research 必须同时给 effort;image、video 不接受 effort。'),
+  /** ★60 号 WP5:规模档位(code/research 必填)。 */
+  effort: z.enum(['simple', 'compare', 'complex']).nullish()
+    .describe('accept:规模档位。code/research 必填(simple 单点 / compare 对比 2–4 路 / complex 复杂多路);simple、reviewer 可省;image、video 不接受。'),
   reason: z.string().nullish().describe('ignore 和 stop:为什么,至多 500 字符;ignore 必填。'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
@@ -119,10 +130,12 @@ type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
-  worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
+  worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: [] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   delegation: { check: DelegationSchema, reads: ['accept'], needs: ['accept'] },
+  work_type: { check: z.enum(['simple', 'code', 'research', 'reviewer', 'image', 'video']), reads: ['accept'], needs: [] },
+  effort: { check: z.enum(['simple', 'compare', 'complex']), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
 /** 取一项 kind 必需的字段;invalid() 已在前一道拒绝缺项,此处是不可达兜底(防再入)。 */
@@ -161,10 +174,14 @@ function route(host: OrchestratorToolsHost, item: RouteItem, decided: ReadonlyMa
       // ★60 号 WP0:Mandate.scope 取四要素的 task_boundaries——此前把标题当 scope 写,
       // 标题只是展示标签,不是执行边界(24 §5.5-R3;60 号 §2 断点行)。
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: need(item.title), scope: delegation.task_boundaries,
-        reason: { code: 'explicitRouted' }, acknowledgement: need(item.acknowledgement), name: need(item.worktree_name),
+        reason: { code: 'explicitRouted' }, acknowledgement: need(item.acknowledgement),
+        ...(item.worktree_name != null ? { name: item.worktree_name } : {}),
         // ★R3:显式路由的 accept 同样必须带全四要素(Engine 硬约束);snake_case → Delegation。
         delegation: { objective: delegation.objective, outputFormat: delegation.output_format,
           toolGuidance: delegation.tool_guidance, taskBoundaries: delegation.task_boundaries },
+        // ★60 号 WP5:工作类型与档位进 accept;Engine 按受控枚举与接受面校验(未知值即拒)。
+        ...(item.work_type != null ? { workType: item.work_type } : {}),
+        ...(item.effort != null ? { effort: item.effort } : {}),
         ...note })
       // 未开出工单的 Decision 即该项被拒;已存在的前次受理保持其原样。
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `未开出工单:${reasonText(decision.reason)}` }
