@@ -853,12 +853,23 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   let masterHealth: HealthEntry | undefined
   if (options.sessionHost !== undefined) {
     // 引导解析保证 sessionHost 在场时 masterId 就绪(约定派生分支);?? 兜底同式,仅类型收窄。
-    // ★角色模型播种(46 号;A25 role-models 消费端):宿主 sessionHost 未显式带 roleModel
-    // 时,按角色现读租户 settings——eval.model = orchestrator(主会话),executor.model =
-    // worker(工单执行);null = 不播种、随宿主会话默认。每次 ensure 现读(getter),设置在
-    // 主会话/面板热改后下一次建/取会话即生效,不需重启。显式注入恒优先(同 deliverCandidate)。
-    const roleModel = options.sessionHost.roleModel ?? ((role: SessionRole): RoleModel | null =>
-      role === 'orchestrator' ? store.settings().eval.model : store.settings().executor.model)
+    // ★角色模型播种(46 号;A25;60 号 §10.3 迁移后):宿主 sessionHost 未显式带 roleModel 时
+    // 按角色取模型,**账号模型策略优先**——§10.3 明令「不得在新界面之外保留第二套模型真值」,
+    // 而部署设置里的 eval.model / executor.model 正是那第二套(设置面板手填的 provider/model
+    // 字符串)。迁移口径:策略里该角色有 primary 就用它;没有才回落旧手填值(存量部署的配置
+    // 不丢、不强制迁移,但一旦在「主控与执行模型」里配过就以后者为准)。null = 不播种、随
+    // 宿主会话默认。每次 ensure 现读(getter),策略热改后下一次建/取会话即生效。
+    // 显式注入恒优先(同 deliverCandidate)。
+    const legacyRoleModel = (role: SessionRole): RoleModel | null =>
+      role === 'orchestrator' ? store.settings().eval.model : store.settings().executor.model
+    const roleModel = options.sessionHost.roleModel ?? ((role: SessionRole): RoleModel | null => {
+      // 主会话取 orchestrator 角色;worker 取 simple(工单执行从 simple 起步,与 accept 时
+      // resolveExecutionModel 的角色口径一致——工单自身仍会在 accept 时冻结完整快照)。
+      const policy = options.modelPolicy?.document
+      const choice = role === 'orchestrator' ? policy?.orchestrator.primary : policy?.simple.primary
+      if (choice !== null && choice !== undefined) return choice
+      return legacyRoleModel(role)
+    })
     // ★R22 preset/prompt 接线(2026-11-21;交付审计 §2.1 修复方案落地):
     // - presets:双角色建会话即选 tasks 专属 preset(orchestrator 只含路由工具面、
     //   worker 只含执行工具面;A25 cordis.patch.yml 两组行,restatement 已进 super

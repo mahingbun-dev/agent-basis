@@ -35,9 +35,9 @@ export const zh = {
   'eval.observe': '观察',
   'eval.auto': '自动受理',
   'eval.timeout': '超时（秒）',
-  'eval.model': '评估模型',
+  'eval.model': '评估模型（遗留，建议改用「主控与执行模型」）',
   'exec.title': '执行器',
-  'exec.model': '执行模型',
+  'exec.model': '执行模型（遗留，建议改用「主控与执行模型」）',
   'exec.maxWorkers': '并发上限',
   'exec.directory': '工单目录根（空=默认）',
   'exec.prepare': '准备命令',
@@ -133,6 +133,7 @@ export const zh = {
   'mp.conflict': '配置已被其他保存更新，已重新加载；请重新修改后保存',
   'mp.unavailable': '模型策略暂不可用（任务内核未就绪，或策略文件需修复）。',
   'mp.effect': '修改自下一次评估起生效；执行中与新工单的模型在创建时固定，不受后续修改影响。',
+  'mp.legacy': '本页的「评估模型 / 执行模型」是早期部署级手填项；一旦在上面「主控与执行模型」为对应角色配好主模型，就以账号策略为准，这里的值仅在账号策略未配置时作为回落。',
 } as const
 
 export type TasksLocaleKey = keyof typeof zh

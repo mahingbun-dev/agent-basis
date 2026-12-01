@@ -307,6 +307,7 @@ function EvalCard({ t, value, onChange }: {
   return (
     <section className="ett-card" aria-label={t('eval.title')}>
       <div className="ett-card-h"><Icon name="chart" size={16} /><h3>{t('eval.title')}</h3></div>
+      <p className="ett-note">{t('mp.legacy')}</p>
       <div className="ett-field">
         <label htmlFor="ett-eval-mode">{t('eval.mode')}</label>
         <select id="ett-eval-mode" className="ett-select" value={value.mode}
@@ -343,6 +344,7 @@ function ExecutorCard({ t, value, onChange }: {
   return (
     <section className="ett-card" aria-label={t('exec.title')}>
       <div className="ett-card-h"><Icon name="worker" size={16} /><h3>{t('exec.title')}</h3></div>
+      <p className="ett-note">{t('mp.legacy')}</p>
       <ModelFields t={t} value={value.model} onChange={(model) => { onChange({ ...value, model }) }} />
       <div className="ett-sub-grid">
         <label className="ett-field"><span>{t('exec.maxWorkers')}</span>
