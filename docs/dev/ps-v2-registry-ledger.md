@@ -52,7 +52,7 @@
 | runtime.memory.index-section | 运行时层 | 运行时注入型 | @eterna/memory | packages/memory/src/tools.ts:45,51,198 packages/memory/src/index-builder.ts:87 | exempt | runtime-rebuilt |
 | runtime.memory.search-prefix | 运行时层 | 运行时注入型 | @eterna/memory | packages/memory/src/tools.ts:59,223,409 | exempt | runtime-rebuilt |
 | runtime.glue.memory-plugin | 运行时层 | 运行时注入型 | @eterna/glue | packages/glue/src/plugins/memory-plugin.ts:112,177 | exempt | runtime-rebuilt |
-| runtime.tasks.active-tickets | 运行时层 | 运行时注入型 | @eterna/tasks | packages/tasks/src/session/sections.ts:44,50 packages/tasks/src/plugin.ts:1054 | exempt | runtime-rebuilt |
+| runtime.tasks.active-tickets | 运行时层 | 运行时注入型 | @eterna/tasks | packages/tasks/src/session/sections.ts:44,50 packages/tasks/src/plugin.ts:1469 packages/tasks/src/multi-plugin.ts:197 | exempt | runtime-rebuilt |
 | runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:60,62 | exempt | runtime-rebuilt |
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
 | runtime.basis.skills-catalog | 运行时层 | 运行时注入型 | @basis/skills | packages/skills/src/plugin.ts:23,79,82 | exempt | runtime-rebuilt |
@@ -122,8 +122,12 @@
   等谁;上限 20 行超出折叠 orchestrator_read 指引)。元数据
   `ACTIVE_TICKETS_SECTION_NAME='eterna-tasks:active-tickets'`(sections.ts:44)、
   `order 9050`(sections.ts:50)、tasks 插件 `systemPrompt.section(runtime.activeTickets)`
-  挂载点(plugin.ts:1054,宿主 system-prompt 服务在场时注册);文本由 tasks 插件
+  挂载点(plugin.ts:1469,宿主 system-prompt 服务在场时注册);文本由 tasks 插件
   pass 周期重算缓存(24a C6 拍板),无静态全文。挂 super 形态(base 不装载 tasks)。
+  60 号 WP1-b 多账号形态另有同 section 名的聚合挂载点
+  `systemPrompt.section(multiAccountActiveTickets(hub))`(multi-plugin.ts:197):
+  宿主只注册一次,文本按装配主体解析到该账号 runtime 的清单(不跨账号拼接),
+  不是第二份提示词真值。
 - **runtime.agent-loop**(rc.5 B13 新增,v1 线):`@core/agent-loop` 插件
   `inject: { …, systemPrompt: true }`(plugin.ts:15)消费宿主装配面,
   `ctx.systemPrompt.assemble(...)` 的结果作为首条 `role: 'system'` 消息

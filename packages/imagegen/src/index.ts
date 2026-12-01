@@ -10,12 +10,20 @@
  * 3. 监听 `agent/created` 与 `agent-preset/selected`:会话处于 `eterna-image-gen` /
  *    `eterna-video-gen` 预设且当前模型不匹配对应多模态能力时,自动切换到默认图片/
  *    视频模型(覆盖用户新建/切换预设以及 SuperAgent worker 委派子代理全路径);
- * 4. 产物落盘到 `<会话 cwd 或进程 cwd>/.eterna/{images,videos}/<时间戳>-<n>.<ext>`,
- *    通过 `ctx.provide('eternaImageGen', ...)` 暴露元数据只读面。
+ * 4. 产物落盘到 `<会话真实 cwd>/.eterna/{images,videos}/<时间戳>-<n>.<ext>`——会话 cwd
+ *    取自会话持久化 header 的不可变 `cwd`(60 号 WP3);**解析不到就拒绝生成并报错**,
+ *    不再回落到进程 cwd(旧行为在多账号部署下会把产物写到所有人共享的 /data)。
+ *    另经 `ctx.provide('eternaImageGen', ...)` 暴露元数据只读面。
  */
-import { join } from 'node:path'
 import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import {
+  mediaDirectoryFailureMessage,
+  resolveMediaDirectory,
+  type MediaDirectoryResolution,
+  type MediaKind,
+  type SessionDirectoryPort,
+} from './artifact-dir.ts'
 import {
   DEFAULT_IMAGE_MODEL,
   IMAGE_MODELS,
@@ -176,7 +184,12 @@ export interface ImageGenToolDeps {
   readonly apiKey: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
-  readonly outputRoot: string
+  /**
+   * ★60 号 WP3:产物目录按**本次调用的会话**解析(60 号 §9.2「直接工具 execute 必须接
+   * 当前 ToolRunContext/agent」)。返回解析结果,解析失败即拒绝落盘并回可见错误。
+   * 旧形态是固定 `outputRoot`(部署根/process.cwd),多账号下所有产物落同一处。
+   */
+  readonly resolveOutputDir: (sessionId: string | undefined) => Promise<MediaDirectoryResolution>
 }
 
 /** 视频工具依赖面。 */
@@ -185,12 +198,54 @@ export interface VideoGenToolDeps {
   readonly videoEndpoint: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
-  readonly outputRoot: string
+  /** 同 {@link ImageGenToolDeps.resolveOutputDir}。 */
+  readonly resolveOutputDir: (sessionId: string | undefined) => Promise<MediaDirectoryResolution>
+}
+
+/**
+ * 从工具的调用上下文里取会话 id(60 号 §9.2「直接工具 execute 必须接当前
+ * ToolRunContext/agent」)。宿主形状:`context.agent.session.id` 或 `context.agent.id`;
+ * 结构面读取 + 缺席返回 undefined(随后由目录解析拒绝生成,不猜)。
+ */
+export function toolRunSessionId(context: unknown): string | undefined {
+  const root = (context as { readonly agent?: unknown } | null | undefined)?.agent
+  const agent = (typeof root === 'object' && root !== null ? root : context) as
+    { readonly id?: unknown; readonly session?: { readonly id?: unknown } } | null | undefined
+  const viaSession = agent?.session?.id
+  if (typeof viaSession === 'string' && viaSession !== '') return viaSession
+  return typeof agent?.id === 'string' && agent.id !== '' ? agent.id : undefined
+}
+
+/** 会话持久化面的结构子集:只认 `stat`(60 号 §9.2 的会话真实投影)。 */
+interface SessionPersistenceFace {
+  stat(id: string): Promise<{ readonly header?: { readonly cwd?: string } } | undefined>
+}
+
+/**
+ * 从会话持久化 header 取会话的不可变 cwd(60 号 §9.2 首选的真相源)。
+ *
+ * 为什么是它:会话 header 的 `cwd` 是宿主在创建会话时记账的不可变事实,不受 agent 形状
+ * 或运行期投影差异影响,重启后仍可读;`agent.options.cwd` 只是内存里的非契约字段。
+ *
+ * 服务缺席、id 非法或读取失败一律返回 undefined(调用方 fail-closed,不回退 cwd)。
+ */
+async function sessionDirectoryFromPersistence(ctx: unknown, sessionId: string): Promise<string | undefined> {
+  try {
+    const service = (ctx as { get?(id: string): unknown } | null | undefined)?.get?.('sessionPersistence')
+    const candidate = (typeof service === 'object' && service !== null ? service : undefined) as SessionPersistenceFace | undefined
+    if (candidate === undefined || typeof candidate.stat !== 'function') return undefined
+    // 必须经 receiver 调用:把方法提取到局部变量再裸调会丢 this(this 含宿主私有状态)。
+    const snapshot = await candidate.stat(sessionId)
+    const cwd = snapshot?.header?.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
  * 构造 `image_generate` 工具定义。
- * @param deps - 端点、凭据、取用面、产物目录。
+ * @param deps - 端点、凭据、取用面、产物目录解析。
  */
 export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition {
   const available = IMAGE_MODELS.filter(m => m.available)
@@ -215,7 +270,7 @@ export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition 
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
     },
-    async execute(args) {
+    async execute(args, context) {
       const request = args as Record<string, unknown>
       const input: GenerateImageInput = {
         prompt: typeof request['prompt'] === 'string' ? request['prompt'] : '',
@@ -225,13 +280,16 @@ export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition 
       }
       try {
         const normalized = normalizeInput(input)
+        // ★60 号 WP3:先定目录再生成——归属不明即拒绝(不写共享目录后再报成功)。
+        const resolved = await deps.resolveOutputDir(toolRunSessionId(context))
+        if (!resolved.ok) return `图片生成失败(artifact_dir_unresolved):${mediaDirectoryFailureMessage(resolved.reason)}`
         const images = await generateImages(normalized, {
           fetch: deps.fetch,
           apiKey: deps.apiKey,
           baseURL: deps.baseURL,
           download: deps.download,
         })
-        const files = persistImages(images, deps.outputRoot)
+        const files = persistImages(images, resolved.directory)
         const lines = files.map((file, index) => `${index + 1}. ${artifactLink(file)}\n   来源: ${images[index]?.url ?? ''}`)
         return `已用 ${normalized.model} 生成 ${files.length} 张图片:\n${lines.join('\n')}`
       } catch (error) {
@@ -267,7 +325,7 @@ export function defineVideoGenerateTool(deps: VideoGenToolDeps): ToolDefinition 
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
     },
-    async execute(args) {
+    async execute(args, context) {
       const request = args as Record<string, unknown>
       const input: GenerateVideoInput = {
         prompt: typeof request['prompt'] === 'string' ? request['prompt'] : '',
@@ -277,13 +335,16 @@ export function defineVideoGenerateTool(deps: VideoGenToolDeps): ToolDefinition 
       }
       try {
         const normalized = normalizeVideoInput(input)
+        // ★60 号 WP3:先定目录再生成(视频尤甚:生成耗时数分钟,归属不明必须先拒)。
+        const resolved = await deps.resolveOutputDir(toolRunSessionId(context))
+        if (!resolved.ok) return `视频生成失败(artifact_dir_unresolved):${mediaDirectoryFailureMessage(resolved.reason)}`
         const video = await generateVideo(normalized, {
           fetch: deps.fetch,
           apiKey: deps.apiKey,
           videoEndpoint: deps.videoEndpoint,
           download: deps.download,
         })
-        const file = persistVideo(video, deps.outputRoot)
+        const file = persistVideo(video, resolved.directory)
         return `已用 ${normalized.model} 生成视频:\n1. ${artifactLink(file)}\n   来源: ${video.url}`
       } catch (error) {
         if (error instanceof ImageGenError) return `视频生成失败(${error.code}):${error.message}`
@@ -355,14 +416,31 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
           : () => process.env['ETERNA_VIDEO_GEN_URL']
       const fetchImpl = config.fetch ?? defaultFetch()
       const downloadImpl: DownloadLike = config.download ?? (url => defaultDownload(url))
-      const defaultImageRoot = config.outputRoot ?? join(process.cwd(), '.eterna', 'images')
-      const defaultVideoRoot = config.videoOutputRoot ?? join(process.cwd(), '.eterna', 'videos')
+      // ★60 号 WP3:不再有 `process.cwd()` 兜底根。显式配置的根只是「无会话工具/独立媒体
+      // 会话」的合法来源,且必须是绝对路径;有会话时一律以会话真实目录为准。
+      const configuredImageRoot = config.outputRoot
+      const configuredVideoRoot = config.videoOutputRoot
 
       const agentsBySession = new Map<string, AgentFace>()
-      const resolveSessionDir = (sessionId: string | undefined, sub: 'images' | 'videos', fallback: string): string => {
-        const cwd = sessionId === undefined ? undefined : agentsBySession.get(sessionId)?.options?.cwd
-        return typeof cwd === 'string' && cwd !== '' ? join(cwd, '.eterna', sub) : fallback
+      /**
+       * 会话 → 工作目录(60 号 §9.2 的真相源,按可靠性降序):
+       * 1. 会话持久化 header 的不可变 `cwd`——宿主自己记账的创建事实,重启后仍可读;
+       * 2. agent/created 时捕获的 live agent 形状(仅内存,且字段非契约);
+       * 3. 都没有 → undefined,由 resolveMediaDirectory 拒绝生成。
+       *
+       * 此前这里(以及旧 resolveSessionDir)在第 3 步回落到 `process.cwd()`——多账号部署下
+       * 就是「A 的图落到所有人可读的 /data/.eterna/images」;现已改为 fail-closed。
+       */
+      const directoryOfSession = async (sessionId: string): Promise<string | undefined> => {
+        const persisted = await sessionDirectoryFromPersistence(ctx, sessionId)
+        if (persisted !== undefined) return persisted
+        const cwd = agentsBySession.get(sessionId)?.options?.cwd
+        return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
       }
+      const ports: SessionDirectoryPort = { directoryOf: directoryOfSession }
+      const resolveMedia = async (sessionId: string | undefined, kind: MediaKind): Promise<MediaDirectoryResolution> =>
+        resolveMediaDirectory({ sessionId, kind, ports,
+          ...(kind === 'images' ? { configuredRoot: configuredImageRoot } : { configuredRoot: configuredVideoRoot }) })
 
       // 1. 提供进程内元数据服务
       const service: EternaImageGenService = {
@@ -391,8 +469,8 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
           videoEndpoint,
           fetch: fetchImpl,
           download: downloadImpl,
-          resolveImageDir: sessionId => resolveSessionDir(sessionId, 'images', defaultImageRoot),
-          resolveVideoDir: sessionId => resolveSessionDir(sessionId, 'videos', defaultVideoRoot),
+          resolveImageDir: sessionId => resolveMedia(sessionId, 'images'),
+          resolveVideoDir: sessionId => resolveMedia(sessionId, 'videos'),
         })
         try {
           disposers.push(ctx.llm.registerAdapter([MEDIA_PROVIDER_ID], adapter))
@@ -410,14 +488,14 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
           apiKey,
           fetch: fetchImpl,
           download: downloadImpl,
-          outputRoot: defaultImageRoot,
+          resolveOutputDir: sessionId => resolveMedia(sessionId, 'images'),
         })))
         disposers.push(ctx.tools.register(defineVideoGenerateTool({
           apiKey,
           videoEndpoint,
           fetch: fetchImpl,
           download: downloadImpl,
-          outputRoot: defaultVideoRoot,
+          resolveOutputDir: sessionId => resolveMedia(sessionId, 'videos'),
         })))
       } else {
         ctx.logger?.warn('eterna-imagegen: 宿主无 tools 服务,生成工具未注册')

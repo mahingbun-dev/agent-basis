@@ -35,6 +35,7 @@ import {
   TASKS_PLUGIN_NAME, TASKS_SERVICE_ID,
 } from '../src/plugin.ts'
 import { ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID } from '../src/session/presets.ts'
+import { AccountModelPolicy, saveModelPolicy } from '../src/session/model-policy-store.ts'
 import { MasterAssessor } from '../src/session/assessor.ts'
 import { DshExecutor } from '../src/executor/dsh.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
@@ -396,7 +397,7 @@ it('A22 真实执行面接线:sessionHost 注入即 DshExecutor+Sessions 替换�
     const ticketId = decision.ticketId!
     // launch effect 经真实执行面排空:worker session 以 `worker-<ticketId>` 建立并报到 assignmentStarted
     await runtime.effects.idle()
-    const sessionId = workerSessionId(ticketId)
+    const sessionId = workerSessionId(ticketId, 'alice')
     expect(fake.agentIds).toContain(sessionId)
     const ticket = runtime.store.tickets.get(ticketId)
     // worker session cwd = R4 目录(租户 realm 工作区内,A22 交付原文;经 workspaceRegistry.create 登记)
@@ -444,6 +445,46 @@ it('46 号角色模型播种:settings.eval.model/executor.model 经装配 roleMo
     expect(fake.selections.get(masterId)).toEqual(evalModel)
   }
   finally { runtime.dispose() }
+})
+
+it('60 号 §10.3:账号模型策略优先于部署设置里的旧手填模型(eval.model/executor.model 作回落)', async () => {
+  openRealm()
+  const ctx = new Context()
+  const fake = fakeSessionHost(ctx)
+  // 账号策略:orchestrator/simple 各指一个模型(与下面部署设置里的手填值不同)。
+  const policyRoot = mkdtempSync(join(tmpdir(), 'policy-priority-'))
+  try {
+    saveModelPolicy(policyRoot, {
+      revision: 0,
+      changes: {
+        orchestrator: { primary: { provider: 'policy', model: 'orch-1' }, fallbacks: [] },
+        simple: { primary: { provider: 'policy', model: 'simple-1' }, fallbacks: [] },
+      },
+    })
+    const policy = new AccountModelPolicy(policyRoot)
+    const legacyEval = { provider: 'legacy', model: 'eval-old' }
+    const legacyWorker = { provider: 'legacy', model: 'worker-old' }
+    const runtime = boot('alice', {
+      scope: testScope,
+      modelPolicy: policy,
+      sessionHost: { context: ctx, masterId: 'orchestrator-main', ports: fake.ports },
+    })
+    try {
+      const masterId = runtime.masterId!
+      const cwd = runtime.store.workspaceDir
+      runtime.store.saveSettings({ eval: { model: legacyEval }, executor: { model: legacyWorker } })
+      await runtime.sessions!.ensure(masterId, cwd, MASTER_SESSION_TITLE, 'orchestrator')
+      await runtime.sessions!.ensure('worker-103', cwd, '工单标题', 'worker')
+      // ★策略优先:两角色都取账号策略里的 primary,旧手填值被忽略。
+      expect(fake.selections.get(masterId)).toEqual({ provider: 'policy', model: 'orch-1' })
+      expect(fake.selections.get('worker-103')).toEqual({ provider: 'policy', model: 'simple-1' })
+      // 回落:策略里该角色清空后,才用部署设置的手填值(存量部署不丢配置)。
+      saveModelPolicy(policyRoot, { revision: 1, changes: { simple: { primary: null, fallbacks: [] } } })
+      policy.reload()
+      await runtime.sessions!.ensure('worker-103b', cwd, '工单标题', 'worker')
+      expect(fake.selections.get('worker-103b')).toEqual(legacyWorker)
+    } finally { runtime.dispose() }
+  } finally { rmSync(policyRoot, { recursive: true, force: true }) }
 })
 
 it('master 引导·解析序:config.masterId → KV 既有约定 → 约定派生 orchestrator-<realm>;解析结果写 KV 并经 health/stats 暴露', () => {
@@ -524,9 +565,9 @@ it('sessionHost 自宿主 ctx 派生(三断点④):五服务齐全即真实 DshE
         delegation: { objective: 'Fix it.', outputFormat: 'Patch.', toolGuidance: 'Tools.', taskBoundaries: 'Defect only.' },
       })
       await runtime.effects.idle()
-      expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!))
+      expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!, 'alice'))
       // worker 建会话请求即带 worker preset(53 号 §4-P0 探针断言面)。
-      expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!))).toBe(WORKER_PRESET_ID)
+      expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!, 'alice'))).toBe(WORKER_PRESET_ID)
     })().finally(() => { dispose() })
   } catch (error) { dispose(); throw error }
 })

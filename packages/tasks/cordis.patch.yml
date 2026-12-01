@@ -251,3 +251,71 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+
+    # ── reviewer preset(60 号 WP7;60 §11.2「硬只读边界」)─────────────────────────
+    # 为什么单独一组:code/research 复核要的是「读了不给写」——共用 worker preset 时
+    # reviewer 天然带 bash/fs 写面,「只读」只能靠 prompt 约定(60 §11.2 明令不得为写报告
+    # 开放通用 write/edit/bash)。本组因此**不含 shell 组、不含 tool-jobs、tool-fs 关闭
+    # write/edit**,结论只能经 orchestrator_review_submit 提交,由宿主写 review.json。
+    #
+    # 与 orchestrator 组的差别:reviewer 需要检索与读文件(复核目标实现),故保留
+    # tool-fs-search 与 tool-web(只读搜索);orchestrator 组不需要(它连 fs 搜索都不开)。
+    - id: eterna-tasks-reviewer-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-tasks-reviewer
+        name: Eterna tasks 复核
+        description: "@eterna/tasks 的 reviewer(复核)Session 专用;只读文件与搜索,无 shell、无写盘、无子代理;结论经 orchestrator_review_submit 由宿主落盘。"
+        order: 92
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          # 只读读面:read/list 保留,write/edit 关闭(复核要看代码,不改代码)。
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: false
+              searchTimeoutMs: 60000
+          # ── 压缩组(与另两组同参;行序保留,见文件头)──────────────────────────
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/basic-plugin'
+                config:
+                  summarizationProvider: ''
+                  summarizationModel: ''
+              - id: command-compact
+                name: '@eterna/compaction/command-plugin'
+              - id: command-clear
+                name: '@eterna/compaction/clear-plugin'
+              - id: tool-result-pruner
+                name: '@eterna/compaction/pruner-plugin'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

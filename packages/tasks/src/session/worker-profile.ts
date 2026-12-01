@@ -13,9 +13,18 @@
  * - 模型与账号策略分离(§7 的 AccountModelPolicy 才是账号可改的部分)。
  */
 
-/** 六种工作类型(60 号 §6.1;orchestrator 是模型角色,不是 WorkType)。 */
-export const WORK_TYPES = ['simple', 'code', 'research', 'reviewer', 'image', 'video'] as const
-export type WorkType = (typeof WORK_TYPES)[number]
+/**
+ * 六种工作类型(60 号 §6.1;orchestrator 是模型角色,不是 WorkType)。
+ * 真值在 core/model.ts(`WorkType` / `WORK_TYPE_VALUES`)——accept 的结构校验在 Engine
+ * 事务里跑,core 不能反向依赖本包;这里转出别名,保持既有 import 面不变。
+ */
+export { WORK_TYPE_VALUES as WORK_TYPES } from '../core/model.ts'
+export type { WorkType } from '../core/model.ts'
+import { WORK_TYPE_EFFORTS, workTypeAcceptProblem, isWorkType, WORK_TYPE_VALUES, type WorkType } from '../core/model.ts'
+import { REVIEWER_WORKER_PRESET_ID } from './presets.ts'
+
+/** 本地别名(转出与内部使用同一数组;60 号 §6.1 六种工作类型)。 */
+const WORK_TYPES = WORK_TYPE_VALUES
 
 /** effort 三档(与 core/model.ts 的 EffortTier 同值;此处独立声明避免循环依赖)。 */
 export const EFFORT_TIERS = ['simple', 'compare', 'complex'] as const
@@ -64,19 +73,19 @@ export const VIDEO_GEN_WORKER_PRESET_ID = 'eterna-video-gen'
  */
 export const PLATFORM_WORKER_PROFILES: readonly WorkerProfile[] = [
   { id: 'simple', presetId: SHARED_WORKER_PRESET_ID, promptSection: 'worker-simple',
-    acceptedEfforts: ['simple'], toolPolicy: 'simple', deliverable: 'default', subagentPolicy: 'none' },
+    acceptedEfforts: WORK_TYPE_EFFORTS.simple, toolPolicy: 'simple', deliverable: 'default', subagentPolicy: 'none' },
   { id: 'code', presetId: SHARED_WORKER_PRESET_ID, promptSection: 'worker-code',
-    acceptedEfforts: ['simple', 'compare', 'complex'], toolPolicy: 'code', deliverable: 'default',
+    acceptedEfforts: WORK_TYPE_EFFORTS.code, toolPolicy: 'code', deliverable: 'default',
     subagentPolicy: 'reviewer-and-media' },
   { id: 'research', presetId: SHARED_WORKER_PRESET_ID, promptSection: 'worker-research',
-    acceptedEfforts: ['simple', 'compare', 'complex'], toolPolicy: 'research', deliverable: 'research',
+    acceptedEfforts: WORK_TYPE_EFFORTS.research, toolPolicy: 'research', deliverable: 'research',
     subagentPolicy: 'reviewer-and-media' },
-  { id: 'reviewer', presetId: 'eterna-tasks-reviewer', promptSection: 'worker-reviewer',
-    acceptedEfforts: ['simple'], toolPolicy: 'read-only', deliverable: 'review', subagentPolicy: 'none' },
+  { id: 'reviewer', presetId: REVIEWER_WORKER_PRESET_ID, promptSection: 'worker-reviewer',
+    acceptedEfforts: WORK_TYPE_EFFORTS.reviewer, toolPolicy: 'read-only', deliverable: 'review', subagentPolicy: 'none' },
   { id: 'image', presetId: IMAGE_GEN_WORKER_PRESET_ID, promptSection: 'worker-image',
-    acceptedEfforts: [], toolPolicy: 'media', deliverable: 'image', subagentPolicy: 'none' },
+    acceptedEfforts: WORK_TYPE_EFFORTS.image, toolPolicy: 'media', deliverable: 'image', subagentPolicy: 'none' },
   { id: 'video', presetId: VIDEO_GEN_WORKER_PRESET_ID, promptSection: 'worker-video',
-    acceptedEfforts: [], toolPolicy: 'media', deliverable: 'video', subagentPolicy: 'none' },
+    acceptedEfforts: WORK_TYPE_EFFORTS.video, toolPolicy: 'media', deliverable: 'video', subagentPolicy: 'none' },
 ]
 
 /** 注册表:按 workType 查档案 + 校验 accept 的 workType/effort 组合。 */
@@ -105,33 +114,22 @@ export class WorkerProfileRegistry {
 
   /** 按 workType 取档案;未知返回 undefined(调用方拒绝该 accept)。 */
   get(workType: string): WorkerProfile | undefined {
-    return (WORK_TYPES as readonly string[]).includes(workType) ? this.#profiles.get(workType as WorkType) : undefined
+    return isWorkType(workType) ? this.#profiles.get(workType) : undefined
   }
 
   /**
    * 校验一次 accept 的 (workType, effort) 组合(60 号 §8.1)。
    *
-   * 规则:
-   * - workType 必须命中注册表(未知值由服务端拒绝,不接受自由文本);
-   * - profile 不接受 effort(媒体类)时不得给 effort;
-   * - profile 接受 effort 时值必须在 acceptedEfforts 内;
-   * - code/research 必须显式给 effort(它们的行为差异由档位驱动)。
+   * 规则真值在 core 的 `workTypeAcceptProblem`(Engine 事务里的最后一道结构校验);
+   * 本方法只把它映射成带档案的结果,供工具面与设置面提前给出同样的答案——
+   * 两边不各写一套规则。
    */
   validateAccept(workType: string, effort: string | undefined): WorkerAcceptValidation {
     const profile = this.get(workType)
     if (profile === undefined) return { ok: false, reason: 'unknownWorkType', workType }
-    if (profile.acceptedEfforts.length === 0) {
-      if (effort !== undefined) return { ok: false, reason: 'effortNotAccepted', workType: profile.id, effort }
-      return { ok: true, profile }
-    }
-    if (effort === undefined) {
-      // 媒体类之外,simple/reviewer 允许省略(按 simple 处理);code/research 必须给。
-      if (profile.id === 'code' || profile.id === 'research') return { ok: false, reason: 'effortRequired', workType: profile.id }
-      return { ok: true, profile }
-    }
-    if (!(profile.acceptedEfforts as readonly string[]).includes(effort)) {
-      return { ok: false, reason: 'effortNotAccepted', workType: profile.id, effort }
-    }
+    const problem = workTypeAcceptProblem(workType, effort)
+    if (problem === 'effortRequired') return { ok: false, reason: 'effortRequired', workType: profile.id }
+    if (problem === 'effortNotAccepted') return { ok: false, reason: 'effortNotAccepted', workType: profile.id, effort: effort ?? '' }
     return { ok: true, profile }
   }
 }
@@ -171,4 +169,49 @@ export function capabilityCatalog(registry: WorkerProfileRegistry): readonly {
     deliverable: profile.deliverable,
     subagents: profile.subagentPolicy,
   }))
+}
+
+/** 工作类型 → 一句中文能力说明(装配面 prompt section 与设置面提示共用)。 */
+const CAPABILITY_TEXT: Readonly<Record<WorkType, string>> = {
+  simple: '简单改动与例行事务:单一目标、无需并行调研,交付默认工单产物。',
+  code: '代码实现与修复:可在工单目录内读写与执行,按 effort 决定探索与验证的深度。',
+  research: '调研与技术选型:以检索、阅读与对比为主,交付调研报告;不改动业务代码。',
+  reviewer: '复核:只读被复核的产物并给出结论与问题清单,不修改任何文件,也不派子代理。',
+  image: '图片生成:按提示词产出图片文件;模型由账号的图片角色策略决定,不接受 effort。',
+  video: '视频生成:按提示词产出视频文件;模型由账号的视频角色策略决定,不接受 effort。',
+}
+/**
+ * 工作类型 → 交付方式说明(60 号 §11.2/§11.3):告诉 worker**怎么交**。
+ *
+ * 为什么必须写进 prompt:reviewer 与媒体 worker 的 preset 没有通用写工具(硬只读 /
+ * 无写实现),它们的交付物只能由宿主的专用工具落盘。worker 不知道这一点就会去尝试
+ * write 然后失败,或者把结论写在回复里而没有 manifest,门禁永远 missing。
+ */
+const DELIVERY_TEXT: Readonly<Record<WorkType, string | undefined>> = {
+  simple: undefined,
+  code: undefined,
+  research: undefined,
+  reviewer: '交付方式:复核结论只能经 orchestrator_review_submit(conclusion / evidence / findings)提交,'
+    + '由宿主校验后写入本工单的 review.json。本会话没有写文件或执行命令的工具——这是有意的边界,不要尝试绕过。',
+  image: '交付方式:每张产物先落到本工单目录(如 .eterna/images/),再用 orchestrator_media_submit 提交清单'
+    + '(path / kind / model / prompt,可带 params 与来源);宿主校验文件与元数据后写 media.json。'
+    + '没有提交清单就报告 ready 会被门禁判失败。',
+  video: '交付方式:每段产物先落到本工单目录(如 .eterna/videos/),再用 orchestrator_media_submit 提交清单'
+    + '(path / kind / model / prompt,可带 params、来源与时长);宿主校验文件与元数据后写 media.json。'
+    + '没有提交清单就报告 ready 会被门禁判失败。',
+}
+
+/**
+ * 某工作类型的能力说明段(60 号 §6.3):装配面把它作为该 worker 会话的 prompt
+ * 追加段注入——worker 由此知道自己的交付物形态与工具边界。未知类型返回 undefined
+ * (调用方按不需要该段处理)。
+ */
+export function capabilitySection(profile: WorkerProfile | undefined): string | undefined {
+  if (profile === undefined) return undefined
+  const efforts = profile.acceptedEfforts.length === 0
+    ? '不接受 effort 档位'
+    : `接受 effort:${profile.acceptedEfforts.join('/')}`
+  const delivery = DELIVERY_TEXT[profile.id]
+  return `## 工作类型:${profile.id}\n${CAPABILITY_TEXT[profile.id]}\n${efforts}。`
+    + (delivery === undefined ? '' : `\n${delivery}`)
 }

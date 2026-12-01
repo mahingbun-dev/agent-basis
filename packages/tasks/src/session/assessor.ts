@@ -157,6 +157,12 @@ export const AssessmentSchema = z.object({
   }).strict().nullish().describe('accept 必填(仅 accept 读取);缺任一要素裁决被拒'),
   /** ★交接(35 号 A8;26 §6.2):本 accept 接手自哪张原工单(可选,仅 accept 读取)。 */
   handoff_of: z.string().nullish().describe('accept 可选:接手自的原工单 id(跨工单协调走交接)'),
+  /** ★60 号 WP5(60 §8.1):工作类型——accept 必填;决定 preset、工具边界与交付物。 */
+  work_type: z.enum(['simple', 'code', 'research', 'reviewer', 'image', 'video']).nullish()
+    .describe('accept:工作类型。simple 通用小活 / code 改代码 / research 调研 / reviewer 复核 / image 生图 / video 生视频'),
+  /** ★60 号 WP5:规模档位(code/research 必填;媒体类不接受)。 */
+  effort: z.enum(['simple', 'compare', 'complex']).nullish()
+    .describe('accept:规模档位。code/research 必填;simple、reviewer 可省;image、video 不接受'),
   reason: z.string().min(1).max(500).describe('裁决理由(≤500 字符)'),
 }).strict()
 /** `AssessmentSchema` 的推断形态(MasterAssessor.decide 的入参)。 */
@@ -426,6 +432,10 @@ export class MasterAssessor {
       ...(result.intent_evidence != null ? { intent_evidence: result.intent_evidence } : {}),
       ...(result.acknowledgement != null ? { acknowledgement: result.acknowledgement } : {}),
       ...(result.worktree_name != null ? { worktree_name: result.worktree_name } : {}),
+      // ★60 号 WP5:effort 优先取评估方声明,缺席则继承候选卡上的档位(60 §7.2 规则 2
+      // 「评估方回填候选卡档位」);workType 由评估方声明,内核按受控枚举校验。
+      ...(result.work_type != null ? { workType: result.work_type } : {}),
+      ...(result.effort != null ? { effort: result.effort } : {}),
       ...(result.delegation != null ? { delegation: result.delegation } : {}),
       ...(result.handoff_of != null ? { handoffOf: result.handoff_of } : {}),
     }, this.host.settings(), candidate.strength)

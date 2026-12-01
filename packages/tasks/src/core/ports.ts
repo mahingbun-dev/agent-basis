@@ -9,7 +9,7 @@
  */
 import type {
   Assignment, ChannelRef, Delegation, Decision, DecisionKind, EffortTier, Mandate, MandateBasis, Strength,
-  Thread, Ticket, TicketEndBy, TicketOutcome, Trigger, TriggerDisposition,
+  Thread, Ticket, TicketEndBy, TicketOutcome, Trigger, TriggerDisposition, WorkType,
 } from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -80,6 +80,11 @@ export type AssessmentOutcome =
      * R1 预算守卫(35 号 A17)按它取分档上限。缺席即该工单不设档(内核不发明默认档)。
      */
     effort?: EffortTier
+    /**
+     * ★60 号 WP5(60 §8.1):工作类型——accept 必须声明,服务端按注册表校验,
+     * 未知值拒绝(不接受自由文本)。缺席 = 旧形态,装配面按 simple 语义回退。
+     */
+    workType?: WorkType
     /** 交接来源:本 accept 接手自哪张原工单(可选;26 §6.2 跨工单协调走交接不走 agent 互聊)。 */
     handoffOf?: string
     acknowledgement?: string

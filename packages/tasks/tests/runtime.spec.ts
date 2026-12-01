@@ -181,7 +181,7 @@ it('裸挂载全链:master 引导 → webchat 入口安装 → 缺省 scope expl
     await runtime.effects.idle()
     const ticket = runtime.store.tickets.get(decision.ticketId!)
     expect(ticket?.realm).toBe(REALM)
-    expect(host.agentIds).toContain(workerSessionId(decision.ticketId!))
+    expect(host.agentIds).toContain(workerSessionId(decision.ticketId!, REALM))
     expect(ticket?.assignments.at(-1)?.state).toBe('running')
     // ★派发渠道纪律(2026-11-23 线上修复):主会话线程是派发渠道而非话题线程,工单不订阅它——
     // 否则同一窗口的下一条新话题会被扇出成这张单的 Input,候选卡不生成(旧断言即被推翻的语义)。

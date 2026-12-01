@@ -17,6 +17,7 @@ import { injectDesignTokens } from '@eterna/ui'
 import { CSS } from './styles.ts'
 import { NS, SETTINGS_LOCALES, en } from './locales.ts'
 import { TASKS_SECTION_ID, TasksSettingsSection } from './settings.tsx'
+import { MODEL_POLICY_SECTION_ID, ModelPolicyCard } from './model-policy.tsx'
 import { SessionRoleBadgeEntry, SessionRoleRowEntry } from './session-role.tsx'
 import { CANDIDATE_NODE_ID, CandidateCard, candidateCardRule } from './candidate-card.tsx'
 import type { TasksClientContext } from './client-types.ts'
@@ -79,7 +80,17 @@ export function apply(ctx: TasksClientContext): () => void {
     inject: () => ({ t, ...(uiWorkspace === undefined ? {} : { uiWorkspace }) }),
     label: () => t('section'),
   }, TasksSettingsSection))
-  // ② 会话头角色徽标(右对齐状态位;普通会话取不到角色时不渲染)。
+  // ② 设置分区「主控与执行模型」(60 号 WP6/§10):账号级模型策略,登录账号本人可读写
+  // (与上面 admin 专属的部署设置分区并列,不嵌进去——权限与真值都不同)。
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: MODEL_POLICY_SECTION_ID,
+    order: 48,
+    locale: NS,
+    inject: () => ({ t }),
+    label: () => t('mp.section'),
+  }, ModelPolicyCard))
+  // ③ 会话头角色徽标(右对齐状态位;普通会话取不到角色时不渲染)。
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: SESSION_BADGE_ID,

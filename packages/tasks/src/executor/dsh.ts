@@ -26,7 +26,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { mkdir, rm, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, PolicyEffect, Ticket, TicketInput, Trigger } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, ExecutionModelSnapshot, PolicyEffect, Ticket, TicketInput, Trigger } from '../core/index.ts'
 import type { Settings } from '../policy/settings.ts'
 import type { Store } from '../store/store.ts'
 import { Later, type Effects, type HealthEntry } from '../effects/effects.ts'
@@ -35,17 +35,60 @@ import type { Sessions } from '../session/sessions.ts'
 import { workerToolsFor, type WorkerToolsHost } from '../tools/worker.ts'
 import { toDshTool } from '../tools/tool.ts'
 import { budgetUsage, effortGuide, ticketBudgetEntry, type TicketBudgetEntry, type TicketBudgetUsage } from './budget.ts'
-import { TicketGates, GATE_CONTRACT_CLAUSE, type GateReportResult } from './gates.ts'
+import { TicketGates, GATE_CONTRACT_CLAUSE, deliverableSpecFor, type GateReportResult } from './gates.ts'
+import { WorkerProfileRegistry, capabilitySection } from '../session/worker-profile.ts'
+import { submitMedia, submitReview } from './submissions.ts'
+import type { WorkerLaunchSpec } from '../session/sessions.ts'
 import { ticketDir } from './workspace.ts'
 import { WorkerSlots } from './slots.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
-/** 一张工单的 worker session id(`worker-<ticketId>`;SA dsh.ts:24 原样保留)。 */
-export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
+/**
+ * 平台档案表的共享只读实例(60 号 §6):装配面三处(工单 Execution、门禁规格、能力段)
+ * 都按 workType 查同一份表——构造是无副作用的纯校验,共享一份即无漂移可能。
+ */
+const PLATFORM_PROFILES = new WorkerProfileRegistry()
+
+/**
+ * worker session id 的文本前缀与 realm 分隔符(60 号 §5.2 约束 4)。
+ *
+ * 形如 `worker-<realm>-<ticketId>`:realm 是 access 稳定账号键,工单 id 只在 realm 内
+ * 唯一——两个账号各自造出同名 ticketId 时,旧形态 `worker-<ticketId>` 会**撞车**
+ * (两个账号的 worker 会话互相覆盖)。带 realm 前缀后全局唯一,且能反查出账号。
+ */
+const WORKER_PREFIX = 'worker-'
+const WORKER_REALM_SEP = '\u0000'
+
+/**
+ * 一张工单的 worker session id(60 号 §5.2 约束 4)。
+ *
+ * - 给了 realm:`worker-<realm>-<ticketId>`(realm 命名空间,全局唯一);
+ * - 没给 realm:沿用旧形态 `worker-<ticketId>`(单账号旧部署与既有测试的形态)。
+ *
+ * 用不可见分隔符而不是 `-` 拼:realm 与 ticketId 都可能含 `-`(realm 是账号名,
+ * ticketId 是 UUID),用 `-` 拼接会反解出多种可能——分隔符保证反解唯一。
+ */
+export const workerSessionId = (ticketId: string, realm?: string): string =>
+  realm === undefined || realm === '' ? `${WORKER_PREFIX}${ticketId}` : `${WORKER_PREFIX}${realm}${WORKER_REALM_SEP}${ticketId}`
+
+/**
+ * 从 worker session id 反解 (realm, ticketId);非 worker session 返回 undefined。
+ *
+ * 兼容口径(§5.2 约束 4 末条):无 realm 段的旧形态只在迁移兼容层解析,新工单一律带
+ * realm;这里同时接受两种,但把 realm 如实标成 undefined,调用方据此判定「旧形态」。
+ */
+export const workerSessionOwner = (sessionId: string): { readonly realm: string | undefined; readonly ticketId: string } | undefined => {
+  if (!sessionId.startsWith(WORKER_PREFIX)) return undefined
+  const rest = sessionId.slice(WORKER_PREFIX.length)
+  const at = rest.indexOf(WORKER_REALM_SEP)
+  if (at < 0) return rest === '' ? undefined : { realm: undefined, ticketId: rest }
+  const realm = rest.slice(0, at)
+  const ticketId = rest.slice(at + WORKER_REALM_SEP.length)
+  return realm === '' || ticketId === '' ? undefined : { realm, ticketId }
+}
 /** 从 worker session id 反解工单 id;非 worker session 返回 undefined。 */
-export const ticketOfSession = (sessionId: string): string | undefined =>
-  sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
+export const ticketOfSession = (sessionId: string): string | undefined => workerSessionOwner(sessionId)?.ticketId
 /** 一次工单工作区 prepare 的最长运行时间。 */
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** 一次 launch 或 worker 回合的瞬时重试次数上限,与其恢复回合前的初始退避。 */
@@ -103,6 +146,20 @@ export interface ExecutorHost {
    * 缺省按 settings.gates 构造默认档(结构门每单必跑,replay 未接线即如实不触发)。
    */
   readonly gates?: TicketGates
+  /**
+   * ★60 号 WP5(60 §8.2):accept 时按账号模型策略解析并冻结执行模型快照。
+   *
+   * 端口形态(不由 executor 落实现):账号策略文档的载入与模型目录查询都归装配面
+   * (`AccountRuntimeManager`,WP1-b),executor 只问「这个 (workType, effort) 现在解析成
+   * 什么」。未注入 = 快照缺席(旧部署形态),launch 行为不变——不猜测、不建默认档。
+   */
+  readonly resolveModel?: (workType: string, effort: string | undefined) => ExecutionModelSnapshot | { readonly error: string }
+  /**
+   * ★60 号 WP1-b(§5.2 约束 4):本执行器所属账号的 realm(access 稳定账号键)。
+   * 在场时 worker session id 变成 `worker-<realm>-<ticketId>`(跨账号不撞车且可反查);
+   * 缺席 = 单账号旧部署形态,沿用 `worker-<ticketId>`。
+   */
+  readonly realm?: string
   closing(): boolean
   /** 处理是否暂停中:暂停扣住 launch 与 input 投递。 */
   paused(): boolean
@@ -143,8 +200,13 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = (ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()) + delegationText + effort + GATE_CONTRACT_CLAUSE
+  // ★60 号 WP5:工作类型与 preset 进 Execution(60 §8.2)——工作类型决定能力面,
+  // preset 是平台资产(注册表声明,账号不可改);workType 缺席的存量/旧调用按 simple。
+  const workType = outcome.workType ?? 'simple'
+  const profile = PLATFORM_PROFILES.get(workType)
   return { name: ticket.id, directory: ticketDir(workspaceDir, ticket.id), assignment, delegation,
-    ...(outcome.effort ? { effort: outcome.effort } : {}) }
+    ...(outcome.effort ? { effort: outcome.effort } : {}),
+    workType, ...(profile ? { presetId: profile.presetId } : {}) }
 }
 /** worker 消息里内联 assignment 与 trigger 文本的字符上限;更长的经其资源读取。 */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -259,6 +321,13 @@ export class DshExecutor {
     const store = host.store as { settings?: () => Settings }
     this.gates = host.gates ?? new TicketGates({
       highRiskRules: typeof store.settings === 'function' ? store.settings().gates.highRiskRules : [],
+      // ★60 号 WP7:交付物规格按工单的 Execution.workType 派生(60 §11.1「TicketGates 按
+      // profile deliverable 校验」)——reviewer 只认 review.json、媒体只认 media.json,
+      // 通用工单仍是 R4 三产物。
+      specFor: (ticketId: string) => {
+        const profile = PLATFORM_PROFILES.get(this.host.store.tickets.get(ticketId)?.execution?.workType ?? 'simple')
+        return deliverableSpecFor(profile?.deliverable)
+      },
     })
     this.slots = new WorkerSlots(() => this.host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => this.host.store.settings().executor.maxWorkers)
@@ -301,12 +370,20 @@ export class DshExecutor {
     const fresh = entry.guard.applyEvent(event)
     if (!fresh.length) return
     const summary = `Budget exhausted: ${fresh.map(violation => violation.message).join('; ')}.`
-    this.host.context.agents.get(SessionId(workerSessionId(ticketId)))?.cancel({ kind: 'hook', reason: summary }, { keepInbox: false })
+    this.host.context.agents.get(SessionId(this.workerSession(ticketId)))?.cancel({ kind: 'hook', reason: summary }, { keepInbox: false })
     this.failed(ticketId, summary)
   }
   /** 为新接受的工单填 `execution`(R4 工作区目录与 assignment 文本;Engine 的 prepareTicket 钩子)。 */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.store.workspaceDir) }
+    const execution = ticketExecution(ticket, outcome, this.host.store.settings(), this.host.store.workspaceDir)
+    // ★60 号 WP5:accept 时刻冻结执行模型快照(60 §8.2)——热改只影响新工单,旧工单
+    // 重启/resume 读自己的快照。解析失败不抛(那是让整张工单凭空消失),而是把可行动
+    // 原因记进快照的 selectionReason,launch 面据此显式报错(§13「不静默跟部署默认」)。
+    const resolved = this.host.resolveModel?.(execution.workType ?? 'simple', execution.effort)
+    if (resolved === undefined) return { ...ticket, execution }
+    return 'error' in resolved
+      ? { ...ticket, execution: { ...execution, modelError: resolved.error } }
+      : { ...ticket, execution: { ...execution, model: resolved } }
   }
   /**
    * 为新工单工作区建目录;宿主注入了 prepare 钩子时先在其父目录里以工单上下文跑它。
@@ -368,7 +445,7 @@ export class DshExecutor {
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || inputId === undefined) return
         // 唤醒闲着的 worker 占一个槽(含给人消息留的那个)。
-        const sessionId = workerSessionId(ticketId)
+        const sessionId = this.workerSession(ticketId)
         if (!woken && !this.running(ticket)) {
           // 人的消息在留给它的槽里,先于新的 launch 唤醒其 worker。
           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
@@ -379,7 +456,7 @@ export class DshExecutor {
         try {
           // worker session 被外部删除时重建它。
           if (!this.host.context.agents.get(SessionId(sessionId))) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', this.launchSpec(ticket))
           }
           // 每 agent 工具面安装幂等:跨重启 resume 的存量 worker 会话在此恢复工具面。
           const workerAgent = this.host.context.agents.get(SessionId(sessionId))
@@ -415,7 +492,7 @@ export class DshExecutor {
     const text = message.length > ASSIGNMENT_CHARS
       ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id)))
       : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    await this.host.sessions.prompt(this.workerSession(ticket.id), input.id, text, 'steer', live)
   }
   /** 为 worker 格式化工单上的一条 trigger;worker 未读过被回复消息时附其预览。 */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -439,7 +516,7 @@ export class DshExecutor {
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
-    const sessionId = workerSessionId(ticket.id)
+    const sessionId = this.workerSession(ticket.id)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
       if (!ownTurn) this.host.context.agents.get(SessionId(sessionId))?.cancel({ kind: 'user' }, { keepInbox: false })
@@ -452,7 +529,7 @@ export class DshExecutor {
   }
   /** 停掉一张工单的 worker 在后台跑的(见 `stopBackground`)。 */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
-    this.track(ticketId, stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox))
+    this.track(ticketId, stopBackground(this.host.context, this.workerSession(ticketId), reason, keepInbox))
   }
   /** 该工单后台工作的一次停止;该工单的 launch 或投递在其运行期间等它。 */
   private track(ticketId: string, stop: Promise<void>): void {
@@ -471,7 +548,7 @@ export class DshExecutor {
    * 的 job(已被 kill)的收集,并取消期间开始的 worker 回合、保留其 inbox。
    */
   async shutdown(): Promise<void> {
-    const agents = this.host.store.tickets.list().map(ticket => this.host.context.agents.get(SessionId(workerSessionId(ticket.id))))
+    const agents = this.host.store.tickets.list().map(ticket => this.host.context.agents.get(SessionId(this.workerSession(ticket.id))))
       .filter((agent): agent is Agent => agent !== undefined)
     const stop = async (): Promise<void> => {
       await Promise.allSettled(agents.map(agent => stopBackground(this.host.context, agent.id, 'tasks executor stopped', true)))
@@ -487,7 +564,7 @@ export class DshExecutor {
   /** 一张工单的 worker 是否占着 worker 槽:其回合在跑,或回合结束后其 shell job/subagent 仍在跑。 */
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false
-    return this.host.context.agents.get(SessionId(workerSessionId(ticket.id)))?.status === 'running' || this.settling.has(ticket.id)
+    return this.host.context.agents.get(SessionId(this.workerSession(ticket.id)))?.status === 'running' || this.settling.has(ticket.id)
   }
   /** launch 失败后把工单记 failed;工单等新的人消息或显式重试。 */
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
@@ -513,16 +590,23 @@ export class DshExecutor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    // ★60 号 WP5(60 §13):accept 时模型解析失败 → launch 直接记 failed 并给可行动原因,
+    // 不猜部署默认模型、不静默跑。这是「模型未配置或不再兼容」的唯一出口。
+    const modelError = ticket.execution?.modelError
+    if (modelError !== undefined) {
+      this.failed(ticket.id, modelError)
+      return
+    }
     // 工作区目录只预备一次;已存在的目录即算已预备(prepare 命令面世前建的也一样)。
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
     if (!current()) return
-    const sessionId = workerSessionId(ticket.id)
+    const sessionId = this.workerSession(ticket.id)
     // R1 预算档(35 号 A17):首次启动建档,配置 = settings.budget.caps 按工单 effort 档取用。
     this.budgetFor(ticket)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', this.launchSpec(ticket))
     if (!current()) return
     // worker 工具面每 agent 安装(launch 是新建与重启复用的公共必经点)。
     this.installWorkerTools(agent, ticket.id)
@@ -558,9 +642,37 @@ export class DshExecutor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
+  /**
+   * ★60 号 WP5:从工单 `Execution` 派生 worker 会话启动规格(60 §8.2)——preset 与冻结
+   * 模型都由 accept 时落定的字段给出,会话创建时即带上;不省略 preset 后继承父 worker,
+   * 也不靠 `agent/created` 事后静默补选。三字段全缺席时返回 undefined(旧形态)。
+   */
+  private launchSpec(ticket: Ticket): WorkerLaunchSpec | undefined {
+    const execution = ticket.execution
+    if (execution === undefined) return undefined
+    const model = execution.model
+    const profileSection = execution.workType === undefined
+      ? undefined
+      : capabilitySection(PLATFORM_PROFILES.get(execution.workType))
+    const spec: WorkerLaunchSpec = {
+      ...(execution.presetId !== undefined ? { presetId: execution.presetId } : {}),
+      ...(model !== undefined ? { model: model.primary } : {}),
+      ...(profileSection !== undefined ? { profileSection } : {}),
+    }
+    return Object.keys(spec).length === 0 ? undefined : spec
+  }
+  /**
+   * 本执行器的 worker session id(60 号 §5.2 约束 4:带 realm 命名空间)。
+   *
+   * realm 取自宿主注入的账号上下文;缺席(单账号旧部署/既有测试)时沿用旧形态。
+   * 集中在方法里而非每处拼字符串,是为了让「新工单一律带 realm、旧形态只经兼容解析」
+   * 这条规则只有一个实现点。
+   */
+  private workerSession(ticketId: string): string {
+    return workerSessionId(ticketId, this.host.realm)
+  }
   /** `agent` 是 worker session 时返回其存储的工单;否则 undefined。 */
-  private ticketOf(agent: Agent): Ticket | undefined {
-    const ticketId = ticketOfSession(agent.id)
+  private ticketOf(agent: Agent): Ticket | undefined {    const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   /**
@@ -589,6 +701,12 @@ export class DshExecutor {
       // 此前 TicketGates 只有单测与辅助函数、无生产消费方,ready 由 args.state 直接落库。
       gates: (ticketId, report): GateReportResult => this.gates.report(ticketId, report,
         { engine: this.host.engine, workspaceDir: this.host.store.workspaceDir }),
+      // ★60 号 WP7:结构化交付物提交(review_submit / media_submit)——宿主校验后写
+      // review.json / media.json,worker 的只读/无写 preset 因此才成立(60 §11.2/§11.3)。
+      submit: {
+        review: (id, submission) => submitReview(this.host.store.workspaceDir, id, submission),
+        media: (id, submission) => submitMedia(this.host.store.workspaceDir, id, submission),
+      },
     }
     for (const definition of workerToolsFor(workerHost, () => ticketId)) {
       this.disposers.push(tools.register(toDshTool(definition), {}))
@@ -669,7 +787,7 @@ export class DshExecutor {
       if (running) {
         // 本进程内的重启留下了 DSH 的 session、job 与 subagent 在跑:先停。inbox 保留
         // 已交接但未被取走的 input。
-        this.host.context.agents.get(SessionId(workerSessionId(ticket.id)))?.cancel({ kind: 'user' }, { keepInbox: true })
+        this.host.context.agents.get(SessionId(this.workerSession(ticket.id)))?.cancel({ kind: 'user' }, { keepInbox: true })
         this.stopWork(ticket.id, 'The tasks executor restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
       }
@@ -708,7 +826,7 @@ export class DshExecutor {
       if (exhausted) { this.resuming.delete(assignmentId); this.failed(ticketId, exhausted); return }
       // 处理暂停或无唤醒槽时空等下一轮张望。
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
-      const sessionId = workerSessionId(ticketId)
+      const sessionId = this.workerSession(ticketId)
       const waking = !this.running(ticket)
       try { if (waking) this.slots.reserve(ticketId, 'wake') }
       catch (failure) {
@@ -791,7 +909,7 @@ export class DshExecutor {
     if (!quiet) {
       // 跑过时限的 shell job 被 kill,worker 下回合被告知;其 subagent 的停止会唤醒
       // 它,故继续跑。
-      const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 60_000
+      const sessionId = this.workerSession(ticket.id), minutes = BACKGROUND_LIMIT_MS / 60_000
       const jobs = runningJobs(this.host.context, sessionId, left).map(job => job.name)
       if (jobs.length) {
         void this.background(killJobs(this.host.context, sessionId, 'The job ran past its limit', left))

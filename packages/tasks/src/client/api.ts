@@ -81,3 +81,79 @@ export function saveTasksBlock(block: string, value: TasksSettings, revision: nu
     body: JSON.stringify({ block, value, revision }),
   })
 }
+
+// ── 账号模型策略(60 号 WP6/§10;端点 /access/api/model-policy/*)──────────────
+// 与 tasks 设置分区不同:登录账号本人即可读写(不需要 admin);真值在账号工作区
+// `.eterna/model-policy.json`。读面顺带返回选择器目录(与保存时能力校验同一快照)。
+
+/** 模型选择(与服务端 ModelChoice 同形)。 */
+export interface ModelChoiceView {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+/** 角色策略(primary 为 null = 未配置,不猜模型)。 */
+export interface RolePolicyView {
+  primary: ModelChoiceView | null
+  fallbacks: ModelChoiceView[]
+}
+
+/** code/research 的三档覆盖(键缺席 = 该档回默认策略)。 */
+export type EffortKeyedView = RolePolicyView & {
+  byEffort: { simple?: RolePolicyView; compare?: RolePolicyView; complex?: RolePolicyView }
+}
+
+export type MediaPreferenceView = 'quality' | 'balanced' | 'speed' | 'cost'
+
+/** 策略文档(与服务端 ModelPolicyDocument 同形;客户端只做展示与脏字段提交)。 */
+export interface ModelPolicyDocument {
+  schemaVersion: 1
+  revision: number
+  orchestrator: RolePolicyView
+  simple: RolePolicyView
+  code: EffortKeyedView
+  research: EffortKeyedView
+  reviewer: RolePolicyView & { requireDifferentProvider: boolean }
+  image: RolePolicyView & { preference: MediaPreferenceView }
+  video: RolePolicyView & { preference: MediaPreferenceView }
+}
+
+/** 选择器目录(服务端随读面返回;provider → 模型与能力)。 */
+export interface ModelCatalogGroupView {
+  provider: string
+  models: Array<{ id: string; outputModality: 'text' | 'image' | 'video'; reasoningEfforts?: string[] }>
+}
+
+export interface ModelPolicyView {
+  ok: true
+  revision: number
+  document: ModelPolicyDocument
+  catalog: ModelCatalogGroupView[]
+}
+
+export interface ModelPolicySaveOk {
+  ok: true
+  saved: boolean
+  revision: number
+  document: ModelPolicyDocument
+  warnings: string[]
+}
+
+/** 读当前账号的策略 + 选择器目录(本人;503 = 内核未就绪 / 文件损坏)。 */
+export function fetchModelPolicy(): Promise<ModelPolicyView> {
+  return call<ModelPolicyView>('/access/api/model-policy/read', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+}
+
+/** 保存脏角色(409 = revision 过期;400 = 能力不符/结构非法)。 */
+export function saveModelPolicy(revision: number, changes: Partial<Record<string, unknown>>): Promise<ModelPolicySaveOk> {
+  return call<ModelPolicySaveOk>('/access/api/model-policy/save', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ revision, changes }),
+  })
+}

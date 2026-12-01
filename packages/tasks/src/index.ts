@@ -54,19 +54,37 @@ export {
   type EffectKind, type EffectPayloads, type Health, type HealthEntry,
 } from './effects/effects.ts'
 export { Outbox as ChannelOutbox, type ChannelsDelivery, type OutboxHost } from './effects/outbox.ts'
+// 60 号 WP2/§11.4:webchat 回执投递面——会话存在 × 账号归属 × 来源绑定三重校验,
+// receipt id 幂等,永久不可达落 gone(与 relay 内部通知明确分工)。
+export {
+  WebchatDelivery, webchatSessionOf, withWebchatDelivery,
+  type WebchatDeliveryHost, type WebchatSessionPort,
+} from './effects/webchat-delivery.ts'
 
 // 执行层与会话面(35 号 A14/A22;34 号 §2.4/§2.5):DshExecutor(launch/delivery 经
 // Effects、WorkerSlots 并发、四类宿主事件)、后台工作停止与收集、worker session 的
 // ensure/prompt/promptedId/relay/holds 投递面。
 export {
   DshExecutor, batchLine, batchOf, inputMessage, inputResource, resultRelay, sourceTrigger,
-  ticketExecution, ticketOfSession, transient, triggerMessage, workerSessionId,
+  ticketExecution, ticketOfSession, transient, triggerMessage, workerSessionId, workerSessionOwner,
   type ExecutorHost,
 } from './executor/dsh.ts'
 export { WorkerSlots } from './executor/slots.ts'
 export {
   cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet,
 } from './executor/background.ts'
+// 60 号 WP3/§9.2:产物目录的账号域解析(worker→本 Ticket、子代理→父 Ticket、独立会话→
+// 账号工作区;失败一律显式错误不写文件)。
+export {
+  ArtifactResolver, artifactFailureMessage, isAbsoluteArtifactPath,
+  type ArtifactKind, type ArtifactPorts, type ArtifactResolution, type ArtifactResolutionFailure,
+} from './executor/artifacts.ts'
+// 60 号 WP3/§9.3:产物读写路径守卫——owner + withinRoot(realpath 判软链,`../` 与
+// 前缀相似目录同样拒绝;文件链接只是定位符不是权限凭证)。
+export {
+  assertOwner, assertWithinRoot, assertWritableWithinRoot, pathGuardMessage,
+  type OwnerGuard, type PathGuard, type PathGuardFailure,
+} from './executor/path-guard.ts'
 // R4 工单工作区与 R2 分层门禁(35 号 A15;24 §5.5-R4/R2、24a A2 拍板):`.ticket/<id>/` 布局
 // 与主 Session 读文件面、deliverable 结构校验(每单必跑)与金集 replay 抽样(replay 面经端口,
 // glue 适配 @eterna/evolve gates)、Mandate 执行契约条款(「ready=门禁通过」不可自述绕过)。
@@ -75,10 +93,18 @@ export {
   type TicketFileKind,
 } from './executor/workspace.ts'
 export {
-  DEFAULT_DELIVERABLE_SPEC, GATE_CONTRACT_CLAUSE, GATE_STRUCTURE_REASON, TicketGates, UNWIRED_REPLAY_GATE,
-  checkDeliverable, formatFindings, sampleReplay, ticketFileReader,
+  DEFAULT_DELIVERABLE_SPEC, DELIVERABLE_SPECS, GATE_CONTRACT_CLAUSE, GATE_STRUCTURE_REASON, MEDIA_MANIFEST,
+  RESEARCH_REPORT, REVIEW_MANIFEST, TicketGates, UNWIRED_REPLAY_GATE, checkDeliverable, deliverableSpecFor,
+  formatFindings, sampleReplay, ticketFileReader,
   type DeliverableFileSpec, type DeliverableSpec, type GateFinding, type GateReportResult, type ReplayGate,
 } from './executor/gates.ts'
+// 60 号 WP7:结构化交付物提交(宿主校验后落 review.json / media.json;worker 的只读/无写
+// preset 因此成立——结论不靠通用写工具产生)。
+export {
+  mimeOf, readMedia, readReview, submitMedia, submitReview,
+  type MediaArtifact, type MediaSubmission, type MediaSubmitResult,
+  type ReviewFinding, type ReviewSubmission, type ReviewSubmitResult,
+} from './executor/submissions.ts'
 // R1 预算守卫接线(35 号 A17;24 §5.5-R1、24a C2 双轨):effort 三档 → governance BudgetGuard
 // 的分档上限映射、token→工单积分换算(部署配置,默认未定不发明)、工单级守卫档与双轨用量面。
 export {
@@ -93,16 +119,33 @@ export {
   resolveSubagentPolicy, validateSubagentPolicies,
   type ConstrainedSpawn, type SubagentPolicies, type SubagentPolicy, type SubagentSpawnIntent,
 } from './executor/subagent-policies.ts'
-export { Sessions, messageId, masterSessionId, MASTER_SESSION_TITLE, type SessionHostPorts, type SessionRole, type SessionsHost } from './session/sessions.ts'
+export { Sessions, messageId, masterSessionId, MASTER_SESSION_TITLE, type SessionHostPorts, type SessionRole, type SessionsHost, type WorkerLaunchSpec } from './session/sessions.ts'
 // 60 号 WP1:账号隔离内核(AccountContext 收敛解析 + 每账号唯一主会话归属台账)。
 export {
   MasterRegistry, MemoryMasterLedger, accountFailureMessage, guardSessionCreate, resolveAccount,
   type AccountContext, type AccountDirectory, type AccountResolution, type AccountResolutionFailure,
   type EnsureMasterResult, type MasterLedger, type MasterRecord,
 } from './session/account.ts'
+// 60 号 WP1-b(§5.2):账号 runtime 管理器——单次装配、按账号惰性建实例(并发共享
+// in-flight、失败不缓存、显式回收可重建、disposeAll 逆序且跳过活动账号)。
+export {
+  AccountRuntimeError, AccountRuntimeManager,
+  type AccountRuntimeHandle, type AccountRuntimeManagerOptions, type AccountRuntimeStats,
+} from './session/account-runtime.ts'
+// 60 号 WP1-b(§5.2 约束 1/2):账号路由器——宿主层工具只注册一次,执行时按会话解析账号
+// runtime(并发共享 in-flight、失败结构化、绝不回落到别的账号)。
+export {
+  AccountRouteToolError, AccountRouter, accountRouteFailureMessage, routedTool, routeFailureOf, sessionIdOfAgent,
+  type AccountRoute, type AccountRouteFailure, type AccountSessionDirectory,
+} from './session/account-router.ts'
+// 60 号 WP1-b:多账号 hub——把 createTasks(单账号装配)放进按账号管理器,提供
+// 会话→账号→runtime 分派、启动预热(有活动工作的账号)与带 realm 的观测面。
+export {
+  TasksHub, type AccountRuntimePort, type TasksHubOptions, type TasksHubView,
+} from './session/tasks-hub.ts'
 // 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
 export {
-  WorkerProfileRegistry, capabilityCatalog, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
+  WorkerProfileRegistry, capabilityCatalog, capabilitySection, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
   PLATFORM_WORKER_PROFILES, SHARED_WORKER_PRESET_ID, IMAGE_GEN_WORKER_PRESET_ID, VIDEO_GEN_WORKER_PRESET_ID,
   type DeliverableKind, type ToolPolicy, type WorkerAcceptValidation,
   type WorkerProfile, type WorkerSubagentPolicy, type WorkEffort, type WorkType,
@@ -110,11 +153,34 @@ export {
 // 60 号 WP4/WP5:账号级模型策略(七角色 primary/fallback + 能力校验 + 同步解析)。
 export {
   ModelPolicyDocumentSchema, MODEL_ROLES, AUTO_REASONING, checkModelCapability, emptyModelPolicy,
-  modelResolutionMessage, resolveModelRole,
+  executionModelSnapshot, modelResolutionMessage, resolveExecutionModel, resolveModelRole,
   type CapabilityVerdict, type MediaPreference, type ModelCapabilities, type ModelCatalogPort,
   type ModelChoice, type ModelPolicyDocument, type ModelResolution, type ModelRole, type ResolvedModel,
   type RolePolicy,
 } from './session/model-policy.ts'
+// 60 号 WP5:账号模型策略的账号域持久化(`<工作区>/.eterna/model-policy.json`,CAS 原子写)
+// 与内存快照/装配面解析器(Engine 的同步事务只吃快照,不在事务里读盘)。
+export {
+  AccountModelPolicy, MODEL_POLICY_FILE, executionModelResolver, loadModelPolicy, modelPolicyPath,
+  readModelPolicy, saveModelPolicy,
+  type ModelPolicySaveResult,
+} from './session/model-policy-store.ts'
+// 60 号 WP4/WP5 接线:账号模型端口装配助手(策略快照与执行解析器共享同一实例,
+// 目录现取;坏策略文件不静默落部署默认——此前 resolveExecutionModel 全仓无生产消费方)。
+export { accountModelWiring, type AccountModelWiring } from './session/model-wiring.ts'
+
+// 60 号 WP1-b:多账号装配面——基础 TasksOptions 按 AccountContext 派生(realm/工作区/
+// 模型策略按账号;部署注入的 masterId 等必须丢弃,否则 B 指向 A 的主会话)。
+export {
+  perAccountOptions, type AccountTasksOptions, type MultiAccountOptions,
+} from './session/multi-account.ts'
+
+// 60 号 WP1-b:多账号装配编排——工具面/webchat 入口/[active-tickets] section 宿主层各注册
+// 一次,执行与文本按装配主体(agent.session)解析到账号 runtime(约束 2「单注册、动态路由」)。
+export {
+  installMultiAccountWebchat, multiAccountActiveTickets, routedOrchestratorTools, toolVisibleOn,
+  type MultiAccountRuntimePort, type MultiAccountWebchatHost, type RuntimeHostOf,
+} from './session/multi-account-wiring.ts'
 
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、
@@ -204,6 +270,13 @@ export { createTasksSettingsFace, settingsBlockList } from './policy/face.ts'
 export type {
   TasksSessionRoles, TasksSettingsFace, TasksSettingsFaceDeps, TasksSettingsSaveResult, TasksSettingsSnapshot,
 } from './policy/face.ts'
+// 60 号 WP6:「主控与执行模型」账号级模型策略设置面(与部署策略分表分权限;
+// 能力校验吃调用方传入的 ModelCatalogPort,本包不 import access)。
+export { createModelPolicyFace, previewModelPolicySave } from './policy/model-policy-face.ts'
+export type { ModelPolicyFace, ModelPolicyFaceSaveResult, ModelPolicyReadResult } from './policy/model-policy-face.ts'
 // DSH bundle loader 取 default export 插件实例(profiles/eterna-super/cordis.patch.yml 的
 // eterna-tasks 行 name 指向包根 exports ".";panel/llm-doctor 包根 default 同款形态)。
 export { default } from './plugin.ts'
+// 60 号 WP1-b:多账号插件工厂(opt-in)——同一宿主只 apply 一次,内部 TasksHub 按账号
+// 惰性建 createTasks 实例;未配置 multiAccount 时退回单账号形态(ctx.tasks 域面同旧)。
+export { defineMultiAccountTasksPlugin, type MultiAccountTasksConfig, type TasksHubWorld } from './multi-plugin.ts'

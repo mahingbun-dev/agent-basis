@@ -54,7 +54,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Engine } from './core/engine.ts'
-import type { DomainEvent, EffortTier, EngineForMainSession, Executor, SourceScope, Thread, Ticket, Trigger } from './core/index.ts'
+import type { DomainEvent, EffortTier, EngineForMainSession, ExecutionModelSnapshot, Executor, SourceScope, Thread, Ticket, Trigger } from './core/index.ts'
 import { Effects, HealthBoard, type Health, type HealthEntry } from './effects/effects.ts'
 import { channelsDeliveryFromContext } from './effects/channels-delivery.ts'
 import { Outbox, type ChannelsDelivery } from './effects/outbox.ts'
@@ -75,6 +75,10 @@ import { settingsPolicy, type AllowedRoster, type PolicyWiring } from './policy/
 import type { RoleModel, Settings } from './policy/settings.ts'
 import { policyVersion } from './policy/version.ts'
 import { createTasksSettingsFace, type TasksSettingsFace } from './policy/face.ts'
+import { createModelPolicyFace, type ModelPolicyFace } from './policy/model-policy-face.ts'
+import type { AccountModelPolicy } from './session/model-policy-store.ts'
+import { accountDirectoryFromContext, ACCOUNTS_SERVICE_ID } from './session/account-directory.ts'
+import { defineMultiAccountTasksPlugin } from './multi-plugin.ts'
 import type { JointSides } from './policy/save.ts'
 import { activeTicketsFace, ACTIVE_TICKETS_SECTION_NAME, type ActiveTicketsSection } from './session/sections.ts'
 import { TasksRealmRouter } from './store/realm.ts'
@@ -289,6 +293,21 @@ export interface TasksOptions {
    * 与 Mandate 执行契约;声明缺席 = 工单不带档,预算守卫不设分档上限(内核不发明默认档)。
    */
   readonly effort?: EffortTier
+  /**
+   * ★60 号 WP5(60 §7.1/§8.2):账号模型策略端口——accept 时按 (workType, effort) 解析并
+   * 冻结 `Execution.model`。**缺席 = 不冻结快照**(单账号旧部署与测试裸宿主的形态,
+   * launch 行为与改造前完全一致)。文档真值在 `<账号工作区>/.eterna/model-policy.json`
+   * (见 session/model-policy-store.ts),装配面用 AccountModelPolicy + 自己的模型目录
+   * (access modelCatalog)实现本端口,二者都归上层,本包不 import access。
+   */
+  readonly resolveExecutionModel?: (workType: string, effort: string | undefined) => ExecutionModelSnapshot | { readonly error: string }
+  /**
+   * ★60 号 WP6(§10):账号模型策略的共享内存快照。装配面创建 `AccountModelPolicy`
+   * (session/model-policy-store.ts)后从这里传入:设置面保存与 accept 时解析吃同一实例,
+   * 面板改完下一次 Eval 即生效。缺席 = 设置面自建(仍可读写盘,但执行解析器若另行
+   * 构建会读到独立快照——部署装配应两边传同一个)。
+   */
+  readonly modelPolicy?: AccountModelPolicy
   /**
    * D1 subagent_policies(24a 拍板记录·D1;26 §4.1 worker 段;35 号 A18):worker 声明段的
    * `subagent_policies` 消费面(types seam,**不预设 YAML 格式**——26 §7-1 schema 待拍板,
@@ -510,6 +529,13 @@ export interface TasksWorld {
    * TasksSettingsFace 结构面,不 import 本包)。
    */
   readonly settingsFace: TasksSettingsFace
+  /**
+   * 「主控与执行模型」账号级模型策略设置面(60 号 WP6/§10):账号本人可读写,真值在
+   * `<账号工作区>/.eterna/model-policy.json`(与部署策略 settings 分表、分权限)。
+   * 读/写均为结果 union;能力校验吃调用方传入的 ModelCatalogPort(access 取目录后传入,
+   * 本包不 import access)。装配面与执行解析器共享同一内存快照(热改对新工单生效)。
+   */
+  readonly modelPolicyFace: ModelPolicyFace
   /** 关停:装配逆序回放(34 §4-E「关停配逆」);幂等。 */
   dispose(): void
 }
@@ -827,12 +853,23 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   let masterHealth: HealthEntry | undefined
   if (options.sessionHost !== undefined) {
     // 引导解析保证 sessionHost 在场时 masterId 就绪(约定派生分支);?? 兜底同式,仅类型收窄。
-    // ★角色模型播种(46 号;A25 role-models 消费端):宿主 sessionHost 未显式带 roleModel
-    // 时,按角色现读租户 settings——eval.model = orchestrator(主会话),executor.model =
-    // worker(工单执行);null = 不播种、随宿主会话默认。每次 ensure 现读(getter),设置在
-    // 主会话/面板热改后下一次建/取会话即生效,不需重启。显式注入恒优先(同 deliverCandidate)。
-    const roleModel = options.sessionHost.roleModel ?? ((role: SessionRole): RoleModel | null =>
-      role === 'orchestrator' ? store.settings().eval.model : store.settings().executor.model)
+    // ★角色模型播种(46 号;A25;60 号 §10.3 迁移后):宿主 sessionHost 未显式带 roleModel 时
+    // 按角色取模型,**账号模型策略优先**——§10.3 明令「不得在新界面之外保留第二套模型真值」,
+    // 而部署设置里的 eval.model / executor.model 正是那第二套(设置面板手填的 provider/model
+    // 字符串)。迁移口径:策略里该角色有 primary 就用它;没有才回落旧手填值(存量部署的配置
+    // 不丢、不强制迁移,但一旦在「主控与执行模型」里配过就以后者为准)。null = 不播种、随
+    // 宿主会话默认。每次 ensure 现读(getter),策略热改后下一次建/取会话即生效。
+    // 显式注入恒优先(同 deliverCandidate)。
+    const legacyRoleModel = (role: SessionRole): RoleModel | null =>
+      role === 'orchestrator' ? store.settings().eval.model : store.settings().executor.model
+    const roleModel = options.sessionHost.roleModel ?? ((role: SessionRole): RoleModel | null => {
+      // 主会话取 orchestrator 角色;worker 取 simple(工单执行从 simple 起步,与 accept 时
+      // resolveExecutionModel 的角色口径一致——工单自身仍会在 accept 时冻结完整快照)。
+      const policy = options.modelPolicy?.document
+      const choice = role === 'orchestrator' ? policy?.orchestrator.primary : policy?.simple.primary
+      if (choice !== null && choice !== undefined) return choice
+      return legacyRoleModel(role)
+    })
     // ★R22 preset/prompt 接线(2026-11-21;交付审计 §2.1 修复方案落地):
     // - presets:双角色建会话即选 tasks 专属 preset(orchestrator 只含路由工具面、
     //   worker 只含执行工具面;A25 cordis.patch.yml 两组行,restatement 已进 super
@@ -875,6 +912,9 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
       sessions,
       closing: (): boolean => lifetime.signal.aborted,
       paused: (): boolean => store.settings().paused,
+      // ★60 号 WP1-b(§5.2 约束 4):worker session id 带 realm 命名空间,跨账号不撞车。
+      realm,
+      ...(options.resolveExecutionModel !== undefined ? { resolveModel: options.resolveExecutionModel } : {}),
       ...(options.sourceLink !== undefined ? { sourceLink: options.sourceLink } : {}),
       ...(options.repliedTo !== undefined ? { repliedTo: options.repliedTo } : {}),
     })
@@ -1084,10 +1124,16 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     masterTitle: MASTER_SESSION_TITLE,
     health: healthOf,
     stats: statsOf,
-    workerSessionIds: () => store.tickets.open().map(ticket => workerSessionId(ticket.id)),
+    workerSessionIds: () => store.tickets.open().map(ticket => workerSessionId(ticket.id, realm)),
     ...(options.jointSides === undefined ? {} : { jointSides: options.jointSides }),
   })
-
+  // ★「主控与执行模型」(60 号 WP6/§10):账号级模型策略面。与执行解析器
+  // (TasksOptions.resolveExecutionModel)共享同一 AccountModelPolicy 快照——面板保存后
+  // accept 侧下一次解析立即看到新 revision,无需重启(§10.3「修改自下一次 Eval 起生效」)。
+  const modelPolicyFace = createModelPolicyFace({
+    workspaceRoot: store.workspaceDir,
+    ...(options.modelPolicy === undefined ? {} : { share: options.modelPolicy }),
+  })
   const runtime: TasksRuntime = {
     id: TASKS_SERVICE_ID,
     realm,
@@ -1108,6 +1154,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     masterId,
     wiring,
     settingsFace,
+    modelPolicyFace,
     health: healthOf,
     stats: statsOf,
     pass: (): void => { passDriver.pass() },
@@ -1149,6 +1196,11 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
 }
 
 /** tasks 插件配置(TasksOptions 全量透传给 createTasks;glue 层按部署注入 realm/dirOf/端口)。 */
+/** 宿主 logger 机会读取(sessionHostFromContext 同款结构面;缺席静默)。 */
+function loggerFor(ctx: Context): { readonly info?: (...args: unknown[]) => void } | undefined {
+  return (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
+}
+
 export type TasksPluginConfig = TasksOptions
 
 /**
@@ -1181,9 +1233,56 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
       // 解析成功即整栈装配;stopped 防关停竞态;显式 config.sessionHost 无需等待。
       let stopped = false
       let disposeTasks: (() => void) | undefined
+      /** 单账号已装配 → 后到的多账号切换(每宿主一次;服务缺席时永不触发)。 */
+      let armedSwitch = false
+      const armMultiAccountSwitch = (): void => {
+        if (armedSwitch) return
+        armedSwitch = true
+        const inject = (ctx as unknown as {
+          readonly inject?: (deps: readonly string[], callback: (inner: Context) => void) => unknown
+        }).inject
+        if (typeof inject !== 'function') return
+        // 子 fiber:服务就绪才回调(access 缺席的部署永不回调 = 保持单账号,零副作用)。
+        inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
+          if (stopped) return
+          const directory = accountDirectoryFromContext(inner)
+          if (directory === undefined) return
+          // 先撤单账号装配(上游 ctx 服务与工具/section 全部反注册),再装多账号。
+          // 顺序不可换:两个形态都用 TASKS_SERVICE_ID provide,并存会让工具面重复注册。
+          disposeTasks?.()
+          disposeTasks = undefined
+          const multi = defineMultiAccountTasksPlugin(config)
+          disposeTasks = multi.apply(ctx, config)
+          loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+        })
+      }
       const bootTasks = (): void => {
         // inject 已声明(见 defineTasksPlugin):apply 时点五服务+宿主面均就绪,无需重试。
         if (stopped) return
+        // ★多账号形态自派生(60 号 WP8 接线,2026-12-01):access 的账号目录服务
+        // (`eternaAccounts`)在位时,本行自动切到 defineMultiAccountTasksPlugin——同一模板行
+        // 在 base(无该服务)与 super(多租户)两形态通用,部署面零改动。
+        //
+        // 为什么不做成模板里换 name:super 模板与 profiles 清单是两份真源(双清单陷阱),
+        // 而「access 账号目录服务在不在」本身就是最准的形态判据——单账号部署没有该服务。
+        //
+        // ★时序(2026-12-01 实测):access 在 apply 内异步 provide,bootTasks早于它就绪时
+        // reflect 读不到 → 会误判成单账号并**永久**停在单账号(多账号能力静默不启用)。
+        // 故用 `ctx.inject(['eternaAccounts'], ...)` 子 fiber 等它就绪再决定形态:服务出现
+        // 就切多账号(先撤单账号装配),始终不出现则保持单账号(单账号部署的正常结果)。
+        //
+        // 显式 config.sessionHost(测试/自定义装配)不参与多账号:账号隔离依赖宿主真实会话面,
+        // 假会话面下按账号建 runtime 只会造出无法回收的空实例。
+        if (config.sessionHost === undefined) {
+          const directory = accountDirectoryFromContext(ctx)
+          if (directory !== undefined) {
+            const multi = defineMultiAccountTasksPlugin(config)
+            disposeTasks = multi.apply(ctx, config)
+            return
+          }
+          // 服务尚未就绪:先按单账号装配保证 boot 即刻可用;服务到位后由子 fiber 切多账号。
+          armMultiAccountSwitch()
+        }
         const derived = config.sessionHost === undefined ? sessionHostFromContext(ctx) : undefined
         // ★channels 投递面自派生(★A1 回执接线,2026-11-19):glue 未显式注入 config.channels
         // 时,自宿主 ctx 机会读取 channels 服务束(channels-delivery.ts 结构端口,双路反射

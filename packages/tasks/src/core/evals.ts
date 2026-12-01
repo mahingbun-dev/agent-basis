@@ -13,8 +13,8 @@
  */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { liveTicket, threadKey } from './model.ts'
-import type { Decision, DecisionKind, Delegation, EffortTier, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger } from './model.ts'
+import { liveTicket, threadKey, workTypeAcceptProblem } from './model.ts'
+import type { Decision, DecisionKind, Delegation, EffortTier, Evaluation, Mandate, MandateBasis, Strength, Thread, Trigger, WorkType } from './model.ts'
 import type { AssessmentOutcome, Candidate, Policy } from './ports.ts'
 import { said, type Reason } from './reasons.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -32,6 +32,8 @@ interface Finished {
   delegation?: Delegation
   /** ★R1 effort 档位随 accept Decision 落库(35 号 A17;24 §5.5-R1)。 */
   effort?: EffortTier
+  /** ★60 号 WP5:工作类型随 accept Decision 落库(60 §8.1)。 */
+  workType?: WorkType
 }
 
 /** 裁决理由:结果自带的码,否则其 assessor 或人写下的话。 */
@@ -190,6 +192,12 @@ export class Evals extends EnginePart {
   decide(triggerId: string, outcome: Outcome): Decision {
     // ★R3 四要素硬约束(35 号 A7):结构校验先于一切状态读取——缺任一要素,候选卡即被拒。
     if (outcome.kind === 'accept' && !completeDelegation(outcome.delegation)) throw new UserError('delegationIncomplete')
+    // ★60 号 WP5:workType/effort 组合的同一道结构校验(60 §8.1)——未知工作类型、
+    // 媒体类带 effort、code/research 缺档都在这里拒,不靠工具面 schema 自觉。
+    if (outcome.kind === 'accept') {
+      const problem = workTypeAcceptProblem(outcome.workType, outcome.effort)
+      if (problem !== undefined) throw new UserError('workTypeRefused', { problem, workType: outcome.workType ?? 'simple', effort: outcome.effort ?? '' })
+    }
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
     const held = this.holding(triggerId)
@@ -408,7 +416,8 @@ export class Evals extends EnginePart {
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId,
-      delegation: outcome.delegation, ...(outcome.effort ? { effort: outcome.effort } : {}) })
+      delegation: outcome.delegation, ...(outcome.effort ? { effort: outcome.effort } : {}),
+      ...(outcome.workType ? { workType: outcome.workType } : {}) })
     this.tickets.create(ticketId, decision.id, mandate, evaluation, outcome, at)
     return decision
   }
@@ -428,6 +437,7 @@ export class Evals extends EnginePart {
       policyVersion: evaluation.policyVersion, at, kind: outcome.kind, reason: outcome.reason, strength: evaluation.strength,
       ...(outcome.ticketId ? { ticketId: outcome.ticketId } : {}), ...(outcome.mandate ? { mandate: outcome.mandate } : {}),
       ...(outcome.delegation ? { delegation: outcome.delegation } : {}), ...(outcome.effort ? { effort: outcome.effort } : {}),
+      ...(outcome.workType ? { workType: outcome.workType } : {}),
       ...(outcome.audit ? { audit: outcome.audit } : {}) }
     this.repo.decisions.save(decision)
     for (const id of evaluation.triggerIds) {

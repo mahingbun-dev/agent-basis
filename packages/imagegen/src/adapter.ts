@@ -40,6 +40,7 @@ import {
   normalizeVideoInput,
   type GeneratedVideo,
 } from './media.ts'
+import { mediaDirectoryFailureMessage, type MediaDirectoryResolution } from './artifact-dir.ts'
 
 /** 适配器依赖面(与工具层共用;测试可注入纯假体)。 */
 export interface MediaAdapterDeps {
@@ -48,10 +49,11 @@ export interface MediaAdapterDeps {
   readonly videoEndpoint: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
-  /** 图片落盘目录解析(按 sessionId 或兜底到默认目录)。 */
-  readonly resolveImageDir: (sessionId?: string) => string
-  /** 视频落盘目录解析(按 sessionId 或兜底到默认目录)。 */
-  readonly resolveVideoDir: (sessionId?: string) => string
+  /** 图片落盘目录解析(60 号 WP3:返回解析结果而非裸 string——无法确定目录时必须失败并
+   * 让调用方拒绝生成,不得回落到共享进程 cwd)。异步:真实会话投影本身是异步读取面。 */
+  readonly resolveImageDir: (sessionId?: string) => Promise<MediaDirectoryResolution>
+  /** 视频落盘目录解析(同上)。 */
+  readonly resolveVideoDir: (sessionId?: string) => Promise<MediaDirectoryResolution>
 }
 
 /** 扩展名推导(图片)。 */
@@ -98,10 +100,10 @@ export function persistVideo(video: GeneratedVideo, outputRoot: string): string 
 /**
  * 把产物绝对路径写成 markdown 链接(2026-12-01)。
  *
- * 上游 `AssistantMarkdown` 只把 **markdown 链接目标**当文件引用渲染,裸反引号
- * 路径只是不可点的行内代码。写成 `[文件名](绝对路径)` 后,新生成的回复由上游
- * 原生 `openFile` 直达右侧栏,不依赖本包的点击委托(委托只兜历史消息,见
- * src/client/artifact-links.ts)。
+ * 上游 `AssistantMarkdown` 只把 **markdown 链接目标**当文件引用渲染
+ * (`renderer` 里的 `file` 分支),裸反引号路径只是不可点的行内代码。写成
+ * `[文件名](绝对路径)` 后,新生成的回复由上游原生 `openFile` 直达右侧栏,
+ * 不依赖本包的点击委托(委托只兜历史消息,见 src/client/artifact-links.ts)。
  * @param path - 产物绝对路径。
  * @returns markdown 链接文本。
  */
@@ -225,8 +227,11 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
           baseURL: this.deps.baseURL,
           download: this.deps.download,
         })
-        const dir = this.deps.resolveImageDir(options.sessionId)
-        const files = persistImages(images, dir)
+        // ★60 号 WP3:先解析目录再落盘——归属不明即抛错并走下方 catch 的可见失败文案,
+        // 绝不写共享 /data 后再报成功。
+        const resolved = await this.deps.resolveImageDir(options.sessionId)
+        if (!resolved.ok) throw new ImageGenError(mediaDirectoryFailureMessage(resolved.reason), 'artifact_dir_unresolved')
+        const files = persistImages(images, resolved.directory)
         const lines = files.map((file, index) => `${index + 1}. ${artifactLink(file)}\n   来源：${images[index]?.url ?? ''}`)
         text = `已使用 **${normalized.model}** 生成 ${files.length} 张图片并保存到工作区：\n${lines.join('\n')}`
       } catch (error) {
@@ -248,8 +253,10 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
           videoEndpoint: this.deps.videoEndpoint,
           download: this.deps.download,
         })
-        const dir = this.deps.resolveVideoDir(options.sessionId)
-        const file = persistVideo(video, dir)
+        // ★60 号 WP3:同图片路径——目录无法确定即拒绝落盘并报可见失败。
+        const resolved = await this.deps.resolveVideoDir(options.sessionId)
+        if (!resolved.ok) throw new ImageGenError(mediaDirectoryFailureMessage(resolved.reason), 'artifact_dir_unresolved')
+        const file = persistVideo(video, resolved.directory)
         text = `已使用 **${normalized.model}** 生成视频并保存到工作区：\n1. ${artifactLink(file)}\n   来源：${video.url}`
       } catch (error) {
         text = error instanceof ImageGenError

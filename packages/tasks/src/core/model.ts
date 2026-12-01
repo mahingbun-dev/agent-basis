@@ -124,6 +124,54 @@ export type AcceptMode = 'off' | 'observe' | 'auto'
  */
 export type EffortTier = 'simple' | 'compare' | 'complex'
 /**
+ * ★60 号 WP5:工作类型(60 号 §6.1;受控枚举,平台声明能力档案)。
+ *
+ * 定义在内核而非 session/worker-profile.ts:WorkType 要进 `AssessmentOutcome`、
+ * `Decision`、`Execution` 三处内核模型(core 零依赖,不能反向 import session)。
+ * 枚举的**语义**(preset/工具边界/交付物)仍归 worker-profile.ts 的注册表。
+ */
+export type WorkType = 'simple' | 'code' | 'research' | 'reviewer' | 'image' | 'video'
+/** 六种工作类型(与 WorkType 同源;注册表与能力目录按此序输出)。 */
+export const WORK_TYPE_VALUES: readonly WorkType[] = ['simple', 'code', 'research', 'reviewer', 'image', 'video']
+/** 值是否为受控工作类型(内核只看枚举成员,不看能力档案——档案在 session/worker-profile.ts)。 */
+export const isWorkType = (value: unknown): value is WorkType =>
+  typeof value === 'string' && (WORK_TYPE_VALUES as readonly string[]).includes(value)
+/**
+ * 每种工作类型接受的 effort 档(60 号 §6.1/§8.1 的单一真值)。
+ *
+ * 放在内核而非注册表:accept 的结构校验要在 `Engine.decide` 里跑(装配面/工具面之外的
+ * 最后一道),而 core 不能反向依赖 session。注册表(`PLATFORM_WORKER_PROFILES`)从本表
+ * 派生 `acceptedEfforts`,两边不会漂移。
+ * - 空数组 = 不接受 effort(纯媒体请求没有规模语义);
+ * - `simple`/`reviewer` 只有一档(它们本身就是「小而专」的工作类型,分档无意义);
+ * - `code`/`research` 三档(行为差异由档位驱动:预算、模型覆盖、子代理数量)。
+ */
+export const WORK_TYPE_EFFORTS: Readonly<Record<WorkType, readonly EffortTier[]>> = {
+  simple: ['simple'], code: ['simple', 'compare', 'complex'], research: ['simple', 'compare', 'complex'],
+  reviewer: ['simple'], image: [], video: [],
+}
+/** 必须显式声明 effort 的工作类型(60 号 §8.1:code/research 的模型与预算都按档取)。 */
+export const EFFORT_REQUIRED_TYPES: readonly WorkType[] = ['code', 'research']
+/** accept 的 (workType, effort) 结构问题;undefined = 通过。 */
+export type WorkTypeAcceptProblem = 'unknownWorkType' | 'effortRequired' | 'effortNotAccepted'
+/**
+ * accept 的 (workType, effort) 组合是否可用;undefined = 通过。
+ *
+ * `workType` **缺席**时不做矩阵校验(60 号 §14「保留原行为作为迁移起点」):存量工单与
+ * 未升级的调用面仍按 effort 档位工作,不因新枚举而整批失败。显式声明了 workType 的
+ * accept 才受「媒体类不接受 effort / code、research 必须给档」约束——旧形态无法表达
+ * 工作类型,只能靠这条兼容缝过渡;工具面 schema 让新调用恒带 work_type。
+ */
+export function workTypeAcceptProblem(workType: string | undefined,
+  effort: string | undefined): WorkTypeAcceptProblem | undefined {
+  if (workType === undefined) return undefined
+  if (!isWorkType(workType)) return 'unknownWorkType'
+  const accepted = WORK_TYPE_EFFORTS[workType] as readonly string[]
+  if (effort === undefined) return EFFORT_REQUIRED_TYPES.includes(workType) ? 'effortRequired' : undefined
+  if (!accepted.includes(effort)) return 'effortNotAccepted'
+  return undefined
+}
+/**
  * effort 三档的 subagent 数量预算(24 §5.5-R1 原文分级:简单 1 agent / 比较 2–4 subagent /
  * 复杂 10+;35 号 A17「effort 三档(simple 1 / compare 2–4 / complex 10+)」)。纯数据表,
  * 上界 undefined 表示不设上限(复杂档「10+」)。
@@ -262,6 +310,8 @@ export interface Decision {
    * settings.budget.caps 的分档上限。
    */
   effort?: EffortTier
+  /** ★60 号 WP5:accept 固化的工作类型(60 §8.1;审计链候选卡→Decision→执行契约的一环)。 */
+  workType?: WorkType
   /** 人已关闭 unavailable Decision 所示的问题。 */
   dismissed?: true
 }
@@ -401,7 +451,48 @@ export interface Execution {
    * `Mandate.scope` 恒等于 `delegation.taskBoundaries`(标题不再冒充范围)。
    */
   delegation?: Delegation
+  /**
+   * ★60 号 WP5:工作类型(60 §8.2)——决定 preset、工具边界与交付物;
+   * 缺省(旧工单/未指定)= simple 语义,由 executor 在 read 面按 profileOf 回退。
+   */
+  workType?: WorkType
+  /** ★60 号 WP5:该工作类型的平台档案选定的 agent preset(账号不可改)。 */
+  presetId?: string
+  /**
+   * ★60 号 WP5:launch 时刻冻结的模型快照(60 §8.2/§8.3)。
+   * 配置热改只影响新工单;旧工单重启/resume 仍读自己的快照,不悄悄换模。
+   */
+  model?: ExecutionModelSnapshot
+  /**
+   * ★60 号 WP5:模型解析失败的可行动原因(60 §13「模型未配置或不再兼容 → launch 前给出
+   * 可行动配置错误」)。在场时 launch 直接记 `failed` 报告,不猜部署默认模型。
+   */
+  modelError?: string
 }
+/**
+ * ★60 号 WP5(60 §8.2):工单执行模型快照——accept 时刻按账号策略解析并冻结。
+ *
+ * 留痕半边(§8.3):`primary` 是策略里的首选,`fallbacks` 是解析时仍可用的后备序列,
+ * `selectionReason` 记录为何没直接用 primary(停用/能力不符/provider diversity)。
+ */
+export interface ExecutionModelSnapshot {
+  readonly workType: WorkType
+  readonly effort?: EffortTier
+  readonly policyRevision: number
+  readonly primary: ModelRef
+  readonly fallbacks: readonly ModelRef[]
+  readonly selectionReason: string
+  readonly selectedAt: string
+}
+/** 快照里的模型引用(与 settings RoleModel 同形;内核不 import policy)。 */
+export interface ModelRef {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+/** effort 值是否三档之一(快照来自策略文档的字符串,落 Execution 前收窄)。 */
+export const isEffortTier = (value: unknown): value is EffortTier =>
+  value === 'simple' || value === 'compare' || value === 'complex'
 
 /** 工单是否存活:尚未结束。 */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

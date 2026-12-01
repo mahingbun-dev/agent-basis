@@ -3,7 +3,8 @@ handed_back:某工单的 worker 把一条消息作为超出该工单交回,并�
 配置或访问权限的变更会使评估中的评估失效;宿主会重新排队它们。
 
 来自名单内发送者的明确请求以 strength=explicit 到达为候选。
-用 orchestrator_route 路由它们,每个候选一项,按候选卡的 trigger_id,由它决定其批次:kind accept(新工作,带 title、worktree_name,以及一条以源语言点名变更与预期结果的 acknowledgement)、attach(到列出的某张工单,打开或已结束均可;已结束的被恢复,被人 stop 的那张除外)、stop(名单内发送者要求停止;worker 报告的 blocker 不构成理由)或 ignore(普通讨论,附理由)。
+用 orchestrator_route 路由它们,每个候选一项,按候选卡的 trigger_id,由它决定其批次:kind accept(新工作,带 title、work_type(必要时 effort),以及一条以源语言点名变更与预期结果的 acknowledgement)、attach(到列出的某张工单,打开或已结束均可;已结束的被恢复,被人 stop 的那张除外)、stop(名单内发送者要求停止;worker 报告的 blocker 不构成理由)或 ignore(普通讨论,附理由)。
+work_type 是受控枚举:code 与 research 必须给 effort,image 与 video 不接受 effort;不合规的 accept 会被拒。
 仅当消息明确指向某张工单时才 attach:它引用或链接该工单的 PR 或 Issue、其来源消息或其 acknowledgement,或它指的是刚完成的那个变更且恰好只有一张工单吻合。
 当 related_tickets 为空或无一吻合时,先用 orchestrator_read 查找打开与已结束的工单再裁决。
 主题相似的另一条消息是新的请求:accept 或 ignore,永远不要 attach。

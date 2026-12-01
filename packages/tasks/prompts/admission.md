@@ -64,5 +64,5 @@ existing-standard 必须点名一个真实确立的参照,而不是你「不同�
 由工具、权限或模型能力失败导致的证据缺失用 decision=unavailable;这记录一次失败的评估,不是规则不匹配。
 可读但未确立合格变更的讨论用 ignore;永远不要问人、发消息或改文件。
 候选列出该线程已有的工单,包括已结束的:当讨论延续其中之一时,用 decision=ignore 而不是接受一个重复;该线程的消息本就到达那张工单,人的消息会恢复一张已结束的工单,除非是人 stop 的那张。
-调用一次 orchestrator_eval_decide,携带 direction、每一条启用规则的 rule_assessments 条目、精确的 scope 与 reason;接受需要一个独立于显示标题的简短英文 worktree_name。
+调用一次 orchestrator_eval_decide,携带 direction、每一条启用规则的 rule_assessments 条目、work_type、精确的 scope 与 reason;work_type 的取值与 effort 规则见工具说明。
 宿主创建工单、订阅线程,并在 auto 档的肯定裁决下发出 acknowledgement;observe 档只记录判断。

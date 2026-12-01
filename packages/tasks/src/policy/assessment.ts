@@ -12,7 +12,7 @@
  */
 import { z } from 'zod'
 import { UserError } from '../core/errors.ts'
-import type { Delegation, Strength } from '../core/model.ts'
+import { workTypeAcceptProblem, type Delegation, type EffortTier, type Strength, type WorkType } from '../core/model.ts'
 import type { AssessmentOutcome } from '../core/ports.ts'
 import { RuleIdSchema, type Settings } from './settings.ts'
 
@@ -53,6 +53,12 @@ export const DelegationSchema = z.object({
 export const delegationComplete = (delegation: Delegation | undefined): delegation is Delegation =>
   DelegationSchema.safeParse(delegation).success
 
+/** 工作类型受控枚举(60 号 §8.1;值真源在 core/model.ts 的 WORK_TYPE_VALUES)。 */
+export const WorkTypeSchema = z.enum(['simple', 'code', 'research', 'reviewer', 'image', 'video'])
+  .describe('工作类型:simple/code/research/reviewer/image/video;决定 preset、工具边界与交付物')
+/** effort 三档(与 core EffortTier 同值)。 */
+export const EffortTierSchema = z.enum(['simple', 'compare', 'complex']).describe('规模档位:code/research 必须给,简单/复核可省,媒体类不接受')
+
 /** assessor 交回的候选卡评估;`direction` 尚未经校验(unknown),由 assessmentOutcome 裁。 */
 export interface Assessment {
   decision: 'accept' | 'ignore' | 'unavailable'
@@ -67,6 +73,10 @@ export interface Assessment {
   worktree_name?: string
   /** ★R3(35 号 A4):accept 必须携带的委派四要素。 */
   delegation?: Delegation
+  /** ★60 号 WP5(60 §8.1):工作类型——accept 必须声明,未知值拒。 */
+  workType?: WorkType
+  /** ★60 号 WP5:effort 档位(继承候选卡或评估方改判;媒体类不接受)。 */
+  effort?: EffortTier
   /** ★交接来源(35 号 A8;ports.ts accept 分支):本 accept 接手自哪张原工单。 */
   handoffOf?: string
 }
@@ -99,10 +109,18 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
   }
   // ★R3 四要素必填(35 号 A4):accept 不带完整委派即拒——结构校验,不靠 prompt 约定。
   if (!delegationComplete(assessment.delegation)) throw new UserError('delegationIncomplete')
+  // ★60 号 WP5:workType 显式声明时,其与 effort 的组合必须可用(unknown/媒体带档/缺档)。
+  // 规则真值在 core 的 workTypeAcceptProblem(Engine.decide 另有同码兜底);这里先给
+  // 一次可读的拒绝,不让它变成 Decision 落库后再发现。
+  const problem = workTypeAcceptProblem(assessment.workType, assessment.effort)
+  if (problem !== undefined) throw new UserError('workTypeRefused',
+    { problem, workType: assessment.workType ?? 'simple', effort: assessment.effort ?? '' })
   const optional = { ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
     ...(name ? { name } : {}), ...(assessment.handoffOf ? { handoffOf: assessment.handoffOf } : {}) }
   // ★60 号 WP0:Mandate.scope 取 R3 的 taskBoundaries,不再用卡片上独立的自由文本 scope
   // ——scope 是执行边界,必须与委派边界同源(标题与另一段 scope 都不得冒充范围)。
   return { kind: 'accept', title, scope: assessment.delegation.taskBoundaries, reason: assessment.reason,
-    delegation: assessment.delegation, ...optional, rules: matches.map(match => match.rule_id), audit }
+    delegation: assessment.delegation, ...optional, rules: matches.map(match => match.rule_id), audit,
+    ...(assessment.workType !== undefined ? { workType: assessment.workType } : {}),
+    ...(assessment.effort !== undefined ? { effort: assessment.effort } : {}) }
 }

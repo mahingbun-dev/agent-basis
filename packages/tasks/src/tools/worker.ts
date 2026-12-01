@@ -24,6 +24,7 @@ import type { Outbox } from '../effects/outbox.ts'
 import type { Store } from '../store/store.ts'
 import { resultRelay } from '../executor/dsh.ts'
 import type { GateReportResult } from '../executor/gates.ts'
+import type { MediaSubmission, MediaSubmitResult, ReviewSubmission, ReviewSubmitResult } from '../executor/submissions.ts'
 import type { WorkerReport } from '../core/index.ts'
 import { readResource, type ResourceHost } from './resources.ts'
 import { IM_WORDS, readTool, tool, wordCount, type Tool } from './tool.ts'
@@ -52,6 +53,15 @@ export interface WorkerToolsHost {
    * 未注入(裸单测宿主)退回直接 report,不伪造门禁通过(门禁语义的缺口由此显式可见)。
    */
   readonly gates?: GatesSink
+  /**
+   * ★60 号 WP7(60 §11.2/§11.3):结构化交付物提交面——review_submit/media_submit 的宿主
+   * 实现(executor/submissions.ts)。**缺席 = 两个工具不可调用**(工具仍在面上,调用即
+   * 明确报「本部署未接入」,不静默成功)。
+   */
+  readonly submit?: {
+    review(ticketId: string, submission: ReviewSubmission): ReviewSubmitResult
+    media(ticketId: string, submission: MediaSubmission): MediaSubmitResult
+  }
 }
 
 /**
@@ -166,6 +176,78 @@ export function workerToolsFor(host: WorkerToolsHost, ticketIdOf: WorkerTicketRe
           ...(gated?.gated === true && !gated.passed
             ? { gate: { passed: false, findings: gated.findings } } : {}),
           ...(updated.attention ? { attention: updated.attention } : {}) })
+      },
+    }),
+    // ★60 号 WP7(60 §11.2):reviewer 的专用提交面——它没有通用写工具,结论由宿主校验后
+    // 写入 `<ticket>/review.json`;review 规格的结构门只认这个文件。
+    tool({
+      name: 'orchestrator_review_submit',
+      description: '提交结构化审查结论(仅 reviewer 工单):findings + evidence + conclusion。宿主校验后写入本工单的 review.json 并通过结构门;不要为了写报告去用通用写工具(审查会话没有写权限)。',
+      schema: z.object({
+        conclusion: z.enum(['pass', 'pass-with-notes', 'fail']).describe('结论:pass 可接受 / pass-with-notes 可接受但有非阻塞问题 / fail 不可接受'),
+        evidence: z.string().trim().min(1).describe('总体证据:检查了哪些文件、跑了什么命令、看到了什么'),
+        findings: z.array(z.object({
+          severity: z.enum(['blocker', 'major', 'minor', 'info']).describe('blocker 必须修才能过;major/minor/info 为非阻塞级'),
+          issue: z.string().trim().min(1).describe('问题一句话'),
+          evidence: z.string().trim().min(1).describe('证据:文件:行、命令输出或原话'),
+        }).strict()).describe('逐条发现;非 pass 结论至少一条'),
+      }).strict(),
+      execute: (args, signal, agent) => {
+        signal.throwIfAborted()
+        const ticketId = ticketIdOfCall(agent)
+        const current = host.store.tickets.get(ticketId)
+        if (!current || !liveTicket(current)) throw new Error('工单已结束;不要提交审查结论')
+        // 工作类型校验(60 §11.2):只有 reviewer 工单能提交审查结论——别的类型应走各自的
+        // 交付物,不能借这个工具把任意文件塞进工单目录。
+        const workType = current.execution?.workType
+        if (workType !== undefined && workType !== 'reviewer') {
+          throw new Error(`本工单的工作类型是 ${workType},不接受审查结论提交`)
+        }
+        if (host.submit === undefined) throw new Error('本部署未接入结构化提交面(review_submit 不可用)')
+        const result = host.submit.review(ticketId, { conclusion: args.conclusion, evidence: args.evidence,
+          findings: args.findings.map(finding => ({ ...finding })) })
+        return Promise.resolve(!result.ok
+          ? { submitted: false, problems: result.problems }
+          : { submitted: true, file: result.file, blockers: result.blockers })
+      },
+    }),
+    // ★60 号 WP7(60 §11.3):媒体工单的专用提交面——产物清单由宿主校验并写 media.json。
+    tool({
+      name: 'orchestrator_media_submit',
+      description: '提交媒体产物清单(仅 image/video 工单):每条给 path/kind/model/prompt 与可选参数。宿主校验文件存在于本工单目录、扩展名与类型一致、非空,并写入 media.json;元数据缺失或路径越界即拒。',
+      schema: z.object({
+        kind: z.enum(['image', 'video']).describe('产物类别,须与工单的工作类型一致'),
+        artifacts: z.array(z.object({
+          path: z.string().trim().min(1).describe('工单目录内的相对路径,如 .eterna/images/cat.png'),
+          kind: z.enum(['image', 'video']).describe('本条产物类别'),
+          model: z.string().trim().min(1).describe('实际使用的生成模型'),
+          prompt: z.string().trim().min(1).describe('生成提示词'),
+          params: z.record(z.string(), z.unknown()).optional().describe('生成参数(尺寸/时长/画幅等)'),
+          sourceUrl: z.string().trim().min(1).optional().describe('来源 URL(若经远程生成)'),
+          durationSeconds: z.number().positive().optional().describe('视频时长(秒);有则如实记录'),
+        }).strict()).min(1).describe('产物清单;至少一条'),
+      }).strict(),
+      execute: (args, signal, agent) => {
+        signal.throwIfAborted()
+        const ticketId = ticketIdOfCall(agent)
+        const current = host.store.tickets.get(ticketId)
+        if (!current || !liveTicket(current)) throw new Error('工单已结束;不要提交产物')
+        const workType = current.execution?.workType
+        if (workType !== undefined && workType !== 'image' && workType !== 'video') {
+          throw new Error(`本工单的工作类型是 ${workType},不接受媒体产物提交`)
+        }
+        if (host.submit === undefined) throw new Error('本部署未接入结构化提交面(media_submit 不可用)')
+        const result = host.submit.media(ticketId, { kind: args.kind,
+          // exactOptionalPropertyTypes:zod 的可选键是 `T | undefined`,MediaArtifact 是 `T?`;
+          // 逐键收窄(在场的才带),不整体断言。
+          artifacts: args.artifacts.map(artifact => ({ path: artifact.path, kind: artifact.kind,
+            model: artifact.model, prompt: artifact.prompt,
+            ...(artifact.params !== undefined ? { params: artifact.params } : {}),
+            ...(artifact.sourceUrl !== undefined ? { sourceUrl: artifact.sourceUrl } : {}),
+            ...(artifact.durationSeconds !== undefined ? { durationSeconds: artifact.durationSeconds } : {}) })) })
+        return Promise.resolve(!result.ok
+          ? { submitted: false, problems: result.problems }
+          : { submitted: true, file: result.file, artifacts: result.artifacts.length })
       },
     }),
   ]
