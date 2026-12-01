@@ -1,0 +1,215 @@
+/**
+ * 「主控与执行模型」账号模型策略端点(60 号 WP6/§10.1/§10.3)。
+ *
+ * 契约:
+ * - 登录即可读写**自己的**账号策略(不是 admin 专属;与 tasks 设置区分权限域);
+ * - 工作区 = `<tenantRoot>/<account>`(登录开通同一布局),A/B 互不可见;
+ * - 缺会话 401、内核缺席 503、工作区未开通 503;
+ * - 保存:revision 缺失/无更改 400;conflict 409;invalid 400;成功 200 + warnings;
+ * - 全部响应 no-store;审计只记 revision 与角色名,不记模型值。
+ * 数据面用假件(face 三键),不涉真实 tasks 内核——语义面由 tasks 侧本地化覆盖。
+ */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { AccessAuditEvent } from '../src/audit.ts'
+import type { AccessReply, AccessRequest } from '../src/http.ts'
+import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
+import { handleModelPolicyRequest, MODEL_POLICY_ROUTE_PREFIX, type ModelPolicyFaceShape } from '../src/model-policy-routes.ts'
+import { SessionService } from '../src/session.ts'
+import { SlidingWindow } from '../src/ratelimit.ts'
+import { UserStore } from '../src/store.ts'
+
+const EMPTY_DOC = {
+  schemaVersion: 1, revision: 0,
+  orchestrator: { primary: null, fallbacks: [] },
+  simple: { primary: null, fallbacks: [] },
+  code: { primary: null, fallbacks: [], byEffort: {} },
+  research: { primary: null, fallbacks: [], byEffort: {} },
+  reviewer: { primary: null, fallbacks: [], requireDifferentProvider: false },
+  image: { primary: null, fallbacks: [], preference: 'balanced' },
+  video: { primary: null, fallbacks: [], preference: 'balanced' },
+}
+
+describe('模型策略端点(access)', () => {
+  let dir: string
+  let store: UserStore
+  let deps: AccessDeps
+  let auditEvents: AccessAuditEvent[]
+  let adminCookie: string
+  let userCookie: string
+  let face: ModelPolicyFaceShape | undefined
+  let saved: Array<{ workspaceRoot: string | undefined; revision: number; changes: Record<string, unknown> }>
+  let readRoots: Array<string | undefined>
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'eterna-access-mp-'))
+    store = new UserStore(join(dir, 'users.db'))
+    auditEvents = []
+    saved = []
+    readRoots = []
+    const session = new SessionService(Buffer.from('test-secret-test-secret-test-s'))
+    store.createUserWithSuffix({ account: 'Mr.Ma', password: 'Test-only-pass-9', role: 'admin' })
+    store.createUserWithSuffix({ account: 'worker1', password: 'Test-only-pass-10', role: 'user' })
+    face = {
+      defaultWorkspaceRoot: '/srv/workspaces/Mr.Ma',
+      read: (workspaceRoot) => {
+        readRoots.push(workspaceRoot)
+        return { ok: true, revision: 0, document: EMPTY_DOC }
+      },
+      save: (workspaceRoot, revision, changes) => {
+        saved.push({ workspaceRoot, revision, changes })
+        return { ok: true, saved: true, revision: revision + 1, document: { ...EMPTY_DOC, revision: revision + 1 }, warnings: [] }
+      },
+    }
+    deps = {
+      store,
+      session,
+      loginWindow: new SlidingWindow(5, 60_000),
+      globalWindow: new SlidingWindow(30, 60_000),
+      audit: event => auditEvents.push(event),
+      bridgeHome: () => 'http://app.local/?token=bridge-token',
+      dataDir: dir,
+      tenantRoot: dir,
+      provisionWorkspace: async () => {},
+      modelPolicy: () => face,
+    }
+    adminCookie = login('Mr.Ma', 'Test-only-pass-9')
+    userCookie = login('worker1', 'Test-only-pass-10')
+  })
+  afterEach(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  function login(account: string, password: string): string {
+    const reply = handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/login', contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({ account, password })),
+    }))
+    expect(reply.status).toBe(200)
+    return reply.headers.find(([name]) => name === 'set-cookie')?.[1] ?? ''
+  }
+  function req(overrides: Partial<AccessRequest>): AccessRequest {
+    return {
+      method: 'GET', pathname: '/', cookie: undefined, origin: undefined,
+      host: 'localhost:3210', xff: undefined, contentType: undefined, body: undefined, ...overrides,
+    }
+  }
+  function bodyOf(reply: AccessReply): Record<string, unknown> {
+    expect(typeof reply.body).toBe('string')
+    return JSON.parse(reply.body as string) as Record<string, unknown>
+  }
+  function post(action: string, body: unknown, cookie: string | undefined): Promise<AccessReply> {
+    return handleModelPolicyRequest(deps, req({
+      method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}${action}`, cookie, origin: 'http://localhost:3210',
+      contentType: 'application/json', body: Buffer.from(JSON.stringify(body)),
+    }))
+  }
+
+  it('匿名 401;非 POST 405;缺同源 403', async () => {
+    expect((await post('read', {}, undefined)).status).toBe(401)
+    const get = await handleModelPolicyRequest(deps, req({ method: 'GET', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie }))
+    expect(get.status).toBe(405)
+    const crossOrigin = await handleModelPolicyRequest(deps, req({
+      method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, origin: 'http://evil.example',
+      body: Buffer.from('{}'),
+    }))
+    expect(crossOrigin.status).toBe(403)
+  })
+
+  it('普通用户即可读写自己的策略(不是 admin 专属)', async () => {
+    const read = await post('read', {}, userCookie)
+    expect(read.status).toBe(200)
+    expect(bodyOf(read)).toMatchObject({ ok: true, revision: 0 })
+    // 工作区按登录账号解析(worker1 → <tenantRoot>/worker1),不是部署 realm。
+    expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+    const write = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+    expect(write.status).toBe(200)
+    expect(saved.at(-1)?.workspaceRoot).toBe(join(dir, 'worker1'))
+  })
+
+  it('A/B 各自工作区(互不可见)', async () => {
+    await post('read', {}, adminCookie)
+    await post('read', {}, userCookie)
+    expect(readRoots).toEqual([join(dir, 'Mr.Ma'), join(dir, 'worker1')])
+  })
+
+  it('内核缺席 / 工作区未开通 → 503(fail-closed)', async () => {
+    face = undefined
+    expect((await post('read', {}, userCookie)).status).toBe(503)
+    face = {
+      defaultWorkspaceRoot: '/srv/x',
+      read: () => ({ ok: true, revision: 0, document: EMPTY_DOC }),
+      save: () => ({ ok: true, saved: true, revision: 1, document: EMPTY_DOC, warnings: [] }),
+    }
+    const noRoot: AccessDeps = { ...deps, tenantRoot: undefined }
+    const reply = await handleModelPolicyRequest(noRoot, req({
+      method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, body: Buffer.from('{}'),
+    }))
+    expect(reply.status).toBe(503)
+  })
+
+  it('读面坏文件 → 503 + 中文原因(不返回空策略)', async () => {
+    face = { ...face as ModelPolicyFaceShape, read: () => ({ ok: false, code: 'corrupt', message: '模型策略文件不合法' }) }
+    const reply = await post('read', {}, userCookie)
+    expect(reply.status).toBe(503)
+    expect(bodyOf(reply)).toMatchObject({ ok: false, error: '模型策略文件不合法' })
+  })
+
+  it('保存参数校验:revision 缺失 / 空 changes → 400', async () => {
+    expect((await post('save', { changes: { simple: {} } }, userCookie)).status).toBe(400)
+    expect((await post('save', { revision: 0, changes: {} }, userCookie)).status).toBe(400)
+    expect((await post('save', {}, userCookie)).status).toBe(400)
+  })
+
+  it('conflict → 409 带 currentRevision;invalid → 400;corrupt → 503', async () => {
+    face = {
+      defaultWorkspaceRoot: '/srv/x',
+      read: () => ({ ok: true, revision: 2, document: EMPTY_DOC }),
+      save: (_root, _revision, _changes, _catalog) => ({ ok: false, code: 'conflict', message: '设置已被其他保存更新', currentRevision: 2 }),
+    }
+    const conflict = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+    expect(conflict.status).toBe(409)
+    expect(bodyOf(conflict)).toMatchObject({ ok: false, code: 'conflict', currentRevision: 2 })
+    face = { ...face, save: () => ({ ok: false, code: 'invalid', message: '模型能力不符：图片：x' }) }
+    expect((await post('save', { revision: 2, changes: { image: {} } }, userCookie)).status).toBe(400)
+    face = { ...face, save: () => ({ ok: false, code: 'corrupt', message: '文件损坏' }) }
+    expect((await post('save', { revision: 2, changes: { image: {} } }, userCookie)).status).toBe(503)
+  })
+
+  it('成功保存:200 + revision + warnings;审计只记 revision 与角色名(不记模型值)', async () => {
+    face = {
+      defaultWorkspaceRoot: '/srv/x',
+      read: () => ({ ok: true, revision: 0, document: EMPTY_DOC }),
+      save: () => ({ ok: true, saved: true, revision: 1, document: { ...EMPTY_DOC, revision: 1 }, warnings: ['主控：能力未声明'] }),
+    }
+    const reply = await post('save', { revision: 0, changes: { orchestrator: { primary: { provider: 'pi', model: 'big' }, fallbacks: [] } } }, userCookie)
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toMatchObject({ ok: true, revision: 1, warnings: ['主控：能力未声明'] })
+    const event = auditEvents.at(-1)
+    expect(event?.kind).toBe('access.model-policy.save')
+    expect(JSON.stringify(event)).not.toContain('big')
+    expect(reply.headers.find(([name]) => name === 'cache-control')?.[1]).toBe('no-store')
+  })
+
+  it('未知 action → 404', async () => {
+    expect((await post('delete', {}, userCookie)).status).toBe(404)
+  })
+
+  it('目录能力面:注入的 catalog 由端点传给 face(空目录也可保存结构合法值)', async () => {
+    let receivedCatalog: unknown
+    face = {
+      defaultWorkspaceRoot: '/srv/x',
+      read: () => ({ ok: true, revision: 0, document: EMPTY_DOC }),
+      save: (_root, revision, _changes, catalog) => {
+        receivedCatalog = catalog
+        return { ok: true, saved: true, revision: revision + 1, document: EMPTY_DOC, warnings: [] }
+      },
+    }
+    await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+    expect(receivedCatalog).toBeDefined()
+    expect(typeof (receivedCatalog as { capabilitiesOf?: unknown }).capabilitiesOf).toBe('function')
+  })
+})

@@ -219,6 +219,10 @@ export { createTasksSettingsFace, settingsBlockList } from './policy/face.ts'
 export type {
   TasksSessionRoles, TasksSettingsFace, TasksSettingsFaceDeps, TasksSettingsSaveResult, TasksSettingsSnapshot,
 } from './policy/face.ts'
+// 60 号 WP6:「主控与执行模型」账号级模型策略设置面(与部署策略分表分权限;
+// 能力校验吃调用方传入的 ModelCatalogPort,本包不 import access)。
+export { createModelPolicyFace, previewModelPolicySave } from './policy/model-policy-face.ts'
+export type { ModelPolicyFace, ModelPolicyFaceSaveResult, ModelPolicyReadResult } from './policy/model-policy-face.ts'
 // DSH bundle loader 取 default export 插件实例(profiles/eterna-super/cordis.patch.yml 的
 // eterna-tasks 行 name 指向包根 exports ".";panel/llm-doctor 包根 default 同款形态)。
 export { default } from './plugin.ts'

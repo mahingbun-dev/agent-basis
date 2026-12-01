@@ -106,6 +106,20 @@ export const CSS = `
 [data-eterna-tasks-settings] .ett-feedback[data-eterna-tasks-tone='error'] { color: var(--et-danger); }
 [data-eterna-tasks-settings] .ett-feedback[data-eterna-tasks-tone='warn'] { color: var(--et-warn); }
 [data-eterna-tasks-settings] .ett-locked { display: grid; gap: var(--et-space-2); padding: var(--et-space-4); border: 1px dashed var(--et-border); border-radius: var(--et-radius-lg); color: var(--et-muted); }
+/* 「主控与执行模型」卡(60 号 WP6/§10):账号级模型策略,与任务设置分区并列 */
+[data-eterna-tasks-model-policy] {
+  display: grid; gap: var(--et-space-3);
+  padding: var(--et-space-4); border: 1px solid var(--et-border-soft);
+  border-radius: var(--et-radius-lg); background: var(--et-surface);
+  font-family: var(--et-font-body); font-size: var(--et-text-caption); color: var(--et-fg);
+  line-height: var(--et-leading-body);
+}
+[data-eterna-tasks-model-policy] .ett-role-name { margin: 0; font-size: var(--et-text-caption); font-weight: var(--et-weight-display); }
+[data-eterna-tasks-model-policy] .ett-model-policy-footer { justify-content: space-between; }
+[data-eterna-tasks-model-policy] .ett-warnings { margin: 0; padding-left: var(--et-space-4); display: grid; gap: 2px; }
+@media (max-width: 760px) {
+  [data-eterna-tasks-model-policy] .ett-model-policy-footer { flex-direction: column; align-items: stretch; }
+}
 /* 设置分区宽度跟随设置弹窗(近乎满视口),故这里用视口断点而非容器查询 */
 @media (max-width: 760px) {
   [data-eterna-tasks-settings] .ett-grid { grid-template-columns: 1fr; }

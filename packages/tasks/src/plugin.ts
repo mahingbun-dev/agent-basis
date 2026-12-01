@@ -75,6 +75,8 @@ import { settingsPolicy, type AllowedRoster, type PolicyWiring } from './policy/
 import type { RoleModel, Settings } from './policy/settings.ts'
 import { policyVersion } from './policy/version.ts'
 import { createTasksSettingsFace, type TasksSettingsFace } from './policy/face.ts'
+import { createModelPolicyFace, type ModelPolicyFace } from './policy/model-policy-face.ts'
+import type { AccountModelPolicy } from './session/model-policy-store.ts'
 import type { JointSides } from './policy/save.ts'
 import { activeTicketsFace, ACTIVE_TICKETS_SECTION_NAME, type ActiveTicketsSection } from './session/sections.ts'
 import { TasksRealmRouter } from './store/realm.ts'
@@ -298,6 +300,13 @@ export interface TasksOptions {
    */
   readonly resolveExecutionModel?: (workType: string, effort: string | undefined) => ExecutionModelSnapshot | { readonly error: string }
   /**
+   * ★60 号 WP6(§10):账号模型策略的共享内存快照。装配面创建 `AccountModelPolicy`
+   * (session/model-policy-store.ts)后从这里传入:设置面保存与 accept 时解析吃同一实例,
+   * 面板改完下一次 Eval 即生效。缺席 = 设置面自建(仍可读写盘,但执行解析器若另行
+   * 构建会读到独立快照——部署装配应两边传同一个)。
+   */
+  readonly modelPolicy?: AccountModelPolicy
+  /**
    * D1 subagent_policies(24a 拍板记录·D1;26 §4.1 worker 段;35 号 A18):worker 声明段的
    * `subagent_policies` 消费面(types seam,**不预设 YAML 格式**——26 §7-1 schema 待拍板,
    * 领域包声明的解析在 glue/packctl 侧)。缺省 DEFAULT_SUBAGENT_POLICIES(只读 reviewer 类,
@@ -518,6 +527,13 @@ export interface TasksWorld {
    * TasksSettingsFace 结构面,不 import 本包)。
    */
   readonly settingsFace: TasksSettingsFace
+  /**
+   * 「主控与执行模型」账号级模型策略设置面(60 号 WP6/§10):账号本人可读写,真值在
+   * `<账号工作区>/.eterna/model-policy.json`(与部署策略 settings 分表、分权限)。
+   * 读/写均为结果 union;能力校验吃调用方传入的 ModelCatalogPort(access 取目录后传入,
+   * 本包不 import access)。装配面与执行解析器共享同一内存快照(热改对新工单生效)。
+   */
+  readonly modelPolicyFace: ModelPolicyFace
   /** 关停:装配逆序回放(34 §4-E「关停配逆」);幂等。 */
   dispose(): void
 }
@@ -1096,7 +1112,13 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     workerSessionIds: () => store.tickets.open().map(ticket => workerSessionId(ticket.id)),
     ...(options.jointSides === undefined ? {} : { jointSides: options.jointSides }),
   })
-
+  // ★「主控与执行模型」(60 号 WP6/§10):账号级模型策略面。与执行解析器
+  // (TasksOptions.resolveExecutionModel)共享同一 AccountModelPolicy 快照——面板保存后
+  // accept 侧下一次解析立即看到新 revision,无需重启(§10.3「修改自下一次 Eval 起生效」)。
+  const modelPolicyFace = createModelPolicyFace({
+    workspaceRoot: store.workspaceDir,
+    ...(options.modelPolicy === undefined ? {} : { share: options.modelPolicy }),
+  })
   const runtime: TasksRuntime = {
     id: TASKS_SERVICE_ID,
     realm,
@@ -1117,6 +1139,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     masterId,
     wiring,
     settingsFace,
+    modelPolicyFace,
     health: healthOf,
     stats: statsOf,
     pass: (): void => { passDriver.pass() },
