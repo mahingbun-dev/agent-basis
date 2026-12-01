@@ -100,6 +100,21 @@ export {
   type AccountContext, type AccountDirectory, type AccountResolution, type AccountResolutionFailure,
   type EnsureMasterResult, type MasterLedger, type MasterRecord,
 } from './session/account.ts'
+// 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
+export {
+  WorkerProfileRegistry, capabilityCatalog, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
+  PLATFORM_WORKER_PROFILES, SHARED_WORKER_PRESET_ID, IMAGE_GEN_WORKER_PRESET_ID, VIDEO_GEN_WORKER_PRESET_ID,
+  type DeliverableKind, type ToolPolicy, type WorkerAcceptValidation,
+  type WorkerProfile, type WorkerSubagentPolicy, type WorkEffort, type WorkType,
+} from './session/worker-profile.ts'
+// 60 号 WP4/WP5:账号级模型策略(七角色 primary/fallback + 能力校验 + 同步解析)。
+export {
+  ModelPolicyDocumentSchema, MODEL_ROLES, AUTO_REASONING, checkModelCapability, emptyModelPolicy,
+  modelResolutionMessage, resolveModelRole,
+  type CapabilityVerdict, type MediaPreference, type ModelCapabilities, type ModelCatalogPort,
+  type ModelChoice, type ModelPolicyDocument, type ModelResolution, type ModelRole, type ResolvedModel,
+  type RolePolicy,
+} from './session/model-policy.ts'
 
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、
