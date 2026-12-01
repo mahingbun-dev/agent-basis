@@ -373,6 +373,30 @@ async function runStep(page, step, origin) {
     console.log(`[seedPlugin] ${target.replace(home, '<home>')}`)
     return
   }
+  if (step.seedFile !== undefined) {
+    // 工作区文件预置(截图需要「打开一份真实文档」):把文件写进隔离实例的
+    // <home>/workspaces/<user>/<path>。内容按 base64 传入(plan 是 JSON,二进制
+    // 得走 base64),目标限制在 home 内且不许 `..`——不碰生产工作区。
+    const relative = step.seedFile.path
+    if (typeof relative !== 'string' || relative === '' || relative.includes('..')) {
+      throw new Error(`seedFile.path 非法: ${String(relative)}`)
+    }
+    const target = join(home, 'workspaces', SHOTS_USER, relative)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, Buffer.from(step.seedFile.base64 ?? '', 'base64'))
+    console.log(`[seedFile] ${target.replace(home, '<home>')}`)
+    return
+  }
+  if (step.blockUrls !== undefined) {
+    // 网络级拦截(Playwright route):用于「真实地让某个远程服务不可达」的取证场景,
+    // 例如阻断 office 转换,让预览走到连接失败的失败行。模式同 Playwright
+    // (`**/api/officeKit/**`)。
+    for (const pattern of step.blockUrls) {
+      await page.route(pattern, route => route.abort())
+    }
+    console.log(`[blockUrls] ${step.blockUrls.join(', ')}`)
+    return
+  }
   if (step.expectAbsent !== undefined) {
     await page.waitForTimeout(1200)
     const count = await page.locator(step.expectAbsent).count()
