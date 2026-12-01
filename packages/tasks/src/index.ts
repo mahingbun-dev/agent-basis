@@ -54,6 +54,12 @@ export {
   type EffectKind, type EffectPayloads, type Health, type HealthEntry,
 } from './effects/effects.ts'
 export { Outbox as ChannelOutbox, type ChannelsDelivery, type OutboxHost } from './effects/outbox.ts'
+// 60 号 WP2/§11.4:webchat 回执投递面——会话存在 × 账号归属 × 来源绑定三重校验,
+// receipt id 幂等,永久不可达落 gone(与 relay 内部通知明确分工)。
+export {
+  WebchatDelivery, webchatSessionOf, withWebchatDelivery,
+  type WebchatDeliveryHost, type WebchatSessionPort,
+} from './effects/webchat-delivery.ts'
 
 // 执行层与会话面(35 号 A14/A22;34 号 §2.4/§2.5):DshExecutor(launch/delivery 经
 // Effects、WorkerSlots 并发、四类宿主事件)、后台工作停止与收集、worker session 的
