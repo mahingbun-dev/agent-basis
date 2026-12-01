@@ -27,7 +27,15 @@ import {
 import type { PresencePorts, SessionFacts } from './host.ts'
 import { findOverlaps, type OverlapCandidate } from './overlap.ts'
 import type { PresenceRealmRouter } from './store/realm.ts'
-import type { PresenceStore } from './store/store.ts'
+import { KV, type PresenceStore } from './store/store.ts'
+import {
+  applySettingsPatch,
+  mergeUserSettings,
+  normalizeSettingsPatch,
+  readUserSettings,
+  type UserSettings,
+  type UserSettingsPatch,
+} from './user-settings.ts'
 import { deliver, replayPending, type DeliveryOutcome, type ReplaySummary } from './transport.ts'
 import type {
   CallerFacts,
@@ -118,9 +126,69 @@ export class PresenceService {
     this.#newId = deps.newId ?? (prefix => `${prefix}-${deps.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
   }
 
-  /** 配置(只读;工具面展示当前阈值)。 */
+  /** 部署级配置(只读基线;工具面展示与钳制下限都用它)。 */
   get config(): Required<PresenceConfig> {
     return this.#deps.config
+  }
+
+  /**
+   * 账号生效配置 = 部署基线 ⊕ 该账号的 KV 覆盖(按部署层钳制)。
+   *
+   * ## 为什么必须钳制而不是直接采用用户值
+   * `enabled` 与 `allowSubToForeignMain` 是**授权边界**(谁能给谁发消息),
+   * 只能由部署者定:前者关掉即全停,后者放开等于拓宽投递面。若让设置弹窗能改,
+   * 边界就成了任何用户可调,与 authorize.ts 的单点判定意图相悖。故这两项**永不**从
+   * 用户覆盖里读;用户只能调三个安全无关量(默认投递档 / claim TTL / 消息 TTL)。
+   *
+   * ## 数值区间钳制
+   * TTL 下限锁在部署值的一半、上限锁在部署值的 2 倍:用户能把噪音调小,但不能把
+   * 「消息永不过期」调出来(未读消息永久堆积会让收件箱失去可信度)。
+   *
+   * @param sessionId - 取哪个账号的覆盖(解析不出账号 → 回部署基线)。
+   * @returns 生效配置。
+   */
+  configFor(sessionId: string): Required<PresenceConfig> {
+    const account = this.#deps.accountOfSession(sessionId)
+    return account === undefined ? this.#deps.config : this.configForAccount(account)
+  }
+
+  /**
+   * 账号生效配置(补投等**只有账号名、没有会话**的场景用)。
+   *
+   * @param account - 账号目录名。
+   * @returns 生效配置(库不可用 → 部署基线)。
+   */
+  configForAccount(account: string): Required<PresenceConfig> {
+    const base = this.#deps.config
+    let overrides: UserSettings
+    try {
+      const store = this.#deps.router.get(account)
+      if (store === undefined) return base
+      overrides = readUserSettings(store)
+    } catch {
+      // 覆盖配置读失败不能把功能打成不可用:回退部署基线并留痕。
+      this.#deps.ports.log('warn', '[eterna-presence] 读取账号覆盖配置失败,回退部署基线')
+      return base
+    }
+    return mergeUserSettings(base, overrides)
+  }
+
+  /**
+   * 保存账号级覆盖(设置分区写面)。
+   *
+   * @param sessionId - 当前登录视角会话(取账号 + 归属校验在 access 侧先行)。
+   * @param patch - 只允许三项安全无关字段;越界字段静默忽略(不报错也不生效)。
+   * @returns 保存后的生效配置。
+   */
+  saveConfigFor(sessionId: string, patch: UserSettingsPatch): Required<PresenceConfig> {
+    const base = this.#deps.config
+    const store = this.#storeFor(sessionId)
+    const current = readUserSettings(store)
+    const next = applySettingsPatch(current, normalizeSettingsPatch(patch))
+    // 三项全清 → 删掉整条覆盖,让部署基线变更能自然传导。
+    if (Object.keys(next).length === 0) store.deleteKV(KV.settings)
+    else store.writeKV(KV.settings, JSON.stringify(next))
+    return mergeUserSettings(base, next)
   }
 
   /** 三处 fail-closed 的收口:解析账号 + 取库。 */
@@ -163,7 +231,7 @@ export class PresenceService {
   /** 只判定不投递(工具面在真正写入前先过这一关,避免写了才拒)。 */
   check(callerSessionId: string, targetSessionId: string): PresenceVerdict {
     const caller = this.callerFacts(callerSessionId)
-    return authorizeDelivery(caller, this.#targetFacts(callerSessionId, targetSessionId), this.#deps.config)
+    return authorizeDelivery(caller, this.#targetFacts(callerSessionId, targetSessionId), this.configFor(callerSessionId))
   }
 
   /**
@@ -213,7 +281,8 @@ export class PresenceService {
     const account = this.#deps.accountOfSession(viewerSessionId)
     if (account === undefined) return empty
     const viewer = this.callerFacts(viewerSessionId)
-    const claims = store.activeClaims(this.#deps.config.claimTtlMs)
+    const config = this.configFor(viewerSessionId)
+    const claims = store.activeClaims(config.claimTtlMs)
     const claimBySession = new Map(claims.map(claim => [claim.sessionId, claim]))
 
     const entries: RosterEntry[] = []
@@ -242,7 +311,7 @@ export class PresenceService {
       : findOverlaps(
         { sessionId: viewerSessionId, claimId: mine.id, topic: mine.topic, paths: mine.paths },
         claims.map(claim => ({ sessionId: claim.sessionId, claimId: claim.id, topic: claim.topic, paths: claim.paths })),
-        { threshold: this.#deps.config.overlapThreshold, topicWeight: this.#deps.config.topicWeight },
+        { threshold: config.overlapThreshold, topicWeight: config.topicWeight },
       ).warnings
 
     return { me: viewerSessionId, entries, inbox, overlaps, generatedAt: this.#deps.now() }
@@ -293,7 +362,8 @@ export class PresenceService {
    */
   checkOverlap(sessionId: string, subject: { readonly topic: string; readonly paths?: readonly string[] }): OverlapReport {
     const store = this.#storeFor(sessionId)
-    const claims = store.liveClaims(sessionId, this.#deps.config.claimTtlMs)
+    const config = this.configFor(sessionId)
+    const claims = store.liveClaims(sessionId, config.claimTtlMs)
     const viewer = this.callerFacts(sessionId)
     // 可见性过滤:子会话只该看到自己树的;主会话看到同账号全部。
     // 与花名册同口径——查重不该比花名册看得更远。
@@ -310,7 +380,7 @@ export class PresenceService {
     return findOverlaps(
       { sessionId, topic: subject.topic, paths: subject.paths ?? [] },
       candidates,
-      { threshold: this.#deps.config.overlapThreshold, topicWeight: this.#deps.config.topicWeight },
+      { threshold: config.overlapThreshold, topicWeight: config.topicWeight },
     )
   }
 
@@ -382,7 +452,7 @@ export class PresenceService {
       fromSessionId,
       toSessionId: input.to,
       text,
-      mode: input.mode ?? this.#deps.config.defaultMode,
+      mode: input.mode ?? this.configFor(fromSessionId).defaultMode,
       ...input.clientRef === undefined ? {} : { clientRef: input.clientRef },
       ...input.replyTo === undefined ? {} : { replyTo: input.replyTo },
       createdAt: new Date(this.#deps.now()).toISOString(),
@@ -448,7 +518,7 @@ export class PresenceService {
         sameTree: false,
         continuable: this.#deps.factsOf(sessionId).role === 'sub',
       }),
-      messageTtlMs: this.#deps.config.messageTtlMs,
+      messageTtlMs: this.configForAccount(account).messageTtlMs,
     })
   }
 

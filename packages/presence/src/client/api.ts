@@ -211,7 +211,29 @@ export function ackMessage(sessionId: string, messageId: string, signal?: AbortS
   return post('ack', { session: sessionId, messageId }, signal)
 }
 
-/** 生效配置(设置分区读面)。 */
-export function fetchConfig(signal?: AbortSignal): Promise<PresenceConfigView> {
-  return post('settings', {}, signal)
+/** 生效配置(设置分区读面;带 session 则混入该账号的覆盖)。 */
+export function fetchConfig(session?: string, signal?: AbortSignal): Promise<PresenceConfigView> {
+  return post('settings', session === undefined || session === '' ? {} : { session }, signal)
+}
+
+/**
+ * 保存账号级覆盖(设置分区写面)。
+ *
+ * 只接受三项安全无关字段;传 `null` 表示恢复部署默认。授权边界
+ * (`enabled` / `allowSubToForeignMain`)与告警参数不可经此改写。
+ *
+ * @param session - 当前视角会话(写入落该账号的库)。
+ * @param patch - 变更项。
+ * @returns 保存后的生效配置。
+ */
+export function saveConfig(
+  session: string,
+  patch: {
+    readonly defaultMode?: 'queue' | 'steer' | 'inject' | null
+    readonly claimTtlMs?: number | null
+    readonly messageTtlMs?: number | null
+  },
+  signal?: AbortSignal,
+): Promise<PresenceConfigView> {
+  return post('save-settings', { session, ...patch }, signal)
 }

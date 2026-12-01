@@ -58,16 +58,29 @@ export interface PresenceFace {
    * 缺这条时页面永远显示"没有可用的会话上下文"(2026-11-29 真容器实证)。
    */
   sessionsFor(account: string): readonly string[]
-  /** 当前生效配置(设置分区读面)。 */
-  readonly config: {
-    readonly enabled: boolean
-    readonly defaultMode: 'queue' | 'steer' | 'inject'
-    readonly allowSubToForeignMain: boolean
-    readonly claimTtlMs: number
-    readonly messageTtlMs: number
-    readonly overlapThreshold: number
-    readonly topicWeight: number
-  }
+  /** 某会话所属账号的生效配置(设置分区读面;混入该账号的覆盖)。 */
+  configFor(sessionId: string): PresenceConfigView
+  /**
+   * 保存账号级覆盖(设置分区写面)。
+   *
+   * 只接受三项**安全无关**字段(默认投递档 / claim TTL / 消息 TTL),`null` 表示
+   * 恢复部署默认。`enabled` 与 `allowSubToForeignMain` 是授权边界——由部署者在
+   * profile/config 定,永不可经此改写(服务面合并时也会忽略,这里连白名单都不放)。
+   *
+   * @returns 保存后的生效配置。
+   */
+  saveSettings(sessionId: string, patch: Record<string, unknown>): PresenceConfigView
+}
+
+/** 配置视图(读面与写面回同一形状)。 */
+export interface PresenceConfigView {
+  readonly enabled: boolean
+  readonly defaultMode: 'queue' | 'steer' | 'inject'
+  readonly allowSubToForeignMain: boolean
+  readonly claimTtlMs: number
+  readonly messageTtlMs: number
+  readonly overlapThreshold: number
+  readonly topicWeight: number
 }
 
 /** 请求体里取字符串(非字符串 → 空串)。 */
@@ -231,9 +244,40 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
     }
 
     if (action === 'settings') {
-      // 设置读面(设置分区「会话间协作」):全员可读(自己看阈值),只读不写。
-      // 写配置在 P2 后续切片接入;当前部署级 config 在 profile/config 里改。
-      return json(200, face.config)
+      // 设置读面(设置分区「会话间协作」):按会话所属账号解析覆盖后返回生效值。
+      // 不带 session → 回部署基线(页面首屏在还没有视角时也能显示"当前生效值")。
+      const sessionId = bodyString(body, 'session')
+      if (sessionId === '') return json(200, face.configFor(''))
+      const owner = deps.store.sessionOwner(sessionId)
+      if (owner === undefined || owner !== user.id) return reject(404, '会话不存在或不属于你')
+      return json(200, face.configFor(sessionId))
+    }
+
+    if (action === 'save-settings') {
+      // 设置写面:只接受三项安全无关字段(白名单在服务面,这里先做形状校验)。
+      // **必须带 session**:写入落该账号的库,没有归属校验就等于任人改别人配置。
+      const sessionId = bodyString(body, 'session')
+      if (sessionId === '') return reject(400, '参数不合法：缺少会话')
+      const owner = deps.store.sessionOwner(sessionId)
+      if (owner === undefined || owner !== user.id) return reject(404, '会话不存在或不属于你')
+      const patch = body === undefined ? {} : body
+      const saved = face.saveSettings(sessionId, {
+        ...'defaultMode' in patch ? { defaultMode: patch.defaultMode } : {},
+        ...'claimTtlMs' in patch ? { claimTtlMs: patch.claimTtlMs } : {},
+        ...'messageTtlMs' in patch ? { messageTtlMs: patch.messageTtlMs } : {},
+      })
+      // 审计只记"改了哪几项",不记部署级边界(那两项根本进不来)。
+      deps.audit({
+        kind: 'access.presence.settings',
+        account: user.account,
+        ip,
+        ok: true,
+        detail: {
+          session: sessionId,
+          fields: ['defaultMode', 'claimTtlMs', 'messageTtlMs'].filter(key => key in patch),
+        },
+      })
+      return json(200, saved)
     }
 
     return reject(404, 'not found')

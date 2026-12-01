@@ -276,6 +276,16 @@ export class PresenceStore {
       .run(key, value)
   }
 
+  /**
+   * 删 kv(不存在即无操作)。
+   *
+   * 「恢复部署默认」必须真的删行而不是写回当前生效值——否则部署基线以后变了,
+   * 用户会被钉在旧值上(看起来像默认,实际是一条隐藏覆盖)。
+   */
+  deleteKV(key: string): void {
+    this.db.prepare('DELETE FROM kv WHERE key = ?').run(key)
+  }
+
   // ── claim ──────────────────────────────────────────────────────────
   /**
    * 写入/替换一个会话的 active 声明。

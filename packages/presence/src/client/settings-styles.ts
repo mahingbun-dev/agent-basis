@@ -63,6 +63,81 @@ const CSS = `
   color: var(--et-danger);
   font-size: var(--et-text-meta);
 }
+/* ── 可改区(三项偏好)──────────────────────────────────────────────── */
+[data-eterna-presence='settings'] [data-settings-grid] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-4);
+}
+[data-eterna-presence='settings'] [data-settings-field] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--et-space-1);
+}
+[data-eterna-presence='settings'] [data-settings-field] > span {
+  color: var(--et-fg);
+  font-size: var(--et-text-meta);
+  font-weight: var(--et-weight-emphasis);
+}
+[data-eterna-presence='settings'] [data-settings-field] > small {
+  color: var(--et-meta);
+  font-size: var(--et-text-micro);
+  line-height: var(--et-leading-body);
+}
+[data-eterna-presence='settings'] [data-settings-input] {
+  width: 100%;
+  max-width: 420px;
+  padding: var(--et-space-2) var(--et-space-3);
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-sm);
+  background: var(--et-surface);
+  color: var(--et-fg);
+  font: inherit;
+  font-size: var(--et-text-meta);
+}
+[data-eterna-presence='settings'] [data-settings-input]:focus-visible {
+  outline: 2px solid var(--et-accent);
+  outline-offset: 2px;
+}
+[data-eterna-presence='settings'] [data-settings-input]:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+[data-eterna-presence='settings'] [data-settings-actions] {
+  display: flex;
+  align-items: center;
+  gap: var(--et-space-2);
+}
+[data-eterna-presence='settings'] [data-settings-save] {
+  padding: var(--et-space-2) var(--et-space-4);
+  border: 1px solid transparent;
+  border-radius: var(--et-radius-pill);
+  background: var(--et-accent-soft);
+  color: var(--et-accent);
+  font: inherit;
+  font-size: var(--et-text-meta);
+  cursor: pointer;
+}
+[data-eterna-presence='settings'] [data-settings-save]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+[data-eterna-presence='settings'] [data-settings-reset] {
+  padding: var(--et-space-2) var(--et-space-3);
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-pill);
+  background: transparent;
+  color: var(--et-meta);
+  font: inherit;
+  font-size: var(--et-text-meta);
+  cursor: pointer;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-eterna-presence='settings'] [data-settings-save],
+  [data-eterna-presence='settings'] [data-settings-reset] {
+    transition: background-color var(--et-motion-fast) ease, border-color var(--et-motion-fast) ease;
+  }
+}
 @media (max-width: 760px) {
   [data-eterna-presence='settings'] [data-settings-list] > div {
     flex-direction: column;
