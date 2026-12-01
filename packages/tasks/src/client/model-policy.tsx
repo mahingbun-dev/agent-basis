@@ -57,6 +57,15 @@ function modelsFor(groups: readonly ModelCatalogGroupView[], role: RoleId): Arra
   return out
 }
 
+/**
+ * select 的选中键。**只含 provider/model,不含推理档**——2026-12-01 实测:把
+ * reasoningEffort 塞进第三段后,选中值匹配不到任何 option,浏览器静默回落到首项,
+ * 已配置的主模型被显示成「未配置」,且保存会把主模型清空(见 tests/model-policy-select.spec.ts)。
+ */
+export const modelSelectionKey = (choice: ModelChoiceView | null): string =>
+  choice === null ? '' : `${choice.provider}\u0000${choice.model}`
+
+/** 三档覆盖选择器的键(provider\0model\0effort;档位在这里属于选项的一部分,与主策略行不同)。 */
 const roleKey = (choice: ModelChoiceView | null): string => choice === null ? '' : `${choice.provider}\u0000${choice.model}\u0000${choice.reasoningEffort ?? ''}`
 /**
  * 把选择器的 value 还原成 ModelChoice(选择器只选 provider/model;显式推理档位随
@@ -69,35 +78,70 @@ const parseRoleKey = (key: string): ModelChoiceView | null => {
   return { provider, model, ...(effort === '' || effort === undefined ? {} : { reasoningEffort: effort }) }
 }
 
-/** 一个模型选择行(primary 或某条 fallback)。 */
-function ChoiceRow({ label, value, options, allowEmpty, onChange, onRemove }: {
+/**
+ * 一个模型选择行(primary 或某条 fallback):模型选择器 + 推理档选择器 + 移除。
+ *
+ * **模型与推理档必须是两个控件**(2026-12-01 实测缺陷):此前把 reasoningEffort 塞进
+ * select 的 value 第三段,而 option 只声明 `provider\0model\0`——选中值 `...\0high`
+ * 匹配不到任何 option,浏览器回落到首项,已配置的主模型被显示成「未配置」,
+ * 且用户一保存就把主模型清空。档位是模型的属性而非选项的一部分,拆开后:
+ * - 模型 select 只认 provider/model;
+ * - 档位 select 的选项来自目录里该模型的 reasoningEfforts(目录未声明=只留「跟随默认」,
+ *   与 §7.3「未知能力不误标支持」口径一致);
+ * - 固定档位与 `auto` 并列(auto = 交 thinking-auto,§7.2)。
+ */
+function ChoiceRow({ label, value, options, allowEmpty, onChange, onRemove, effortLabel }: {
   readonly label: string
   readonly value: ModelChoiceView | null
   readonly options: ReturnType<typeof modelsFor>
   readonly allowEmpty: boolean
   readonly onChange: (next: ModelChoiceView | null) => void
   readonly onRemove?: (() => void) | undefined
+  readonly effortLabel: string
 }): ReactElement {
-  const key = roleKey(value)
+  const modelKey = modelSelectionKey(value)
+  const inCatalog = value !== null && options.some(option => option.provider === value.provider && option.model === value.model)
+  const efforts = value === null || !inCatalog
+    ? undefined
+    : options.find(option => option.provider === value.provider && option.model === value.model)?.reasoningEfforts
+  // 「跟随默认」恒在;auto 与目录声明的固定档位并列;已配置但目录未声明的档位保留可见。
+  const currentEffort = value?.reasoningEffort
+  const effortOptions = [...new Set([...(efforts ?? []), ...(currentEffort === undefined ? [] : [currentEffort])])]
   return (
-    <div className="ett-row">
-      <select className="ett-select" aria-label={label} value={key}
-        onChange={(event) => { onChange(parseRoleKey(event.target.value)) }}>
-        {allowEmpty && <option value="">未配置</option>}
-        {options.map((option, index) => (
-          <option key={`${option.provider}/${option.model}/${index}`}
-            value={`${option.provider}\u0000${option.model}\u0000`}>
-            {`${option.provider} · ${option.model}`}
-          </option>
-        ))}
-        {/* 已配置但目录里没有(下架/未开通):保留可见,不静默清空 */}
-        {value !== null && !options.some(option => option.provider === value.provider && option.model === value.model) && (
-          <option value={key}>{`${value.provider} · ${value.model}（不在当前目录）`}</option>
+    <div className="ett-choice">
+      <div className="ett-choice-main">
+        <select className="ett-select" aria-label={label} value={modelKey}
+          onChange={(event) => {
+            const next = parseRoleKey(event.target.value)
+            // 换模型即丢旧档位:旧档位属于旧模型,留着会造出目录里不存在的组合。
+            onChange(next)
+          }}>
+          {allowEmpty && <option value="">未配置</option>}
+          {options.map((option, index) => (
+            <option key={`${option.provider}/${option.model}/${index}`}
+              value={modelSelectionKey({ provider: option.provider, model: option.model })}>
+              {`${option.provider} · ${option.model}`}
+            </option>
+          ))}
+          {/* 已配置但目录里没有(下架/未开通):保留可见,不静默清空 */}
+          {value !== null && !inCatalog && (
+            <option value={modelKey}>{`${value.provider} · ${value.model}（不在当前目录）`}</option>
+          )}
+        </select>
+        {value !== null && effortOptions.length > 0 && (
+          <label className="ett-choice-effort"><span>{effortLabel}</span>
+            <select className="ett-select" aria-label={`${label} ${effortLabel}`} value={currentEffort ?? ''}
+              onChange={(event) => {
+                const effort = event.target.value
+                onChange(effort === '' ? { provider: value.provider, model: value.model }
+                  : { provider: value.provider, model: value.model, reasoningEffort: effort })
+              }}>
+              <option value="">跟随默认</option>
+              {effortOptions.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+            </select>
+          </label>
         )}
-      </select>
-      {value !== null && value.reasoningEffort !== undefined && (
-        <span className="ett-chip">{value.reasoningEffort}</span>
-      )}
+      </div>
       {onRemove !== undefined && (
         <button type="button" className="ett-btn ett-btn-quiet" onClick={onRemove}>{label}</button>
       )}
@@ -115,15 +159,17 @@ function RoleEditor({ role, name, policy, groups, onChange }: {
 }): ReactElement {
   const options = modelsFor(groups, role)
   return (
-    <div className="ett-rule">
+    <>
       <div className="ett-card-h"><h4 className="ett-role-name">{name}</h4></div>
-      <label className="ett-field"><span>主模型</span>
-        <ChoiceRow label="清除主模型" value={policy.primary} options={options} allowEmpty
+      {/* 用 div 而非 label 包行:一行里有模型/推理档两个 select 与一个移除按钮,
+          用 label 会把三者都关联到第一个控件(点「备选 1」文本会误开模型下拉)。 */}
+      <div className="ett-field"><span>主模型</span>
+        <ChoiceRow label="清除主模型" value={policy.primary} options={options} allowEmpty effortLabel="推理档"
           onChange={(next) => { onChange({ ...policy, primary: next }) }} />
-      </label>
+      </div>
       {policy.fallbacks.map((fallback, index) => (
-        <label key={`${role}-fb-${index}`} className="ett-field"><span>{`备选 ${index + 1}`}</span>
-          <ChoiceRow label="移除" value={fallback} options={options} allowEmpty={false}
+        <div key={`${role}-fb-${index}`} className="ett-field"><span>{`备选 ${index + 1}`}</span>
+          <ChoiceRow label="移除" value={fallback} options={options} allowEmpty={false} effortLabel="推理档"
             onChange={(next) => {
               if (next === null) return
               const fallbacks = [...policy.fallbacks]
@@ -131,7 +177,7 @@ function RoleEditor({ role, name, policy, groups, onChange }: {
               onChange({ ...policy, fallbacks })
             }}
             onRemove={() => { onChange({ ...policy, fallbacks: policy.fallbacks.filter((_, at) => at !== index) }) }} />
-        </label>
+        </div>
       ))}
       <div className="ett-row">
         <button type="button" className="ett-btn" onClick={() => {
@@ -141,7 +187,7 @@ function RoleEditor({ role, name, policy, groups, onChange }: {
         }}>添加备选</button>
       </div>
       {options.length === 0 && <p className="ett-sub">当前目录里没有可用于该角色的模型（请先在模型设置里添加）。</p>}
-    </div>
+    </>
   )
 }
 
@@ -156,7 +202,7 @@ function EffortOverrides({ role, name, policy, groups, onChange }: {
   const tiers = ['simple', 'compare', 'complex'] as const
   const options = modelsFor(groups, role)
   return (
-    <details className="ett-rule">
+    <details className="ett-effort">
       <summary className="ett-sub">{`${name} · 分档覆盖（留空 = 使用上面的默认策略）`}</summary>
       {tiers.map((tier) => {
         const tierPolicy = policy.byEffort[tier]
@@ -257,7 +303,7 @@ export function ModelPolicyCard({ t }: { readonly t: (key: string) => string }):
   }, [saving, view, form, t, load])
 
   const header = (
-    <div className="ett-card-h"><Icon name="flow" size={16} /><h3>{t('mp.title')}</h3></div>
+    <div className="ett-card-h"><Icon name="gauge" size={16} /><h3>{t('mp.title')}</h3></div>
   )
   if (phase === 'loading') {
     return <section className="ett-model-policy" data-eterna-tasks-model-policy aria-label={t('mp.title')}>{header}<p className="ett-note">{t('save.loading')}</p></section>
@@ -284,7 +330,6 @@ export function ModelPolicyCard({ t }: { readonly t: (key: string) => string }):
           const keyed = form[key]
           return (
             <div key={key} className="ett-rule">
-              <div className="ett-card-h"><h4 className="ett-role-name">{name}</h4></div>
               <RoleEditor role={key} name={name} policy={keyed} groups={view.catalog}
                 onChange={(next) => { patch(key, previous => ({ ...previous, [key]: { ...keyed, ...next } })) }} />
               <EffortOverrides role={key} name={name} policy={keyed} groups={view.catalog}
@@ -296,7 +341,6 @@ export function ModelPolicyCard({ t }: { readonly t: (key: string) => string }):
           const reviewer = form.reviewer
           return (
             <div key={key} className="ett-rule">
-              <div className="ett-card-h"><h4 className="ett-role-name">{name}</h4></div>
               <RoleEditor role={key} name={name} policy={reviewer} groups={view.catalog}
                 onChange={(next) => { patch(key, previous => ({ ...previous, reviewer: { ...reviewer, ...next } })) }} />
               <label className="ett-check">
@@ -312,7 +356,6 @@ export function ModelPolicyCard({ t }: { readonly t: (key: string) => string }):
           const media = form[key]
           return (
             <div key={key} className="ett-rule">
-              <div className="ett-card-h"><h4 className="ett-role-name">{name}</h4></div>
               <RoleEditor role={key} name={name} policy={media} groups={view.catalog}
                 onChange={(next) => { patch(key, previous => ({ ...previous, [key]: { ...media, ...next } })) }} />
               <label className="ett-field"><span>{t('mp.media.preference')}</span>
@@ -332,7 +375,6 @@ export function ModelPolicyCard({ t }: { readonly t: (key: string) => string }):
         }
         return (
           <div key={key} className="ett-rule">
-            <div className="ett-card-h"><h4 className="ett-role-name">{name}</h4></div>
             <RoleEditor role={key} name={name} policy={policy} groups={view.catalog}
               onChange={(next) => { patch(key, previous => ({ ...previous, [key]: next })) }} />
           </div>
