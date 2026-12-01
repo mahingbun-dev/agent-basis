@@ -1242,7 +1242,7 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
           disposeTasks = undefined
           const multi = defineMultiAccountTasksPlugin(config)
           disposeTasks = multi.apply(ctx, config)
-          loggerFor(ctx).info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+          loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
         })
       }
       const bootTasks = (): void => {

@@ -705,7 +705,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     anchors: [
       { file: 'packages/tasks/src/session/sections.ts', line: 44, contains: "ACTIVE_TICKETS_SECTION_NAME = 'eterna-tasks:active-tickets'" },
       { file: 'packages/tasks/src/session/sections.ts', line: 50, contains: 'ACTIVE_TICKETS_SECTION_ORDER = 9050' },
-      { file: 'packages/tasks/src/plugin.ts', line: 1404, contains: 'systemPrompt.section(runtime.activeTickets)' },
+      { file: 'packages/tasks/src/plugin.ts', line: 1458, contains: 'systemPrompt.section(runtime.activeTickets)' },
       { file: 'packages/tasks/src/multi-plugin.ts', line: 197, contains: 'systemPrompt.section(multiAccountActiveTickets(hub))' },
     ],
     note: '运行时注入型:活跃工单清单 section(eterna-tasks:active-tickets,order 9050)——28 号 §6 主 Session 保底摘要,一行一单(id+标题截断+stage+等谁),上限 20 行超出折叠 orchestrator_read 指引;文本由 tasks 插件 pass 周期重算(24a C6 拍板),无静态全文,插件的 systemPrompt 注册面在 plugin.ts(宿主 system-prompt 服务在场时注册)。60 号 WP1-b 多账号形态另有同 section 名的聚合注册面(multi-plugin.ts):宿主只注册一次,文本按装配主体解析到该账号 runtime 的清单,不跨账号拼——不是第二个提示词真值。',
