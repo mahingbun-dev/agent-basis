@@ -1,0 +1,194 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "model-selected",
+      "file": "01-model-selected.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitMs": 2200
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "waitMs": 600
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const chip = [...document.querySelectorAll('button')].find(b => ['标准模式','文生图','视频生成'].includes((b.textContent||'').trim())); if (chip === undefined) return JSON.stringify({state:'no-preset-chip'}); chip.click(); return JSON.stringify({state:'preset-open'}) })()"
+        },
+        {
+          "waitMs": 900
+        },
+        {
+          "evalJs": "(() => { const item = [...document.querySelectorAll('[role=\"menuitem\"]')].find(m => (m.textContent||'').trim().startsWith('文生图')); if (item === undefined) return JSON.stringify({state:'no-item'}); item.click(); return JSON.stringify({state:'preset-picked'}) })()"
+        },
+        {
+          "waitMs": 1600
+        },
+        {
+          "evalJs": "(() => { const trigger = document.querySelector('button[aria-label^=\"选择模型\"]'); if (trigger === null) return JSON.stringify({state:'no-trigger'}); trigger.click(); return JSON.stringify({state:'menu-open'}) })()"
+        },
+        {
+          "waitMs": 1000
+        },
+        {
+          "evalJs": "(() => { const rows = [...document.querySelectorAll('[role=\"menuitemradio\"]')]; const pick = rows.find(r => (r.textContent||'').includes('Seedream 5.5')); if (pick === undefined) return JSON.stringify({state:'no-seedream', count: rows.length}); pick.click(); return JSON.stringify({state:'picked'}) })()"
+        },
+        {
+          "waitMs": 2200
+        },
+        {
+          "evalJs": "(() => { const t = document.querySelector('button[aria-label^=\"选择模型\"]'); return JSON.stringify({ state: t === null ? 'no-trigger' : 'trigger', aria: t?.getAttribute('aria-label') ?? '', text: (t?.textContent||'').trim() }) })()"
+        }
+      ]
+    },
+    {
+      "id": "image-preview",
+      "file": "02-image-preview.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitMs": 2200
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "waitMs": 600
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "waitMs": 1500
+        },
+        {
+          "evalJs": "(() => { const open = document.querySelector('button[aria-label=\"工作区文件\"], button[aria-label=\"显示文件树\"]'); if (open !== null) open.click(); return JSON.stringify({state: open === null ? 'tree-assumed' : 'tree-clicked'}) })()"
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(async () => { const list = [...document.querySelectorAll('button')].filter(b => /\\.(png|mp4)$/.test((b.textContent||'').trim())); const pick = list.find(b => (b.textContent||'').trim().endsWith('.png')); if (pick === undefined) return JSON.stringify({state:'no-png', seen: list.map(b=>(b.textContent||'').trim())}); pick.click(); return JSON.stringify({state:'png-clicked'}) })()"
+        },
+        {
+          "waitMs": 2500
+        },
+        {
+          "evalJs": "(() => { const img = [...document.querySelectorAll('img')].find(i => i.naturalWidth > 200); return JSON.stringify({ state: img === undefined ? 'no-image' : 'image-visible', w: img?.naturalWidth ?? 0 }) })()"
+        },
+        {
+          "evalJs": "(() => { const start = document.querySelector('button[aria-label=\"打开右侧边栏\"]'); if (start !== null) start.click(); return JSON.stringify({state:'sidebar'}) })()"
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const items = [...document.querySelectorAll('button')].map(b => (b.textContent||'').trim()); const ws = [...document.querySelectorAll('button')].find(b => (b.textContent||'').trim().startsWith('工作区文件')); if (ws === undefined) return JSON.stringify({state:'no-ws-entry', buttons: items.slice(0,40)}); ws.click(); return JSON.stringify({state:'ws-clicked'}) })()"
+        },
+        {
+          "waitMs": 2000
+        },
+        {
+          "evalJs": "(() => { const reload = document.querySelector('button[aria-label=\"重新读取文件\"], button[aria-label=\"重新读取\"]'); if (reload !== null) reload.click(); return JSON.stringify({state: reload === null ? 'no-reload' : 'reloaded'}) })()"
+        },
+        {
+          "waitMs": 1800
+        },
+        {
+          "evalJs": "(() => { const names = [...document.querySelectorAll('button')].map(b => (b.textContent||'').trim()).filter(t => /\\.[a-z0-9]+$/i.test(t)); return JSON.stringify({state:'files', names: names.slice(0,20)}) })()"
+        },
+        {
+          "evalJs": "(() => { const list = [...document.querySelectorAll('button')].filter(b => /\\.[a-z0-9]+$/i.test((b.textContent||'').trim())); const pick = list.find(b => (b.textContent||'').trim().toLowerCase().endsWith('.png')); if (pick === undefined) return JSON.stringify({state:'no-png', seen: list.map(b=>(b.textContent||'').trim()).slice(0,20)}); pick.click(); return JSON.stringify({state:'clicked', name:(pick.textContent||'').trim()}) })()"
+        },
+        {
+          "waitMs": 3000
+        },
+        {
+          "evalJs": "(() => { const img = [...document.querySelectorAll('img')].find(i => i.naturalWidth > 200); return JSON.stringify({ state: img === undefined ? 'no-image' : 'image-visible', w: img?.naturalWidth ?? 0 }) })()"
+        },
+        {
+          "waitMs": 1800
+        }
+      ]
+    },
+    {
+      "id": "video-preview",
+      "file": "03-video-preview.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitMs": 2500
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "waitMs": 800
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const start = document.querySelector('button[aria-label=\"打开右侧边栏\"]'); if (start !== null) start.click(); return JSON.stringify({state:'sidebar'}) })()"
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const ws = [...document.querySelectorAll('button')].find(b => (b.textContent||'').trim() === '工作区文件'); if (ws !== undefined) { ws.click(); return JSON.stringify({state:'ws-clicked'}) } const showing = document.querySelector('button[aria-label=\"显示文件树\"]'); if (showing !== null) { showing.click(); return JSON.stringify({state:'tree-shown'}) } return JSON.stringify({state:'assume-visible'}) })()"
+        },
+        {
+          "waitMs": 2000
+        },
+        {
+          "evalJs": "(() => { const reload = document.querySelector('button[aria-label=\"重新读取文件\"], button[aria-label=\"重新读取\"]'); if (reload !== null) reload.click(); return JSON.stringify({state: reload === null ? 'no-reload' : 'reloaded'}) })()"
+        },
+        {
+          "waitMs": 2000
+        },
+        {
+          "evalJs": "(() => { const list = [...document.querySelectorAll('button')].filter(b => /\\.mp4$/i.test((b.textContent||'').trim())); if (list.length === 0) return JSON.stringify({state:'no-mp4'}); list[0].click(); return JSON.stringify({state:'clicked', name:(list[0].textContent||'').trim()}) })()"
+        },
+        {
+          "waitMs": 3500
+        },
+        {
+          "evalJs": "(() => { const v = document.querySelector('[data-eig-video-player]'); if (v === null) return JSON.stringify({state:'no-player'}); v.currentTime = 2.5; return JSON.stringify({state:'player', duration: Math.round(v.duration)}) })()"
+        },
+        {
+          "waitMs": 1800
+        }
+      ]
+    }
+  ]
+}

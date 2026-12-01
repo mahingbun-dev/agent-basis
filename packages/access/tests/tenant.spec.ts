@@ -370,13 +370,15 @@ describe('tenant 守卫', () => {
     expect(stdGroups.map(g => g.id)).toEqual(['opendesign'])
     expect(stdGroups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4'])
 
-    // 空会话(新建会话的模型选择器:既无 sessionId 也无 agentPreset)同样按普通对话
-    // 口径隐藏纯生成模型——2026-11-30 部署实测漏洞:原先此分支纯透传,12 个纯生成
-    // 模型漏进普通菜单(空会话是用户最常见的入口,漏这里等于过滤没做)。
+    // 无参请求(上游共享目录:输入框模型按钮 / shift+点击原生菜单 / /model 弹窗)
+    // 必须保持**完整**——2026-12-01 生产实测:0.2.13 的「恒开过滤」把它也按普通对话
+    // 口径裁掉,图片/视频模型不在目录里,上游触发器 currentChoice 恒 undefined,
+    // 文生图预设选了模型后按钮仍显示「请选择模型」。越权选模由 selectModel 守卫
+    // 拒绝(下方断言),不靠目录隐藏。
     const blankCat = await call('/api/session/modelCatalog', 'alice', {})
     const blankGroups = groupsOf(blankCat)
-    expect(blankGroups.map(g => g.id)).toEqual(['opendesign'])
-    expect(blankGroups[0]!.models.map(m => m.id)).toEqual(['gpt-5.4'])
+    expect(blankGroups.map(g => g.id)).toEqual(['opendesign', 'opendesign-media'])
+    expect(blankGroups[1]!.models.map(m => m.id)).toEqual(['nano-banana-2', 'wan-2.7'])
 
     // 他人会话的 sessionId 查 modelCatalog 被租户守卫拒绝
     const foreignCat = await call('/api/session/modelCatalog', 'bob', { request: { sessionId: 's-img' } })
