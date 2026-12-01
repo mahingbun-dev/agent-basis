@@ -5,6 +5,11 @@ node_modules
 **/node_modules
 lib
 **/lib
+# 例外(2026-12-02):技能包里的模板库是**交付内容**(不是构建产物)。
+# `templates/personal-ui/lib/client.js` 是 UI 半边模板的入口 —— 被 `**/lib` 一并
+# 排掉时,模型按 dsh-doc 技能取模板会拿到缺半边的目录(0.2.19 及更早均如此)。
+!**/skills/**/lib
+!**/skills/**/lib/**
 dist
 coverage
 *.tsbuildinfo

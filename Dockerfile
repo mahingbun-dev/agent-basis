@@ -30,6 +30,11 @@ ARG DEBIAN_MIRROR
 RUN corepack enable
 WORKDIR /repo
 COPY . .
+# 打包面断言(2026-12-02):`.dockerignore` 的 `**/lib` 曾把技能模板的 UI 半边入口
+# `templates/personal-ui/lib/client.js` 一并排掉——镜像里模板缺半边,模型按 dsh-doc
+# 取模板会产出没有界面的插件(0.2.19 及更早均如此)。此处 fail-closed。
+RUN test -f packages/brand/skills/dsh-doc/templates/personal-ui/lib/client.js \
+ || { echo "[build] FATAL 技能模板 UI 半边被 .dockerignore 排掉(personal-ui/lib/client.js 缺失)"; exit 1; }
 # Node ≥24.9 构建期断言(T40):基镜像 tag 漂移低于该线时直接失败,不产半坏镜像。
 RUN node -e 'const [maj, min] = process.versions.node.split(".").map(Number); if (maj < 24 || (maj === 24 && min < 9)) { console.error("[build] FATAL node " + process.versions.node + " < 24.9"); process.exit(1); } console.log("[build] node " + process.versions.node)'
 # 2026-11-20 rc.5(T40):rc.1 时代三步 workaround 全部删除——(a) 关闭 depsStatusCheck /
