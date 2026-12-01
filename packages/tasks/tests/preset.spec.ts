@@ -28,7 +28,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { devSuperProfileText, insertRowsOf, parseRows, parseTasksPatch, superTemplateText } from './fixtures/patch.ts'
-import { COMPACTION_ROW_ORDER, ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID } from '../src/session/presets.ts'
+import { COMPACTION_ROW_ORDER, ORCHESTRATOR_PRESET_ID, REVIEWER_WORKER_PRESET_ID, WORKER_PRESET_ID } from '../src/session/presets.ts'
 
 /** 解析包根 cordis.patch.yml(单真值;行序即数组序,YAML 列表保序;!!js 前处理见 fixtures/patch.ts)。 */
 const rows = parseTasksPatch()
@@ -48,14 +48,15 @@ const compactionGroup = (id: string): { isolate: Record<string, unknown>; config
 }
 
 describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', () => {
-  it('新增行走 - insert: 且恰两组 @deepseek-ai/dsh-agent-preset', () => {
+  it('新增行走 - insert: 且恰三组 @deepseek-ai/dsh-agent-preset(WP7 增 reviewer)', () => {
     expect(insertBlock, '本包行集须为 - insert: 块(裸 id 行会被 applyPatches 丢弃,glue E2E 教训)').toBeDefined()
-    expect(presets).toHaveLength(2)
+    expect(presets).toHaveLength(3)
   })
 
   it.each([
     ['orchestrator', ORCHESTRATOR_PRESET_ID, 'eterna-tasks-orchestrator-preset'],
     ['worker', WORKER_PRESET_ID, 'eterna-tasks-worker-preset'],
+    ['reviewer', REVIEWER_WORKER_PRESET_ID, 'eterna-tasks-reviewer-preset'],
   ])('%s preset:config.id 与 src/session/presets.ts 常量交叉钉住(Sessions host.presets 消费面)', (_role, configId, rowId) => {
     const row = insertBlock!.find(item => item.id === rowId)
     expect(row, `行 ${rowId} 存在`).toBeDefined()
@@ -65,21 +66,21 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
     expect(String(presetConfig(configId).description)).toMatch(/[\u4e00-\u9fff]/)
   })
 
-  it('两组 preset 压缩组齐备,行序 stale→basic→command→pruner 不可调换(28 §3/§4-2;G2-A17)', () => {
-    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID]) {
+  it('三组 preset 压缩组齐备,行序 stale→basic→command→pruner 不可调换(28 §3/§4-2;G2-A17)', () => {
+    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]) {
       const group = compactionGroup(id)
       expect(group.config.map(row => row.id)).toEqual([...COMPACTION_ROW_ORDER])
     }
   })
 
   it('isolate 三键 compaction/toolResultPruner/staleToolResultPruner(28 §3;stale 为 fork 增件)', () => {
-    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID]) {
+    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]) {
       expect(compactionGroup(id).isolate).toEqual({ compaction: true, toolResultPruner: true, staleToolResultPruner: true })
     }
   })
 
   it('压缩组全部行 name 解析 @eterna/compaction/*,上游 dsh-compaction 不挂载(B6;28 §3)', () => {
-    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID]) {
+    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]) {
       for (const row of compactionGroup(id).config) {
         expect(String(row.name), `${id}/${row.id} 行 name`).toMatch(/^@eterna\/compaction\//)
       }
@@ -102,7 +103,7 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
   })
 
   it('压缩组参数与生产同组一致(eterna-web profile 同参;stale/pruner 行;basic 分置见 role-models.spec,28 §2.2 + 53 D2)', () => {
-    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID]) {
+    for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]) {
       const rowsById = new Map(compactionGroup(id).config.map(row => [String(row.id), row]))
       expect(rowsById.get('stale-tool-result-pruner')!.config).toEqual({ keepGroups: 5, minSavingsTokens: 4096, thresholdRatio: 0.7 })
       expect(rowsById.get('tool-result-pruner')!.config).toEqual({ thresholdChars: 8192, headChars: 4096, tailChars: 1024 })
@@ -171,16 +172,18 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
 })
 
 describe('R22 restatement:super 模板/开发档 profile ≡ 包源(40 号 S-3 纪律 2;2026-11-21 接线)', () => {
-  /** 一份行集里的 tasks 双 preset 行(按 config.id 取,保持包源序)。 */
+  /** 一份行集里的 tasks 三 preset 行(按 config.id 取,保持包源序)。 */
   const restatedTasksPresets = (rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> =>
     (insertRowsOf(rows) ?? []).filter(row => row.name === '@deepseek-ai/dsh-agent-preset'
-      && [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID].includes((row.config as Record<string, unknown> | undefined)?.id as string))
+      && [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]
+        .includes((row.config as Record<string, unknown> | undefined)?.id as string))
   const sourcePresets = restatedTasksPresets(parseTasksPatch())
 
-  it('包源恰两行(前置 sanity:worker 前 orchestrator 后)', () => {
-    expect(sourcePresets).toHaveLength(2)
+  it('包源恰三行(前置 sanity:worker → orchestrator → reviewer)', () => {
+    expect(sourcePresets).toHaveLength(3)
     expect((sourcePresets[0]!.config as Record<string, unknown>).id).toBe(WORKER_PRESET_ID)
     expect((sourcePresets[1]!.config as Record<string, unknown>).id).toBe(ORCHESTRATOR_PRESET_ID)
+    expect((sourcePresets[2]!.config as Record<string, unknown>).id).toBe(REVIEWER_WORKER_PRESET_ID)
   })
 
   it.each([
@@ -188,7 +191,7 @@ describe('R22 restatement:super 模板/开发档 profile ≡ 包源(40 号 S-3 �
     ['开发档 super profile', devSuperProfileText],
   ])('%s 的 insert 复述与包源深等(逐字漂移即红)', (_name, text) => {
     const restated = restatedTasksPresets(parseRows(text))
-    expect(restated).toHaveLength(2)
+    expect(restated).toHaveLength(3)
     expect(restated).toEqual(sourcePresets)
   })
 

@@ -35,14 +35,20 @@ import type { Sessions } from '../session/sessions.ts'
 import { workerToolsFor, type WorkerToolsHost } from '../tools/worker.ts'
 import { toDshTool } from '../tools/tool.ts'
 import { budgetUsage, effortGuide, ticketBudgetEntry, type TicketBudgetEntry, type TicketBudgetUsage } from './budget.ts'
-import { TicketGates, GATE_CONTRACT_CLAUSE, type GateReportResult } from './gates.ts'
+import { TicketGates, GATE_CONTRACT_CLAUSE, deliverableSpecFor, type GateReportResult } from './gates.ts'
 import { WorkerProfileRegistry, capabilitySection } from '../session/worker-profile.ts'
+import { submitMedia, submitReview } from './submissions.ts'
 import type { WorkerLaunchSpec } from '../session/sessions.ts'
 import { ticketDir } from './workspace.ts'
 import { WorkerSlots } from './slots.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
+/**
+ * 平台档案表的共享只读实例(60 号 §6):装配面三处(工单 Execution、门禁规格、能力段)
+ * 都按 workType 查同一份表——构造是无副作用的纯校验,共享一份即无漂移可能。
+ */
+const PLATFORM_PROFILES = new WorkerProfileRegistry()
 /** 一张工单的 worker session id(`worker-<ticketId>`;SA dsh.ts:24 原样保留)。 */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
 /** 从 worker session id 反解工单 id;非 worker session 返回 undefined。 */
@@ -156,7 +162,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   // ★60 号 WP5:工作类型与 preset 进 Execution(60 §8.2)——工作类型决定能力面,
   // preset 是平台资产(注册表声明,账号不可改);workType 缺席的存量/旧调用按 simple。
   const workType = outcome.workType ?? 'simple'
-  const profile = new WorkerProfileRegistry().get(workType)
+  const profile = PLATFORM_PROFILES.get(workType)
   return { name: ticket.id, directory: ticketDir(workspaceDir, ticket.id), assignment, delegation,
     ...(outcome.effort ? { effort: outcome.effort } : {}),
     workType, ...(profile ? { presetId: profile.presetId } : {}) }
@@ -274,6 +280,13 @@ export class DshExecutor {
     const store = host.store as { settings?: () => Settings }
     this.gates = host.gates ?? new TicketGates({
       highRiskRules: typeof store.settings === 'function' ? store.settings().gates.highRiskRules : [],
+      // ★60 号 WP7:交付物规格按工单的 Execution.workType 派生(60 §11.1「TicketGates 按
+      // profile deliverable 校验」)——reviewer 只认 review.json、媒体只认 media.json,
+      // 通用工单仍是 R4 三产物。
+      specFor: (ticketId: string) => {
+        const profile = PLATFORM_PROFILES.get(this.host.store.tickets.get(ticketId)?.execution?.workType ?? 'simple')
+        return deliverableSpecFor(profile?.deliverable)
+      },
     })
     this.slots = new WorkerSlots(() => this.host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => this.host.store.settings().executor.maxWorkers)
@@ -599,7 +612,7 @@ export class DshExecutor {
     const model = execution.model
     const profileSection = execution.workType === undefined
       ? undefined
-      : capabilitySection(new WorkerProfileRegistry().get(execution.workType))
+      : capabilitySection(PLATFORM_PROFILES.get(execution.workType))
     const spec: WorkerLaunchSpec = {
       ...(execution.presetId !== undefined ? { presetId: execution.presetId } : {}),
       ...(model !== undefined ? { model: model.primary } : {}),
@@ -637,6 +650,12 @@ export class DshExecutor {
       // 此前 TicketGates 只有单测与辅助函数、无生产消费方,ready 由 args.state 直接落库。
       gates: (ticketId, report): GateReportResult => this.gates.report(ticketId, report,
         { engine: this.host.engine, workspaceDir: this.host.store.workspaceDir }),
+      // ★60 号 WP7:结构化交付物提交(review_submit / media_submit)——宿主校验后写
+      // review.json / media.json,worker 的只读/无写 preset 因此才成立(60 §11.2/§11.3)。
+      submit: {
+        review: (id, submission) => submitReview(this.host.store.workspaceDir, id, submission),
+        media: (id, submission) => submitMedia(this.host.store.workspaceDir, id, submission),
+      },
     }
     for (const definition of workerToolsFor(workerHost, () => ticketId)) {
       this.disposers.push(tools.register(toDshTool(definition), {}))

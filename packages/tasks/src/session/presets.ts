@@ -16,5 +16,12 @@ export const ORCHESTRATOR_PRESET_ID = 'eterna-tasks-orchestrator'
 /** worker(工单执行 Session)preset 的 config.id(cordis.patch.yml eterna-tasks-worker-preset 行)。 */
 export const WORKER_PRESET_ID = 'eterna-tasks-worker'
 
+/**
+ * reviewer(复核工单 Session)preset 的 config.id(60 号 WP7;cordis.patch.yml
+ * eterna-tasks-reviewer-preset 行)。硬只读:无 shell 组、tool-fs 关 write/edit、
+ * 结论只能经 orchestrator_review_submit 由宿主落盘(60 §11.2)。
+ */
+export const REVIEWER_WORKER_PRESET_ID = 'eterna-tasks-reviewer'
+
 /** 压缩组行序(28 号 §3/§4-2;stale 先于 basic 是有意的:先泄压后摘要,22 号 §4-C6)。 */
 export const COMPACTION_ROW_ORDER = ['stale-tool-result-pruner', 'compaction-basic', 'command-compact', 'command-clear', 'tool-result-pruner'] as const

@@ -36,9 +36,13 @@ const WORKER_ONLY = ['orchestrator_report', 'orchestrator_ack', 'orchestrator_th
 const ORCHESTRATOR_NAMES = ['orchestrator_read', 'orchestrator_route', 'orchestrator_ticket_retry', 'orchestrator_ticket_request_status',
   'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval', 'orchestrator_eval_read', 'orchestrator_eval_decide',
   'orchestrator_reply', 'orchestrator_thread_unsubscribe', 'orchestrator_settings_save', 'orchestrator_policy_sync', 'orchestrator_prompts_save'] as const
-/** worker 6 工具(名称快照)。 */
+/**
+ * worker 8 工具(名称快照)。
+ * ★60 号 WP7:新增 orchestrator_review_submit / orchestrator_media_submit——reviewer 与
+ * 媒体工单没有通用写工具,结构化结论/产物清单由宿主校验后落 review.json / media.json。
+ */
 const WORKER_NAMES = ['orchestrator_read', 'orchestrator_ack', 'orchestrator_thread_unrelated', 'orchestrator_thread_follow',
-  'orchestrator_trigger_handback', 'orchestrator_report'] as const
+  'orchestrator_trigger_handback', 'orchestrator_report', 'orchestrator_review_submit', 'orchestrator_media_submit'] as const
 
 /** 空宿主(只取定义面;execute 不调用)。 */
 const noHost = (): OrchestratorToolsHost => ({
@@ -66,13 +70,13 @@ const describedOn = (schema: z.ZodType): boolean => {
 }
 
 describe('角色分面(34 §4-D;24 §8.3-4)', () => {
-  it('orchestrator 14 工具、worker 6 工具(名称快照,表⑤-2)', () => {
+  it('orchestrator 14 工具、worker 8 工具(名称快照,表⑤-2;WP7 增两提交面)', () => {
     const main = orchestratorTools(noHost()).map(definition => definition.name)
     expect(main).toEqual(ORCHESTRATOR_NAMES)
     expect(main).toHaveLength(14)
     const worker = workerTools({} as WorkerToolsHost, { id: 't1' } as Parameters<typeof workerTools>[1]).map(definition => definition.name)
     expect(worker).toEqual(WORKER_NAMES)
-    expect(worker).toHaveLength(6)
+    expect(worker).toHaveLength(8)
   })
 
   it('主会话无实现权工具:worker 面的工具(汇报/确认/线程协作)不出现在主会话数组', () => {
@@ -217,7 +221,7 @@ describe('worker 工具面每 agent 安装(DshExecutor.installWorkerTools;2026-1
       health: {} as never, lifetime: new AbortController().signal,
       sessions: {} as never, closing: () => false, paused: () => false,
     })
-  it('经 agent.ctx 每 agent 注册 6 工具(read 双模遮蔽全局同名);每 agent 幂等;ctx 缺席 fail-open', () => {
+  it('经 agent.ctx 每 agent 注册 8 工具(read 双模遮蔽全局同名);每 agent 幂等;ctx 缺席 fail-open', () => {
     const captured: Array<{ name: string; hasWhen: boolean }> = []
     const executor = fakeExecutor()
     const agent = fakeAgent('worker-t1', captured)
@@ -225,6 +229,7 @@ describe('worker 工具面每 agent 安装(DshExecutor.installWorkerTools;2026-1
     expect(captured.map(r => r.name)).toEqual([
       'orchestrator_read', 'orchestrator_ack', 'orchestrator_thread_unrelated',
       'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report',
+      'orchestrator_review_submit', 'orchestrator_media_submit',
     ])
     // 每 agent 作用域注册:分面由作用域天然承担,无需 when 谓词。
     expect(captured.every(r => !r.hasWhen)).toBe(true)

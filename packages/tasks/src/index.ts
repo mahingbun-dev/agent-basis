@@ -75,10 +75,18 @@ export {
   type TicketFileKind,
 } from './executor/workspace.ts'
 export {
-  DEFAULT_DELIVERABLE_SPEC, GATE_CONTRACT_CLAUSE, GATE_STRUCTURE_REASON, TicketGates, UNWIRED_REPLAY_GATE,
-  checkDeliverable, formatFindings, sampleReplay, ticketFileReader,
+  DEFAULT_DELIVERABLE_SPEC, DELIVERABLE_SPECS, GATE_CONTRACT_CLAUSE, GATE_STRUCTURE_REASON, MEDIA_MANIFEST,
+  RESEARCH_REPORT, REVIEW_MANIFEST, TicketGates, UNWIRED_REPLAY_GATE, checkDeliverable, deliverableSpecFor,
+  formatFindings, sampleReplay, ticketFileReader,
   type DeliverableFileSpec, type DeliverableSpec, type GateFinding, type GateReportResult, type ReplayGate,
 } from './executor/gates.ts'
+// 60 号 WP7:结构化交付物提交(宿主校验后落 review.json / media.json;worker 的只读/无写
+// preset 因此成立——结论不靠通用写工具产生)。
+export {
+  mimeOf, readMedia, readReview, submitMedia, submitReview,
+  type MediaArtifact, type MediaSubmission, type MediaSubmitResult,
+  type ReviewFinding, type ReviewSubmission, type ReviewSubmitResult,
+} from './executor/submissions.ts'
 // R1 预算守卫接线(35 号 A17;24 §5.5-R1、24a C2 双轨):effort 三档 → governance BudgetGuard
 // 的分档上限映射、token→工单积分换算(部署配置,默认未定不发明)、工单级守卫档与双轨用量面。
 export {

@@ -63,6 +63,37 @@ export const DEFAULT_DELIVERABLE_SPEC: DeliverableSpec = {
   ],
 }
 
+/**
+ * ★60 号 WP7(60 §11.2/§11.3):按工作类型档案的交付物规格。
+ *
+ * 为什么需要分型:统一要求 progress/decision/evidence 三件 Markdown,对**媒体** worker 等于
+ * 逼它开通用写工具去写三份台账(60 §11.3「不能为了写这些 Markdown 而给媒体 preset 开放
+ * 通用写实现工具」);对 **reviewer** 则应该校验它真交了结构化审查结论,而不是空台账。
+ *
+ * - default:沿用 R4 三产物(24 §5.5-R4 不变);
+ * - research:三产物 + `result/report.md` 必须有结论段;
+ * - review:只校验 `review.json`(由 review_submit 写入的宿主产物)——reviewer 的台账
+ *   三件由宿主按执行事实生成,不要求它自己写;
+ * - image/video:只校验 `media.json`(由 media_submit 写入的 manifest)。
+ *
+ * 产物文件名与提交工具的契约同源(`REVIEW_MANIFEST`/`MEDIA_MANIFEST`),避免两处漂移。
+ */
+export const REVIEW_MANIFEST = 'review.json'
+export const MEDIA_MANIFEST = 'media.json'
+/** 调研报告的固定落点(60 §8.2 的领域交付物约定)。 */
+export const RESEARCH_REPORT = 'result/report.md'
+/** 结构化交付物规格表(键即 WorkerProfile.deliverable 的取值)。 */
+export const DELIVERABLE_SPECS: Readonly<Record<string, DeliverableSpec>> = {
+  default: DEFAULT_DELIVERABLE_SPEC,
+  research: { files: [...DEFAULT_DELIVERABLE_SPEC.files, { file: RESEARCH_REPORT }] },
+  review: { files: [{ file: REVIEW_MANIFEST }] },
+  image: { files: [{ file: MEDIA_MANIFEST }] },
+  video: { files: [{ file: MEDIA_MANIFEST }] },
+}
+/** 按交付物类别取规格;未知类别回落 default(不因档案缺项让所有 ready 失败)。 */
+export const deliverableSpecFor = (deliverable: string | undefined): DeliverableSpec =>
+  DELIVERABLE_SPECS[deliverable ?? 'default'] ?? DEFAULT_DELIVERABLE_SPEC
+
 /** 一条结构门违例:哪个文件、什么问题(缺文件/空文件/缺段)。 */
 export interface GateFinding {
   readonly file: string
@@ -159,10 +190,19 @@ export class TicketGates {
   private readonly spec: DeliverableSpec
   private readonly highRiskRules: readonly string[]
   private readonly replay: ReplayGate | undefined
-  constructor(options: { spec?: DeliverableSpec; highRiskRules?: readonly string[]; replay?: ReplayGate } = {}) {
+  /** ★60 号 WP7:按工单工作类型取规格的现读面(缺省恒用构造时的 spec)。 */
+  private readonly specFor: ((ticketId: string) => DeliverableSpec) | undefined
+  /** `specFor` ★60 号 WP7:按工单返回交付物规格(装配面从 Execution.workType 派生;优先于 spec)。 */
+  constructor(options: {
+    spec?: DeliverableSpec
+    highRiskRules?: readonly string[]
+    replay?: ReplayGate
+    specFor?: (ticketId: string) => DeliverableSpec
+  } = {}) {
     this.spec = options.spec ?? DEFAULT_DELIVERABLE_SPEC
     this.highRiskRules = options.highRiskRules ?? []
     this.replay = options.replay
+    this.specFor = options.specFor
   }
   /** 该工单是否抽中金集 replay(高风险抽样判定;发布门禁全跑由 pack 流水线与适配器承担)。 */
   sampled(ticket: Pick<Ticket, 'mandate'>): boolean { return sampleReplay(ticket, this.highRiskRules) }
@@ -178,7 +218,8 @@ export class TicketGates {
   report(ticketId: string, report: WorkerReport,
     io: { engine: Pick<EngineForExecutor, 'report'>; workspaceDir: string }): GateReportResult {
     if (report.state !== 'ready') return { gated: false, ticket: io.engine.report(ticketId, report) }
-    const findings = checkDeliverable(ticketFileReader(io.workspaceDir, ticketId), this.spec)
+    const spec = this.specFor?.(ticketId) ?? this.spec
+    const findings = checkDeliverable(ticketFileReader(io.workspaceDir, ticketId), spec)
     if (findings.length === 0) return { gated: true, passed: true, ticket: io.engine.report(ticketId, report) }
     // 不过即 failed('gate:structure'):ready 落库前被拦下,worker 自述作废(24 §5.5-R2)。
     const ticket = io.engine.report(ticketId, {

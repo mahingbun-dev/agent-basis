@@ -21,6 +21,7 @@
 export { WORK_TYPE_VALUES as WORK_TYPES } from '../core/model.ts'
 export type { WorkType } from '../core/model.ts'
 import { WORK_TYPE_EFFORTS, workTypeAcceptProblem, isWorkType, WORK_TYPE_VALUES, type WorkType } from '../core/model.ts'
+import { REVIEWER_WORKER_PRESET_ID } from './presets.ts'
 
 /** 本地别名(转出与内部使用同一数组;60 号 §6.1 六种工作类型)。 */
 const WORK_TYPES = WORK_TYPE_VALUES
@@ -79,7 +80,7 @@ export const PLATFORM_WORKER_PROFILES: readonly WorkerProfile[] = [
   { id: 'research', presetId: SHARED_WORKER_PRESET_ID, promptSection: 'worker-research',
     acceptedEfforts: WORK_TYPE_EFFORTS.research, toolPolicy: 'research', deliverable: 'research',
     subagentPolicy: 'reviewer-and-media' },
-  { id: 'reviewer', presetId: 'eterna-tasks-reviewer', promptSection: 'worker-reviewer',
+  { id: 'reviewer', presetId: REVIEWER_WORKER_PRESET_ID, promptSection: 'worker-reviewer',
     acceptedEfforts: WORK_TYPE_EFFORTS.reviewer, toolPolicy: 'read-only', deliverable: 'review', subagentPolicy: 'none' },
   { id: 'image', presetId: IMAGE_GEN_WORKER_PRESET_ID, promptSection: 'worker-image',
     acceptedEfforts: WORK_TYPE_EFFORTS.image, toolPolicy: 'media', deliverable: 'image', subagentPolicy: 'none' },
