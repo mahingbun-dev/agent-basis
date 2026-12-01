@@ -165,6 +165,9 @@ export {
   readModelPolicy, saveModelPolicy,
   type ModelPolicySaveResult,
 } from './session/model-policy-store.ts'
+// 60 号 WP4/WP5 接线:账号模型端口装配助手(策略快照与执行解析器共享同一实例,
+// 目录现取;坏策略文件不静默落部署默认——此前 resolveExecutionModel 全仓无生产消费方)。
+export { accountModelWiring, type AccountModelWiring } from './session/model-wiring.ts'
 
 // 60 号 WP1-b:多账号装配面——基础 TasksOptions 按 AccountContext 派生(realm/工作区/
 // 模型策略按账号;部署注入的 masterId 等必须丢弃,否则 B 指向 A 的主会话)。

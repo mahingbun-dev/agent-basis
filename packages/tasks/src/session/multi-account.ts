@@ -21,6 +21,8 @@
 import { existsSync } from 'node:fs'
 import type { AccountContext } from './account.ts'
 import type { AccountModelPolicy } from './model-policy-store.ts'
+import { accountModelWiring } from './model-wiring.ts'
+import type { ModelCatalogPort } from './model-policy.ts'
 import type { TasksOptions } from '../plugin.ts'
 import type { ActorRef } from '../core/index.ts'
 
@@ -45,6 +47,14 @@ export interface MultiAccountOptions {
   readonly modelPolicyFor?: (account: AccountContext) => AccountModelPolicy
   /** 该账号的执行模型解析器(accept 时冻结 Execution.model;§8.2)。 */
   readonly resolveExecutionModelFor?: (account: AccountContext) => TasksOptions['resolveExecutionModel']
+  /**
+   * 模型目录端口现取面(§7.3 能力校验与 §8.2 解析共用)。
+   *
+   * 在位时**自动**为每个账号装配 `AccountModelPolicy` + `executionModelResolver`
+   * (session/model-wiring.ts),此时 `modelPolicyFor`/`resolveExecutionModelFor` 不必再给
+   * ——它们是逃生口(自定义真值位置/自定义解析)。两者都给时显式端口优先。
+   */
+  readonly modelCatalog?: () => ModelCatalogPort
   /**
    * 该账号 webchat 消息的发送者(缺省 `{ source: 'webchat', id: account.realm }`——
    * 单账号时代「主会话的主人是部署账号」的多账号对应)。
@@ -79,6 +89,13 @@ export function perAccountOptions(
   } = base
   const modelPolicy = multi.modelPolicyFor?.(account)
   const resolveExecutionModel = multi.resolveExecutionModelFor?.(account)
+  // 端口未显式给但目录现取面在位:自动装配(策略真值在账号工作区,解析器与设置面
+  // 共享同一快照——§10.3「不得保留第二套模型真值」)。
+  const derived = modelPolicy === undefined && resolveExecutionModel === undefined && multi.modelCatalog !== undefined
+    ? accountModelWiring(account.workspaceRoot, multi.modelCatalog)
+    : undefined
+  const effectivePolicy = modelPolicy ?? derived?.policy
+  const effectiveResolver = resolveExecutionModel ?? derived?.resolveExecutionModel
   const actor = multi.actorFor?.(account)
   return {
     realm: account.realm,
@@ -89,8 +106,8 @@ export function perAccountOptions(
       dirOf: (): string | undefined => (existsSync(account.workspaceRoot) ? account.workspaceRoot : undefined),
       // 账号显式分离:主会话恒由 masterSessionId(realm) 确定性派生(§5.3),不继承部署注入。
       ...(actor === undefined ? {} : { sessionOwner: (): ActorRef => actor }),
-      ...(modelPolicy === undefined ? {} : { modelPolicy }),
-      ...(resolveExecutionModel === undefined ? {} : { resolveExecutionModel }),
+      ...(effectivePolicy === undefined ? {} : { modelPolicy: effectivePolicy }),
+      ...(effectiveResolver === undefined ? {} : { resolveExecutionModel: effectiveResolver }),
     },
   }
 }

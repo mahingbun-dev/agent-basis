@@ -112,9 +112,11 @@ export class AccountModelPolicy {
   readonly #workspaceRoot: string
   #document: ModelPolicyDocument
 
-  constructor(workspaceRoot: string) {
+  constructor(workspaceRoot: string, document?: ModelPolicyDocument) {
     this.#workspaceRoot = workspaceRoot
-    this.#document = readModelPolicy(workspaceRoot)
+    // 不给文档才读盘(损坏文件时装配面传空文档:账号其余功能照常,解析端口恒报可行动
+    // 原因;修复文件后账号回收重建即恢复)。
+    this.#document = document ?? readModelPolicy(workspaceRoot)
   }
 
   /** 当前文档(只读;解析器直接消费)。 */

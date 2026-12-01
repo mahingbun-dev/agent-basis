@@ -78,6 +78,31 @@ describe('perAccountOptions:按账号派生', () => {
     expect(routed.options.sessionOwner?.('orchestrator-alice')).toEqual({ source: 'webchat', id: 'alice' })
   })
 
+  it('★给 modelCatalog 即自动装配模型端口(设置面与解析器共享同一快照)', () => {
+    const base: TasksOptions = { realm: 'Mr.Ma' }
+    const catalog = { capabilitiesOf: () => undefined }
+    const derived = perAccountOptions(base, alice, { modelCatalog: () => catalog })
+    expect(derived.options.modelPolicy).toBeDefined()
+    expect(typeof derived.options.resolveExecutionModel).toBe('function')
+    // 两账号各自一份快照(策略文件在各自工作区)。
+    const other = perAccountOptions(base, bob, { modelCatalog: () => catalog })
+    expect(other.options.modelPolicy).not.toBe(derived.options.modelPolicy)
+    // 解析器与快照同源:空策略下解析报「没有选择」而不是抛错。
+    const result = derived.options.resolveExecutionModel?.('simple', undefined)
+    expect(result !== undefined && 'error' in result).toBe(true)
+  })
+
+  it('显式 modelPolicyFor / resolveExecutionModelFor 优先于自动装配(逃生口)', () => {
+    const custom = { read: () => undefined } as unknown as NonNullable<TasksOptions['modelPolicy']>
+    const derived = perAccountOptions({ realm: 'Mr.Ma' }, alice, {
+      modelCatalog: () => ({ capabilitiesOf: () => undefined }),
+      modelPolicyFor: () => custom,
+      resolveExecutionModelFor: () => () => ({ error: 'custom' }),
+    })
+    expect(derived.options.modelPolicy).toBe(custom)
+    expect(derived.options.resolveExecutionModel?.('simple', undefined)).toEqual({ error: 'custom' })
+  })
+
   it('两账号派生出的选项互不共享可变引用(除共享端口)', () => {
     const base: TasksOptions = { realm: 'Mr.Ma' }
     const a = perAccountOptions(base, alice)
