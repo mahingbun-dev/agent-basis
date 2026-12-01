@@ -27,6 +27,41 @@ plugins/hello/
   装载器——裸映射顶层出现 `title`/`description` 等参数名会被严格供应商当作 JSON Schema 注解关键字,
   整条请求 400(2026-11-19 线上事故)。一律直接写对象根。
 
+## UI 半边的能力边界(2026-12-02 定谳——**不要再对用户说「纯前端不能执行」**)
+
+个人插件的 UI 半边是**完整客户端 cordis 插件**(宿主用 `loader.create` 装进根上下文,
+不裁剪服务面)。「页面只能复制指令、想点一下就跑必须转内置」是**错的**,曾在本部署的
+生产会话里被讲成平台事实。真实情况:
+
+| 页面要做的 | 用哪条通路 | 需不需要转内置 |
+|---|---|---|
+| 读自己的数据、写自己的状态、跑本地计算 | `callHttp()` → 宿主半边 `ctx.http` 数据面(属主鉴权,不经模型) | 不需要 |
+| 用会话里的工具与技能(检索、导入、生成、提交) | `ctx.get('eternaTenantRun').run(text)`——把一句指令当作**用户消息**发进当前对话,模型随即调用真工具 | 不需要 |
+| 让全员都看到这个页面 | 「我的插件」→ 转内置 | 转内置只解决**可见范围**,与执行能力无关 |
+
+「在对话里执行」桥的契约(access 客户端 `provide('eternaTenantRun', …)`):
+
+```js
+const bridge = ctx.get('eternaTenantRun')      // 缺席=旧壳,按钮应降级并提示刷新
+const result = await bridge.run('读第 16 份文档', {
+  sessionId: undefined,   // 可选:默认=当前渲染的对话(会话桥 → localStorage 导航快照)
+  reveal: true,           // 默认 true:发送后切回对话视图
+})
+// → { ok: true, sessionId } | { ok: false, code, message }
+//   code: 'empty' | 'no-session' | 'subagent' | 'prompt-failed'
+```
+
+- 它走的是**输入框发送同一条上游 RPC**(`session.prompt`,queue 模式),所以产物在对话里
+  可见、可审计,权限就是这个用户自己的权限;租户边界由服务端 mux 策略按会话资源判定。
+- 目标会话解析顺序:显式 `sessionId` → 会话桥(真正渲染中的主对话)→ `localStorage`
+  导航快照。子会话(参谋面板/子代理聊天)不是执行面,一律拒绝。
+- 没有可用会话时返回 `no-session`(不会替你新建会话);`run()` 永不 reject。
+- 与 `references/user-actions.md` 的关系:那条「一个操作、两个调用者」的纪律仍然成立——
+  同一动作既要给页面又要给模型独立调用时,宿主半边实现一次、UI 与工具各调它;
+  `eternaTenantRun` 是给「只有模型能做」的能力(而页面需要一键触发)的补充通路。
+- 仍需用户本人拍板的动作(工具审批、不可逆删除的二次确认)保持原样,不要用桥绕过。
+- `templates/personal-ui/lib/client.js` 演示了两条通路(`callHttp` + `runInChat`),照抄它。
+
 ## 显示元数据(2026-12-01 起;强烈建议每件插件都产出)
 
 三种形态在「我的插件」/「恒灵插件」里共用同一套卡片与详情页。元数据缺席**不会**导致
@@ -68,6 +103,7 @@ plugins/hello/
 
 - 受限 ctx 不是沙箱:插件代码在本进程内受信执行(与宿主插件同信任级;防线=契约校验+归属可见性+审计+转内置人审)。
 - UI 半边运行在浏览器壳里(与其它客户端插件同信任级):个人插件工件只下发给属主;转内置后下发给登录用户。
-- 市场发布(`submit_plugin_to_market`)支持 UI 半边:工件保留、占位符改写为市场包名;使用个人数据面 `ctx.http` 的插件拒发(市场 bundle 没有该面)。
+- UI 半边**不是**「纯前端只读」:它既能经 `ctx.http` 数据面直接读写,也能经 `eternaTenantRun` 桥让模型在对话里执行(见「UI 半边的能力边界」)。这两条**都不需要转内置**。
+- 市场发布(`submit_plugin_to_market`)支持 UI 半边:工件保留、占位符改写为市场包名;使用个人数据面 `ctx.http` 的插件拒发(市场 bundle 没有该面);使用 `eternaTenantRun` 的工件发布后桥缺席,须自行降级。
 - PTC/TS 运行时(workflow)产物不在装载范围。
 - 最小模板:`templates/personal-tool/`(纯工具)与 `templates/personal-ui/`(工具 + 数据面 + 设置分区界面)。

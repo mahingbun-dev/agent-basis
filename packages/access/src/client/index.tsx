@@ -28,6 +28,7 @@ import { SkillsNavIcon, SkillsPage } from './skills-section.tsx'
 import { SKILL_LOCALES } from './skills-locales.ts'
 import { openSettingsSection } from './settings-nav.ts'
 import { startTenantUi, type TenantUiContext } from './tenant-ui-host.ts'
+import { createTenantRunBridgeFor, TENANT_RUN_SERVICE_ID } from './tenant-run.ts'
 import { RELEASE_NOTES_SECTION_ID, ReleaseNotesOverlay, ReleaseNotesSection, type ReleaseNotesInjected } from './release-notes.tsx'
 import { VersionUpdateBanner, type VersionWatchInjected } from './version-watch.tsx'
 /* React 基础件走 /react 子路径：根入口必须留纯 .ts（服务端 strip-only） */
@@ -402,6 +403,8 @@ interface AccessClientContext {
   readonly uiWorkspace?: {
     listDirectory(path: string | undefined, signal?: AbortSignal): Promise<unknown>
     createDirectory(path: string, name: string): Promise<string>
+    /** 会话导航(上游 UiWorkspace;个人插件「在对话里执行」后切回对话用)。 */
+    openSession?(sessionId: string): void
   }
   /** 模型抽屉回显写面(ClientSessions 结构子集;服务端投影 store 单键 apply)。 */
   readonly sessions?: {
@@ -424,6 +427,8 @@ interface AccessClientContext {
   readonly configForms?: {
     get<T>(entryId: string): T
   }
+  /** cordis 服务注册面(个人 UI 插件经它取「在对话里执行」桥;旧壳/测试可缺席)。 */
+  provide?(name: string, value: unknown): () => void
 }
 
 export function apply(ctx: AccessClientContext): () => void {
@@ -695,9 +700,22 @@ export function apply(ctx: AccessClientContext): () => void {
   // 不写进静态 inject——服务缺席会让本插件整体等待激活(L10 教训)。
   const disposeTenantUi = startTenantUi(ctx as unknown as TenantUiContext)
 
+  // 「在对话里执行」桥(2026-12-02):个人/共享 UI 插件拿它把一条指令当**用户消息**
+  // 发进当前对话,由模型调用真工具——页面因此能「点一下就跑」,不必转内置(转内置
+  // 只改可见范围,不改执行能力;生产会话曾把这点讲错)。桥本身不解释身份,会话归属
+  // 由服务端 mux 策略按 `session/prompt` 资源绑定判定。旧壳缺 provide 时静默跳过。
+  const disposeTenantRun = typeof ctx.provide === 'function'
+    ? ctx.provide(TENANT_RUN_SERVICE_ID, createTenantRunBridgeFor({
+        ...(ctx.sessions === undefined ? {} : { sessions: ctx.sessions }),
+        ...(ctx.uiWorkspace === undefined ? {} : { uiWorkspace: ctx.uiWorkspace }),
+        layout: ctx.layout,
+      }))
+    : undefined
+
   const disposeLocaleOriginal = disposeLocale
   return () => {
     try { disposeTenantUi() } catch { /* 尽力而为 */ }
+    try { disposeTenantRun?.() } catch { /* 尽力而为 */ }
     try { disposePluginPageRole?.() } catch { /* 尽力而为 */ }
     disposeLocaleOriginal()
   }
