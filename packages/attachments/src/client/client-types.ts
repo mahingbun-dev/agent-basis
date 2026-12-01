@@ -14,7 +14,6 @@ export interface SlotRegisterOptions {
   /** 注入面:普通值/回调(本插件无 hooks 份额)。 */
   readonly inject?: () => Record<string, unknown>
 }
-
 /** React 组件(结构面:可调用、接收 props)。 */
 export type SlotComponent = (props: never) => unknown
 
@@ -30,8 +29,16 @@ export interface SlotsFace {
 export interface LocaleFace {
   /** 注册命名空间字典;返回撤销函数。 */
   register(ns: string, dictionaries: Record<string, Record<string, string>>): () => void
-  /** 绑定命名空间的翻译函数。 */
-  bind(ns: string): (key: string) => string
+  /**
+   * 绑定命名空间的翻译函数;第二参为 `{占位符}` 插值表(与上游 t 同形)。
+   */
+  bind(ns: string): (key: string, params?: Record<string, string | number>) => string
+}
+
+/** 右栏导航服务消费面(ctx.sidebarRight,与 dsh-client-ui-sidebar-right 的 ISidebarRight 鸭子一致)。 */
+export interface SidebarRightFace {
+  /** 打开一个资源地址(`dsh-resource://…`);无类型认领时上游抛错。 */
+  openResource(address: string): void
 }
 
 /** 会话草稿附件描述符(createDrafts 的返回元素;id 即 inputActions.addAttachments 的入参)。 */
@@ -73,4 +80,6 @@ export interface AttachmentsClientContext {
   readonly slots: SlotsFace
   readonly locale: LocaleFace
   readonly conversation: ConversationFace
+  /** 右栏导航(附件卡点开预览)。 */
+  readonly sidebarRight: SidebarRightFace
 }

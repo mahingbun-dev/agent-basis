@@ -53,9 +53,33 @@ const CSS = `
 [data-eterna-attach='tooltip']:focus-within::after { opacity: 1; }
 @media (hover: hover) and (pointer: fine) { [data-eterna-attach='tooltip']:hover::after { opacity: 1; } }
 
+/* ── 附件卡可点外观(聊天消息卡 / composer 草稿卡)───────────────────────
+   上游把卡片渲染成纯展示 span,这里只补「可点」的视觉与焦点反馈,
+   不改布局、不改内核样式。选择器用 [data-eterna-previewable] 属性钩子
+   (card-affordance.ts 打标),避免依赖上游 CSS Modules 的哈希类名。 */
+[data-eterna-previewable='true'] {
+  cursor: pointer;
+  transition: background-color var(--et-motion-fast) var(--et-ease), border-color var(--et-motion-fast) var(--et-ease);
+}
+[data-eterna-previewable='true']:focus-visible {
+  outline: none;
+  box-shadow: var(--et-focus-ring);
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-previewable='true']:hover {
+    border-color: var(--dsw-alias-border-l2, var(--et-border));
+    background-color: var(--et-surface-2);
+  }
+}
+
+/* 草稿卡:发送前不可预览,只给默认光标与一条悬停说明(title 由上游带),
+   刻意不做手型/hover 高亮,避免诱导用户点一个必然失败的操作。 */
+[data-eterna-draft-card='true'] { cursor: default; }
+
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-attach='button'] { transition: none; }
   [data-eterna-attach='tooltip']::after { transition: none; }
+  [data-eterna-previewable='true'] { transition: none; }
 }
 `
 
