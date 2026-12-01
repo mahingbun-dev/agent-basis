@@ -68,6 +68,24 @@ export interface AccessDeps {
    */
   readonly tasksSettings?: (() => TasksSettingsFace | undefined) | undefined
   /**
+   * 账号模型策略面(60 号 WP6/§10「主控与执行模型」;反射键 'tasks' 的
+   * modelPolicyFace 结构面)。与 tasksSettings 分开登记:权限域不同(账号本人可写 vs
+   * admin 专属),真值存储不同(`<账号工作区>/.eterna/model-policy.json` vs 部署 SQLite)。
+   * 每次请求现读,未就绪返回 undefined → 端点 503(fail-closed)。
+   */
+  readonly modelPolicy?: (() => ModelPolicyFaceShape | undefined) | undefined
+  /**
+   * 租户根基目录(`<tenantRoot>/<account>` = 账号工作区;tenant.ts 登录开通同一布局)。
+   * 60 号 WP6 模型策略端点用它把登录账号映射到账号工作区(策略文件在账号域而非
+   * tasks realm 域)。缺席 = 端点 503(不猜工作区)。
+   */
+  readonly tenantRoot?: string | undefined
+  /**
+   * cordis 反射面(服务机会读取;与 plugin.ts 其余反射消费同口径)。模型策略端点经它
+   * 现读 sessionController.modelCatalog 构造能力目录。缺席 = 空目录(只做结构校验)。
+   */
+  readonly reflect?: { get(name: string, strict?: boolean): unknown } | undefined
+  /**
    * 发布说明目录(55 号 §4.2):启动时读 `releases/<VERSION>/release.json`。
    * 未装配 = 功能整体缺席(端点 404);生产装配见 plugin.ts,CI boot 门禁断言
    * 匿名访问返回 401 而非 404,防「忘了接线」静默。
@@ -115,6 +133,9 @@ export interface AccessDeps {
 
 /** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
 export type PresenceFaceShape = import('./presence-routes.ts').PresenceFace
+
+/** 账号模型策略面的结构面(定义在 model-policy-routes.ts,此处只引类型避免循环 import)。 */
+export type ModelPolicyFaceShape = import('./model-policy-routes.ts').ModelPolicyFaceShape
 
 /** 个人插件数据派发结果(定义在 tenant-plugins.ts,此处只引类型避免循环 import)。 */
 export type TenantPluginHttpDispatch = import('./tenant-plugins.ts').TenantPluginHttpResult

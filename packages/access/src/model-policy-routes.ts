@@ -196,6 +196,18 @@ async function catalogValue(deps: AccessDeps): Promise<readonly unknown[]> {
   }
 }
 
+/**
+ * 目录分组 → 同步查能力端口(60 号 §7.3/§8.2 的 tasks 侧消费点)。
+ *
+ * 路由面用 `catalogValue` 异步读一次目录,tasks 的 accept 事务是同步的——装配面因此
+ * 用「最后一次读到的目录」构造本端口并交给 tasks(`modelCatalog` 端口现取面),
+ * 每次读到新目录时重建即可。空目录只做结构校验(未知能力不给硬拒,checkModelCapability
+ * 口径)。
+ */
+export function modelCatalogPortOf(groups: readonly unknown[]): ModelCatalogPortShape {
+  return catalogPortOf(groups)
+}
+
 /** 选择器视图:按 provider 分组(保留目录原始顺序)。 */
 function catalogGroupsOf(groups: readonly unknown[]): CatalogGroupView[] {
   const byProvider = new Map<string, Array<CatalogGroupView['models'][number]>>()
