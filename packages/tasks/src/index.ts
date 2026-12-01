@@ -73,6 +73,18 @@ export { WorkerSlots } from './executor/slots.ts'
 export {
   cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet,
 } from './executor/background.ts'
+// 60 号 WP3/§9.2:产物目录的账号域解析(worker→本 Ticket、子代理→父 Ticket、独立会话→
+// 账号工作区;失败一律显式错误不写文件)。
+export {
+  ArtifactResolver, artifactFailureMessage, isAbsoluteArtifactPath,
+  type ArtifactKind, type ArtifactPorts, type ArtifactResolution, type ArtifactResolutionFailure,
+} from './executor/artifacts.ts'
+// 60 号 WP3/§9.3:产物读写路径守卫——owner + withinRoot(realpath 判软链,`../` 与
+// 前缀相似目录同样拒绝;文件链接只是定位符不是权限凭证)。
+export {
+  assertOwner, assertWithinRoot, assertWritableWithinRoot, pathGuardMessage,
+  type OwnerGuard, type PathGuard, type PathGuardFailure,
+} from './executor/path-guard.ts'
 // R4 工单工作区与 R2 分层门禁(35 号 A15;24 §5.5-R4/R2、24a A2 拍板):`.ticket/<id>/` 布局
 // 与主 Session 读文件面、deliverable 结构校验(每单必跑)与金集 replay 抽样(replay 面经端口,
 // glue 适配 @eterna/evolve gates)、Mandate 执行契约条款(「ready=门禁通过」不可自述绕过)。
