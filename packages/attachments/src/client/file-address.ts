@@ -17,8 +17,8 @@ function encodeSegment(segment: string): string {
  * 构造某个会话下、某个绝对路径的文件地址。
  *
  * 与上游 `fileAddressFor(sessionId, cwd, absolutePath)` 在「路径在 cwd 之外」时的
- * 结果一致:段落里保留绝对路径(前导 `/` 成为空的首段),`parseFileAddress` 会把它
- * 还原成 `/data/...` 的绝对路径。
+ * 结果一致:段落里保留绝对路径(前导 `/` 成为空的首段),`parseFileAddress` 解码后
+ * 得到原始的标准绝对路径。
  * @param sessionId - 会话标识。
  * @param absolutePath - 宿主绝对路径(POSIX 或 Windows 均可)。
  * @returns `dsh-resource://file/session/<sid>/<path>`。
