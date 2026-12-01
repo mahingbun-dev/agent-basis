@@ -77,6 +77,8 @@ import { policyVersion } from './policy/version.ts'
 import { createTasksSettingsFace, type TasksSettingsFace } from './policy/face.ts'
 import { createModelPolicyFace, type ModelPolicyFace } from './policy/model-policy-face.ts'
 import type { AccountModelPolicy } from './session/model-policy-store.ts'
+import { accountDirectoryFromContext, ACCOUNTS_SERVICE_ID } from './session/account-directory.ts'
+import { defineMultiAccountTasksPlugin } from './multi-plugin.ts'
 import type { JointSides } from './policy/save.ts'
 import { activeTicketsFace, ACTIVE_TICKETS_SECTION_NAME, type ActiveTicketsSection } from './session/sections.ts'
 import { TasksRealmRouter } from './store/realm.ts'
@@ -1183,6 +1185,11 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
 }
 
 /** tasks 插件配置(TasksOptions 全量透传给 createTasks;glue 层按部署注入 realm/dirOf/端口)。 */
+/** 宿主 logger 机会读取(sessionHostFromContext 同款结构面;缺席静默)。 */
+function loggerFor(ctx: Context): { readonly info?: (...args: unknown[]) => void } | undefined {
+  return (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
+}
+
 export type TasksPluginConfig = TasksOptions
 
 /**
@@ -1215,9 +1222,56 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
       // 解析成功即整栈装配;stopped 防关停竞态;显式 config.sessionHost 无需等待。
       let stopped = false
       let disposeTasks: (() => void) | undefined
+      /** 单账号已装配 → 后到的多账号切换(每宿主一次;服务缺席时永不触发)。 */
+      let armedSwitch = false
+      const armMultiAccountSwitch = (): void => {
+        if (armedSwitch) return
+        armedSwitch = true
+        const inject = (ctx as unknown as {
+          readonly inject?: (deps: readonly string[], callback: (inner: Context) => void) => unknown
+        }).inject
+        if (typeof inject !== 'function') return
+        // 子 fiber:服务就绪才回调(access 缺席的部署永不回调 = 保持单账号,零副作用)。
+        inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
+          if (stopped) return
+          const directory = accountDirectoryFromContext(inner)
+          if (directory === undefined) return
+          // 先撤单账号装配(上游 ctx 服务与工具/section 全部反注册),再装多账号。
+          // 顺序不可换:两个形态都用 TASKS_SERVICE_ID provide,并存会让工具面重复注册。
+          disposeTasks?.()
+          disposeTasks = undefined
+          const multi = defineMultiAccountTasksPlugin(config)
+          disposeTasks = multi.apply(ctx, config)
+          loggerFor(ctx).info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+        })
+      }
       const bootTasks = (): void => {
         // inject 已声明(见 defineTasksPlugin):apply 时点五服务+宿主面均就绪,无需重试。
         if (stopped) return
+        // ★多账号形态自派生(60 号 WP8 接线,2026-12-01):access 的账号目录服务
+        // (`eternaAccounts`)在位时,本行自动切到 defineMultiAccountTasksPlugin——同一模板行
+        // 在 base(无该服务)与 super(多租户)两形态通用,部署面零改动。
+        //
+        // 为什么不做成模板里换 name:super 模板与 profiles 清单是两份真源(双清单陷阱),
+        // 而「access 账号目录服务在不在」本身就是最准的形态判据——单账号部署没有该服务。
+        //
+        // ★时序(2026-12-01 实测):access 在 apply 内异步 provide,bootTasks早于它就绪时
+        // reflect 读不到 → 会误判成单账号并**永久**停在单账号(多账号能力静默不启用)。
+        // 故用 `ctx.inject(['eternaAccounts'], ...)` 子 fiber 等它就绪再决定形态:服务出现
+        // 就切多账号(先撤单账号装配),始终不出现则保持单账号(单账号部署的正常结果)。
+        //
+        // 显式 config.sessionHost(测试/自定义装配)不参与多账号:账号隔离依赖宿主真实会话面,
+        // 假会话面下按账号建 runtime 只会造出无法回收的空实例。
+        if (config.sessionHost === undefined) {
+          const directory = accountDirectoryFromContext(ctx)
+          if (directory !== undefined) {
+            const multi = defineMultiAccountTasksPlugin(config)
+            disposeTasks = multi.apply(ctx, config)
+            return
+          }
+          // 服务尚未就绪:先按单账号装配保证 boot 即刻可用;服务到位后由子 fiber 切多账号。
+          armMultiAccountSwitch()
+        }
         const derived = config.sessionHost === undefined ? sessionHostFromContext(ctx) : undefined
         // ★channels 投递面自派生(★A1 回执接线,2026-11-19):glue 未显式注入 config.channels
         // 时,自宿主 ctx 机会读取 channels 服务束(channels-delivery.ts 结构端口,双路反射
