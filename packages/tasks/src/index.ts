@@ -115,6 +115,13 @@ export {
   type ModelChoice, type ModelPolicyDocument, type ModelResolution, type ModelRole, type ResolvedModel,
   type RolePolicy,
 } from './session/model-policy.ts'
+// 60 号 WP5:账号模型策略的账号域持久化(`<工作区>/.eterna/model-policy.json`,CAS 原子写)
+// 与内存快照/装配面解析器(Engine 的同步事务只吃快照,不在事务里读盘)。
+export {
+  AccountModelPolicy, MODEL_POLICY_FILE, executionModelResolver, loadModelPolicy, modelPolicyPath,
+  readModelPolicy, saveModelPolicy,
+  type ModelPolicySaveResult,
+} from './session/model-policy-store.ts'
 
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、

@@ -54,7 +54,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Engine } from './core/engine.ts'
-import type { DomainEvent, EffortTier, EngineForMainSession, Executor, SourceScope, Thread, Ticket, Trigger } from './core/index.ts'
+import type { DomainEvent, EffortTier, EngineForMainSession, ExecutionModelSnapshot, Executor, SourceScope, Thread, Ticket, Trigger } from './core/index.ts'
 import { Effects, HealthBoard, type Health, type HealthEntry } from './effects/effects.ts'
 import { channelsDeliveryFromContext } from './effects/channels-delivery.ts'
 import { Outbox, type ChannelsDelivery } from './effects/outbox.ts'
@@ -289,6 +289,14 @@ export interface TasksOptions {
    * 与 Mandate 执行契约;声明缺席 = 工单不带档,预算守卫不设分档上限(内核不发明默认档)。
    */
   readonly effort?: EffortTier
+  /**
+   * ★60 号 WP5(60 §7.1/§8.2):账号模型策略端口——accept 时按 (workType, effort) 解析并
+   * 冻结 `Execution.model`。**缺席 = 不冻结快照**(单账号旧部署与测试裸宿主的形态,
+   * launch 行为与改造前完全一致)。文档真值在 `<账号工作区>/.eterna/model-policy.json`
+   * (见 session/model-policy-store.ts),装配面用 AccountModelPolicy + 自己的模型目录
+   * (access modelCatalog)实现本端口,二者都归上层,本包不 import access。
+   */
+  readonly resolveExecutionModel?: (workType: string, effort: string | undefined) => ExecutionModelSnapshot | { readonly error: string }
   /**
    * D1 subagent_policies(24a 拍板记录·D1;26 §4.1 worker 段;35 号 A18):worker 声明段的
    * `subagent_policies` 消费面(types seam,**不预设 YAML 格式**——26 §7-1 schema 待拍板,
@@ -875,6 +883,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
       sessions,
       closing: (): boolean => lifetime.signal.aborted,
       paused: (): boolean => store.settings().paused,
+      ...(options.resolveExecutionModel !== undefined ? { resolveModel: options.resolveExecutionModel } : {}),
       ...(options.sourceLink !== undefined ? { sourceLink: options.sourceLink } : {}),
       ...(options.repliedTo !== undefined ? { repliedTo: options.repliedTo } : {}),
     })
