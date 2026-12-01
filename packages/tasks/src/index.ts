@@ -60,7 +60,7 @@ export { Outbox as ChannelOutbox, type ChannelsDelivery, type OutboxHost } from 
 // ensure/prompt/promptedId/relay/holds 投递面。
 export {
   DshExecutor, batchLine, batchOf, inputMessage, inputResource, resultRelay, sourceTrigger,
-  ticketExecution, ticketOfSession, transient, triggerMessage, workerSessionId,
+  ticketExecution, ticketOfSession, transient, triggerMessage, workerSessionId, workerSessionOwner,
   type ExecutorHost,
 } from './executor/dsh.ts'
 export { WorkerSlots } from './executor/slots.ts'
@@ -108,6 +108,12 @@ export {
   type AccountContext, type AccountDirectory, type AccountResolution, type AccountResolutionFailure,
   type EnsureMasterResult, type MasterLedger, type MasterRecord,
 } from './session/account.ts'
+// 60 号 WP1-b(§5.2):账号 runtime 管理器——单次装配、按账号惰性建实例(并发共享
+// in-flight、失败不缓存、显式回收可重建、disposeAll 逆序且跳过活动账号)。
+export {
+  AccountRuntimeError, AccountRuntimeManager,
+  type AccountRuntimeHandle, type AccountRuntimeManagerOptions, type AccountRuntimeStats,
+} from './session/account-runtime.ts'
 // 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
 export {
   WorkerProfileRegistry, capabilityCatalog, capabilitySection, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
