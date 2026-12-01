@@ -11,7 +11,7 @@ import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
 import { createTenantPluginLoader, type TenantPluginToolsFace } from '../src/tenant-plugins.ts'
-import { personalPluginId, type UserPluginLoader } from '../src/user-plugins.ts'
+import { personalPluginId, pluginDisplayMeta, readPluginDetail, type UserPluginLoader } from '../src/user-plugins.ts'
 
 describe('P4-T6:个人插件记账(id 前缀与目录钳制)', () => {
   it('personalPluginId:合法名生成 user:account:name;非法名(含 / 空)undefined', () => {
@@ -313,5 +313,159 @@ describe('T6:装载器接入后的端点即时语义', () => {
     const final = (listFinal.result as { value?: { items?: Array<{ promoted?: boolean; promotePending?: boolean }> } }).value?.items?.[0]
     expect(final?.promoted).toBe(true)
     expect(final?.promotePending).toBeUndefined()
+  })
+})
+
+/**
+ * 插件显示元数据(2026-12-01):图标 / 中文标题 / 详情正文。
+ *
+ * 缺陷背景:个人与转内置插件此前从不读 manifest 的 icon 与 locale,卡片一律画
+ * 同一枚通用拼图;详情页更是完全没有。本组测试钉住三层行为:
+ * ① 元数据优先级(zh → en → package.json)与上游 readPluginMeta 同形状;
+ * ② icon 的安全面(越界 / 超限 / 类型不符一律省略,而不是抛错让插件不可用);
+ * ③ 反向路径——什么都没有的插件仍能装载、卡片回落到通用图标,详情回落到 description。
+ */
+describe('插件显示元数据:icon / locale 标题 / 详情正文', () => {
+  let dir: string
+
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'eterna-plugin-meta-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  /** 写一个最小插件目录(manifest 字段由调用方决定)。 */
+  function writePkg(root: string, manifest: Record<string, unknown>): string {
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fixture', version: '0.0.0', type: 'module', main: 'index.js', ...manifest }))
+    writeFileSync(join(root, 'index.js'), 'export function apply() {}')
+    return root
+  }
+
+  function writeLocale(root: string, language: string, meta: Record<string, unknown>): void {
+    mkdirSync(join(root, 'locale'), { recursive: true })
+    writeFileSync(join(root, 'locale', `${language}.json`), JSON.stringify({ meta }))
+  }
+
+  const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36"><circle cx="18" cy="18" r="9"/></svg>'
+
+  it('zh 优先,en 次之,最后回落 package.json 的 description', () => {
+    const pkg = writePkg(join(dir, 'a'), { description: '清单里的原始描述' })
+    writeLocale(pkg, 'en', { title: 'English title', description: 'English description' })
+    writeLocale(pkg, 'zh', { title: '中文标题', description: '中文说明' })
+    expect(pluginDisplayMeta(pkg)).toMatchObject({ title: '中文标题', description: '中文说明' })
+
+    const enOnly = writePkg(join(dir, 'b'), { description: '清单里的原始描述' })
+    writeLocale(enOnly, 'en', { title: 'English only', description: 'English description' })
+    expect(pluginDisplayMeta(enOnly)).toMatchObject({ title: 'English only', description: 'English description' })
+
+    const bare = writePkg(join(dir, 'c'), { description: '只有清单描述' })
+    expect(pluginDisplayMeta(bare)).toStrictEqual({ description: '只有清单描述' })
+  })
+
+  it('icon 读成 data URL;相对路径按 manifest 目录解析', () => {
+    const pkg = writePkg(join(dir, 'icon'), { icon: 'icon.svg' })
+    writeFileSync(join(pkg, 'icon.svg'), SVG)
+    const meta = pluginDisplayMeta(pkg)
+    expect(meta.icon?.startsWith('data:image/svg+xml;base64,')).toBe(true)
+    expect(Buffer.from(meta.icon?.split(',')[1] ?? '', 'base64').toString('utf8')).toBe(SVG)
+  })
+
+  it('反向:icon 越界 / 绝对路径 / 类型不符 / 超大 一律省略(不抛错)', () => {
+    // 子目录里的图标 + ../ 逃逸(指向目录外真实文件)
+    const holder = join(dir, 'escape')
+    mkdirSync(holder, { recursive: true })
+    writeFileSync(join(holder, 'outside.svg'), SVG)
+    const escaping = writePkg(join(holder, 'pkg'), { icon: '../outside.svg' })
+    expect(pluginDisplayMeta(escaping).icon).toBeUndefined()
+
+    const absolute = writePkg(join(dir, 'abs'), { icon: join(dir, 'abs', 'icon.svg') })
+    writeFileSync(join(dir, 'abs', 'icon.svg'), SVG)
+    expect(pluginDisplayMeta(absolute).icon).toBeUndefined()
+
+    const wrongType = writePkg(join(dir, 'type'), { icon: 'icon.gif' })
+    writeFileSync(join(dir, 'type', 'icon.gif'), 'GIF89a')
+    expect(pluginDisplayMeta(wrongType).icon).toBeUndefined()
+
+    const tooBig = writePkg(join(dir, 'big'), { icon: 'icon.svg' })
+    writeFileSync(join(dir, 'big', 'icon.svg'), 'x'.repeat(256 * 1024 + 1))
+    expect(pluginDisplayMeta(tooBig).icon).toBeUndefined()
+
+    // 声明了但文件不存在:同样只是省略,插件本身仍可用
+    const missing = writePkg(join(dir, 'missing'), { icon: 'nope.svg' })
+    expect(pluginDisplayMeta(missing).icon).toBeUndefined()
+  })
+
+  it('详情正文:meta.detail 优先 → docs/DETAIL.md → DETAIL.md → README.md → 回落 manifest', () => {
+    // ① locale 的 meta.detail 指到一个自定义文件
+    const byDetail = writePkg(join(dir, 'd1'), {})
+    writeLocale(byDetail, 'zh', { title: '详', detail: 'docs/CUSTOM.md' })
+    mkdirSync(join(byDetail, 'docs'), { recursive: true })
+    writeFileSync(join(byDetail, 'docs', 'CUSTOM.md'), '# 自定义正文')
+    expect(readPluginDetail(byDetail)).toMatchObject({ markdown: '# 自定义正文', origin: 'detail' })
+
+    // ② 没有 meta.detail 时走约定位置 docs/DETAIL.md
+    const byConvention = writePkg(join(dir, 'd2'), {})
+    mkdirSync(join(byConvention, 'docs'), { recursive: true })
+    writeFileSync(join(byConvention, 'docs', 'DETAIL.md'), '# 约定正文')
+    writeFileSync(join(byConvention, 'README.md'), '# README(应被 docs/DETAIL.md 压过)')
+    expect(readPluginDetail(byConvention)).toMatchObject({ markdown: '# 约定正文', origin: 'convention' })
+
+    // ③ 只有 README 时用 README
+    const byReadme = writePkg(join(dir, 'd3'), {})
+    writeFileSync(join(byReadme, 'README.md'), '# README 正文')
+    expect(readPluginDetail(byReadme)).toMatchObject({ markdown: '# README 正文', origin: 'readme' })
+
+    // ④ 反向:什么都没有 → markdown 空、origin=manifest,界面回落 description 而不是空白
+    const bare = writePkg(join(dir, 'd4'), { description: '清单兜底说明' })
+    expect(readPluginDetail(bare)).toStrictEqual({ description: '清单兜底说明', markdown: '', origin: 'manifest' })
+  })
+
+  it('反向:meta.detail 越界或指向不存在的文件 → 跳过,继续按约定顺序回落', () => {
+    const escaping = writePkg(join(dir, 'e1'), {})
+    mkdirSync(join(dir, 'e1', 'docs'), { recursive: true })
+    writeFileSync(join(dir, 'e1', 'docs', 'DETAIL.md'), '# 约定正文')
+    writeLocale(escaping, 'zh', { detail: '../outside.md' })
+    writeFileSync(join(dir, 'outside.md'), '# 越界正文')
+    expect(readPluginDetail(escaping)).toMatchObject({ markdown: '# 约定正文', origin: 'convention' })
+
+    const missing = writePkg(join(dir, 'e2'), { description: '兜底' })
+    writeLocale(missing, 'zh', { detail: 'docs/NOT-THERE.md' })
+    expect(readPluginDetail(missing)).toMatchObject({ markdown: '', origin: 'manifest' })
+  })
+
+  it('详情 RPC 的权限:个人仅属主、共享仅 admin', async () => {
+    const store = new UserStore(join(dir, 'users.db'))
+    const routes = new Map<string, { fetch: (request: Request) => Promise<Response> }>()
+    const session = new SessionService(Buffer.from('meta-secret-meta-secret'))
+    const root = join(dir, 'workspaces')
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8', role: 'admin' })
+    const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8' })
+    const aliceId = alice.user.id
+    const bobId = bob.user.id
+    try {
+      const pkg = writePkg(join(root, 'alice', 'plugins', 'hello'), { description: '属主插件' })
+      mkdirSync(join(pkg, 'docs'), { recursive: true })
+      writeFileSync(join(pkg, 'docs', 'DETAIL.md'), '# 属主正文')
+      const registry: TenantFetchRegistry = { register: (route) => { routes.set(route.path, route); return () => Promise.resolve() } }
+      registerTenantGuards({ store, session, reflect: { get: () => undefined }, tenantRoot: root, audit: () => {} }, { fetch: registry })
+      const as = async (uid: number): Promise<Record<string, unknown>> => {
+        const handler = routes.get('/api/my-plugins/detail')
+        if (handler === undefined) throw new Error('route missing')
+        const res = await handler.fetch(new Request('http://app.local/api/my-plugins/detail', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: `eterna_session=${session.issue({ userId: uid, passwordVersion: store.getUserById(uid)?.passwordVersion ?? 1 })}` },
+          body: JSON.stringify({ type: 'client-request', rpcId: 't1', method: '/api/my-plugins/detail', payload: { args: { request: { pluginId: 'user:alice:hello' } } } }),
+        }))
+        return JSON.parse(await res.text()) as Record<string, unknown>
+      }
+      // alice 装了插件才属主可读——先记一行(userPluginsOfOwner 的数据源)
+      store.recordUserPlugin(aliceId, 'user:alice:hello', pkg, true)
+      const owner = await as(aliceId)
+      expect((owner.result as { ok?: boolean }).ok).toBe(true)
+      expect((owner.result as { value?: { markdown?: string } }).value?.markdown).toBe('# 属主正文')
+      // 他人:拒绝帧(成功失败同为 HTTP 200,判 result.ok)
+      const stranger = await as(bobId)
+      expect((stranger.result as { ok?: boolean }).ok).toBe(false)
+    } finally {
+      store.close()
+    }
   })
 })

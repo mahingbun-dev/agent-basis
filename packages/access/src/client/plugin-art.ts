@@ -22,6 +22,14 @@ export type PluginArtName =
   | 'expert'
   | 'media'
   | 'plugin'
+  // 2026-12-01:登记册 19 项补齐——此前 PLUGIN_META 只有 13 项,缺的 6 项在
+  // 「恒灵插件」页签画成空图标块、说明退回技术 id(用户实测截图)。
+  | 'stats'
+  | 'adviser'
+  | 'mobile'
+  | 'eval'
+  | 'presence'
+  | 'attachment'
 
 const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
   governance: [
@@ -112,6 +120,60 @@ const ART: Readonly<Record<PluginArtName, readonly IconPrimitive[]>> = {
     { tag: 'path', attrs: { d: 'M9 8.5h5.5a2.5 2.5 0 0 1 5 0H25a1.5 1.5 0 0 1 1.5 1.5v4.5a2.5 2.5 0 0 1 0 5V25a1.5 1.5 0 0 1-1.5 1.5h-5a2.5 2.5 0 0 0-5 0H9A1.5 1.5 0 0 1 7.5 25v-5.5a2.5 2.5 0 0 0 0-5V10A1.5 1.5 0 0 1 9 8.5z' } },
     { tag: 'path', attrs: { d: 'M19.5 8.5a2.5 2.5 0 0 0-5 0', stroke: 'var(--et-accent)' } },
     { tag: 'circle', attrs: { cx: 22, cy: 18.5, r: 2.4, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 用量统计(2026-12-01 补):三根不等高柱 + 基线(与界面图标 chart 同构),
+     强调色落在最高的中柱顶——只点一处「当前口径」。 */
+  stats: [
+    { tag: 'path', attrs: { d: 'M7 28h22' } },
+    { tag: 'path', attrs: { d: 'M11.5 28V20M18 28V12M24.5 28v-5' } },
+    { tag: 'rect', attrs: { x: 15.4, y: 8, width: 5.2, height: 5.2, rx: 1.6, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 参谋面板(2026-12-01 补):对话气泡 + 右下参谋节点(只读旁听、结论回写)。
+     气泡尾在左下 = 旁路而非主线的语义;节点用强调色。 */
+  adviser: [
+    { tag: 'rect', attrs: { x: 6, y: 7, width: 21, height: 14, rx: 3.3 } },
+    { tag: 'path', attrs: { d: 'M11.5 21v6l6-5' } },
+    { tag: 'path', attrs: { d: 'M11 12.5h11M11 16.5h6.5' } },
+    { tag: 'circle', attrs: { cx: 26, cy: 26, r: 5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'path', attrs: { d: 'M26 23.6v4.8M23.6 26h4.8', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 移动端适配(2026-12-01 补):机身 + 底部导航条(三个点位),强调色落中间
+     当前页——对应 shell.bottom 底部导航的真实形态。 */
+  mobile: [
+    { tag: 'rect', attrs: { x: 10.5, y: 5, width: 15, height: 26, rx: 3.6 } },
+    { tag: 'path', attrs: { d: 'M14.5 9.5h7' } },
+    { tag: 'circle', attrs: { cx: 15, cy: 25.5, r: 1.7 } },
+    { tag: 'circle', attrs: { cx: 18, cy: 25.5, r: 1.7, fill: 'var(--et-accent)', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 21, cy: 25.5, r: 1.7 } },
+  ],
+
+  /* 实时评测(2026-12-01 补):清单三行 + 右侧勾选节点(规则指标零模型成本
+     判定「通过」);行线与勾形成「逐条核验」的读法。 */
+  eval: [
+    { tag: 'path', attrs: { d: 'M8 11.5h11M8 18h9M8 24.5h7' } },
+    { tag: 'path', attrs: { d: 'M22.5 9h6.5M22.5 14h6.5', opacity: 0.35 } },
+    { tag: 'circle', attrs: { cx: 25, cy: 24, r: 5, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+    { tag: 'path', attrs: { d: 'M22.8 24.2l1.7 1.7 2.8-3.4', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 会话协作(2026-12-01 补):两个交叠的会话环 + 中央连接点——花名册/重叠
+     告警的语义是「两两之间」。交叠区不描弧(弧标志位在 36 网格上易画歪),
+     改用「两环 + 强调点」:点落在两圆心连线中点,读作「两条会话接上了」。 */
+  presence: [
+    { tag: 'circle', attrs: { cx: 14, cy: 18, r: 8.5 } },
+    { tag: 'circle', attrs: { cx: 22, cy: 18, r: 8.5, opacity: 0.55 } },
+    { tag: 'circle', attrs: { cx: 18, cy: 18, r: 3.4, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
+  ],
+
+  /* 附件入口(2026-12-01 补):回形针(输入框工具行「附件」按钮本体)。
+     两段半圆 U 弯的弦长 = 直径(6 与 4),sweep=1 在 y 轴向下的画布里为
+     顺时针——底弯向下、内弯向上,几何可逐段核对;强调色落内臂尾端。 */
+  attachment: [
+    { tag: 'path', attrs: { d: 'M22 8V25A3 3 0 0 1 16 25V14A2 2 0 0 1 20 14V22' } },
+    { tag: 'circle', attrs: { cx: 20, cy: 23.6, r: 1.7, fill: 'var(--et-accent-soft)', stroke: 'var(--et-accent)' } },
   ],
 }
 

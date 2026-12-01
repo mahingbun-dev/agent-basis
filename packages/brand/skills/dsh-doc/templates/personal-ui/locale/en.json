@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Greeting panel",
+    "description": "Personal UI plugin example: a hello tool, its data face, and a settings section.",
+    "detail": "docs/DETAIL.md"
+  }
+}

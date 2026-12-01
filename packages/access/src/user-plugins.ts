@@ -20,10 +20,11 @@
  * - 转内置补完=审批通过/直转后共享行记账+全局 mount(即刻全员可用,零重启)。
  */
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, extname, join, resolve, sep } from 'node:path'
 import type { TenantDeps } from './tenant.ts'
 import { userRootFor } from './tenant.ts'
 import type { ApprovalFlow } from './approvals.ts'
+import { withinRoot } from './within-root.ts'
 
 /** 个人插件登记端点前缀(access 守卫路由,cookie 判归属)。 */
 export const USER_PLUGINS_PREFIX = '/api/my-plugins'
@@ -127,19 +128,161 @@ export function personalPluginDir(userRoot: string, dirName: string): string | u
   return dir
 }
 
-/**
- * 读 manifest 的展示摘要(2026-11-30):「我的插件」卡片说明行数据源。
- * 只读 `description` 一个字段,读不到就省略——卡片回落显示工具名/目录,不编造。
- */
-function manifestDescription(dir: string): string | undefined {
+/** 展示元数据上限与允许的图标类型(与上游 dsh-app-boot 的 readPluginMeta 同口径)。 */
+const MAX_ICON_BYTES = 256 * 1024
+const MAX_DETAIL_BYTES = 64 * 1024
+const ICON_MEDIA_TYPES: ReadonlyMap<string, string> = new Map([
+  ['.svg', 'image/svg+xml'], ['.png', 'image/png'], ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'], ['.webp', 'image/webp'],
+])
+
+/** 个人插件的显示元数据:卡片标题/说明行 + 图标 + 详情正文的文件名。 */
+export interface PluginDisplayMeta {
+  readonly title?: string
+  readonly description?: string
+  /** manifest `icon` 的 data URL(绝对/越界/超限/类型不符时省略)。 */
+  readonly icon?: string
+  /** `locale/<lang>.json` 的 `meta.detail`,相对包根(`/` 分隔,不得越界)。 */
+  readonly detail?: string
+}
+
+function readJsonObject(file: string): Record<string, unknown> | undefined {
   try {
-    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as unknown
-    if (typeof manifest !== 'object' || manifest === null) return undefined
-    const description = (manifest as Record<string, unknown>).description
-    return typeof description === 'string' && description !== '' ? description : undefined
+    const value = JSON.parse(readFileSync(file, 'utf8')) as unknown
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
   } catch {
     return undefined
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
+}
+
+/** `locale/<lang>.json` 的 `meta` 面(与上游导出形状一致:`{ meta: { title, description, detail } }`)。 */
+function localeMeta(dir: string, language: string): { title?: string; description?: string; detail?: string } | undefined {
+  const parsed = readJsonObject(join(dir, 'locale', `${language}.json`))
+  if (parsed === undefined) return undefined
+  const meta = parsed.meta
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined
+  const fields = meta as Record<string, unknown>
+  const title = nonEmptyString(fields.title)
+  const description = nonEmptyString(fields.description)
+  const detail = nonEmptyString(fields.detail)
+  if (title === undefined && description === undefined && detail === undefined) return undefined
+  return {
+    ...(title === undefined ? {} : { title }),
+    ...(description === undefined ? {} : { description }),
+    ...(detail === undefined ? {} : { detail }),
+  }
+}
+
+/**
+ * 读 manifest `icon` 成 data URL(2026-12-01:三渠道插件都要有图标)。
+ *
+ * 与上游 `readPluginMeta` 同口径:相对 manifest 目录、真实路径必须仍在插件目录内
+ * (防 `../` 与 symlink 逃逸)、仅 svg/png/jpeg/webp、≤256 KiB。任一不符即省略
+ * ——卡片回落通用拼图,**不抛错**(图标缺失不该让插件不可用)。
+ */
+function manifestIcon(dir: string, value: unknown): string | undefined {
+  const icon = nonEmptyString(value)
+  if (icon === undefined) return undefined
+  // 绝对路径与带 scheme 的值一律拒(上游同款判定)。
+  if (icon.startsWith('/') || /^[A-Za-z][A-Za-z\d+.-]*:/u.test(icon)) return undefined
+  const target = resolve(dir, icon)
+  // realpath 双解析:插件目录内指向外部(或反之)的 symlink 都按真实位置判归属。
+  if (!withinRoot(target, dir)) return undefined
+  const mediaType = ICON_MEDIA_TYPES.get(extname(target).toLowerCase())
+  if (mediaType === undefined) return undefined
+  try {
+    const stat = statSync(target)
+    if (!stat.isFile() || stat.size > MAX_ICON_BYTES) return undefined
+    const bytes = readFileSync(target)
+    if (bytes.length > MAX_ICON_BYTES) return undefined
+    return `data:${mediaType};base64,${bytes.toString('base64')}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读插件的显示元数据(2026-12-01)。
+ *
+ * 字段优先级与上游 `readPluginMeta` 同形状,保证个人插件日后转内置/发布成 bundle
+ * 时同一份 locale 直接被上游消费:
+ *   ① `locale/zh.json` → `locale/en.json` 的 `meta.{title,description}`;
+ *   ② 回落 `package.json` 的 `description`(title 无 manifest 字段,故只在 locale 里有);
+ *   ③ icon 只认 `package.json` 的 `icon`(不猜 `./icon` 导出,个人插件无 exports 面)。
+ *
+ * 读不到就省略对应字段——卡片回落工具名/目录,不编造。
+ */
+export function pluginDisplayMeta(dir: string): PluginDisplayMeta {
+  const manifest = readJsonObject(join(dir, 'package.json')) ?? {}
+  const zh = localeMeta(dir, 'zh')
+  const en = localeMeta(dir, 'en')
+  const title = zh?.title ?? en?.title
+  const description = zh?.description ?? en?.description ?? nonEmptyString(manifest.description)
+  const detail = zh?.detail ?? en?.detail
+  const icon = manifestIcon(dir, manifest.icon)
+  return {
+    ...(title === undefined ? {} : { title }),
+    ...(description === undefined ? {} : { description }),
+    ...(icon === undefined ? {} : { icon }),
+    ...(detail === undefined ? {} : { detail }),
+  }
+}
+
+/** 详情正文的读取结果(origin 标明正文来自哪个文件,便于界面提示如何补全)。 */
+export interface PluginDetailRead {
+  readonly title?: string
+  readonly description?: string
+  readonly markdown: string
+  /** `detail` = locale 的 meta.detail 指向的文件;`convention` = docs/DETAIL.md 等;`readme`;`manifest`。 */
+  readonly origin: 'detail' | 'convention' | 'readme' | 'manifest'
+}
+
+/** 读一个目录里的 Markdown(限 MAX_DETAIL_BYTES;越界/缺失/不可读一律 undefined)。 */
+function readMarkdownFile(dir: string, rel: string): string | undefined {
+  const target = resolve(dir, rel)
+  if (!withinRoot(target, dir)) return undefined
+  try {
+    const stat = statSync(target)
+    if (!stat.isFile() || stat.size > MAX_DETAIL_BYTES) return undefined
+    return readFileSync(target, 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读插件的详情正文(2026-12-01)。
+ *
+ * 查找顺序刻意与上游 `readPackageDocument` 对齐,使个人插件日后转内置/发布成
+ * bundle 时同一份文件直接被上游消费:
+ *   ① locale 的 `meta.detail` 指向的文件(非法/越界则跳过,不报错)
+ *   ② `docs/DETAIL.md` → `DETAIL.md`(本部署给个人插件的约定位置)
+ *   ③ `README.md` / `readme.md`
+ *   ④ 都没有 → `markdown: ''`,界面回落 manifest 的 description
+ */
+export function readPluginDetail(dir: string): PluginDetailRead {
+  const meta = pluginDisplayMeta(dir)
+  const base = {
+    ...(meta.title === undefined ? {} : { title: meta.title }),
+    ...(meta.description === undefined ? {} : { description: meta.description }),
+  }
+  if (meta.detail !== undefined) {
+    const markdown = readMarkdownFile(dir, meta.detail)
+    if (markdown !== undefined) return { ...base, markdown, origin: 'detail' }
+  }
+  for (const rel of ['docs/DETAIL.md', 'docs/DETAIL.zh.md', 'DETAIL.md']) {
+    const markdown = readMarkdownFile(dir, rel)
+    if (markdown !== undefined) return { ...base, markdown, origin: 'convention' }
+  }
+  for (const rel of ['README.md', 'readme.md']) {
+    const markdown = readMarkdownFile(dir, rel)
+    if (markdown !== undefined) return { ...base, markdown, origin: 'readme' }
+  }
+  return { ...base, markdown: '', origin: 'manifest' }
 }
 
 /** 审批流依赖(T7;可选——缺席降级:转内置申请不可用,个人插件不受影响)。 */
@@ -216,7 +359,9 @@ export function registerUserPluginRoutes(
       .map(a => (a.payload as { pluginId?: string } | null)?.pluginId ?? '') ?? [])
     const items = rows.map((row) => {
       const state = loader?.stateOf(row.pluginId)
-      const description = manifestDescription(row.dir)
+      // 2026-12-01:title/description/icon 一并下发——卡片标题用 locale 里的中文名
+      // (缺席才回落 pluginId 名称段),图标走 manifest icon,说明行走 description。
+      const meta = pluginDisplayMeta(row.dir)
       return {
         pluginId: row.pluginId,
         dir: row.dir,
@@ -226,7 +371,7 @@ export function registerUserPluginRoutes(
         withinRoot: row.dir.startsWith(resolve(userRoot, 'plugins') + sep),
         mounted: state?.mounted ?? false,
         tools: state?.tools ?? [],
-        ...(description === undefined ? {} : { description }),
+        ...meta,
         ...(state?.presets === undefined ? {} : { presets: state.presets }),
         ...(state?.skills === undefined ? {} : { skills: state.skills }),
         mountError: state?.error,
@@ -379,18 +524,37 @@ export function registerUserPluginRoutes(
   register(`${USER_PLUGINS_PREFIX}/disable`, (rpcId, args, ctx) => setEnabled(rpcId, ctx, args, false))
   register(`${USER_PLUGINS_PREFIX}/remove`, (rpcId, args, ctx) => remove(rpcId, ctx, args))
   register(`${USER_PLUGINS_PREFIX}/scan`, (rpcId, _args, ctx) => scan(rpcId, ctx))
+  // 详情正文(2026-12-01):与上游 bundle 详情同一份文件约定,读插件目录里的
+  // docs/DETAIL.md → DETAIL.md → README.md,回落 manifest 的 description。
+  // 权限沿用现有语义:个人=仅属主;共享=admin(与 shared/list 同一守卫)。
+  register(`${USER_PLUGINS_PREFIX}/detail`, (rpcId, args, ctx) => {
+    const request = args.request as { pluginId?: string; scope?: string } | undefined
+    const pluginId = typeof request?.pluginId === 'string' ? request.pluginId : ''
+    if (pluginId === '') return deniedFrame(rpcId, '缺少插件 id')
+    const shared = request?.scope === 'shared'
+    let dir: string | undefined
+    if (shared) {
+      if (approvalDeps === undefined || !approvalDeps.isAdmin(ctx.userId)) return deniedFrame(rpcId, '仅管理员可查看共享插件详情')
+      dir = store.sharedPlugins().find(row => row.pluginId === pluginId)?.dir
+    } else {
+      if (store.userPluginOwner(pluginId) !== ctx.userId) return deniedFrame(rpcId, '插件不存在或不属于你')
+      dir = store.userPluginsOfOwner(ctx.userId).find(row => row.pluginId === pluginId)?.dir
+    }
+    if (dir === undefined || !existsSync(dir)) return deniedFrame(rpcId, '插件目录不存在')
+    return okFrame(rpcId, readPluginDetail(dir))
+  })
 
   // ── T6 共享层(转内置产物;admin 启停,热生效)──
   register(`${USER_PLUGINS_PREFIX}/shared/list`, (rpcId, _args, ctx) => {
     if (approvalDeps === undefined || !approvalDeps.isAdmin(ctx.userId)) return deniedFrame(rpcId, '仅管理员可查看共享插件')
     const items = store.sharedPlugins().map((row) => {
       const state = loader?.stateOf(row.pluginId, 'shared')
-      const description = manifestDescription(row.dir)
+      const meta = pluginDisplayMeta(row.dir)
       return {
         ...row,
         mounted: state?.mounted ?? false,
         tools: state?.tools ?? [],
-        ...(description === undefined ? {} : { description }),
+        ...meta,
         ...(state?.presets === undefined ? {} : { presets: state.presets }),
         ...(state?.skills === undefined ? {} : { skills: state.skills }),
         mountError: state?.error,

@@ -13,6 +13,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { PluginTabProps, PluginTabUpdate } from '@deepseek-ai/dsh-client-ui-plugin-manager'
 import { ArmedDelete } from './confirm-button.tsx'
 import type { Translate } from './i18n.ts'
+import { PluginDetailView, type PluginDetailSubject } from './plugin-detail.tsx'
 import { PluginArt } from './plugin-meta.tsx'
 import { postRpc } from './rpc.ts'
 import { Switch } from './switch.tsx'
@@ -27,8 +28,12 @@ interface MyPlugin {
   withinRoot: boolean
   mounted: boolean
   tools: string[]
-  /** manifest description(2026-11-30):卡片说明行;缺席时回落工具名/目录。 */
+  /** locale 标题(中文名,2026-12-01);缺席时回落 pluginId 名称段。 */
+  title?: string
+  /** manifest/locale description:卡片说明行;缺席时回落工具名/目录。 */
   description?: string
+  /** manifest icon 的 data URL(2026-12-01;缺席回落通用拼图)。 */
+  icon?: string
   mountError?: string
   /** 客户端半边(装载成功且 manifest 声明 dsh.client)。 */
   ui?: boolean
@@ -79,6 +84,8 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
   // 否则用户以为没点上、再点一次(2026-11-30 用户要求)。
   const [message, setMessage] = useState<{ ok: boolean; text: string }>({ ok: false, text: '' })
   const [busy, setBusy] = useState(false)
+  /** 展开详情的 pluginId(undefined=列表视图;原地替换 + 返回面包屑)。 */
+  const [opened, setOpened] = useState<string | undefined>(undefined)
 
   const refresh = useCallback(async (): Promise<void> => {
     const r = await postRpc('/api/my-plugins/list')
@@ -137,9 +144,10 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     if (item.mounted) return t('plugins.mountedTools').replace('{count}', String(item.tools.length))
     return t('plugins.enabled')
   }
-  // pluginId = user:<账号>:<名称>(user-plugins.ts personalPluginId);卡片标题只取名称,
-  // 与「恒灵插件」卡片「标题=插件名、说明=一句话」的分工一致(技术 id 不上卡片)。
+  // pluginId = user:<账号>:<名称>(user-plugins.ts personalPluginId);卡片标题优先取
+  // locale 的中文 title,其次名称段——技术 id 不上卡片(2026-11-30 用户要求)。
   const titleOf = (item: MyPlugin): string => {
+    if (item.title !== undefined && item.title !== '') return item.title
     const segments = item.pluginId.split(':')
     return segments.length >= 3 ? segments.slice(2).join(':') : item.pluginId
   }
@@ -155,13 +163,20 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
     const pending = item.promotePending === true
     return <li className={promoted ? 'ea-pcard ea-act' : 'ea-pcard'} key={item.pluginId} data-eterna-plugin-row={item.pluginId} data-eterna-plugin-promoted={promoted ? 'true' : undefined} data-eterna-plugin-promote-pending={pending ? 'true' : undefined}>
       <div className="ea-phead">
-        <span className="ea-picon" aria-hidden="true"><PluginArt name="plugin" size={36} /></span>
+        {/* 2026-12-01:manifest icon 优先,缺席回落通用拼图——三类卡片兜底同源。 */}
+        <span className="ea-picon" aria-hidden="true">
+          {item.icon === undefined
+            ? <PluginArt name="plugin" size={36} />
+            : <img className="ea-picon-img" src={item.icon} alt="" width={36} height={36} />}
+        </span>
         <div className="ea-pmain">
           {/* 三行结构与「恒灵插件」卡片同构:标题+徽标行 / 一句话说明 / 轻量元信息
               (装载状态 + 低频「转内置」文字动作)。技术 id 不上卡片——分组头与
               data-eterna-plugin-row 已足以定位,恒灵插件卡片同样不显示 id。 */}
           <div className="ea-ptitle-row">
-            <span className="ea-ptitle">{title}</span>
+            <button type="button" className="ea-ptitle-btn"
+              aria-label={`${t('plugins.viewDetail')}:${title}`}
+              onClick={() => { setOpened(item.pluginId) }}>{title}</button>
             {/* 已转内置是终态,不再叠加「已停用」徽标:个人副本本就是被共享版
                 接管后退场的,两个徽标并列会让用户以为插件坏了。 */}
             {promoted
@@ -205,6 +220,42 @@ export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.El
         </div>
       </div>
     </li>
+  }
+
+  const openedItem = opened === undefined ? undefined : items.find(item => item.pluginId === opened)
+  if (openedItem !== undefined) {
+    const promoted = openedItem.promoted
+    const failed = openedItem.mountError !== undefined && openedItem.mountError !== ''
+    const subject: PluginDetailSubject = {
+      pluginId: openedItem.pluginId,
+      title: titleOf(openedItem),
+      description: promoted ? t('plugins.promotedDesc') : descriptionOf(openedItem),
+      icon: openedItem.icon,
+      badges: <>
+        {promoted
+          ? <span className="ea-pill neutral">{t('plugins.promoted')}</span>
+          : <>
+            {!openedItem.enabled && <span className="ea-pill neutral">{t('plugins.pillDisabled')}</span>}
+            {openedItem.enabled && failed && <span className="ea-pill warn">{t('plugins.mountFailed')}</span>}
+            {openedItem.ui === true && <span className="ea-pill neutral">{t('plugins.ui')}</span>}
+          </>}
+      </>,
+      actions: <>
+        <ArmedDelete busy={busy} label={t('plugins.delete')} confirmLabel={t('plugins.deleteConfirm')}
+          onConfirm={() => { void action('/api/my-plugins/remove', { pluginId: openedItem.pluginId }) }} />
+        <Switch checked={promoted ? true : openedItem.enabled} disabled={busy || promoted}
+          label={promoted ? `${titleOf(openedItem)}（${t('plugins.promoted')}）` : `${titleOf(openedItem)}（${openedItem.enabled ? t('plugins.pillEnabled') : t('plugins.pillDisabled')}）`}
+          own
+          onToggle={() => {
+            if (promoted) return
+            void action(openedItem.enabled ? '/api/my-plugins/disable' : '/api/my-plugins/enable', { pluginId: openedItem.pluginId })
+          }} />
+      </>,
+    }
+    return <div data-eterna-access-root data-eterna-my-plugins>
+      {message.text !== '' && <p className={message.ok ? 'ea-ok' : 'ea-error'} role={message.ok ? 'status' : 'alert'}>{message.text}</p>}
+      <PluginDetailView subject={subject} onBack={() => { setOpened(undefined) }} backLabel={t('plugins.backToList')} />
+    </div>
   }
 
   return <div data-eterna-access-root data-eterna-my-plugins>

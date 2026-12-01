@@ -4,7 +4,9 @@
   "type": "module",
   "main": "index.js",
   "private": true,
-  "description": "个人 UI 插件最小模板:工具 + 数据面 + 设置分区界面(2026-11-30)",
+  "description": "个人 UI 插件最小模板:工具 + 数据面 + 设置分区界面(2026-11-30;2026-12-01 补 icon + locale + docs/DETAIL.md)",
+  "icon": "icon.svg",
+  "files": ["index.js", "lib/client.js", "icon.svg", "locale", "docs"],
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js"

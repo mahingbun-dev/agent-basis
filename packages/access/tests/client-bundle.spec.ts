@@ -251,6 +251,40 @@ describe('模块装载冒烟(vm)', () => {
     expect(code).toContain('data-eterna-plugin-row')
   })
 
+  it('三渠道插件都有详情页入口与 manifest 图标(2026-12-01)', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 详情视图:原地替换 + 返回面包屑(不新增独立页面/弹窗)
+    expect(code).toContain('data-eterna-plugin-detail')
+    expect(code).toContain('ea-detail-crumb')
+    expect(code).toContain('ea-detail-title')
+    // 三类卡片的标题都是可点按钮(恒灵/共享/个人共用同一个类)
+    expect(code).toContain('ea-ptitle-btn')
+    // manifest 图标走 img,缺席回落通用拼图——两条路径都必须存在
+    expect(code).toContain('ea-picon-img')
+    expect(code).toContain('pluginArtSvg')
+    // 详情正文数据面:个人/共享走 RPC;内置走本地目录(零网络)
+    expect(code).toContain('/api/my-plugins/detail')
+    expect(code).toContain('ea-md')
+  })
+
+  it('反向:没有 manifest 图标的插件仍渲染通用拼图(不退化成空图标块)', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 缺 icon 分支必须是 PluginArt name="plugin"(与「我的插件」原有兜底同源),
+    // 不是 null —— 空 ea-picon 块正是本次缺陷的可见形态。
+    expect(code).not.toMatch(/meta === undefined \? null/)
+    expect(code).toContain('name: "plugin"')
+  })
+
+  it('共享(转内置)插件的详情请求必须带 scope,否则被按个人属主校验拒掉', () => {
+    // 服务端 detail 端点按 request.scope 分流:shared → admin 守卫 + shared_plugins 表;
+    // 缺席 → 个人属主校验。客户端漏传时 admin 看自己的转内置产物会得到
+    // 「插件不存在或不属于你」,详情页永远空白(2026-12-01 GUI 实测)。
+    const code = readFileSync(bundlePath, 'utf8')
+    expect(code).toContain('scope: "shared"')
+    // 请求体里 scope 必须随 pluginId 一起发出(两个字段同在 request 对象里)
+    expect(code).toMatch(/pluginId[^}]*scope|scope[^}]*pluginId/u)
+  })
+
   it('非 admin:plugins.tab 两枚页签都在位(我的插件可操作 + 恒灵插件只读)', async () => {
     const harness = await loadBundle('user')
     const tabs = idsIn(harness, 'plugins.tab')

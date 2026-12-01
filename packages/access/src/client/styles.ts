@@ -170,6 +170,18 @@ const CSS = `
 [data-eterna-access-root] .ea-pmain { display: flex; flex-direction: column; flex: 1; gap: 3px; min-width: 0; }
 [data-eterna-access-root] .ea-ptitle-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 [data-eterna-access-root] .ea-ptitle { font-size: var(--et-text-body); font-weight: var(--et-weight-emphasis); line-height: var(--et-leading-snug); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 可点标题(2026-12-01 详情页):形态与 ea-ptitle 一致,只是把 span 换成 button
+   ——不新增视觉层级,只加可点语义与 focus 光圈。 */
+[data-eterna-access-root] .ea-ptitle-btn {
+  border: 0; padding: 0; margin: 0; background: none; text-align: start;
+  font-family: var(--et-font-body); font-size: var(--et-text-body); font-weight: var(--et-weight-emphasis);
+  line-height: var(--et-leading-snug); color: inherit; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-ptitle-btn:hover { color: var(--et-accent); } }
+[data-eterna-access-root] .ea-ptitle-btn:focus-visible { outline: none; box-shadow: var(--et-focus-ring); border-radius: var(--et-radius-xs); }
+/* manifest 图标(个人/共享插件):48px 框内 36px 位图,与线稿图标同视觉份量。 */
+[data-eterna-access-root] .ea-picon-img { display: block; width: 36px; height: 36px; object-fit: contain; }
 [data-eterna-access-root] .ea-pdesc { color: var(--et-muted); font-size: var(--et-text-caption); line-height: var(--et-leading-body);
   display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 [data-eterna-access-root] .ea-pend { display: inline-flex; align-items: center; gap: 12px; flex: none; position: relative; z-index: 1; }
@@ -203,17 +215,72 @@ const CSS = `
 [data-eterna-access-root] .ea-pill.warn { background: color-mix(in oklab, var(--et-warn), transparent 88%); color: var(--et-warn); }
 [data-eterna-access-root] .ea-pill.neutral { background: var(--et-surface-2); color: var(--et-muted); }
 
+/* ===== 插件详情(2026-12-01):原地替换列表 + 返回面包屑 =====
+   与上游 bundle 详情页同构的阅读层级,但全部走 --et-* 令牌。
+   圆角只用阶梯值:外层卡 22、内层块 16(同心弧:22 − 内距 6 = 16)。 */
+[data-eterna-access-root] .ea-detail {
+  display: flex; flex-direction: column; gap: var(--et-space-4);
+  padding: var(--et-space-6); border: 1px solid var(--et-border-soft);
+  border-radius: var(--et-radius-lg); background: var(--et-bg);
+}
+[data-eterna-access-root] .ea-detail-crumb {
+  align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
+  border: 0; padding: 4px 8px 4px 4px; margin-inline-start: -4px; background: none;
+  border-radius: var(--et-radius-xs); color: var(--et-muted); cursor: pointer;
+  font-family: var(--et-font-body); font-size: var(--et-text-caption);
+}
+[data-eterna-access-root] .ea-detail-crumb > span:first-child { font-size: var(--et-text-body); line-height: 1; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-detail-crumb:hover { color: var(--et-fg); background: var(--et-surface-2); } }
+[data-eterna-access-root] .ea-detail-crumb:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
+[data-eterna-access-root] .ea-detail-head { display: flex; align-items: flex-start; gap: 14px; }
+[data-eterna-access-root] .ea-detail-main { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+[data-eterna-access-root] .ea-detail-title {
+  margin: 0; font-size: var(--et-text-lead); font-weight: var(--et-weight-display);
+  line-height: var(--et-leading-snug); color: var(--et-fg);
+}
+[data-eterna-access-root] .ea-detail-desc { margin: 0; color: var(--et-muted); font-size: var(--et-text-caption); line-height: var(--et-leading-body); }
+[data-eterna-access-root] .ea-detail-origin { margin: 0; color: var(--et-muted); font-size: var(--et-text-meta); line-height: var(--et-leading-body); }
+
+/* 正文:散文宽度受控(≤68 字符近似),标题层级靠字号/字重而非字面色。
+   正文一律 400(--et-weight-body);500 只给小节标题做强调查(≤3 处/屏)。 */
+[data-eterna-access-root] .ea-md { display: flex; flex-direction: column; gap: var(--et-space-3); max-width: 68ch; }
+[data-eterna-access-root] .ea-md-p { margin: 0; font-size: var(--et-text-caption); font-weight: var(--et-weight-body);
+  line-height: var(--et-leading-body); color: var(--et-fg-2); }
+[data-eterna-access-root] .ea-md-h { margin: var(--et-space-3) 0 0; font-weight: var(--et-weight-emphasis);
+  line-height: var(--et-leading-snug); color: var(--et-fg); }
+[data-eterna-access-root] .ea-md-h:first-child { margin-top: 0; }
+/* 三档标题都给显式字号:漏一档就吃 UA 默认(1.17em + 700 字重),既跳出令牌阶梯,
+   又让正文里的同名标题压过详情页标题(2026-12-01 实测个人插件详情页)。 */
+[data-eterna-access-root] h3.ea-md-h { font-size: var(--et-text-lead); }
+[data-eterna-access-root] h4.ea-md-h { font-size: var(--et-text-body); }
+[data-eterna-access-root] h5.ea-md-h { font-size: var(--et-text-caption); color: var(--et-fg-2); }
+[data-eterna-access-root] .ea-md-list { margin: 0; padding-inline-start: 20px; display: flex; flex-direction: column; gap: 4px;
+  font-size: var(--et-text-caption); font-weight: var(--et-weight-body); line-height: var(--et-leading-body); color: var(--et-fg-2); }
+[data-eterna-access-root] .ea-md-code { margin: 0; padding: var(--et-space-3); border-radius: var(--et-radius-sm);
+  background: var(--et-surface-2); overflow-x: auto; font-size: var(--et-text-meta); line-height: var(--et-leading-body); }
+[data-eterna-access-root] .ea-md code { font-family: var(--et-font-mono, ui-monospace, monospace); font-size: .92em;
+  padding: 1px 5px; border-radius: var(--et-radius-xs); background: var(--et-surface-2); color: var(--et-fg); }
+[data-eterna-access-root] .ea-md-code > code { padding: 0; background: none; }
+[data-eterna-access-root] .ea-md strong { font-weight: var(--et-weight-emphasis); color: var(--et-fg); }
+
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-access-root] .ea-switch .ea-thumb,
   [data-eterna-access-root] .ea-btn,
   [data-eterna-access-root] .ea-textbtn,
+  [data-eterna-access-root] .ea-ptitle-btn,
+  [data-eterna-access-root] .ea-detail-crumb,
   [data-eterna-access-root] input.ea-input,
   [data-eterna-access-root] select.ea-input { transition: none; }
 }
 @media (max-width: 760px) {
   [data-eterna-access-root] .ea-grid { grid-template-columns: 1fr; }
   [data-eterna-access-root] .ea-phead { gap: 10px; padding: 12px 0; }
-  [data-eterna-access-root] .ea-ptitle { white-space: normal; }
+  [data-eterna-access-root] .ea-ptitle, [data-eterna-access-root] .ea-ptitle-btn { white-space: normal; }
+  /* 详情页窄屏:标题行与行尾动作换行排列(位置规则不变,只有形态收缩)。 */
+  [data-eterna-access-root] .ea-detail { padding: var(--et-space-4); }
+  [data-eterna-access-root] .ea-detail-head { flex-wrap: wrap; }
+  [data-eterna-access-root] .ea-detail-head > .ea-pend { flex: 1 1 100%; justify-content: flex-end; }
+  [data-eterna-access-root] .ea-md { max-width: none; }
   [data-eterna-access-root] .ea-row-actions { width: 100%; margin-left: 0; }
   /* 装载徽标含「含界面/界面已加载」后变长:窄屏独占一行,避免被视口裁掉。 */
   [data-eterna-access-root] .ea-row-meta { flex: 1 1 100%; min-width: 0; }

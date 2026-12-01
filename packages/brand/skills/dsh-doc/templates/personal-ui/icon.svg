@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+  <!-- EternaAgent 个人插件图标模板(36 网格双色线稿,2026-12-01)。
+       改三处即可:主体轮廓保留,把圆圈换成你的功能意象;
+       前景线用 currentColor,焦点元素用 var(--et-accent) / var(--et-accent-soft)
+       ——深浅主题自动跟随,不要写死色值。 -->
+  <rect x="7" y="7" width="22" height="22" rx="6" fill="var(--et-accent-soft)" stroke="var(--et-accent)"/>
+  <path d="M13 18h10M18 13v10"/>
+</svg>
