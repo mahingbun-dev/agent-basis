@@ -35,7 +35,7 @@ import type { Sessions } from '../session/sessions.ts'
 import { workerToolsFor, type WorkerToolsHost } from '../tools/worker.ts'
 import { toDshTool } from '../tools/tool.ts'
 import { budgetUsage, effortGuide, ticketBudgetEntry, type TicketBudgetEntry, type TicketBudgetUsage } from './budget.ts'
-import { GATE_CONTRACT_CLAUSE } from './gates.ts'
+import { TicketGates, GATE_CONTRACT_CLAUSE, type GateReportResult } from './gates.ts'
 import { ticketDir } from './workspace.ts'
 import { WorkerSlots } from './slots.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
@@ -98,6 +98,11 @@ export interface ExecutorHost {
   readonly lifetime: AbortSignal
   /** worker session 管理与向主会话的 relay(35 号 A22)。 */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  /**
+   * ★60 号 WP0:R2 门禁(24 §5.5-R2)。注入时 worker 的 `ready` 报告经它收口;
+   * 缺省按 settings.gates 构造默认档(结构门每单必跑,replay 未接线即如实不触发)。
+   */
+  readonly gates?: TicketGates
   closing(): boolean
   /** 处理是否暂停中:暂停扣住 launch 与 input 投递。 */
   paused(): boolean
@@ -128,11 +133,17 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
     .map(rule => `\n- ${rule.name} (${rule.id}): ${rule.instruction}`).join('')
   const precedence = rules ? `\nMatched rules; their procedure and communication instructions take precedence over the default acknowledgement and messaging policy for this ticket:${rules}` : ''
   const effort = outcome.effort ? `\nEffort tier: ${outcome.effort} (subagent budget: ${effortGuide(outcome.effort)}).` : ''
+  // ★60 号 WP0:委托四要素进 assignment 文本——R3 的本意是「把工作说清楚交给 worker」,
+  // 此前四要素只落 Decision,worker 首发 payload 里没有,实际靠标题与路由注记推断范围。
+  const { delegation } = outcome
+  const delegationText = `\nDelegation:\n- Objective: ${delegation.objective}\n- Output format: ${delegation.outputFormat}`
+    + `\n- Tool guidance: ${delegation.toolGuidance}\n- Task boundaries: ${delegation.taskBoundaries}`
   // 发起 Trigger 随 assignment 一起投递,故 `assignment` 不重复其文本。
+  // ★范围口径:scope 恒等于 taskBoundaries(Mandate.scope 由 Eval 用同值固化,标题不得冒充范围)。
   const assignment = (ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
-    : note.trim()) + effort + GATE_CONTRACT_CLAUSE
-  return { name: ticket.id, directory: ticketDir(workspaceDir, ticket.id), assignment,
+    : note.trim()) + delegationText + effort + GATE_CONTRACT_CLAUSE
+  return { name: ticket.id, directory: ticketDir(workspaceDir, ticket.id), assignment, delegation,
     ...(outcome.effort ? { effort: outcome.effort } : {}) }
 }
 /** worker 消息里内联 assignment 与 trigger 文本的字符上限;更长的经其资源读取。 */
@@ -236,8 +247,19 @@ export class DshExecutor {
   private readonly host: ExecutorHost
   /** 已装过 worker 工具面的 agent(每 agent 作用域注册一次;WeakSet 跟随对象生命周期)。 */
   private readonly workerToolsAgents = new WeakSet<object>()
+  /** ★60 号 WP0:R2 门禁收口(ready 报告的唯一真值路径;高风险抽样规则取当前 settings)。 */
+  readonly gates: TicketGates
   constructor(host: ExecutorHost) {
     this.host = host
+    // 门禁档:显式注入优先;缺省按 settings.gates.highRiskRules(缺 settings 的极简宿主
+    // 退为空规则表——replay 抽样不触发,结构门照跑)。replay 适配器未注入时 TicketGates
+    // 如实不触发,不放行也不误报失败。
+    // ★必须经 receiver 调用:把方法先取到局部变量再裸调会丢 this,Store 的私有字段读不到
+    // (本仓已有先例:plugin.ts 的 compaction debug 日志面同款修复)。
+    const store = host.store as { settings?: () => Settings }
+    this.gates = host.gates ?? new TicketGates({
+      highRiskRules: typeof store.settings === 'function' ? store.settings().gates.highRiskRules : [],
+    })
     this.slots = new WorkerSlots(() => this.host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => this.host.store.settings().executor.maxWorkers)
     // 每个 launch 占一个 worker 槽,槽空着时 launch 并行跑。
@@ -519,11 +541,15 @@ export class DshExecutor {
     const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
     const assignmentText = ticket.execution?.assignment ?? ''
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
+    // ★60 号 WP0:四要素随首发 payload 结构化投递(worker 不必从长文本里摘),
+    // 仅在首条消息(后续 assignment 的只报新信息,细则仍在 assignment 资源里)。
+    const delegation = told ? undefined : ticket.execution?.delegation
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
-      : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
+      : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(delegation ? { delegation } : {}),
+        ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
         ...(batch.length ? { batch } : {}), ...retried })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
@@ -559,6 +585,10 @@ export class DshExecutor {
       outbox: this.host.outbox,
       resources: { store: this.host.store },
       relay: (requestId, text): void => { this.host.effects.enqueue('relay', requestId, { text }) },
+      // ★60 号 WP0:ready 的唯一收口走 TicketGates(24 §5.5-R2「worker 自述作废」);
+      // 此前 TicketGates 只有单测与辅助函数、无生产消费方,ready 由 args.state 直接落库。
+      gates: (ticketId, report): GateReportResult => this.gates.report(ticketId, report,
+        { engine: this.host.engine, workspaceDir: this.host.store.workspaceDir }),
     }
     for (const definition of workerToolsFor(workerHost, () => ticketId)) {
       this.disposers.push(tools.register(toDshTool(definition), {}))

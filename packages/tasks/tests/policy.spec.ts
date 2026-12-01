@@ -355,6 +355,15 @@ describe('评估转译 assessmentOutcome(四方向 / R3 四要素 / would_accept
     const once = { ...twice, rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'typo' }, { rule_id: 'visual', matched: false, reason: 'no colors' }] }
     expect(assessmentOutcome(once, parsed, 'inferred')).toMatchObject({ kind: 'accept', rules: ['copy'] })
   })
+  // ★60 号 WP0:Mandate.scope 必须与委派边界同源——卡片上的独立 scope 与标题都不得冒充范围
+  // (旧实现把 title 当 scope 写进显式路由的 accept;另一条独立 scope 字段同时存在,双真值)。
+  it('accept 的 scope 恒取 delegation.taskBoundaries:卡片 scope 与 title 都不参与(60 号 WP0)', () => {
+    const auto = parseSettings({ rules: [COPY] })
+    const outcome = assessmentOutcome(accept(auto, true, { scope: '与边界无关的自由文本', title: '另一个标题' }), auto, 'inferred')
+    expect(outcome).toMatchObject({ kind: 'accept', scope: DELEGATION.taskBoundaries })
+    expect((outcome as { scope: string }).scope).not.toBe('与边界无关的自由文本')
+    expect((outcome as { scope: string }).scope).not.toBe('另一个标题')
+  })
   it('方向未定(四方向任一失守)→ ignore directionUnsettled', () => {
     const auto = parseSettings({ rules: [COPY] })
     for (const direction of [

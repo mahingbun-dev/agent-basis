@@ -101,6 +101,8 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
   if (!delegationComplete(assessment.delegation)) throw new UserError('delegationIncomplete')
   const optional = { ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
     ...(name ? { name } : {}), ...(assessment.handoffOf ? { handoffOf: assessment.handoffOf } : {}) }
-  return { kind: 'accept', title, scope, reason: assessment.reason, delegation: assessment.delegation,
-    ...optional, rules: matches.map(match => match.rule_id), audit }
+  // ★60 号 WP0:Mandate.scope 取 R3 的 taskBoundaries,不再用卡片上独立的自由文本 scope
+  // ——scope 是执行边界,必须与委派边界同源(标题与另一段 scope 都不得冒充范围)。
+  return { kind: 'accept', title, scope: assessment.delegation.taskBoundaries, reason: assessment.reason,
+    delegation: assessment.delegation, ...optional, rules: matches.map(match => match.rule_id), audit }
 }

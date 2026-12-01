@@ -778,7 +778,7 @@
       config:
         id: eterna-tasks-orchestrator
         name: Eterna tasks 主会话
-        description: "@eterna/tasks 的 orchestrator(主 Session)Session 专用;前台命令和任务等待超时转后台,只含路由所需工具。"
+        description: "@eterna/tasks 的 orchestrator(主 Session)Session 专用;只含路由与只读资源工具,无执行与写盘能力,实现工作一律派工单 worker。"
         order: 91
         plugins:
           - id: agent-instructions
@@ -787,31 +787,8 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          # 前台命令等待上限(SA router 同值 5000;35 号 §12-12 未拍板,见文件头注)。
-          - id: shell
-            name: cordis:group
-            group: true
-            isolate:
-              shell: true
-            config:
-              - id: bash-sandbox
-                name: '@deepseek-ai/dsh-bash-sandbox'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: pwsh-sandbox
-                name: '@deepseek-ai/dsh-pwsh-sandbox'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: tool-bash
-                name: '@deepseek-ai/dsh-tool-bash'
-                disabled: !!js process.platform === 'win32'
-              - id: tool-pwsh
-                name: '@deepseek-ai/dsh-tool-pwsh'
-                disabled: !!js process.platform !== 'win32'
+          # ★60 号 WP0(orchestrator 写面硬收口):本组不挂 shell 组与 tool-jobs——
+          # 旧形态只关 tool-fs 的 write/edit,bash 仍能写工作区,「只读」只是 prompt 约定。
           # 主 Session 只读(SA router 同款:write/edit 关闭;工单产物读经 A20
           # orchestrator_read 工具面,落 .ticket/<id>/,34 号 §2.5 tools 行)。
           - id: tool-fs
@@ -819,11 +796,6 @@
             config:
               write: false
               edit: false
-          - id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-            config:
-              waitTimeoutMs: 5000
-              maxWaitTimeoutMs: 5000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill

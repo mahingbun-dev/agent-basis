@@ -158,8 +158,10 @@ function route(host: OrchestratorToolsHost, item: RouteItem, decided: ReadonlyMa
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const delegation = need(item.delegation)
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: need(item.title), scope: need(item.title), reason: { code: 'explicitRouted' },
-        acknowledgement: need(item.acknowledgement), name: need(item.worktree_name),
+      // ★60 号 WP0:Mandate.scope 取四要素的 task_boundaries——此前把标题当 scope 写,
+      // 标题只是展示标签,不是执行边界(24 §5.5-R3;60 号 §2 断点行)。
+      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: need(item.title), scope: delegation.task_boundaries,
+        reason: { code: 'explicitRouted' }, acknowledgement: need(item.acknowledgement), name: need(item.worktree_name),
         // ★R3:显式路由的 accept 同样必须带全四要素(Engine 硬约束);snake_case → Delegation。
         delegation: { objective: delegation.objective, outputFormat: delegation.output_format,
           toolGuidance: delegation.tool_guidance, taskBoundaries: delegation.task_boundaries },

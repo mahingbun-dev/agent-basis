@@ -132,6 +132,42 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
       maxDepth: 1,
     })
   })
+
+  // ★60 号 WP0(orchestrator 写面硬收口,2026-12-01 用户拍板「直接移除 bash」):
+  // 反向断言——主会话 preset 不得出现任何执行/写盘面。旧形态只关 tool-fs 的 write/edit,
+  // bash 仍可 `echo > file` 写工作区,「只读」只是 prompt 约定而非硬边界(60 号 §11.1)。
+  it('orchestrator 无任何执行/写盘面:无 shell 组、无 tool-jobs、tool-fs 只读(60 号 WP0)', () => {
+    const plugins = presetConfig(ORCHESTRATOR_PRESET_ID).plugins as Array<Record<string, unknown>>
+    const ids = plugins.map(plugin => String(plugin.id))
+    // 整组缺席:bash/pwsh 沙箱与对应工具,连同依赖它们的 job 等待面。
+    expect(ids).not.toContain('shell')
+    expect(ids).not.toContain('tool-jobs')
+    // 结构面再兜一层:任何行(含嵌套)都不得解析到执行类包名。
+    const executionPackages = ['@deepseek-ai/dsh-bash-sandbox', '@deepseek-ai/dsh-pwsh-sandbox',
+      '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-pwsh', '@deepseek-ai/dsh-tool-jobs']
+    const found: string[] = []
+    const walk = (value: unknown): void => {
+      if (Array.isArray(value)) { for (const item of value) walk(item); return }
+      if (typeof value === 'object' && value !== null) {
+        for (const [key, item] of Object.entries(value)) {
+          if (key === 'name' && typeof item === 'string' && executionPackages.includes(item)) found.push(item)
+          walk(item)
+        }
+      }
+    }
+    walk(plugins)
+    expect(found, `orchestrator 内的执行类包:${found.join(', ') || '无'}`).toEqual([])
+    // fs 读面保留但写面关闭(读工单产物经 orchestrator_read,写盘一份不留)。
+    const fs = plugins.find(plugin => plugin.id === 'tool-fs') as { config?: Record<string, unknown> } | undefined
+    expect(fs, 'tool-fs 读面保留').toBeDefined()
+    expect(fs!.config).toEqual({ write: false, edit: false })
+  })
+
+  it('worker 仍保留 shell 组与 tool-jobs(执行权在 worker,收口只针对主会话)', () => {
+    const ids = (presetConfig(WORKER_PRESET_ID).plugins as Array<Record<string, unknown>>).map(plugin => String(plugin.id))
+    expect(ids).toContain('shell')
+    expect(ids).toContain('tool-jobs')
+  })
 })
 
 describe('R22 restatement:super 模板/开发档 profile ≡ 包源(40 号 S-3 纪律 2;2026-11-21 接线)', () => {
