@@ -1,0 +1,15 @@
+{
+  "version": "0.2.18",
+  "form": "super",
+  "capturedAt": "2026-12-01T09:08:13.980Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-preview-recovery.webp": "d26f3fe51c05947cfe368bb222e1524b774d83a1c8699d701a24c1fee9f5feb4",
+    "02-version-banner.webp": "8b5e9e0cfae9ce14d610ccdb74010d5d769af31ef75da9aaee27e2d0c356d5a0"
+  },
+  "skipped": []
+}
