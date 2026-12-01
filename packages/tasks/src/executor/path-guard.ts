@@ -4,7 +4,7 @@
  * ## 为什么写入侧直接拦截不够
  * `submissions.ts` 的 `withinTicket` 只挡了绝对路径与 `..`(不做规范化后判断——那会
  * 自欺)。但 §9.3 点名的三类攻击面里,**软链**绕不过字符串检查:`<ticket>/link.png`
- * 指向 `/data/.eterna/shared/secret.png` 时路径字符串完美合法。唯一可靠的判据是
+ * 指向账号工作区之外的共享图片时,路径字符串完美合法。唯一可靠的判据是
  * `realpath`——解析掉所有符号跳转**之后**再比前缀。
  *
  * ## 两条断言
@@ -55,7 +55,7 @@ function realOf(path: string): string | undefined {
  *
  * - 目标必须是绝对路径;
  * - 目标必须存在(读侧语义;写侧先建父目录,再对父目录断言);
- * - 根存在时对根也取 realpath(根自身可能是软链,如 `/data` 指向别的卷);
+ * - 根存在时对根也取 realpath(根自身可能是软链,如部署根指向别的卷);
  * - 比较用 `relative()` 而非 startsWith:`/srv/alice2` 不会误判为在 `/srv/alice` 内。
  */
 export function assertWithinRoot(root: string, target: string): PathGuard {

@@ -10,7 +10,7 @@
     "pnpm": ">=10"
   },
   "scripts": {
-    "verify": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && pnpm -r --if-present run verify",
+    "verify": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && pnpm -r --if-present run verify",
     "lint": "oxlint .",
     "lint:ui": "node scripts/lint-ui-tokens.mjs",
     "lint:css": "node scripts/lint-css-structure.mjs",
