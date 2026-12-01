@@ -15,6 +15,8 @@ export type AttachmentsLocaleKey =
   | 'preview.tooLarge'
   | 'preview.openFailed'
   | 'preview.openFailedHint'
+  | 'preview.connectionLost'
+  | 'preview.refresh'
 
 export const zh: Record<AttachmentsLocaleKey, string> = {
   attach: '附件',
@@ -27,6 +29,8 @@ export const zh: Record<AttachmentsLocaleKey, string> = {
   'preview.tooLarge': '{name} 有 {size},超过预览上限 {limit}',
   'preview.openFailed': '无法在右侧打开该附件',
   'preview.openFailedHint': '该类型的预览器未装载',
+  'preview.connectionLost': '连接已断开，刷新页面后重试',
+  'preview.refresh': '刷新页面',
 }
 
 export const en: Record<AttachmentsLocaleKey, string> = {
@@ -40,4 +44,6 @@ export const en: Record<AttachmentsLocaleKey, string> = {
   'preview.tooLarge': '{name} is {size}, above the {limit} preview limit',
   'preview.openFailed': 'Cannot open this attachment in the side panel',
   'preview.openFailedHint': 'No preview renderer is installed for this file type',
+  'preview.connectionLost': 'Connection lost; refresh the page and try again',
+  'preview.refresh': 'Refresh page',
 }
