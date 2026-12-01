@@ -32,12 +32,16 @@ import {
 } from './routes.ts'
 import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
 import { handleBoardRequest, BOARD_ROUTE_PREFIX, type BoardFace } from './board-routes.ts'
+import {
+  handleModelPolicyRequest, MODEL_POLICY_ROUTE_PREFIX, type ModelPolicyFaceShape,
+} from './model-policy-routes.ts'
 import { loadOrCreateSecret, SessionService } from './session.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
 import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { createAccountDirectory } from './account-directory.ts'
 import { registerAttachmentPathRoute } from './attachment-paths.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
@@ -172,7 +176,9 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
               ? await handleSessionEvalRequest(deps, request)
               : pathname === TENANT_PLUGIN_HTTP_ROUTE
                 ? await handleTenantPluginHttpRequest(deps, request)
-                : handleAccessRequest(deps, request)
+                : pathname.startsWith(MODEL_POLICY_ROUTE_PREFIX)
+                  ? await handleModelPolicyRequest(deps, request)
+                  : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       for (const [name, value] of reply.headers) res.setHeader(name, value)
       if (reply.body === undefined) res.end()
@@ -342,6 +348,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         bridgeHome: (origin: string) => ctx.connection.authenticatedUrl(origin),
         publicOrigin: process.env.ETERNA_PUBLIC_URL !== undefined && process.env.ETERNA_PUBLIC_URL !== '' ? process.env.ETERNA_PUBLIC_URL : undefined,
         dataDir: dir,
+        tenantRoot,
+        reflect: ctx.reflect,
         provisionWorkspace: user => provisionTenantWorkspace({
           store, reflect: ctx.reflect, tenantRoot, audit,
           ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
@@ -392,6 +400,18 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           const candidate = face as Record<string, unknown>
           return typeof candidate.read === 'function' && typeof candidate.roles === 'function' && typeof candidate.save === 'function'
             ? face as unknown as TasksSettingsFace
+            : undefined
+        },
+        // 账号模型策略面(60 号 WP6/§10「主控与执行模型」):同一 tasks 服务的另一个面
+        // (modelPolicyFace)。读/写两键齐备才算就绪(fail-closed);权限在路由层按账号判定
+        // (账号本人可写,不是 admin 专属)。access 不 import @eterna/tasks。
+        modelPolicy: (): ModelPolicyFaceShape | undefined => {
+          const raw = ctx.reflect.get('tasks', false) as { modelPolicyFace?: unknown } | undefined
+          const face = raw?.modelPolicyFace
+          if (typeof face !== 'object' || face === null) return undefined
+          const candidate = face as Record<string, unknown>
+          return typeof candidate.read === 'function' && typeof candidate.save === 'function'
+            ? face as unknown as ModelPolicyFaceShape
             : undefined
         },
         // 参谋服务面(2026-11-24 参谋面板):反射键 'eternaAdviser' 现读
@@ -770,6 +790,19 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         audit({
           kind: 'access.tenant',
           detail: { action: 'artifacts.provide.failed', error: error instanceof Error ? error.message : String(error) },
+        })
+      }
+      // ── 账号目录服务(60 号 WP8,2026-12-01):tasks 多账号形态的账号真值来源。
+      // tasks 侧经反射键 `eternaAccounts` 读取(session/account-directory.ts),在位即
+      // 自动从单账号切多账号——同一 super 模板行在两形态通用,部署面无需改装配。
+      // 不在位时 tasks 走单账号老路(逐字不变):「单账号部署没有该服务」就是判据。
+      try {
+        const disposeAccounts = ctx.provide('eternaAccounts', createAccountDirectory({ store, tenantRoot }))
+        if (typeof disposeAccounts === 'function') disposers.push(disposeAccounts)
+      } catch (error) {
+        audit({
+          kind: 'access.tenant',
+          detail: { action: 'accounts.provide.failed', error: error instanceof Error ? error.message : String(error) },
         })
       }
       // ── 个人预设租户守卫(2026-11-30):上游 agentPresets 的 roster 是全局的,
