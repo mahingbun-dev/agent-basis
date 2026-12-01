@@ -44,14 +44,29 @@ function request(pathname: string, body?: Record<string, unknown>): AccessReques
 function fakeFace(overrides: Partial<PresenceFace> = {}): { readonly face: PresenceFace; readonly calls: string[] } {
   const calls: string[] = []
   const base = {
-    config: {
-      enabled: true,
-      defaultMode: 'queue' as const,
-      allowSubToForeignMain: false,
-      claimTtlMs: 30 * 60_000,
-      messageTtlMs: 24 * 3_600_000,
-      overlapThreshold: 0.5,
-      topicWeight: 0.6,
+    configFor: (sessionId: string) => {
+      calls.push(`configFor:${sessionId}`)
+      return {
+        enabled: true,
+        defaultMode: 'queue' as const,
+        allowSubToForeignMain: false,
+        claimTtlMs: 30 * 60_000,
+        messageTtlMs: 24 * 3_600_000,
+        overlapThreshold: 0.5,
+        topicWeight: 0.6,
+      }
+    },
+    saveSettings: (sessionId: string, patch: Record<string, unknown>) => {
+      calls.push(`saveSettings:${sessionId}:${Object.keys(patch).sort().join(',')}`)
+      return {
+        enabled: true,
+        defaultMode: 'steer' as const,
+        allowSubToForeignMain: false,
+        claimTtlMs: 30 * 60_000,
+        messageTtlMs: 24 * 3_600_000,
+        overlapThreshold: 0.5,
+        topicWeight: 0.6,
+      }
     },
     roster: (sessionId: string) => {
       calls.push(`roster:${sessionId}`)
@@ -230,12 +245,68 @@ describe('会话协作端点:参数与动作', () => {
     expect(calls).toEqual(['ack:s-1:m-1'])
   })
 
-  it('settings → 回生效配置(设置分区读面)', async () => {
-    const { face } = fakeFace()
+  it('settings 不带 session → 回部署基线配置(页面首屏可读)', async () => {
+    const { face, calls } = fakeFace()
     const reply = await handlePresenceRequest(deps({ face }), request('settings', {}))
     expect(reply.status).toBe(200)
     const parsed = JSON.parse(String(reply.body)) as { readonly defaultMode: string }
     expect(parsed.defaultMode).toBe('queue')
+    expect(calls).toEqual(['configFor:'])
+  })
+
+  it('settings 带会话 → 按归属校验后取该账号生效配置', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('settings', { session: 's-1' }))
+    expect(reply.status).toBe(200)
+    expect(calls).toEqual(['configFor:s-1'])
+  })
+
+  it('settings 带别人的会话 → 404(不泄漏别人配置)', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(
+      deps({ face, ownerOf: () => 2 }),
+      request('settings', { session: 's-other' }),
+    )
+    expect(reply.status).toBe(404)
+    expect(calls).toEqual([])
+  })
+
+  it('save-settings → 只透传三项白名单(授权边界字段被挡住)', async () => {
+    const audits: Array<{ readonly kind: string }> = []
+    const { face, calls } = fakeFace()
+    // 请求里故意塞 enabled / allowSubToForeignMain / overlapThreshold:
+    // 它们不该到达服务面(白名单在路由层就剥掉)。
+    const reply = await handlePresenceRequest(
+      deps({ face, audits }),
+      request('save-settings', {
+        session: 's-1',
+        defaultMode: 'steer',
+        claimTtlMs: 900_000,
+        enabled: false,
+        allowSubToForeignMain: true,
+        overlapThreshold: 0.01,
+      }),
+    )
+    expect(reply.status).toBe(200)
+    expect(calls).toEqual(['saveSettings:s-1:claimTtlMs,defaultMode'])
+    expect(audits.some(event => event.kind === 'access.presence.settings')).toBe(true)
+  })
+
+  it('save-settings 缺 session → 400(没有归属校验就等于任人改别人配置)', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(deps({ face }), request('save-settings', { defaultMode: 'steer' }))
+    expect(reply.status).toBe(400)
+    expect(calls).toEqual([])
+  })
+
+  it('save-settings 写别人的会话 → 404', async () => {
+    const { face, calls } = fakeFace()
+    const reply = await handlePresenceRequest(
+      deps({ face, ownerOf: () => 2 }),
+      request('save-settings', { session: 's-other', defaultMode: 'steer' }),
+    )
+    expect(reply.status).toBe(404)
+    expect(calls).toEqual([])
   })
 
   it('未知动作 → 404', async () => {
