@@ -94,6 +94,12 @@ export {
   type ConstrainedSpawn, type SubagentPolicies, type SubagentPolicy, type SubagentSpawnIntent,
 } from './executor/subagent-policies.ts'
 export { Sessions, messageId, masterSessionId, MASTER_SESSION_TITLE, type SessionHostPorts, type SessionRole, type SessionsHost } from './session/sessions.ts'
+// 60 号 WP1:账号隔离内核(AccountContext 收敛解析 + 每账号唯一主会话归属台账)。
+export {
+  MasterRegistry, MemoryMasterLedger, accountFailureMessage, guardSessionCreate, resolveAccount,
+  type AccountContext, type AccountDirectory, type AccountResolution, type AccountResolutionFailure,
+  type EnsureMasterResult, type MasterLedger, type MasterRecord,
+} from './session/account.ts'
 
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、
