@@ -5,22 +5,33 @@
  * 指向 A 的主会话(§5.3 反面),这是多账号最难在集成里发现的缺陷。
  */
 import { describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { perAccountOptions } from '../src/session/multi-account.ts'
 import type { AccountContext } from '../src/session/account.ts'
 import type { TasksOptions } from '../src/plugin.ts'
 
-const alice: AccountContext = { realm: 'alice', ownerId: 1, workspaceRoot: '/srv/workspaces/alice' }
-const bob: AccountContext = { realm: 'bob', ownerId: 2, workspaceRoot: '/srv/workspaces/bob' }
+const root = mkdtempSync(join(tmpdir(), 'tasks-multi-options-'))
+const alice: AccountContext = { realm: 'alice', ownerId: 1, workspaceRoot: join(root, 'alice') }
+const bob: AccountContext = { realm: 'bob', ownerId: 2, workspaceRoot: join(root, 'bob') }
+mkdirSync(alice.workspaceRoot, { recursive: true })
+mkdirSync(bob.workspaceRoot, { recursive: true })
 
 describe('perAccountOptions:按账号派生', () => {
   it('realm 与工作区来自 AccountContext,dirOf 恒指向本账号工作区', () => {
     const base: TasksOptions = { realm: 'Mr.Ma', tenantRoot: '/srv/workspaces', dirOf: () => '/wrong' }
     const { realm, workspaceRoot, options } = perAccountOptions(base, alice)
     expect(realm).toBe('alice')
-    expect(workspaceRoot).toBe('/srv/workspaces/alice')
-    expect(options.dirOf?.('anything')).toBe('/srv/workspaces/alice')
+    expect(workspaceRoot).toBe(alice.workspaceRoot)
+    expect(options.dirOf?.('anything')).toBe(alice.workspaceRoot)
     expect(options.realm).toBeUndefined()
     expect(options.tenantRoot).toBeUndefined()
+  })
+
+  it('★工作区目录不存在 → dirOf 返回 undefined(fail-closed,不把 cwd/共享目录当工作区)', () => {
+    const ghost: AccountContext = { realm: 'ghost', ownerId: 3, workspaceRoot: join(root, 'ghost') }
+    expect(perAccountOptions({ realm: 'Mr.Ma' }, ghost).options.dirOf?.('ghost')).toBeUndefined()
   })
 
   it('★丢弃部署注入的 masterId:每个账号的 master 由 realm 确定性派生', () => {
@@ -74,5 +85,10 @@ describe('perAccountOptions:按账号派生', () => {
     expect(a.options).not.toBe(b.options)
     expect(a.options.dirOf).not.toBe(b.options.dirOf)
     expect(a.realm).not.toBe(b.realm)
+  })
+
+  it('清理临时工作区', () => {
+    rmSync(root, { recursive: true, force: true })
+    expect(perAccountOptions({ realm: 'Mr.Ma' }, alice).options.dirOf?.('alice')).toBeUndefined()
   })
 })

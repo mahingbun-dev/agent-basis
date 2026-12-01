@@ -256,3 +256,6 @@ export type { ModelPolicyFace, ModelPolicyFaceSaveResult, ModelPolicyReadResult 
 // DSH bundle loader 取 default export 插件实例(profiles/eterna-super/cordis.patch.yml 的
 // eterna-tasks 行 name 指向包根 exports ".";panel/llm-doctor 包根 default 同款形态)。
 export { default } from './plugin.ts'
+// 60 号 WP1-b:多账号插件工厂(opt-in)——同一宿主只 apply 一次,内部 TasksHub 按账号
+// 惰性建 createTasks 实例;未配置 multiAccount 时退回单账号形态(ctx.tasks 域面同旧)。
+export { defineMultiAccountTasksPlugin, type MultiAccountTasksConfig, type TasksHubWorld } from './multi-plugin.ts'

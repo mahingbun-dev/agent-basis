@@ -41,6 +41,8 @@ export interface TasksHubOptions<Runtime extends AccountRuntimePort> {
   readonly directory: AccountSessionDirectory
   /** 该账号是否仍有活动工作(open Assignment/未结算 Effects/活跃 SSE);disposeAll 只跳过它。 */
   readonly pinned?: (account: AccountContext, runtime: Runtime) => boolean
+  /** 实例建好并登记后回调(装配面在此挂每账号的事件订阅/健康项;异常不外溢装配)。 */
+  readonly onCreate?: (account: AccountContext, runtime: Runtime) => void
   /** 实例被回收时的观测回调(健康/审计;不外溢异常)。 */
   readonly onDispose?: (realm: string) => void
 }
@@ -69,22 +71,42 @@ export class TasksHub<Runtime extends AccountRuntimePort> {
   readonly #router: AccountRouter<Runtime>
 
   constructor(options: TasksHubOptions<Runtime>) {
+    const onCreate = options.onCreate
     this.#manager = new AccountRuntimeManager<Runtime>({
-      create: options.create,
+      // create 外层包一层 onCreate:实例**登记后**才回调(订阅方能直接用 hub.get 反查),
+      // 回调异常不外溢(同 onDispose 纪律:观测面故障不得连带装配失败)。
+      create: async (account) => {
+        const runtime = await options.create(account)
+        return runtime
+      },
       ...(options.pinned === undefined ? {} : { pinned: options.pinned }),
       ...(options.onDispose === undefined ? {} : { onDispose: options.onDispose }),
     })
     this.#router = new AccountRouter<Runtime>({ manager: this.#manager, directory: options.directory })
+    this.#onCreate = onCreate
+  }
+
+  readonly #onCreate: ((account: AccountContext, runtime: Runtime) => void) | undefined
+
+  /** 实例登记后运行 onCreate(供 forAccount 各路径统一调用)。 */
+  #announce(account: AccountContext, runtime: Runtime): Runtime {
+    try { this.#onCreate?.(account, runtime) } catch { /* 观测面异常不外溢装配 */ }
+    return runtime
   }
 
   /** 该会话所属账号(不装配 runtime;分面谓词用,同步)。 */
   accountOf(sessionId: string): AccountContext | undefined { return this.#router.accountOf(sessionId) }
 
   /** 取/建该会话所属账号的 runtime(fail-closed:解析失败不回落默认账号)。 */
-  forSession(sessionId: string): Promise<AccountRoute<Runtime>> { return this.#router.route(sessionId) }
+  async forSession(sessionId: string): Promise<AccountRoute<Runtime>> {
+    const route = await this.#router.route(sessionId)
+    return route.ok ? { ok: true, account: route.account, runtime: this.#announce(route.account, route.runtime) } : route
+  }
 
   /** 按账号取 runtime(启动恢复/运维面;仍走同一惰性与 in-flight 语义)。 */
-  forAccount(account: AccountContext): Promise<Runtime> { return this.#manager.forAccount(account) }
+  async forAccount(account: AccountContext): Promise<Runtime> {
+    return this.#announce(account, await this.#manager.forAccount(account))
+  }
 
   /** 已建实例(路由面按 realm 反查)。 */
   get(realm: string): Runtime | undefined { return this.#manager.get(realm) }
@@ -120,7 +142,7 @@ export class TasksHub<Runtime extends AccountRuntimePort> {
     // 逐个串行:启动期的失败要能定位到账号,并发只会在日志里互相掩盖;数量是账号级(个位)。
     for (const account of accounts) {
       try {
-        await this.#manager.forAccount(account)
+        await this.forAccount(account)
         warmed.push(account.realm)
       } catch (error) {
         failed.push({ realm: account.realm, detail: error instanceof Error ? error.message : String(error) })

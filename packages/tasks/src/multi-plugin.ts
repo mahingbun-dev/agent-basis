@@ -1,0 +1,216 @@
+/**
+ * 多账号插件装配——`defineMultiAccountTasksPlugin`(60 号 WP1-b/§5.2 的宿主落点)。
+ *
+ * ## 与 `defineTasksPlugin` 的关系
+ * - `defineTasksPlugin`(单账号)保持**逐字不变**:它仍是 base/单租户部署与测试的形态,
+ *   所有既有 boot/工具/健康断言不动;
+ * - 本文件的工厂是 opt-in 的多账号形态:同一宿主里只 apply 一次(§5.2 约束 1),
+ *   内部用 `TasksHub` 按账号惰性建 `createTasks` 实例,工具/webchat/section 各注册一次
+ *   (约束 2),健康与审计键带 realm(约束 3)。
+ *
+ * ## 开启条件(装配面显式给)
+ * `accounts` 端口在位才进入多账号形态:装配面从 access 持久台账给出「启动时需要恢复的
+ * 账号」与「会话 → 账号」的解析(dirOf/sessionOwner 的账号化对应)。缺席时本工厂退回
+ * 单账号委托(`defineTasksPlugin(config)`),所以同一个 super 模板行不需要区分形态。
+ *
+ * ## service 面(`ctx.tasks`)
+ * 多账号下 `ctx.tasks` 是**聚合服务**:`realm` 恒 `'*'`(不冒充某个账号),`health()`
+ * 逐账号聚合(键 = `tasks:<realm>`),`stats()` 只给多账号总览——单账号的 `engine`/
+ * `settingsFace` 等域面**不伪造**:消费方必须按账号经本服务的 `hub` 取。这是刻意的:
+ * 60 号 §3.2 明确的越权面正是「一个全局 engine 让所有账号共用」。
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { TASKS_PLUGIN_NAME, TASKS_SERVICE_ID, createTasks, type TasksOptions, type TasksRuntime } from './plugin.ts'
+import { TasksHub } from './session/tasks-hub.ts'
+import { perAccountOptions, type MultiAccountOptions } from './session/multi-account.ts'
+import type { AccountSessionDirectory } from './session/account-router.ts'
+import { installMultiAccountWebchat, multiAccountActiveTickets, routedOrchestratorTools, toolVisibleOn } from './session/multi-account-wiring.ts'
+import type { OrchestratorToolsHost } from './tools/orchestrator.ts'
+import { toDshTool } from './tools/tool.ts'
+import { Prompts } from './session/prompts.ts'
+import { webchatMasterScope } from './sources/webchat.ts'
+import { ACTIVE_TICKETS_SECTION_NAME } from './session/sections.ts'
+import type { Settings } from './policy/settings.ts'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { DomainEvent } from './core/index.ts'
+
+/** 多账号插件的配置(基础装配选项 + 账号接线;跨账号差异全部经 ports 表达)。 */
+export interface MultiAccountTasksConfig extends TasksOptions {
+  /**
+   * 账号接线(在位 = 多账号形态;缺席 = 退回单账号 `defineTasksPlugin(config)`)。
+   * `accounts` 与 `directory` 必填:前者决定启动恢复面,后者决定会话归属解析。
+   */
+  readonly multiAccount?: MultiAccountOptions & { readonly directory: AccountSessionDirectory }
+}
+
+/** `ctx.tasks` 的多账号聚合面(刻意不含 engine/settingsFace——域面按账号取)。 */
+export interface TasksHubWorld {
+  readonly id: typeof TASKS_SERVICE_ID
+  /** 恒 `'*'`:聚合服务不冒充任何账号的 realm(单账号域面见 hub.get(realm))。 */
+  readonly realm: '*'
+  /** 账号 runtime 分派面(工具编排与运维面用)。 */
+  readonly hub: TasksHub<TasksRuntime>
+  /** 逐账号健康(键 `tasks:<realm>`;带 realm 是 §5.2 约束 3 的硬要求)。 */
+  health(): { readonly state: 'ready' | 'error'; readonly accounts: Readonly<Record<string, unknown>> }
+  /** 启动预热结果(有活动工作的账号在 boot 时已建实例)。 */
+  readonly warm: { readonly warmed: readonly string[]; readonly failed: readonly { readonly realm: string; readonly detail: string }[] }
+  /** 进程关闭:逆序回收非活动账号。 */
+  dispose(): Promise<{ readonly disposed: readonly string[]; readonly pinned: readonly string[] }>
+}
+
+/** 一个账号 runtime 的 orchestrator 工具宿主(与单账号 defineTasksPlugin 同构;scope 按账号)。 */
+function hostOfRuntime(runtime: TasksRuntime, options: TasksOptions): OrchestratorToolsHost {
+  const masterId = runtime.masterId
+  return {
+    engine: runtime.engine,
+    store: runtime.store,
+    settings: (): Settings => runtime.store.settings(),
+    assessor: runtime.assessor,
+    outbox: runtime.outbox,
+    prompts: new Prompts(runtime.store),
+    resources: { store: runtime.store },
+    scope: options.scope ?? webchatMasterScope((): string | undefined => masterId),
+    wiring: runtime.wiring,
+    ...(options.syncSource === undefined ? {} : { syncSource: options.syncSource }),
+    requestPass: (): void => { runtime.pass() },
+    policyChanged: (from, to, effects): void => { runtime.engine.policyChanged(from, to, effects) },
+  }
+}
+
+/**
+ * 多账号 tasks 插件(opt-in)。
+ *
+ * apply 期动作(全部只做一次):
+ * 1. 建 `TasksHub`(工厂 = `createTasks(perAccountOptions(base, account))`);
+ * 2. `warm(accounts())`——有活动工作的账号不等用户打开页面(§5.2 约束 5);
+ * 3. 注册 14 个路由工具(执行期按会话分派);
+ * 4. 装 webchat 入口(逐事件分派);
+ * 5. 注册 [active-tickets] section(文本按装配主体);
+ * 6. provide `ctx.tasks` 聚合服务;关停逆序:退订 → 聚合 dispose → hub.dispose。
+ */
+export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = {}) {
+  return {
+    name: TASKS_PLUGIN_NAME,
+    inject: ['sessionController', 'workspaceRegistry', 'permissionPresets',
+      'sessionPersistence', 'agents', 'tools', 'systemPrompt'],
+    apply(ctx: Context, rowConfig?: Partial<MultiAccountTasksConfig>): () => void {
+      const merged: MultiAccountTasksConfig = { ...config, ...(rowConfig ?? {}) }
+      const multi = merged.multiAccount
+      // 账号接线缺席:单账号形态完全照旧(同一行配置两种部署共用)。
+      if (multi === undefined) {
+        // 延迟到函数尾部 require 语义:避免本文件顶层与 plugin.ts 形成循环初始化顺序问题。
+        // (plugin.ts 已在本文件顶部 import,这里只是把「退回」做成显式分支。)
+        const fallback = createTasks(merged)
+        const dispose = ctx.provide(TASKS_SERVICE_ID, fallback)
+        const logger = (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
+        logger?.info?.(`[tasks] multiAccount 未配置,回落单账号 realm=${fallback.realm}`)
+        return (): void => { dispose(); fallback.dispose() }
+      }
+      const logger = (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
+      const at = (): string => new Date((merged.now ?? (() => Date.now()))()).toISOString()
+      /** 聚合事件面(每账号事件带 realm;订阅方异常不外溢,同单账号纪律)。 */
+      const listeners = new Set<(event: DomainEvent & { readonly realm: string }) => void>()
+      // 每账号健康项名字:带 realm(§5.2 约束 3「不得让多个 AccountRuntime 认领同名全局健康项」)。
+      const healthName = (realm: string): string => `tasks:${realm}`
+      const hub = new TasksHub<TasksRuntime>({
+        create: account => createTasks(perAccountOptions(merged, account, multi).options),
+        directory: multi.directory,
+        ...(multi.pinned === undefined ? {} : { pinned: (account, runtime) => multi.pinned?.(account, runtime) === true }),
+        onDispose: (realm) => { logger?.info?.(`[tasks] 账号 runtime 已回收 realm=${realm}`) },
+        // 每账号的事件订阅在**实例登记后**挂上:事件带 realm 转发到聚合面(§5.2 约束 3)。
+        onCreate: (account, runtime) => {
+          runtime.subscribe((event) => {
+            for (const listener of listeners) {
+              try { listener({ ...event, realm: account.realm }) } catch { /* 订阅方异常不外溢 */ }
+            }
+          })
+          logger?.info?.(`[tasks] 账号 ${account.realm} runtime 就绪(master=${runtime.masterId ?? '-'})`)
+        },
+      })
+      const world: TasksHubWorld = {
+        id: TASKS_SERVICE_ID,
+        realm: '*',
+        hub,
+        warm: { warmed: [], failed: [] },
+        health: () => {
+          const accounts: Record<string, unknown> = {}
+          let state: 'ready' | 'error' = 'ready'
+          for (const realm of hub.view().realms) {
+            const entry = hub.get(realm)?.health()
+            accounts[healthName(realm)] = entry
+            if (entry?.state === 'error') state = 'error'
+          }
+          return { state, accounts }
+        },
+        dispose: () => hub.dispose(),
+      }
+      // ① 启动预热(有活动工作的账号不等用户打开页面;失败逐账号隔离)。
+      const accounts = multi.accounts?.() ?? []
+      void hub.warm(accounts).then((result) => {
+        Object.assign(world.warm, result)
+        logger?.info?.(`[tasks] 多账号预热:${result.warmed.join(',') || '-'}${result.failed.length > 0 ? ` 失败:${result.failed.map(entry => `${entry.realm}(${entry.detail})`).join(',')}` : ''}`)
+      }).catch((error: unknown) => {
+        logger?.info?.(`[tasks] 多账号预热异常:${String(error)}`)
+      })
+      // ② 工具面:宿主层单次注册(名字与账号数无关),执行期经 hub 分派。
+      let disposeTools: (() => void) | undefined
+      try {
+        const tools = (ctx as unknown as { readonly tools?: { register(definition: ToolDefinition,
+          options?: { when?: (activation: { readonly agent: { readonly id: string } }) => boolean }): () => void } }).tools
+        if (tools !== undefined && typeof tools.register === 'function') {
+          const routed = routedOrchestratorTools(hub, runtime => hostOfRuntime(runtime, merged))
+          const disposers: (() => void)[] = []
+          for (const definition of routed) {
+            const shareRead = definition.name === 'orchestrator_read'
+            disposers.push(tools.register(toDshTool(definition), { when: toolVisibleOn(hub, { shareRead }) }))
+          }
+          disposeTools = (): void => { for (const dispose of disposers.splice(0)) dispose() }
+          logger?.info?.(`[tasks] 多账号 orchestrator 工具面已注册(${routed.length},宿主层单次注册)`)
+        }
+      } catch (error) {
+        logger?.info?.(`[tasks] 多账号工具面注册跳过:${String(error)}`)
+      }
+      // ③ webchat 入口:一次订阅、逐事件分派到该账号 Engine。
+      let disposeWebchat: (() => void) | undefined
+      try {
+        const host = ctx as unknown as { readonly on?: unknown; readonly logger?: unknown }
+        if (typeof host.on === 'function') {
+          disposeWebchat = installMultiAccountWebchat(ctx, {
+            hub,
+            ...(merged.now === undefined ? {} : { now: merged.now }),
+            onStored: (realm) => {
+              logger?.info?.(`[tasks] 账号 ${realm} 收到委派消息`)
+              hub.get(realm)?.pass()
+            },
+            onError: (realm, error) => { logger?.info?.(`[tasks] 账号 ${realm} webchat 入口处理失败:${String(error)}(${at()})`) },
+          })
+          logger?.info?.('[tasks] 多账号 webchat 委派入口已接线')
+        }
+      } catch (error) {
+        logger?.info?.(`[tasks] 多账号 webchat 入口接线跳过:${String(error)}`)
+      }
+      // ④ [active-tickets]:宿主一次注册,文本按装配主体解析账号。
+      let disposeSection: (() => void) | undefined
+      try {
+        const systemPrompt = (ctx as unknown as { readonly systemPrompt?: { section(section: unknown): () => void } }).systemPrompt
+        if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
+          disposeSection = systemPrompt.section(multiAccountActiveTickets(hub))
+          logger?.info?.(`[tasks] 多账号 ${ACTIVE_TICKETS_SECTION_NAME} section 已注册`)
+        }
+      } catch (error) {
+        logger?.info?.(`[tasks] 多账号 section 注册跳过:${String(error)}`)
+      }
+      // ⑤ 领域事件多播(聚合面:每账号的事件在 onCreate 里带 realm 转发;订阅方异常不外溢)。
+      const disposeService = ctx.provide(TASKS_SERVICE_ID, world)
+      logger?.info?.(`[tasks] 多账号形态装配完成(boot 预热 ${accounts.length} 个账号)`)
+      return (): void => {
+        disposeWebchat?.()
+        disposeSection?.()
+        disposeTools?.()
+        listeners.clear()
+        disposeService()
+        void hub.dispose().catch(() => { /* 关停竞态的错误不阻宿主 */ })
+      }
+    },
+  }
+}

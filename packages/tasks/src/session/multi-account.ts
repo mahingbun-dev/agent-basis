@@ -18,6 +18,7 @@
  * - `modelPolicy` / `resolveExecutionModel`:策略真值在**账号工作区**
  *   (`.eterna/model-policy.json`),由装配面按账号给(见下两个可选端口)。
  */
+import { existsSync } from 'node:fs'
 import type { AccountContext } from './account.ts'
 import type { AccountModelPolicy } from './model-policy-store.ts'
 import type { TasksOptions } from '../plugin.ts'
@@ -61,9 +62,10 @@ export interface AccountTasksOptions {
 /**
  * 基础装配选项 → 某账号的装配选项(见文件头「必须丢弃的输入」)。
  *
- * 注意 `dirOf` 返回该账号的工作区根:任务库落在 `<workspaceRoot>/.eterna/`,与
- * access 登录开通的布局一致(store.ts 引导自建目录);返回值恒非 undefined——
- * 工作区存在性已由 `resolveAccount` 校验(60 号 §5.1),这里再校验一次是防越权兜底。
+ * `dirOf` 返回该账号的工作区根:任务库落在 `<workspaceRoot>/.eterna/`,与 access 登录
+ * 开通的布局一致(store.ts 引导自建库目录)。**工作区根本身必须已存在**——不存在即返回
+ * undefined,`createTasks` 按 fail-closed 抛错不开库(60 号 §5.1:目录不存在是结构化
+ * 失败,不得把 cwd 或共享目录当工作区)。
  */
 export function perAccountOptions(
   base: TasksOptions,
@@ -83,8 +85,8 @@ export function perAccountOptions(
     workspaceRoot: account.workspaceRoot,
     options: {
       ...shared,
-      // 账号工作区即租户库目录(fail-closed:目录由 access 开通并校验存在)。
-      dirOf: (): string => account.workspaceRoot,
+      // 账号工作区即租户库目录;目录不存在 = 未开通/被移除(60 号 §5.1 fail-closed)。
+      dirOf: (): string | undefined => (existsSync(account.workspaceRoot) ? account.workspaceRoot : undefined),
       // 账号显式分离:主会话恒由 masterSessionId(realm) 确定性派生(§5.3),不继承部署注入。
       ...(actor === undefined ? {} : { sessionOwner: (): ActorRef => actor }),
       ...(modelPolicy === undefined ? {} : { modelPolicy }),
