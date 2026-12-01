@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  DELIVERABLE_SPECS, MEDIA_MANIFEST, REVIEW_MANIFEST, TicketGates, checkDeliverable,
-  deliverableSpecFor, mimeOf, readMedia, readReview, submitMedia, submitReview,
+  DELIVERABLE_SPECS, MEDIA_MANIFEST, REVIEW_MANIFEST, TicketGates, WorkerProfileRegistry, capabilitySection,
+  checkDeliverable, deliverableSpecFor, mimeOf, readMedia, readReview, submitMedia, submitReview,
   type MediaSubmission, type ReviewSubmission,
 } from '../src/index.ts'
 import { ticketDir } from '../src/executor/workspace.ts'
@@ -187,6 +187,20 @@ describe('宿主是唯一写者:两个提交面都不经 worker 的通用写工�
     expect(DELIVERABLE_SPECS.review?.files[0]?.file).toBe(REVIEW_MANIFEST)
     expect(DELIVERABLE_SPECS.image?.files[0]?.file).toBe(MEDIA_MANIFEST)
     expect(DELIVERABLE_SPECS.video?.files[0]?.file).toBe(MEDIA_MANIFEST)
+  })
+
+  it('reviewer / image / video 的能力段点名各自的提交工具(worker 知道怎么交)', () => {
+    // 只读 / 无写 preset 的 worker 只能经专用工具交付;prompt 不写这一步,它就会
+    // 尝试 write 后失败,或把结论写在回复里而门禁永远 missing。
+    const registry = new WorkerProfileRegistry()
+    expect(capabilitySection(registry.get('reviewer'))).toContain('orchestrator_review_submit')
+    expect(capabilitySection(registry.get('reviewer'))).toContain('review.json')
+    expect(capabilitySection(registry.get('image'))).toContain('orchestrator_media_submit')
+    expect(capabilitySection(registry.get('image'))).toContain('media.json')
+    expect(capabilitySection(registry.get('video'))).toContain('orchestrator_media_submit')
+    // 普通工单不出现专用工具(它们不注册在这些工单的会话里,写了反而误导)。
+    expect(capabilitySection(registry.get('code'))).not.toContain('orchestrator_')
+    expect(capabilitySection(registry.get('simple'))).not.toContain('orchestrator_')
   })
 
   it('媒体提交只写 media.json 一个文件,不顺手造台账(台账由宿主另半边生成)', () => {

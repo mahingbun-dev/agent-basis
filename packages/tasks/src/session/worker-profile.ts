@@ -181,6 +181,27 @@ const CAPABILITY_TEXT: Readonly<Record<WorkType, string>> = {
   video: '视频生成:按提示词产出视频文件;模型由账号的视频角色策略决定,不接受 effort。',
 }
 /**
+ * 工作类型 → 交付方式说明(60 号 §11.2/§11.3):告诉 worker**怎么交**。
+ *
+ * 为什么必须写进 prompt:reviewer 与媒体 worker 的 preset 没有通用写工具(硬只读 /
+ * 无写实现),它们的交付物只能由宿主的专用工具落盘。worker 不知道这一点就会去尝试
+ * write 然后失败,或者把结论写在回复里而没有 manifest,门禁永远 missing。
+ */
+const DELIVERY_TEXT: Readonly<Record<WorkType, string | undefined>> = {
+  simple: undefined,
+  code: undefined,
+  research: undefined,
+  reviewer: '交付方式:复核结论只能经 orchestrator_review_submit(conclusion / evidence / findings)提交,'
+    + '由宿主校验后写入本工单的 review.json。本会话没有写文件或执行命令的工具——这是有意的边界,不要尝试绕过。',
+  image: '交付方式:每张产物先落到本工单目录(如 .eterna/images/),再用 orchestrator_media_submit 提交清单'
+    + '(path / kind / model / prompt,可带 params 与来源);宿主校验文件与元数据后写 media.json。'
+    + '没有提交清单就报告 ready 会被门禁判失败。',
+  video: '交付方式:每段产物先落到本工单目录(如 .eterna/videos/),再用 orchestrator_media_submit 提交清单'
+    + '(path / kind / model / prompt,可带 params、来源与时长);宿主校验文件与元数据后写 media.json。'
+    + '没有提交清单就报告 ready 会被门禁判失败。',
+}
+
+/**
  * 某工作类型的能力说明段(60 号 §6.3):装配面把它作为该 worker 会话的 prompt
  * 追加段注入——worker 由此知道自己的交付物形态与工具边界。未知类型返回 undefined
  * (调用方按不需要该段处理)。
@@ -190,5 +211,7 @@ export function capabilitySection(profile: WorkerProfile | undefined): string | 
   const efforts = profile.acceptedEfforts.length === 0
     ? '不接受 effort 档位'
     : `接受 effort:${profile.acceptedEfforts.join('/')}`
+  const delivery = DELIVERY_TEXT[profile.id]
   return `## 工作类型:${profile.id}\n${CAPABILITY_TEXT[profile.id]}\n${efforts}。`
+    + (delivery === undefined ? '' : `\n${delivery}`)
 }
