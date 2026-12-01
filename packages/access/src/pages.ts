@@ -337,6 +337,11 @@ export const BADGE_SCRIPT = `
       // (=用户观感「切换不生效」;轨迹实证服务端与回合真实生效)。视觉层修补:
       // 成功响应后直接改按钮 aria-label 与内部文本;下次 React 重渲染(face
       // 更新或重载)自会以正确值覆盖,无持久分叉。
+      // 前缀双态(2026-12-01):上游触发按钮 aria 按是否已选模型切换——未选是
+      // 「请选择模型」、已选是「选择模型，当前 …」(src/client/model-trigger.ts
+      // TRIGGER_PREFIXES 同一口径)。原先只认后者,空会话/切预设后的第一次选模
+      // 命中不了,补丁静默不生效。此处是注入的字符串脚本不能 import,两处口径
+      // 由 tests/pages.spec.ts 的源码断言钉住。
       if(url.indexOf('api/session/selectModel')!==-1){
         p.then(function(r){
           if(!r.ok)return
@@ -348,7 +353,7 @@ export const BADGE_SCRIPT = `
             var btns=document.querySelectorAll('button[aria-label]')
             for(var i=0;i<btns.length;i++){
               var al=btns[i].getAttribute('aria-label')||''
-              if(al.indexOf('选择模型')===0){
+              if(al.indexOf('选择模型')===0||al.indexOf('请选择模型')===0){
                 btns[i].setAttribute('aria-label','选择模型，当前 '+display+'，推理等级 '+effort)
                 var seen=0
                 var kids=btns[i].children

@@ -1,0 +1,53 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "preview-recovery",
+      "file": "01-preview-recovery.webp",
+      "form": "super",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]" },
+        { "closeReleaseNotes": true },
+        {
+          "seedFile": {
+            "path": "recovery-sample.docx",
+            "base64": "UEsDBBQAAAAIAFyHgV0XmADX7AAAALIBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH1QvU4DMQzeeYooK+rlYEAI9dqBnxEYygNYie8uInGiOC3t2+Nr4QZUOtrfn/0t1/sY1A4L+0SdvmlarZBscp6GTn9sXhb3WnEFchASYacPyHq9ulpuDhlZiZi402Ot+cEYtiNG4CZlJEH6VCJUGctgMthPGNDctu2dsYkqUl3UyUOL2RP2sA1VPe9lf7qkYGCtHk/MKazTkHPwFqrgZkfuT8ziJ6IR5ZHDo898LQRtzkdM0P8Jv8I3Kad4h+odSn2FKDTzlYozLtltFGlz2efMpanvvcVZP7nlkiwyS+sxNDMSwdP8gTlWvvoGUEsDBBQAAAAIAFyHgV0/rf76sAAAACwBAAALAAAAX3JlbHMvLnJlbHOFzzsOwjAMANCdU0TeaQoDQqhpF4TUFZUDRInbRjQfJeHT2+OBASokRv+e7ap52ondMSbjnYBNUQJDp7w2bhBw6U7rPbCUpdNy8g4FzJigqVfVGSeZaSaNJiRGiEsCxpzDgfOkRrQyFT6go0rvo5WZwjjwINVVDsi3Zbnj8dOABcpaLSC2egOsmwNt/o/7vjcKj17dLLr8Y8eig2QZB8wCHj5qrt/pgljgdA7/erJ+AVBLAwQUAAAACABch4Fd+bOK5TsBAACsAQAAEQAAAHdvcmQvZG9jdW1lbnQueG1sbVBNT8JAFLzzK5q9S4sSgoSWmzcTE/UHlHZpm3Q/srta8YTGRI2RkyHowQTExBsXD4pRfox1gX/ha5Vw0Mtk3puXmbypN45IbBxiISNGbVQqWsjA1GN+RAMb7e9trVWRIZVLfTdmFNuojSVqOIV6UvOZd0AwVQY4UFlLbBQqxWumKb0QE1cWGccUtBYTxFUwisBMmPC5YB6WEgJIbK5bVsUkbkRR7tlkfjsn3AEQGShn0blcDPu696oHF3Uz22QIIiD/cz2f3ur+OH3ppG/vs5undNKdj591vzuf3uvuoz4Zfo2uZ3dns9Ek/bjSvXM9ePjsnP7vK7GndnJfHuweG0n2ZKm0aVUQ8BB4pbpRRebPwbYrYKsYh325DD2CVxSEajU2mVKMrOYYt5YqeEDqb14h43kVGVn27HwDUEsBAhQAFAAAAAgAXIeBXReYANfsAAAAsgEAABMAAAAAAAAAAAAAAAAAAAAAAFtDb250ZW50X1R5cGVzXS54bWxQSwECFAAUAAAACABch4FdP63++rAAAAAsAQAACwAAAAAAAAAAAAAAAAAdAQAAX3JlbHMvLnJlbHNQSwECFAAUAAAACABch4Fd+bOK5TsBAACsAQAAEQAAAAAAAAAAAAAAAAD2AQAAd29yZC9kb2N1bWVudC54bWxQSwUGAAAAAAMAAwC5AAAAYAMAAAAA"
+          }
+        },
+        { "blockUrls": ["**/api/officeKit/**"] },
+        { "waitMs": 400 },
+        { "evalJs": "(() => { const b = document.querySelector(\"button[aria-label='选择工作区']\"); if (!b) return 'no workspace chip'; b.click(); return 'chip opened' })()" },
+        { "waitMs": 500 },
+        { "evalJs": "(() => { const menus = Array.from(document.querySelectorAll('[role=menu]')); const item = menus.flatMap(m => Array.from(m.querySelectorAll('*'))).find(e => e.children.length === 0 && e.textContent.trim() === 'shots-admin'); if (!item) return 'no workspace item'; (item.closest('button') ?? item.closest('[role=menuitem]') ?? item).click(); return 'workspace picked' })()" },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { const b = document.querySelector(\"button[aria-label='打开右侧边栏']\"); if (!b) return 'no sidebar opener'; b.click(); return 'sidebar opened' })()" },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { const b = Array.from(document.querySelectorAll('button')).find(x => /工作区文件/.test(x.innerText)); if (!b) return 'no file tool'; b.click(); return 'file tool opened' })()" },
+        { "waitMs": 1500 },
+        { "evalJs": "(() => { const el = Array.from(document.querySelectorAll('*')).find(e => e.children.length === 0 && e.textContent.trim() === 'recovery-sample.docx'); if (!el) return 'no file entry'; (el.closest('button') ?? el).click(); return 'file opened' })()" },
+        { "waitForText": "连接已断开", "timeout": 20000 },
+        { "waitMs": 800 }
+      ]
+    },
+    {
+      "id": "version-banner",
+      "file": "02-version-banner.webp",
+      "form": "super",
+      "steps": [
+        { "goto": "/" },
+        { "waitFor": "[data-eterna-access-role]" },
+        { "closeReleaseNotes": true },
+        {
+          "evalJs": "(() => { if (window.__eternaShotsProbe) return 'already'; window.__eternaShotsProbe = true; const orig = window.fetch; window.fetch = function (...args) { const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || ''; if (url.includes('/access/api/release-notes')) { return Promise.resolve(orig.apply(this, args)).catch(() => null).then(async (real) => { let body = {}; try { body = await real.clone().json() } catch {} return new Response(JSON.stringify({ ...body, latest: '0.2.19', version: '0.2.19' }), { status: 200, headers: { 'content-type': 'application/json' } }) }) } return orig.apply(this, args) }; return 'patched' })()"
+        },
+        { "evalJs": "(() => { document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('online')); return 'nudged visibility=' + document.visibilityState })()" },
+        { "waitFor": "[data-eterna-version-banner]", "timeout": 15000 },
+        { "waitMs": 900 }
+      ]
+    }
+  ]
+}

@@ -59,6 +59,24 @@ const CSS = `
   font-size: var(--et-text-meta); line-height: var(--et-leading-snug);
   color: var(--et-fg-2); overflow-wrap: anywhere;
 }
+/* ── 右侧栏视频预览 body(2026-12-01)─────────────────────────────────────── */
+/* 容器吃掉可用高度,播放器按容器宽高比自适应;黑底沿用播放器自身,不另造画框。 */
+[data-eig-video] {
+  display: flex; align-items: center; justify-content: safe center;
+  width: 100%; height: 100%; min-height: 0;
+  padding: var(--et-space-2); box-sizing: border-box;
+}
+[data-eig-video-player] {
+  max-width: 100%; max-height: 100%;
+  border-radius: var(--et-radius-md);
+  background: var(--et-surface-2);
+  outline: none;
+}
+[data-eig-video-player]:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 2px; }
+[data-eig-video-status] {
+  margin: 0; padding: var(--et-space-3);
+  color: var(--et-muted); font-size: var(--et-text-caption); line-height: var(--et-leading-body);
+}
 @media (prefers-reduced-motion: reduce) {
   [data-eig-select] { transition: none; }
 }

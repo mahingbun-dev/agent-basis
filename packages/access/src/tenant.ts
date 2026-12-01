@@ -574,14 +574,23 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
         filterPreset = presetFromProjections(proj)
       } catch { /* 读取失败退回普通对话视图 */ }
     }
-    // 过滤恒开(2026-11-30 部署实测补漏):原先只在「带 sessionId 或 agentPreset」时
-    // 过滤,空会话的模型选择器(新建会话/未绑定时)两者都没有 → 纯透传,12 个纯生成
-    // 模型漏进普通对话菜单。普通对话口径本身就是「隐藏纯生成模型」,故缺省即按普通
-    // 预设过滤;preset 只在能从请求或会话投影解析出来时才覆盖缺省。
-    if (filterPreset !== undefined || reqSessionId !== undefined) {
-      return okFrame(rpcId, filterModelCatalogForPreset(enriched, filterPreset))
-    }
-    return okFrame(rpcId, filterModelCatalogForPreset(enriched, undefined))
+    // 过滤只对「带会话上下文」的请求生效(2026-12-01 回退 2026-11-30 的恒开过滤)。
+    //
+    // 教训链:0.2.12 只过滤带 sessionId/agentPreset 的请求 → 空会话菜单漏出 12 个
+    // 纯生成模型;0.2.13 改为「恒开」把无参数请求也按普通对话过滤。后者修好了自家
+    // 菜单,却打断了上游触发器:ui-model-selection 的输入框模型按钮**只**用共享的
+    // 无参数 `session/modelCatalog()` 建 choices(ModelSelect.tsx:103-128, wire 签名
+    // 零参数见 typert.remote-client),当前选中的图片/视频模型不在目录里 →
+    // currentChoice 恒 undefined → 按钮回退「请选择模型」、aria 也无当前项
+    // (ModelSelect.tsx:395-407)。state.routable 与 label 槽都救不了这条路径
+    // (前者未被该组件读取,后者只在 currentChoice 存在时才渲染)。
+    //
+    // 因此共享目录必须保持完整(上游语义):无参请求原样返回 enriched。
+    // 越权选模由下面的 selectModel 能力守卫兜底——文生图/视频生成预设之外的会话
+    // 选生成模型会被明确拒绝,不会静默生效。自家抽屉菜单不走这条无参路径
+    // (model-menu.tsx 恒带 sessionId/agentPreset),所以按预设过滤仍然生效。
+    const scoped = filterPreset !== undefined || reqSessionId !== undefined
+    return okFrame(rpcId, scoped ? filterModelCatalogForPreset(enriched, filterPreset) : enriched)
   })
 
   // ── session/thinkingAuto 专路(2026-11-18,思考强度自动模式开关)──

@@ -1696,6 +1696,86 @@ html[data-eterna-access-role="member"] [data-plugin-panel] button[aria-label^="�
 [data-eterna-access-root] .ern-row-theme { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 [data-eterna-access-root] .ern-row-date { flex: 0 0 auto; font-size: var(--et-text-micro); color: var(--et-muted); white-space: nowrap; }
 [data-eterna-access-root] .ern-dot { width: 8px; height: 8px; border-radius: var(--et-radius-pill); background: var(--et-accent); flex: 0 0 auto; }
+
+/* ===== 服务更新提示(2026-12-01):shell.overlay 常驻轮询器的顶部中央徽标 =====
+   服务端部署/重启后,旧标签页的客户端与远程通道停在旧版本(典型症状:Office 预览
+   报「主机未启用文档预览服务」)。提示常驻顶部中央、不自动刷新(草稿大于一次
+   自动重载的价值),给「刷新页面」与关闭两枚动作。颜色/圆角/阴影全走 --et-* 令牌;
+   shell.overlay 层可穿透,根节点自己收指针。 */
+[data-eterna-version-banner] {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--et-space-2);
+  max-width: min(640px, calc(100vw - 32px));
+  padding: 6px 6px 6px var(--et-space-3);
+  background: var(--et-surface);
+  color: var(--et-fg);
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-pill);
+  box-shadow: var(--et-shadow-r2);
+  font-size: var(--et-text-body);
+  line-height: 1.4;
+  pointer-events: auto;
+  animation: evb-in var(--et-motion-enter) var(--et-ease);
+}
+[data-eterna-version-banner] .evb-icon { flex: 0 0 auto; color: var(--et-accent); }
+[data-eterna-version-banner] .evb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-eterna-version-banner] .evb-action {
+  flex: 0 0 auto;
+  padding: 4px var(--et-space-3);
+  border: none;
+  border-radius: var(--et-radius-pill);
+  background: var(--et-accent-soft);
+  color: var(--et-accent);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+[data-eterna-version-banner] .evb-action:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
+[data-eterna-version-banner] .evb-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--et-radius-pill);
+  background: transparent;
+  color: var(--et-muted);
+  cursor: pointer;
+}
+[data-eterna-version-banner] .evb-close:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-version-banner] .evb-action:hover { background: var(--et-accent); color: var(--et-accent-on); }
+  [data-eterna-version-banner] .evb-close:hover { color: var(--et-fg); background: var(--et-surface-2); }
+}
+@keyframes evb-in {
+  from { opacity: 0; transform: translate(-50%, -6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (max-width: 640px) {
+  [data-eterna-version-banner] {
+    left: 16px;
+    right: 16px;
+    transform: none;
+    max-width: none;
+    border-radius: var(--et-radius-md);
+  }
+  @keyframes evb-in {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-eterna-version-banner] { animation: none; }
+}
 `
 
 export function injectAccessStyles(doc: Document = document): void {

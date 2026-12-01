@@ -20,6 +20,7 @@ import { installCardAffordance } from './card-affordance.ts'
 import { createAttachmentOpener, installAttachmentCardClicks } from './file-preview.ts'
 import { NS, en, zh } from './locales.ts'
 import { AttachmentNoticeOverlay, notifyPreviewFailure } from './notice.tsx'
+import { installPreviewRecovery } from './preview-recovery.ts'
 import { postRpc } from './rpc.ts'
 import { injectAttachStyles } from './styles.ts'
 import type { AttachmentsClientContext } from './client-types.ts'
@@ -68,8 +69,16 @@ export function apply(ctx: AttachmentsClientContext): () => void {
   })
   const disposeClicks = installAttachmentCardClicks(opener)
   const disposeAffordance = installCardAffordance()
+  // 右栏 Office 预览的「连接已断开」恢复：上游把远程调用失败说成「主机未启用
+  // 文档预览服务」（服务端部署/重启后旧标签页必现），这里把失败行改成可操作的
+  // 「连接已断开 + 刷新页面」。见 preview-recovery.ts 头注。
+  const disposeRecovery = installPreviewRecovery({
+    connectionLost: t('preview.connectionLost'),
+    refresh: t('preview.refresh'),
+  })
 
   return () => {
+    disposeRecovery()
     disposeAffordance()
     disposeClicks()
     disposeOverlay()

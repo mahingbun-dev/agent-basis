@@ -57,4 +57,17 @@ describe('登录页与门禁角标', () => {
     const without = injectBadge('<html>plain')
     expect(without.endsWith('</script>')).toBe(true)
   })
+
+  it('selectModel 即时回显:触发按钮 aria 双态都要命中(2026-12-01 回归)', () => {
+    // 上游触发按钮未选模型时 aria 是「请选择模型」、已选时是「选择模型，当前 …」
+    // (src/client/model-trigger.ts TRIGGER_PREFIXES 同一口径)。补丁原先只认后者,
+    // 空会话/切预设后第一次选模的即时回显静默不生效。这是注入的字符串脚本不能
+    // import,故在此钉住两处口径一致。
+    const patch = BADGE_SCRIPT.slice(
+      BADGE_SCRIPT.indexOf('api/session/selectModel'),
+      BADGE_SCRIPT.indexOf('/permission 命令清单过滤'),
+    )
+    expect(patch).toContain("al.indexOf('选择模型')===0")
+    expect(patch).toContain("al.indexOf('请选择模型')===0")
+  })
 })
