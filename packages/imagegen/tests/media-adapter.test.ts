@@ -155,8 +155,8 @@ describe('OpenDesignMediaAdapter 与插件装配', () => {
         async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer },
         headers: { get: () => 'image/png' },
       }),
-      resolveImageDir: () => join(dir, 'images'),
-      resolveVideoDir: () => join(dir, 'videos'),
+      resolveImageDir: async () => ({ ok: true, directory: join(dir, 'images'), source: 'session' }),
+      resolveVideoDir: async () => ({ ok: true, directory: join(dir, 'videos'), source: 'session' }),
     })
 
     const chunks: StreamChunk[] = []
@@ -173,7 +173,9 @@ describe('OpenDesignMediaAdapter 与插件装配', () => {
     if (delta?.type === 'text-delta') {
       expect(delta.text).toContain('nano-banana-2')
       expect(delta.text).toContain('https://cdn/cat.png')
-      const match = /`([^`]+\.png)`/.exec(delta.text)
+      // 产物行是 markdown 链接(2026-12-01):上游只把链接目标当文件引用,
+      // 裸反引号路径是不可点的行内代码。`[名字](绝对路径)` 才能直达右栏。
+      const match = /\[[^\]]+\]\(([^)]+\.png)\)/.exec(delta.text)
       expect(match?.[1]).toBeTruthy()
       expect([...readFileSync(match?.[1] ?? '')]).toEqual([1, 2, 3, 4])
     }
@@ -231,5 +233,46 @@ describe('OpenDesignMediaAdapter 与插件装配', () => {
     expect(selectSpy).toHaveBeenCalledWith({ provider: MEDIA_PROVIDER_ID, model: DEFAULT_VIDEO_MODEL })
 
     dispose()
+  })
+
+  // ★60 号 WP3 端到端:目录解析失败时 adapter 必须输出可见失败,且不落任何文件。
+  // 旧实现在这里会落到 process.cwd()/.eterna/images 并报「已生成」。
+  it('目录无法确定:stream 输出 artifact_dir_unresolved 中文失败,不写文件(60 号 WP3)', async () => {
+    const adapter = new OpenDesignMediaAdapter({
+      baseURL: 'https://gw.example',
+      apiKey: () => 'sk-test',
+      videoEndpoint: () => undefined,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        async text() { return JSON.stringify({ data: [{ url: 'https://cdn/cat.png' }] }) },
+      }),
+      download: async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer },
+        headers: { get: () => 'image/png' },
+      }),
+      // 解析失败:归属不明。
+      resolveImageDir: async () => ({ ok: false, reason: { code: 'noSession' } }),
+      resolveVideoDir: async () => ({ ok: false, reason: { code: 'noSession' } }),
+    })
+
+    const chunks: StreamChunk[] = []
+    for await (const chunk of adapter.stream({
+      provider: MEDIA_PROVIDER_ID,
+      model: 'nano-banana-2',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '一只猫' }] }],
+    })) chunks.push(chunk)
+
+    const delta = chunks.find(chunk => chunk.type === 'text-delta')
+    expect(delta?.type).toBe('text-delta')
+    if (delta?.type === 'text-delta') {
+      expect(delta.text).toContain('artifact_dir_unresolved')
+      expect(delta.text).toContain('拒绝生成')
+      // 不得声称已生成、不得给可点击产物链接。
+      expect(delta.text).not.toContain('已使用')
+      expect(delta.text).not.toMatch(/\[[^\]]+\]\([^)]+\.png\)/)
+    }
   })
 })
