@@ -532,12 +532,12 @@ pass('tasks 双 preset 在册(R22)', missingTasksPresets.length === 0,
     : `roster 缺 ${missingTasksPresets.join(' + ')};现有 ${[...presetByName.keys()].join(', ')}`)
 
 // 3d-3. tasks 双 preset 组成行 enabled+active(R22):preset 后面的行不在宿主树
-// (3c-super 的抽取器已排除),在 roster 的 preset 组成里断言关键行——双 preset 共有面
-// (指令/时间/沙箱/bash/fs/jobs/skill/压缩四件套;worker 专属 tool-todo/tool-web 与
-// orchestrator 的只读 tool-fs 差异由 cordis.patch.yml 深等断言守卫,此处不重复)。
+// (3c-super 的抽取器已排除),在 roster 的 preset 组成里断言关键行——共有面只有
+// 指令/时间/fs/skill/压缩四件套。★60 号 WP0:orchestrator 不再挂 shell 组与 tool-jobs
+// (主会话写面硬收口),故两份 preset 的可断言交集收窄到下列行;worker 专属
+// bash/todo/web 与 orchestrator 的只读 tool-fs 差异由 preset.spec 的深等断言守卫。
 const TASKS_PRESET_KEPT_ROWS = [
-  'agent-instructions', 'time-context', 'bash-sandbox', 'tool-bash', 'tool-fs',
-  'tool-jobs', 'skill-filesystem', 'tool-skill',
+  'agent-instructions', 'time-context', 'tool-fs', 'skill-filesystem', 'tool-skill',
   'stale-tool-result-pruner', 'compaction-basic', 'command-compact', 'tool-result-pruner',
 ]
 for (const presetId of tasksPresetIds) {

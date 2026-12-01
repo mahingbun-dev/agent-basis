@@ -29,6 +29,7 @@ import { SKILL_LOCALES } from './skills-locales.ts'
 import { openSettingsSection } from './settings-nav.ts'
 import { startTenantUi, type TenantUiContext } from './tenant-ui-host.ts'
 import { RELEASE_NOTES_SECTION_ID, ReleaseNotesOverlay, ReleaseNotesSection, type ReleaseNotesInjected } from './release-notes.tsx'
+import { VersionUpdateBanner, type VersionWatchInjected } from './version-watch.tsx'
 /* React 基础件走 /react 子路径：根入口必须留纯 .ts（服务端 strip-only） */
 import { DecisionLayer } from '@eterna/ui/react'
 import { injectAccessStyles } from './styles.ts'
@@ -79,6 +80,10 @@ const LOCALES: Record<string, Record<string, string>> = {
     'releaseNotes.sectionFailed': '更新记录读取失败，请稍后重试',
     'releaseNotes.unread': '本版未读',
     'releaseNotes.view': '查看',
+    // 服务更新提示(2026-12-01):服务端部署后旧标签页的远程通道失效,提示刷新。
+    'version.updated': '服务已更新到',
+    'version.refresh': '刷新页面',
+    'version.dismiss': '关闭更新提示',
     'section.approvalQueue': '审批队列',
     // 思考强度显式反馈(2026-11-18 V2):assistant 动作条两枚轻按钮
     'thinking.less': '想浅点',
@@ -240,6 +245,9 @@ const LOCALES: Record<string, Record<string, string>> = {
     'releaseNotes.sectionFailed': 'Failed to load release notes; try again later',
     'releaseNotes.unread': 'Unread',
     'releaseNotes.view': 'View',
+    'version.updated': 'Server updated to',
+    'version.refresh': 'Refresh page',
+    'version.dismiss': 'Dismiss update notice',
     'section.approvalQueue': 'Approvals',
     'account.loading': 'Loading…',
     'account.passwordToggle': 'Toggle password visibility',
@@ -495,6 +503,20 @@ export function apply(ctx: AccessClientContext): () => void {
     }, ReleaseNotesOverlay))
   }
   registerReleaseNotes()
+
+  // 服务更新提示(2026-12-01):同一 `shell.overlay` 席位的常驻轮询器。服务端部署后
+  // 旧标签页的远程通道失效(Office 预览报「主机未启用文档预览服务」),这里以本页
+  // 启动时的版本为基线,变了才弹「服务已更新到 vX」;不自动刷新,避免丢草稿。
+  const registerVersionWatch = (): void => {
+    ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+      name: 'shell.overlay',
+      id: `${NS}.version-watch`,
+      order: 95,
+      locale: NS,
+      inject: (): VersionWatchInjected => ({ t }),
+    }, VersionUpdateBanner))
+  }
+  registerVersionWatch()
 
   // 网页链接默认打开方式联动:自己的浏览器扩展在线且用户未显式选择过 → 默认走
   // 系统默认浏览器(见 link-opening.ts 头注;全程静默,失败不影响主流程)。

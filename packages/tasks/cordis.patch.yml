@@ -163,12 +163,18 @@
     # ── orchestrator preset(主 Session;SA ROUTER_PRESET 同位)──────────────────
     # 只含路由所需工具;无 subagent/web/写盘/todo(SA router 同一取舍);无 persona
     # (主会话 prompt 完整,见文件头)。压缩分档(C5)落本组 compaction-basic。
+    #
+    # ★60 号 WP0(orchestrator 写面硬收口;2026-12-01 用户拍板「直接移除 bash」):
+    # 本组不再挂 shell 组(bash-sandbox/pwsh-sandbox/tool-bash/tool-pwsh)与 tool-jobs。
+    # 旧形态只关了 tool-fs 的 write/edit,bash 仍可 `echo > file` 写工作区——「只读」
+    # 只是 prompt 约定而非硬边界(60 号 §11.1)。移除后主会话没有任何通用执行/写盘面:
+    # 读工单产物经 orchestrator_read 的 ticket/<id>/files,实现工作一律派 worker。
     - id: eterna-tasks-orchestrator-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: eterna-tasks-orchestrator
         name: Eterna tasks 主会话
-        description: "@eterna/tasks 的 orchestrator(主 Session)Session 专用;前台命令和任务等待超时转后台,只含路由所需工具。"
+        description: "@eterna/tasks 的 orchestrator(主 Session)Session 专用;只含路由与只读资源工具,无执行与写盘能力,实现工作一律派工单 worker。"
         order: 91
         plugins:
           - id: agent-instructions
@@ -177,43 +183,14 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          # 前台命令等待上限(SA router 同值 5000;35 号 §12-12 未拍板,见文件头注)。
-          - id: shell
-            name: cordis:group
-            group: true
-            isolate:
-              shell: true
-            config:
-              - id: bash-sandbox
-                name: '@deepseek-ai/dsh-bash-sandbox'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: pwsh-sandbox
-                name: '@deepseek-ai/dsh-pwsh-sandbox'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
-              - id: tool-bash
-                name: '@deepseek-ai/dsh-tool-bash'
-                disabled: !!js process.platform === 'win32'
-              - id: tool-pwsh
-                name: '@deepseek-ai/dsh-tool-pwsh'
-                disabled: !!js process.platform !== 'win32'
           # 主 Session 只读(SA router 同款:write/edit 关闭;工单产物读经 A20
           # orchestrator_read 工具面,落 .ticket/<id>/,34 号 §2.5 tools 行)。
+          # ★60 号 WP0:保留 fs 读面,无 shell 组——写边界不再依赖 prompt 自律。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               write: false
               edit: false
-          - id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-            config:
-              waitTimeoutMs: 5000
-              maxWaitTimeoutMs: 5000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill

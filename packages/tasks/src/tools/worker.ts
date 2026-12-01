@@ -19,25 +19,39 @@
  *   并入装配,A24 承接);relay 汇报经 host.relay(resultRelay 幂等 id,35 号 A14 同源)。
  */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../core/index.ts'
+import { liveTicket, latestReport, type EngineForExecutor, type Ticket } from '../core/index.ts'
 import type { Outbox } from '../effects/outbox.ts'
 import type { Store } from '../store/store.ts'
 import { resultRelay } from '../executor/dsh.ts'
+import type { GateReportResult } from '../executor/gates.ts'
+import type { WorkerReport } from '../core/index.ts'
 import { readResource, type ResourceHost } from './resources.ts'
 import { IM_WORDS, readTool, tool, wordCount, type Tool } from './tool.ts'
+
+/**
+ * `ready` 报告的门禁收口面(60 号 WP0)。生产注入 `TicketGates.report` 的结构半边;
+ * 返回落库后的真实 Ticket 与门禁判定,使 relay 恒读门禁后的状态(不得用 args.state)。
+ */
+export type GatesSink = (ticketId: string, report: WorkerReport) => GateReportResult
 
 /** worker 工具面的宿主依赖(EngineForExecutor 的 worker 半边,34 号 §3)。 */
 export interface WorkerToolsHost {
   /** worker 请求 Engine 的面:report/reply/markUnrelated/handback/followForContext。 */
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   /** 租户库面:工单状态复查与回执状态读。 */
-  readonly store: Pick<Store, 'tickets' | 'replyStatus'>
+  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'workspaceDir'>
   /** 回执出站面(ack 排队后 flush 至静止)。 */
   readonly outbox: Pick<Outbox, 'status' | 'sent'>
   /** 读取面资源宿主(resources.ts;worker 只可读其自己工单的子树)。 */
   readonly resources: ResourceHost
   /** 汇报到主会话的 relay(幂等 id 由 resultRelay 派生;经装配面的 relay 队列投递)。 */
   relay(requestId: string, text: string): void
+  /**
+   * ★60 号 WP0:R2 门禁收口(executor/gates.ts 的 `TicketGates.report`)。
+   * 注入时 `ready` 报告先过结构门——不过则真实落 failed('gate:structure');
+   * 未注入(裸单测宿主)退回直接 report,不伪造门禁通过(门禁语义的缺口由此显式可见)。
+   */
+  readonly gates?: GatesSink
 }
 
 /**
@@ -134,11 +148,23 @@ export function workerToolsFor(host: WorkerToolsHost, ticketIdOf: WorkerTicketRe
           ...(args.human_action !== undefined && args.human_action !== null ? { question: args.human_action } : {}),
           ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
           ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
-        const updated = host.engine.report(ticketId, report)
-        // 汇报 relay 给主会话(幂等 id 由工单与报告内容派生;同一结论不重发——35 号 A14 resultRelay)。
-        const relay = resultRelay(updated, args.state, args.summary)
+        // ★60 号 WP0:ready 经 TicketGates 收口(24 §5.5-R2「worker 自述作废」)。
+        // 门禁不过 → Engine 落 failed('gate:structure'),relay 必须报这个真实状态,
+        // 不能拿 args.state 拼一条「已 ready」的内部通知(60 号 §11.1 明令)。
+        const gated = args.state === 'ready' && host.gates !== undefined
+          ? host.gates(ticketId, { state: 'ready', summary: args.summary })
+          : undefined
+        const updated = gated !== undefined ? gated.ticket : host.engine.report(ticketId, report)
+        // relay 读**落库后**的真实状态与摘要(幂等 id 由工单与报告内容派生——35 号 A14 resultRelay)。
+        // assignments 缺席时退回本次入参(极简宿主/单测替身;真实 Engine 恒带 assignments)。
+        const stored = Array.isArray(updated.assignments) ? latestReport(updated) : undefined
+        const state = stored?.state ?? args.state
+        const summary = stored?.summary ?? args.summary
+        const relay = resultRelay(updated, state, summary)
         host.relay(relay.id, relay.text)
-        return Promise.resolve({ reported: true, read: `ticket/${ticketId}/result`,
+        return Promise.resolve({ reported: true, state, read: `ticket/${ticketId}/result`,
+          ...(gated?.gated === true && !gated.passed
+            ? { gate: { passed: false, findings: gated.findings } } : {}),
           ...(updated.attention ? { attention: updated.attention } : {}) })
       },
     }),

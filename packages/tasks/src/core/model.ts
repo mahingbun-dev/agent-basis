@@ -389,7 +389,19 @@ export interface Follow { thread: string; own: boolean; closed?: { at: string; o
  * ★A17:`effort` 是 accept 固化的 R1 effort 档位(24 §5.5-R1;26 §4.1 effort 段),
  * Executor 以它取 settings.budget.caps 的分档上限。
  */
-export interface Execution { name: string; directory: string; assignment: string; effort?: EffortTier }
+export interface Execution {
+  name: string
+  directory: string
+  assignment: string
+  effort?: EffortTier
+  /**
+   * ★60 号 WP0(24 §5.5-R3 落地):R3 四要素的执行面结构化副本。
+   * 此前四要素只随 Decision 落库、未进 worker 首发 payload,委派实际靠标题与路由注记;
+   * 自本字段起 accept 的四要素进 Execution 并进 worker 首发 payload,且
+   * `Mandate.scope` 恒等于 `delegation.taskBoundaries`(标题不再冒充范围)。
+   */
+  delegation?: Delegation
+}
 
 /** 工单是否存活:尚未结束。 */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
