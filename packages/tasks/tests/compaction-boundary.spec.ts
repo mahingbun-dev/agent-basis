@@ -22,6 +22,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BoundaryCompaction, compactionFromAgent, compactionFromContext, createTasks, type TasksOptions } from '../src/plugin.ts'
+import { workerSessionId } from '../src/executor/dsh.ts'
 import type { SessionHostPorts } from '../src/session/sessions.ts'
 import { MEMBER, SOURCE, humanTrigger } from './fixtures/host.ts'
 import type { DomainEvent, ScopeResult, SourceScope } from '../src/core/index.ts'
@@ -360,7 +361,7 @@ it('装配接线(busy 口径集成面):两张工单先后终态落定,每边界�
     const second = acceptTicket(runtime, '3', '补齐导出缺字')
     // launch effect 排空(worker session 经真实宿主 seam 建立)——执行面全链不受钩子影响。
     await runtime.effects.idle()
-    expect(fake.agentIds).toContain(`worker-${first}`)
+    expect(fake.agentIds).toContain(workerSessionId(first, 'alice'))
 
     // 两张工单先后进入终态(工单流);每张恰触发一次边界压缩尝试。
     runtime.engine.stopTicket(first, '不再继续')

@@ -396,7 +396,7 @@ it('A22 真实执行面接线:sessionHost 注入即 DshExecutor+Sessions 替换�
     const ticketId = decision.ticketId!
     // launch effect 经真实执行面排空:worker session 以 `worker-<ticketId>` 建立并报到 assignmentStarted
     await runtime.effects.idle()
-    const sessionId = workerSessionId(ticketId)
+    const sessionId = workerSessionId(ticketId, 'alice')
     expect(fake.agentIds).toContain(sessionId)
     const ticket = runtime.store.tickets.get(ticketId)
     // worker session cwd = R4 目录(租户 realm 工作区内,A22 交付原文;经 workspaceRegistry.create 登记)
@@ -524,9 +524,9 @@ it('sessionHost 自宿主 ctx 派生(三断点④):五服务齐全即真实 DshE
         delegation: { objective: 'Fix it.', outputFormat: 'Patch.', toolGuidance: 'Tools.', taskBoundaries: 'Defect only.' },
       })
       await runtime.effects.idle()
-      expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!))
+      expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!, 'alice'))
       // worker 建会话请求即带 worker preset(53 号 §4-P0 探针断言面)。
-      expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!))).toBe(WORKER_PRESET_ID)
+      expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!, 'alice'))).toBe(WORKER_PRESET_ID)
     })().finally(() => { dispose() })
   } catch (error) { dispose(); throw error }
 })

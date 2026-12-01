@@ -899,6 +899,8 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
       sessions,
       closing: (): boolean => lifetime.signal.aborted,
       paused: (): boolean => store.settings().paused,
+      // ★60 号 WP1-b(§5.2 约束 4):worker session id 带 realm 命名空间,跨账号不撞车。
+      realm,
       ...(options.resolveExecutionModel !== undefined ? { resolveModel: options.resolveExecutionModel } : {}),
       ...(options.sourceLink !== undefined ? { sourceLink: options.sourceLink } : {}),
       ...(options.repliedTo !== undefined ? { repliedTo: options.repliedTo } : {}),
@@ -1109,7 +1111,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     masterTitle: MASTER_SESSION_TITLE,
     health: healthOf,
     stats: statsOf,
-    workerSessionIds: () => store.tickets.open().map(ticket => workerSessionId(ticket.id)),
+    workerSessionIds: () => store.tickets.open().map(ticket => workerSessionId(ticket.id, realm)),
     ...(options.jointSides === undefined ? {} : { jointSides: options.jointSides }),
   })
   // ★「主控与执行模型」(60 号 WP6/§10):账号级模型策略面。与执行解析器
