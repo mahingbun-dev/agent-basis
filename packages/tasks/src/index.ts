@@ -120,6 +120,11 @@ export {
   AccountRouteToolError, AccountRouter, accountRouteFailureMessage, routedTool, routeFailureOf, sessionIdOfAgent,
   type AccountRoute, type AccountRouteFailure, type AccountSessionDirectory,
 } from './session/account-router.ts'
+// 60 号 WP1-b:多账号 hub——把 createTasks(单账号装配)放进按账号管理器,提供
+// 会话→账号→runtime 分派、启动预热(有活动工作的账号)与带 realm 的观测面。
+export {
+  TasksHub, type AccountRuntimePort, type TasksHubOptions, type TasksHubView,
+} from './session/tasks-hub.ts'
 // 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
 export {
   WorkerProfileRegistry, capabilityCatalog, capabilitySection, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
@@ -142,6 +147,12 @@ export {
   readModelPolicy, saveModelPolicy,
   type ModelPolicySaveResult,
 } from './session/model-policy-store.ts'
+
+// 60 号 WP1-b:多账号装配面——基础 TasksOptions 按 AccountContext 派生(realm/工作区/
+// 模型策略按账号;部署注入的 masterId 等必须丢弃,否则 B 指向 A 的主会话)。
+export {
+  perAccountOptions, type AccountTasksOptions, type MultiAccountOptions,
+} from './session/multi-account.ts'
 
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、
