@@ -19,6 +19,8 @@ description: Use when a task needs facts about EternaAgent itself, such as how a
 
 **交付时必须带显示元数据(2026-12-01 起)**:每件个人插件都要产出 `icon.svg`(36 网格双色线稿,`currentColor` + `var(--et-accent)`)、`locale/zh.json`(`meta.title` / `meta.description` / `meta.detail`)与 `docs/DETAIL.md`(三段式中文介绍:做什么 / 在哪用 / 停用后会怎样)。缺这些不会拒载,但用户在「我的插件」里只会看到通用拼图与目录名、点进详情也只有一句话——等于交付了一个别人看不懂的插件。口径见 `references/personal-tools.md` §「显示元数据」;两个模板都已带齐这三件套。
 
+**UI 半边能直接执行(2026-12-02 定谳)**:带界面的个人插件**不是**「纯前端只读」。页面有两条真通路——① `callHttp()` 直连宿主半边 `ctx.http` 数据面(属主鉴权,读写都不经模型);② `ctx.get('eternaTenantRun').run('一句指令')` 把指令当用户消息发进当前对话,模型随即调用真工具,按钮因此能「点一下就跑」。**两条都不需要转内置**(转内置只改变谁看得见)。绝不要对用户说「页面无法调用插件的工具,只能转内置」——这是错的;配方见 `references/personal-tools.md` §「UI 半边的能力边界」,演示在 `templates/personal-ui/lib/client.js`。
+
 Answer questions about EternaAgent from the documentation and source of the installed version, not from memory, and extend EternaAgent through bundles installed in the current profile.
 
 Loading this skill does not authorize changes. Write bundle files, run mutating `plugin_manager` actions such as installing, enabling, disabling, or removing, or change a preset only when the user asks to change EternaAgent or its profile. For a question, design, or review, read-only lookups, including `list_plugins` and `list_bundles` within your tool permissions, remain available; report findings and leave files and the profile unchanged. A request for an image, widget, or decoration that does not target EternaAgent, such as its Web UI or profile, is not a request for an EternaAgent plugin; deliver the ordinary artifact the task asks for.
@@ -51,7 +53,7 @@ The files below live in this skill's base directory, which the `skill` tool repo
 | Loader patch dialect | `references/composition-reference.md` |
 | Installable plugin packages, one table per package group | `references/packages.md` |
 | Write an EternaAgent tool definition, skill, or multi-step workflow | `references/tool-design.md` |
-| 个人插件契约(工具 + UI 半边 + 数据面,本部署增量) | `references/personal-tools.md` |
+| 个人插件契约(工具 + UI 半边 + 数据面 + 在对话里执行桥,本部署增量) | `references/personal-tools.md` |
 | UI plugin template | `templates/decoration/package.json`, `templates/decoration/cordis.patch.yml`, `templates/decoration/index.js`, `templates/decoration/client.js`, `templates/decoration/locale`, `templates/decoration/docs/DETAIL.md`, `templates/decoration/docs/preview.svg`, `templates/decoration/icon.svg` |
 | MCP bundle template | `templates/mcp/package.json`, `templates/mcp/cordis.patch.yml`, `templates/mcp/locale`, `templates/mcp/docs/DETAIL.md`, `templates/mcp/docs/preview.svg`, `templates/mcp/icon.svg` |
 | 个人工具插件模板(本部署增量) | `templates/personal-tool/package.json`, `templates/personal-tool/index.js`, `templates/personal-tool/icon.svg`, `templates/personal-tool/locale`, `templates/personal-tool/docs/DETAIL.md` |

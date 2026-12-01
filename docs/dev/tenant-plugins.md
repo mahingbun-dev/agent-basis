@@ -36,12 +36,40 @@
 
 - **受限 ctx**:插件拿到的合成对象只有 `tools.register` 与 `http.register` 两个包装面——自动 ①工具名命名空间分层——个人 `user_<账号>_<原名>`、共享 `shared_<原名>`(同 pluginId 双副本不撞名);②`when` 谓词归属可见性(个人=仅 owner 会话,`agent.session.id ?? agent.id` 双取径,拿不到会话 id/谓词抛错=不可见 fail-closed;共享=恒可见);③disposer 收管,unmount 全量回收、名字释放。
 - **UI 半边**:装载成功即记 `state.ui.rev`;浏览器宿主(`client/tenant-ui-host.ts`)按清单热加载——`modules.invalidate(id)` → 执行自注册工件 → `loader.create({name:id})`(上游动态包运行器同款;不进 boot graph,client-hmr 的全量 graph 因此不会覆盖它)。工件 id/业务 id 由服务端按请求改写:个人/共享 = `eterna-tenant/<pluginId>`,市场发布 = 包名。
+- **UI 半边能直接执行(2026-12-02)**:上面的受限 ctx 只约束**宿主半边**(进程内服务面);UI 半边是**完整客户端 cordis 插件**(`loader.create` 装进根上下文),服务面不裁剪。页面因此有两条真执行通路:① `callHttp()` → 宿主 `ctx.http` 数据面(直接读写,不经模型);② `eternaTenantRun` 桥(见 §2.1)——把一句指令当用户消息发进当前对话,模型调用真工具。**两条都不需要转内置**:转内置只改可见范围,不改执行能力。「纯前端不能执行、只能转内置」是错误说法,曾在本部署生产会话里讲错。
 - **数据面**:`ctx.http.register('items', handler)` → `POST /access/api/my-plugins/http`(body `{plugin,path,args}`;同源 + 登录 + 属主判定,个人=仅属主、共享=登录用户;`no-store`)。handler 只拿 `{ path, args, user }`,异常折 500 文案(不泄露堆栈)。
 - **重装=原子替换**:先 unmount 旧挂载,`import(pathToFileURL(entry)?t=<ts>)` 破 ESM 缓存。
 - **tools 未就绪**:apply 时点可能未就绪(companion wrap 同款时序),装载器 tools 面惰性取用;bootScan 跳过,由首个 `tools/pre-execute`(companion 身份监听内 `ensureBootScan()`)补扫。
 - **失败隔离**:单插件装载失败只记 `stateOf` 错误+审计,绝不炸 boot。
 
-### 2.1 个人预设(T6 扩展,2026-11-30)
+### 2.1 UI 半边的「在对话里执行」桥(2026-12-02)
+
+`packages/access/src/client/tenant-run.ts`;access 客户端 apply 时
+`ctx.provide('eternaTenantRun', bridge)`(旧壳无 `provide` 时静默跳过),个人/共享
+UI 工件用 `ctx.get('eternaTenantRun')` 取。
+
+```
+bridge.run(text, { sessionId?, reveal? }) → { ok, sessionId } | { ok:false, code, message }
+code = 'empty' | 'no-session' | 'subagent' | 'prompt-failed'
+```
+
+| 决策 | 口径 |
+|---|---|
+| 发送方式 | `session.prompt([{type:'text',text}], 'queue')`——**输入框发送同一条上游 RPC**,产物进对话、可审计、权限即本人权限 |
+| 租户边界 | 不在这里判定:服务端 mux 策略按会话资源绑定授权 `session/prompt`(`mux.ts`),桥无权越过 |
+| 目标会话 | 显式 `sessionId` → 会话桥(`activeSessionId()`,探针只写主对话)→ `localStorage['dsh.sessions.current']` |
+| 子会话 | 参谋/子代理聊天不是执行面:显式传入 → `subagent`;桥/快照里的子会话直接跳过继续回退 |
+| 无会话 | `no-session`,不新建会话、不猜 |
+| 上限 | trim 后 32 000 字符(`TENANT_RUN_MAX_CHARS`) |
+| 回视图 | `uiWorkspace.openSession`(切回对话)优先,缺席回 `layout.selectPanel(null)`;失败不影响「已发送」 |
+| 错误面 | 永不 reject;发送异常/业务拒绝折 `prompt-failed` + 原因 |
+
+转内置**不**改变以上任何一条:它只是把工件下发给更多登录用户(可见范围),两条执行
+通路对个人副本同样成立。UI 半边模板 `templates/personal-ui/lib/client.js` 同时演示
+`callHttp`(数据面)与 `runInChat`(执行桥),`packages/access/tests/tenant-run.spec.ts`
+锁会话解析/失败矩阵,`tenant-plugin-client.spec.ts` 锁模板演示不回退。
+
+### 2.2 个人预设(T6 扩展,2026-11-30)
 
 个人包可在 `package.json` 的 `dsh.presets[]` 携带领域专家预设(规范见
 [docs/design/58-领域专家插件包规范.md](../design/58-领域专家插件包规范.md)):
@@ -75,7 +103,8 @@
 
 1. 个人/共享层自 2026-11-30 起承载**工具 + UI 半边 + 数据面**插件;`dsh.bundle.patch` 仍不承载(走管理员 bundle 安装);PTC/TS 运行时产物不在装载范围。
    - UI 工件契约:`exports["./client"]` + `platform:"web"` + 注册键占位符;模板 `packages/brand/skills/dsh-doc/templates/personal-ui/`。
-   - 市场发布支持 UI 半边(工件保留、占位符改写为市场包名);**使用 `ctx.http` 的插件拒发**——市场 bundle 没有 access 的属主守卫数据面。
+   - UI 半边是**完整客户端插件**,有数据面(`ctx.http` 直读写)与执行桥(`eternaTenantRun` 让模型在对话里跑工具)两条真通路,均**不需要转内置**(§2.1)。
+   - 市场发布支持 UI 半边(工件保留、占位符改写为市场包名);**使用 `ctx.http` 的插件拒发**——市场 bundle 没有 access 的属主守卫数据面;使用 `eternaTenantRun` 的工件发布后桥缺席,须自行降级。
 2. 受限 ctx 非沙箱( tenant-realm.md 既定口径):防线=契约校验+归属可见性+审计+转内置人审。个人预设的**自定义插件行**同理:它把宿主插件配置权交给普通用户,与个人插件 JS 在宿主进程执行属同一信任级别;控制面拒绝清单只挡自授安装/审批/密钥,不构成 OS 级沙箱。
 3. 装载器在 access 插件 apply 内创建(偏离隔离计划「独立 tenant-plugins 包」的命名,理由:access 已 inject tools+持有 store/tenantRoot,免新增装载行/FOROM 漂移;原计划的挂点名即本文件)。
 4. `shared_plugins` 表:拷贝制(与个人行解耦,原作者删除不影响共享存续——隔离计划 §T7-B 既定)。

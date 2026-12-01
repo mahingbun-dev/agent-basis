@@ -86,4 +86,18 @@ describe('tenant-plugin-client:清单/工件', () => {
     expect(rewritten).toContain('eterna-tenant/user:a:demo')
     expect(rewritten).not.toContain(TENANT_CLIENT_MODULE_TOKEN)
   })
+
+  it('品牌模板 personal-ui 演示「在对话里执行」桥(2026-12-02;演示被删即红)', () => {
+    // 生产会话曾把「个性化页面是纯前端,无法执行,只能转内置」讲成平台事实——错。
+    // 模板必须持续演示两条真执行通路,Creator 照抄出来的页面才不是「只会复制」。
+    const code = readFileSync(join(TEMPLATE_DIR, 'lib', 'client.js'), 'utf8')
+    // ① 执行桥:取服务 + 真调用
+    expect(code).toContain("ctx.get('eternaTenantRun')")
+    expect(code).toContain('runBridge.run(')
+    // ② 数据面直接写(既有通路不能被演示挤掉)
+    expect(code).toContain("'/access/api/my-plugins/http'")
+    // ③ 反面措辞不得复现
+    expect(code).not.toContain('无法调用插件的工具')
+    expect(code).not.toContain('只能把个人插件转为内置')
+  })
 })
