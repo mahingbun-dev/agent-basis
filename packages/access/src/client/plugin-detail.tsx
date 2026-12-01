@@ -27,6 +27,10 @@ export interface PluginDetailSubject {
   readonly builtinId?: string | undefined
   /** 个人/共享插件的完整 pluginId(详情 RPC 的入参)。 */
   readonly pluginId?: string | undefined
+  /** 归属层:共享(转内置)插件的详情走 admin 守卫分支,服务端按它选
+   *  `store.sharedPlugins()` 查找面。漏传会被当成个人插件按属主校验,admin 看
+   *  自己的转内置产物也会拿到「插件不存在或不属于你」(2026-12-01 实测)。 */
+  readonly scope?: 'shared' | undefined
   /** 标题(个人/共享已由调用方算出名称段)。 */
   readonly title: string
   /** 卡片上的一句话(长文未到时先显示它)。 */
@@ -56,7 +60,7 @@ function builtinMarkdown(detail: PluginDetail): string {
 
 /** 把一条插件解析成正文状态。 */
 function useDetailBody(subject: PluginDetailSubject): BodyState {
-  const { builtinId, pluginId } = subject
+  const { builtinId, pluginId, scope } = subject
   // 内置:详情目录里有就有,没有也给出兜底(不空白)。
   const builtin = builtinId === undefined ? undefined : PLUGIN_DETAILS[builtinId]
   const [remote, setRemote] = useState<BodyState>({ status: 'loading' })
@@ -65,7 +69,9 @@ function useDetailBody(subject: PluginDetailSubject): BodyState {
     if (builtin !== undefined || pluginId === undefined) return
     let cancelled = false
     setRemote({ status: 'loading' })
-    postRpc('/api/my-plugins/detail', { request: { pluginId } })
+    postRpc('/api/my-plugins/detail', {
+      request: scope === undefined ? { pluginId } : { pluginId, scope },
+    })
       .then((r) => {
         if (cancelled) return
         if (!r.ok || typeof r.value !== 'object' || r.value === null) {
@@ -83,7 +89,7 @@ function useDetailBody(subject: PluginDetailSubject): BodyState {
         if (!cancelled) setRemote({ status: 'error', message: error instanceof Error ? error.message : '详情读取失败' })
       })
     return () => { cancelled = true }
-  }, [builtin, pluginId])
+  }, [builtin, pluginId, scope])
 
   if (builtin !== undefined) return { status: 'builtin', detail: builtin }
   // 内置目录缺项(登记了但没写详情):用包装成 PluginDetail 的兜底,而不是留白。

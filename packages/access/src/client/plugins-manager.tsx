@@ -64,8 +64,11 @@ function SharedSection(): React.JSX.Element | null {
     const r = await postRpc('/api/my-plugins/shared/list')
     if (r.ok && typeof r.value === 'object' && r.value !== null) setItems((r.value as { items: SharedPlugin[] }).items)
     setLoaded(true)
-    // 共享(转内置)UI 插件同样受浏览器宿主管理:名单可能随启停变化。
-    refreshTenantUi()
+    // 注意:这里**不**调 refreshTenantUi()。共享清单的读取会让宿主侧重新对账
+    // 租户 UI 包(scripts 重挂),而租户 UI 的重挂会把整个 plugins.tab 面板卸载重建
+    // ——详情页刚渲染就被收回,退回会话页(2026-12-01 GUI 实测:点击后 262ms
+    // shared=1/detail=1 → shared=0/detail=0,无任何 JS 异常)。
+    // 宿主对账只在「启停/转内置」这类真会改变 UI 包名单的操作后触发(toggle 里保留)。
   }, [])
   useEffect(() => { void refresh() }, [refresh])
 
@@ -91,6 +94,10 @@ function SharedSection(): React.JSX.Element | null {
   if (openedItem !== undefined) {
     const subject: PluginDetailSubject = {
       pluginId: openedItem.pluginId,
+      // 共享层必须显式声明 scope:服务端按它走 admin 守卫并查 shared_plugins 表。
+      // 漏传会被当成个人插件按属主校验,admin 看自己的转内置产物也拿「插件不存在
+      // 或不属于你」(2026-12-01 GUI 实测)。
+      scope: 'shared',
       title: titleOf(openedItem),
       description: descriptionOf(openedItem),
       badges: <span className="ea-pill neutral">{openedItem.enabled ? (openedItem.mounted ? `已装载 ${openedItem.tools.length} 个工具` : '已启用(未装载)') : '已停用'}</span>,

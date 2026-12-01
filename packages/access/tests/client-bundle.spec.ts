@@ -275,6 +275,16 @@ describe('模块装载冒烟(vm)', () => {
     expect(code).toContain('name: "plugin"')
   })
 
+  it('共享(转内置)插件的详情请求必须带 scope,否则被按个人属主校验拒掉', () => {
+    // 服务端 detail 端点按 request.scope 分流:shared → admin 守卫 + shared_plugins 表;
+    // 缺席 → 个人属主校验。客户端漏传时 admin 看自己的转内置产物会得到
+    // 「插件不存在或不属于你」,详情页永远空白(2026-12-01 GUI 实测)。
+    const code = readFileSync(bundlePath, 'utf8')
+    expect(code).toContain('scope: "shared"')
+    // 请求体里 scope 必须随 pluginId 一起发出(两个字段同在 request 对象里)
+    expect(code).toMatch(/pluginId[^}]*scope|scope[^}]*pluginId/u)
+  })
+
   it('非 admin:plugins.tab 两枚页签都在位(我的插件可操作 + 恒灵插件只读)', async () => {
     const harness = await loadBundle('user')
     const tabs = idsIn(harness, 'plugins.tab')

@@ -238,6 +238,113 @@ try {
               const hasDetail = await page.locator('[data-eterna-plugin-detail]').count()
               check(hasDetail > 0, `${tag} 个人插件详情页可打开`)
               await page.screenshot({ path: join(OUT, `my-plugin-detail-${tag}.png`), fullPage: false })
+              // 窄屏:详情正文必须能滚到底且不被底部导航压住(实测 390 曾整段压在
+              // 61px 高的宿主底栏下,滚不动 = 内容读不到)。
+              if (vp.width < 760 && hasDetail > 0) {
+                const scroll = await page.evaluate(() => {
+                  const detail = document.querySelector('[data-eterna-plugin-detail]')
+                  if (detail === null) return null
+                  const chain = []
+                  let el = detail.parentElement
+                  let scroller = null
+                  while (el !== null && el !== document.documentElement) {
+                    const style = getComputedStyle(el)
+                    if (/(auto|scroll)/u.test(style.overflowY)) {
+                      chain.push({ cls: String(el.className ?? '').slice(0, 40), max: el.scrollHeight - el.clientHeight })
+                      if (scroller === null) scroller = el
+                    }
+                    el = el.parentElement
+                  }
+                  if (scroller !== null) scroller.scrollTop = scroller.scrollHeight
+                  window.scrollTo(0, document.documentElement.scrollHeight)
+                  return { count: chain.length, chain, docMax: document.documentElement.scrollHeight - document.documentElement.clientHeight }
+                })
+                await page.waitForTimeout(600)
+                // 滚到底后,最后一段正文的底边必须落在视口内且高于底栏顶边
+                const tail = await page.evaluate(() => {
+                  const blocks = [...document.querySelectorAll('[data-eterna-plugin-md] > *')]
+                  const last = blocks[blocks.length - 1]
+                  if (last === undefined) return null
+                  const rect = last.getBoundingClientRect()
+                  // 宿主底栏:贴视口底、高 40–120 的固定层
+                  const bar = [...document.querySelectorAll('body *')].find((node) => {
+                    const style = getComputedStyle(node)
+                    if (style.position !== 'fixed' && style.position !== 'sticky') return false
+                    const r = node.getBoundingClientRect()
+                    return r.height > 40 && r.height < 120 && r.bottom >= window.innerHeight - 4
+                  })
+                  const barTop = bar === undefined ? window.innerHeight : bar.getBoundingClientRect().top
+                  return {
+                    tailBottom: Math.round(rect.bottom), tailTop: Math.round(rect.top),
+                    barTop: Math.round(barTop), innerH: window.innerHeight,
+                    hidden: Math.round(rect.bottom - barTop),
+                  }
+                })
+                if (scroll !== null) console.log(`      ${tag} 滚动容器 ${scroll.count} 层 ${JSON.stringify(scroll.chain)}`)
+                if (tail === null) {
+                  check(false, `${tag} 详情正文块缺失`)
+                } else {
+                  console.log(`      ${tag} 正文末块 bottom=${tail.tailBottom} 底栏顶=${tail.barTop} 视口=${tail.innerH}`)
+                  check(tail.hidden <= 1, `${tag} 详情正文可完整滚到底(末块压进底栏 ${tail.hidden}px)`)
+                }
+                await page.screenshot({ path: join(OUT, `my-plugin-detail-scrolled-${tag}.png`), fullPage: false })
+              }
+            }
+          }
+        }
+      }
+
+      // 共享工具(转内置)分区:图标 + 中文说明 + 详情页(2026-12-01)
+      if (theme === 'light' && vp.name === '1440') {
+        await page.getByText('恒灵插件', { exact: true }).first().click({ timeout: 15000 })
+        await page.waitForTimeout(1500)
+        const shared = page.locator('[data-eterna-shared-plugins]').first()
+        if (await shared.count() === 0) {
+          console.log('      (本环境无转内置插件,跳过共享分区断言)')
+        } else {
+          const cards = await page.evaluate(() => {
+            const sec = document.querySelector('[data-eterna-shared-plugins]')
+            if (sec === null) return []
+            return [...sec.querySelectorAll('.ea-pcard')].map(card => ({
+              title: card.querySelector('.ea-ptitle-btn')?.textContent ?? '',
+              desc: card.querySelector('.ea-pdesc')?.textContent ?? '',
+              svg: card.querySelector('.ea-picon svg') !== null,
+              img: card.querySelector('.ea-picon img') !== null,
+            }))
+          })
+          check(cards.length > 0, `共享分区渲染 ${cards.length} 张卡片`)
+          const noIcon = cards.filter(c => !c.svg && !c.img)
+          check(noIcon.length === 0, `共享卡片都有图标(缺:${noIcon.map(c => c.title).join('、') || '无'})`)
+          const noDesc = cards.filter(c => c.desc.trim() === '')
+          check(noDesc.length === 0, `共享卡片都有说明行(缺:${noDesc.map(c => c.title).join('、') || '无'})`)
+          await page.screenshot({ path: join(OUT, `shared-${tag}.png`), fullPage: false })
+          // 详情:真实点击(不是 JS click)+ 请求作用域必须带 shared
+          const btn = page.locator('[data-eterna-shared-plugins] .ea-ptitle-btn').first()
+          if (await btn.count() > 0) {
+            const seen = []
+            const spy = (req) => { if (req.url().includes('/my-plugins/detail')) seen.push(req.postData() ?? '') }
+            page.on('request', spy)
+            await btn.scrollIntoViewIfNeeded()
+            await btn.click({ timeout: 15000 })
+            await page.waitForTimeout(2500)
+            page.off('request', spy)
+            const detail = await page.evaluate(() => {
+              const root = document.querySelector('[data-eterna-plugin-detail]')
+              if (root === null) return null
+              return {
+                crumb: root.querySelector('.ea-detail-crumb')?.textContent ?? '',
+                title: root.querySelector('.ea-detail-title')?.textContent ?? '',
+                body: (root.querySelector('[data-eterna-plugin-md]')?.textContent ?? '').length,
+                err: root.textContent?.includes('插件不存在') ?? false,
+              }
+            })
+            check(detail !== null, '共享插件详情页可打开')
+            check(seen.some(body => body.includes('"scope":"shared"')), '共享详情请求带 scope=shared')
+            if (detail !== null) {
+              check(!detail.err, `共享详情未被权限拒(${detail.err ? '出现「插件不存在」' : 'ok'})`)
+              check(detail.crumb.includes('返回共享工具'), '共享详情面包屑返回共享工具')
+              check(detail.body > 80, `共享详情正文 > 80 字(实得 ${detail.body})`)
+              await page.screenshot({ path: join(OUT, `shared-detail-${tag}.png`), fullPage: false })
             }
           }
         }
