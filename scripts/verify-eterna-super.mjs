@@ -64,7 +64,7 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
 // 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
 // 2026-11-30 多模态生成 +3 行(eterna-imagegen 挂载行 + preset-image-gen + preset-video-gen)。
-const EXPECTED_HOST_ENTRIES = 248
+const EXPECTED_HOST_ENTRIES = 249
 const EXPECTED_TEMPLATE_BLOCKS = 43
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 40
@@ -624,7 +624,9 @@ pass(`template overrides: ${EXPECTED_TEMPLATE_OVERRIDES - unknownOverrides.lengt
     ? 'all override ids present & settled'
     : unknownOverrides.map((row) => `${row.id}@line ${row.line}`).join('; '))
 
-// 3h. host entry count(T11 交付口径 235;2026-11-30 presence 双面插件 +1=241)。
+// 3h. host entry count(T11 交付口径 235;2026-11-30 presence 双面插件 +1=241;
+// 2026-12-01 WP7 增 reviewer preset 顶层行 +1=242;此后模板行集变化同步本常量——
+// 实测口径=容器模板顶层 `- id:` 行,不推算)。
 pass(`host entry count = ${EXPECTED_HOST_ENTRIES}`, snapshot.entries.length === EXPECTED_HOST_ENTRIES,
   `live=${snapshot.entries.length}, expected=${EXPECTED_HOST_ENTRIES}`)
 
