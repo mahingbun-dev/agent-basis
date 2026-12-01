@@ -1,0 +1,29 @@
+{
+  "version": "0.2.17",
+  "form": "base",
+  "capturedAt": "2026-12-01T03:29:44.779Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {},
+  "skipped": [
+    {
+      "id": "clear",
+      "reason": "locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for getByText('新会话', { exact: true }).first()\n    - locator resolved to <span class=\"hHd-Xa_newSessionLabel hHd-Xa_wide\">新会话</span>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n    - waiting 20ms\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n      - waiting 100ms\n    43 × waiting for element to be visible, enabled and stable\n       - element is visible, enabled and stable\n       - scrolling into view if needed\n       - done scrolling\n       - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n     - retrying click action\n       - waiting 500ms\n    - waiting for element to be visible, enabled and stable\n"
+    },
+    {
+      "id": "tasks",
+      "reason": "需要 super 形态(本次 base)"
+    },
+    {
+      "id": "plugins",
+      "reason": "locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for getByText('插件', { exact: true }).first()\n    - locator resolved to <span class=\"hHd-Xa_panelTitle hHd-Xa_wide\">插件</span>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n    - waiting 20ms\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n      - waiting 100ms\n    44 × waiting for element to be visible, enabled and stable\n       - element is visible, enabled and stable\n       - scrolling into view if needed\n       - done scrolling\n       - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n     - retrying click action\n       - waiting 500ms\n    - waiting for element to be visible, enabled and stable\n"
+    },
+    {
+      "id": "plugin-detail",
+      "reason": "locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for getByText('插件', { exact: true }).first()\n    - locator resolved to <span class=\"hHd-Xa_panelTitle hHd-Xa_wide\">插件</span>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n    - waiting 20ms\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n    - retrying click action\n      - waiting 100ms\n    45 × waiting for element to be visible, enabled and stable\n       - element is visible, enabled and stable\n       - scrolling into view if needed\n       - done scrolling\n       - <div class=\"ern-scrim\">…</div> from <div data-shell-overlay=\"true\" class=\"pI_x6G_overlayLayer\">…</div> subtree intercepts pointer events\n     - retrying click action\n       - waiting 500ms\n"
+    }
+  ]
+}
