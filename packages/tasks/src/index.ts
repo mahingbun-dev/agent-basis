@@ -114,6 +114,12 @@ export {
   AccountRuntimeError, AccountRuntimeManager,
   type AccountRuntimeHandle, type AccountRuntimeManagerOptions, type AccountRuntimeStats,
 } from './session/account-runtime.ts'
+// 60 号 WP1-b(§5.2 约束 1/2):账号路由器——宿主层工具只注册一次,执行时按会话解析账号
+// runtime(并发共享 in-flight、失败结构化、绝不回落到别的账号)。
+export {
+  AccountRouteToolError, AccountRouter, accountRouteFailureMessage, routedTool, routeFailureOf, sessionIdOfAgent,
+  type AccountRoute, type AccountRouteFailure, type AccountSessionDirectory,
+} from './session/account-router.ts'
 // 60 号 WP4:工作类型能力档案(workType 受控枚举 + effort 接受面 + 交付物/子代理策略)。
 export {
   WorkerProfileRegistry, capabilityCatalog, capabilitySection, workerAcceptMessage, WORK_TYPES, EFFORT_TIERS,
