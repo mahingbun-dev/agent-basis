@@ -155,6 +155,35 @@ describe('T1.3 ①对账——运行时注入型(memory/glue 的 section 元数�
     expect(e.note).toContain('memory:index')
   })
 
+  it('★锚点定位语义:行号漂移不误报,片段被删/重复必须红(2026-12-01 改)', () => {
+    const entryOf = (anchors: Array<{ file: string; line: number; contains: string }>) => ({
+      ...entry('runtime.tasks.active-tickets'),
+      anchors,
+    })
+    // 行号错但片段唯一在场 = 无害漂移,通过(这是本轮两次误报的根因)。
+    const drifted = checkEntryAnchors(entryOf([
+      { file: 'packages/tasks/src/plugin.ts', line: 1, contains: 'systemPrompt.section(runtime.activeTickets)' },
+    ]), readRepoFile)
+    expect(drifted.ok, drifted.problems.join(';')).toBe(true)
+    // 片段被删(全文也找不到)= 红(真正的保护不丢)。
+    const deleted = checkEntryAnchors(entryOf([
+      { file: 'packages/tasks/src/plugin.ts', line: 1, contains: 'systemPrompt.section(THIS_DOES_NOT_EXIST)' },
+    ]), readRepoFile)
+    expect(deleted.ok).toBe(false)
+    expect(deleted.problems.join(';')).toContain('全文亦未命中')
+    // 片段在文件里出现多份 = 红(锚点失去定位力,要求改用更具体的片段)。
+    const duplicated = checkEntryAnchors(entryOf([
+      { file: 'packages/tasks/src/plugin.ts', line: 1, contains: 'systemPrompt' },
+    ]), readRepoFile)
+    expect(duplicated.ok).toBe(false)
+    expect(duplicated.problems.join(';')).toContain('锚点失去定位力')
+    // 文件不可读 = 红。
+    const missing = checkEntryAnchors(entryOf([
+      { file: 'packages/tasks/src/NO_SUCH_FILE.ts', line: 1, contains: 'x' },
+    ]), readRepoFile)
+    expect(missing.ok).toBe(false)
+  })
+
   it('写守卫:运行时注入型拒写并明示无 patch 落点(自管改造归 T2.6)', () => {
     for (const id of ['runtime.memory.index-section', 'runtime.memory.search-prefix', 'runtime.glue.memory-plugin', 'runtime.tasks.active-tickets']) {
       expect(() => { ensureEntryWritable(entry(id)) }, id).toThrow('运行时注入型')

@@ -705,7 +705,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     anchors: [
       { file: 'packages/tasks/src/session/sections.ts', line: 44, contains: "ACTIVE_TICKETS_SECTION_NAME = 'eterna-tasks:active-tickets'" },
       { file: 'packages/tasks/src/session/sections.ts', line: 50, contains: 'ACTIVE_TICKETS_SECTION_ORDER = 9050' },
-      { file: 'packages/tasks/src/plugin.ts', line: 1458, contains: 'systemPrompt.section(runtime.activeTickets)' },
+      { file: 'packages/tasks/src/plugin.ts', line: 1469, contains: 'systemPrompt.section(runtime.activeTickets)' },
       { file: 'packages/tasks/src/multi-plugin.ts', line: 197, contains: 'systemPrompt.section(multiAccountActiveTickets(hub))' },
     ],
     note: '运行时注入型:活跃工单清单 section(eterna-tasks:active-tickets,order 9050)——28 号 §6 主 Session 保底摘要,一行一单(id+标题截断+stage+等谁),上限 20 行超出折叠 orchestrator_read 指引;文本由 tasks 插件 pass 周期重算(24a C6 拍板),无静态全文,插件的 systemPrompt 注册面在 plugin.ts(宿主 system-prompt 服务在场时注册)。60 号 WP1-b 多账号形态另有同 section 名的聚合注册面(multi-plugin.ts):宿主只注册一次,文本按装配主体解析到该账号 runtime 的清单,不跨账号拼——不是第二个提示词真值。',
@@ -876,7 +876,18 @@ export function ensureEntryWritable(entry: PromptRegistryEntry): void {
 /** 文件读取面(file=仓库根相对路径;测试注入真 fs,运行时(T1.4)映射到宿主路径)。 */
 export type RegistryFileReader = (file: string) => string
 
-/** 逐锚点核对(行在场且包含片段)。 */
+/**
+ * 逐锚点核对。
+ *
+ * 定位语义(**2026-12-01 改**):先按标注行号比对片段;行号处不含片段时,在该文件里
+ * 全文搜一次,唯一命中即视为在场。理由:锚点的工程价值是「这段代码还在、没被删掉」,
+ * 不是「它必须停在第 N 行」——而 plugin.ts 这类高频编辑文件每改一次行号就会整体下移,
+ * 纯行号核对把「无害漂移」报成「锚点断裂」,这一轮已经误报两次。改为唯一命中兜底后:
+ * - 片段被删除 → 全文也搜不到 → 仍然红(真正的保护不丢);
+ * - 片段出现多份 → 不唯一 → 仍然红(防止锚点退化成"文件里随便有就行");
+ * - 纯行号漂移 → 唯一命中即通过(不再误报)。
+ * 多份同片段时仍报错,提示调用方改用更具体的片段或补行号,而不是任由锚点失去定位力。
+ */
 export function checkEntryAnchors(
   entry: PromptRegistryEntry,
   readFile: RegistryFileReader,
@@ -891,10 +902,21 @@ export function checkEntryAnchors(
       continue
     }
     const line = lines[anchor.line - 1]
+    if (line !== undefined && line.includes(anchor.contains)) continue
+    // 行号处不在:全文找唯一命中(写入编号便于人工核对实际位置)。
+    const hits: number[] = []
+    for (let index = 0; index < lines.length; index += 1) {
+      if ((lines[index] ?? '').includes(anchor.contains)) hits.push(index + 1)
+    }
+    if (hits.length === 1) continue
+    if (hits.length > 1) {
+      problems.push(`${anchor.file}:${anchor.line}:片段「${anchor.contains}」在文件内出现 ${hits.length} 次(行 ${hits.join(',')}),锚点失去定位力`)
+      continue
+    }
     if (line === undefined) {
-      problems.push(`${anchor.file}:${anchor.line}:行不存在(文件共 ${lines.length} 行,锚点漂移)`)
-    } else if (!line.includes(anchor.contains)) {
-      problems.push(`${anchor.file}:${anchor.line}:行内容不含锚点片段「${anchor.contains}」`)
+      problems.push(`${anchor.file}:${anchor.line}:行不存在(文件共 ${lines.length} 行)且片段「${anchor.contains}」全文未命中`)
+    } else {
+      problems.push(`${anchor.file}:${anchor.line}:行内容不含锚点片段「${anchor.contains}」,全文亦未命中(片段已被删除或改写)`)
     }
   }
   return { ok: problems.length === 0, problems }
