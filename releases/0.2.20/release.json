@@ -38,7 +38,8 @@
       "media": {
         "src": "01-account-main-session.webp",
         "alt": "登录后进入的主会话页面：左侧会话列表只有本账号的会话，顶部显示当前账号，输入框可以派发任务。",
-        "caption": "每个账号登录后的主会话"
+        "caption": "每个账号登录后的主会话",
+        "sha256": "8b565fc573b7cd93e28f150c82e3e82fb8d89d1bcb0562184e05448ab81cd03c"
       }
     },
     {
@@ -55,7 +56,8 @@
       "media": {
         "src": "02-model-policy.webp",
         "alt": "设置弹窗中「主控与执行模型」分区：七个角色各有一行主模型下拉与备用模型下拉，显示已配置的模型名。",
-        "caption": "七个角色分别配模型"
+        "caption": "七个角色分别配模型",
+        "sha256": "ca14a763f9050ddb0a04fb2f0ff0712b386af6a9f8c37e2e9bfdb2483b4fd50f"
       }
     },
     {
@@ -72,7 +74,8 @@
       "media": {
         "src": "03-artifact-owner.webp",
         "alt": "右侧栏打开的图片预览：地址显示产物位于当前账号工作区的任务目录下，图片按比例铺满预览区。",
-        "caption": "产物落在自己的任务目录"
+        "caption": "产物落在自己的任务目录",
+        "sha256": "bf6375e5c984e7546bff7f9965b618e363c72e4b7d247086494c444125284901"
       }
     },
     {
@@ -89,7 +92,8 @@
       "media": {
         "src": "04-review-gate.webp",
         "alt": "任务详情页：工单显示委派目标、输出形态、工具指引与任务边界，底部状态为已通过交付检查。",
-        "caption": "交付前先过检查"
+        "caption": "交付前先过检查",
+        "sha256": "d31b0c692849bf59eba7ce3852ffe009dfef1efeb12d3dd4bbae083c0ff9bd66"
       }
     },
     {
