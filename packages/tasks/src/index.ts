@@ -154,6 +154,13 @@ export {
   perAccountOptions, type AccountTasksOptions, type MultiAccountOptions,
 } from './session/multi-account.ts'
 
+// 60 号 WP1-b:多账号装配编排——工具面/webchat 入口/[active-tickets] section 宿主层各注册
+// 一次,执行与文本按装配主体(agent.session)解析到账号 runtime(约束 2「单注册、动态路由」)。
+export {
+  installMultiAccountWebchat, multiAccountActiveTickets, routedOrchestratorTools, toolVisibleOn,
+  type MultiAccountRuntimePort, type MultiAccountWebchatHost, type RuntimeHostOf,
+} from './session/multi-account-wiring.ts'
+
 // Source 端口与 channels 适配(35 号 A21;34 号 §2.5 port/channel-adapter 两行、§0-A5):
 // Trigger 归一化契约与 SourceScope 契约位(注册表与轮询不搬,channels 是统一接收面)、
 // channels 事件 → Engine 的被动汇(channel_user 收敛身份透传、幂等 id 以 core key() 重派、
