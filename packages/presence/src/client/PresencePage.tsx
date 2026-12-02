@@ -74,13 +74,19 @@ function relativeTime(iso: string | undefined): string {
   return `${Math.floor(diff / 86_400_000)} 天前`
 }
 
-/** 错误文案(按 status 分支:四类含义完全不同)。 */
+/**
+ * 错误文案(按 status 分支:四类含义完全不同)。
+ *
+ * 503 直接透传服务端的 error:服务端已把「插件未装载」与「服务内部错误」
+ * 分成两句文案,客户端再统一改写成「内核未就绪」会把后者也指去插件管理
+ * (2026-12-02 方法名漂移就是这么被藏住的)。
+ */
 function errorMessageOf(error: unknown): string {
   if (error instanceof PresenceApiError) {
     if (error.status === 401) return '登录状态已失效，请重新登录后刷新。'
     if (error.status === 404) return '当前会话不属于你的账号，无法查看协作信息。'
     if (error.status === 403) return error.message
-    if (error.status === 503) return '会话协作内核未就绪（插件未装载或仍在启动）。'
+    if (error.status === 503) return error.message
     return `请求失败（HTTP ${error.status}）：${error.message}`
   }
   if (error instanceof Error && error.name === 'AbortError') return ''

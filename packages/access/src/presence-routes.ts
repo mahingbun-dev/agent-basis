@@ -67,9 +67,15 @@ export interface PresenceFace {
    * 恢复部署默认。`enabled` 与 `allowSubToForeignMain` 是授权边界——由部署者在
    * profile/config 定,永不可经此改写(服务面合并时也会忽略,这里连白名单都不放)。
    *
+   * **方法名必须与服务面一致**(`packages/presence/src/service.ts` 的
+   * `saveConfigFor`)。P3(#202)两半各自落名,一侧叫 saveSettings、另一侧叫
+   * saveConfigFor,调用时抛 TypeError 被兜底成 503,界面上表现为「会话协作内核
+   * 未就绪」——排查方向被彻底带偏(插件其实好好的)。跨包契约由
+   * `packages/presence/tests/face-contract.test.ts` 静态对账,改名即红。
+   *
    * @returns 保存后的生效配置。
    */
-  saveSettings(sessionId: string, patch: Record<string, unknown>): PresenceConfigView
+  saveConfigFor(sessionId: string, patch: Record<string, unknown>): PresenceConfigView
 }
 
 /** 配置视图(读面与写面回同一形状)。 */
@@ -138,7 +144,12 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
   if (user === undefined) return reject(401, '未登录')
 
   const face = deps.presence?.()
-  if (face === undefined) return reject(503, '会话协作未就绪')
+  // 服务面缺席(插件未装载/未就绪)与「服务面在场但这次动作出错」是两件事:
+  // 前者用户该去看插件管理,后者只该重试。把两种 503 用同一句文案吐出去,
+  // 2026-12-02 实测把一次方法名漂移(→ TypeError)显示成了「内核未就绪」,
+  // 排查方向被带偏到"插件没装"。故缺席文案里明说"未装载",异常面用另一句
+  // (下方 catch 的兜底文案「会话协作暂时不可用」),客户端按 body.error 分流。
+  if (face === undefined) return reject(503, '会话协作插件未装载（或仍在启动），请检查插件管理中的启用状态')
 
   const body = readBody(req.body)
 
@@ -261,7 +272,7 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
       const owner = deps.store.sessionOwner(sessionId)
       if (owner === undefined || owner !== user.id) return reject(404, '会话不存在或不属于你')
       const patch = body === undefined ? {} : body
-      const saved = face.saveSettings(sessionId, {
+      const saved = face.saveConfigFor(sessionId, {
         ...'defaultMode' in patch ? { defaultMode: patch.defaultMode } : {},
         ...'claimTtlMs' in patch ? { claimTtlMs: patch.claimTtlMs } : {},
         ...'messageTtlMs' in patch ? { messageTtlMs: patch.messageTtlMs } : {},
@@ -295,7 +306,9 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
       deps.audit({ kind: 'access.presence.denied', account: user.account, ip, ok: false, detail: { code, action } })
       return reject(403, message)
     }
-    return reject(503, '会话协作暂时不可用')
+    // 服务面在场但这次动作失败(库不可用/内部缺陷)。与「插件未装载」的 503
+    // 文案必须不同:前者重试或看日志,后者去看插件管理。客户端按文案分流。
+    return reject(503, '会话协作暂时不可用（服务内部错误，请稍后重试）')
   }
 }
 

@@ -56,8 +56,8 @@ function fakeFace(overrides: Partial<PresenceFace> = {}): { readonly face: Prese
         topicWeight: 0.6,
       }
     },
-    saveSettings: (sessionId: string, patch: Record<string, unknown>) => {
-      calls.push(`saveSettings:${sessionId}:${Object.keys(patch).sort().join(',')}`)
+    saveConfigFor: (sessionId: string, patch: Record<string, unknown>) => {
+      calls.push(`saveConfigFor:${sessionId}:${Object.keys(patch).sort().join(',')}`)
       return {
         enabled: true,
         defaultMode: 'steer' as const,
@@ -157,10 +157,12 @@ describe('会话协作端点:身份与归属', () => {
     expect(reply.status).toBe(404)
   })
 
-  it('服务面缺席 → 503(不是空数组 200:用户要知道功能没起来)', async () => {
+  it('服务面缺席 → 503 且文案指向插件管理(不是空数组 200:用户要知道功能没起来)', async () => {
     const reply = await handlePresenceRequest(deps({ face: undefined }), request('snapshot', { session: 's-1' }))
     expect(reply.status).toBe(503)
-    expect(String(reply.body)).toContain('未就绪')
+    // 缺席与内部异常是两类 503,文案必须可区分(2026-12-02 方法名漂移把 TypeError
+    // 显示成「内核未就绪」,把排查方向带偏到"插件没装")。
+    expect(String(reply.body)).toContain('插件未装载')
   })
 
   it('查询命中后才调服务面(归属在前)', async () => {
@@ -288,7 +290,7 @@ describe('会话协作端点:参数与动作', () => {
       }),
     )
     expect(reply.status).toBe(200)
-    expect(calls).toEqual(['saveSettings:s-1:claimTtlMs,defaultMode'])
+    expect(calls).toEqual(['saveConfigFor:s-1:claimTtlMs,defaultMode'])
     expect(audits.some(event => event.kind === 'access.presence.settings')).toBe(true)
   })
 

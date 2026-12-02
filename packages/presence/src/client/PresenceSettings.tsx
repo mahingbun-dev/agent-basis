@@ -35,11 +35,18 @@ function durationText(ms: number): string {
   return `${Math.round(ms / 3_600_000)} 小时`
 }
 
-/** 错误文案。 */
+/**
+ * 错误文案。
+ *
+ * 503 不再写死一句「内核未就绪」:**服务端已经把两类 503 分开**
+ * (插件未装载 / 服务内部错误),这里直接透传它的 error 文案。
+ * 2026-12-02 的方法名漂移把一次 TypeError 显示成「插件未装载」,
+ * 让人白查了一轮插件管理——文案必须跟着服务端的口径走。
+ */
 function errorMessageOf(error: unknown): string {
   if (error instanceof PresenceApiError) {
     if (error.status === 401) return '登录状态已失效，请重新登录后刷新。'
-    if (error.status === 503) return '会话协作内核未就绪（插件未装载或仍在启动）。'
+    if (error.status === 503) return error.message
     if (error.status === 403) return `无权修改：${error.message}`
     return `操作失败（HTTP ${error.status}）：${error.message}`
   }
