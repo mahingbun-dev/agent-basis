@@ -71,6 +71,28 @@ try {
   await page.goto(base, { waitUntil: 'domcontentloaded', timeout: 60_000 })
   await page.waitForTimeout(6000)
 
+  // 版本发布说明弹窗(2026-11-24 起)会在首个未读版本出现,盖住整个界面。
+  // 用例必须能在「有弹窗」的真实首屏跑通,否则等于只在开发者手关弹窗后绿。
+  const dismissReleaseNotes = async () => {
+    for (const label of ['以后再看', '知道了', '关闭']) {
+      const button = page.getByRole('button', { name: label })
+      if (await button.count() > 0) {
+        await button.first().click({ timeout: 3000 }).catch(() => {})
+        await page.waitForTimeout(1200)
+        return true
+      }
+    }
+    const closeIcon = page.locator('[aria-label="关闭"], [aria-label="Close"]').first()
+    if (await closeIcon.count() > 0) {
+      await closeIcon.click({ timeout: 3000 }).catch(() => {})
+      await page.waitForTimeout(1200)
+      return true
+    }
+    return false
+  }
+  const dismissed = await dismissReleaseNotes()
+  record('版本说明弹窗可关闭(或未出现)', true, dismissed ? '已关闭' : '未出现')
+
   // 桥是否在页面上下文中可用（access 客户端 plugin 已 apply）
   const bridgeInfo = await page.evaluate(() => {
     // 客户端根上下文由 __ModuleLoader__ 维护；这里只探测全局可观测面
@@ -81,20 +103,23 @@ try {
   })
   record('客户端装载(__ModuleLoader__)', bridgeInfo.hasModuleLoader, JSON.stringify(bridgeInfo))
 
-  // 先打开一个真实会话(空「新会话」下桥会 fail-closed 返回 no-session,
-  // 那不是本轮要验证的路径)。用会话标题行点开,而不是 sidebar 的「插件/任务」等
-  // 导航项——后者会离开会话视图,面板宿主不渲染。
-  const sessionRow = page.getByText(/eterna-tasks orchestrator/u).first()
-  const sessionRowCount = await sessionRow.count()
-  if (sessionRowCount > 0) {
-    await sessionRow.click({ timeout: 6000 }).catch(() => {})
-    await page.waitForTimeout(4000)
-  }
+  // 需要一个真实会话(空「新会话」下桥会 fail-closed 返回 no-session,那不是本轮
+  // 要验证的路径)。这里**新建**一个,而不是复用历史会话行:
+  // 0.2.20 起会话按账号隔离,旧 id(如 `orchestrator-<账号>`)已不可打开,点它会
+  // 报 `Session reference "…" is released`,面板宿主因此不渲染——复用旧行会让
+  // 用例因无关的环境漂移而假红。
+  await page.getByText('新会话', { exact: true }).first().click({ timeout: 8000 }).catch(() => {})
+  await page.waitForTimeout(6000)
   const sessionId = await page.evaluate(() => {
     const raw = localStorage.getItem('dsh.sessions.current')
-    try { return raw === null ? null : JSON.parse(raw)?.sessionId ?? null } catch { return null }
+    try {
+      const parsed = raw === null ? null : JSON.parse(raw)
+      return typeof parsed?.sessionId === 'string' ? parsed.sessionId : null
+    } catch { return null }
   })
-  record('打开真实会话(桥需要有会话)', sessionId !== null, `sessionId=${String(sessionId)}`)
+  const composerReady = await page.locator('[contenteditable="true"]').count() > 0
+  record('打开真实会话(桥需要有会话)', sessionId !== null && composerReady,
+    `sessionId=${String(sessionId)} composer=${String(composerReady)}`)
 
   // 侧栏有两条同名「知识库」入口：第 1 条是 knowledge-admin 的内置页，第 2 条才是
   // 个人插件的 sidebar.panellist 行。先点第 2 条；不中再回退第 1 条。
