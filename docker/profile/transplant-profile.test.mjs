@@ -117,20 +117,90 @@ test('历史移植面:disabled 标记与用户追加行保留', () => {
   assert.equal(text.match(/^- id: runtime-flag$/gm)?.length, 1)
 })
 
-test('仅存于旧文件、带显式 disabled 的简单标量行仍被追加(半截嵌套不搬)', () => {
+test('仅存于旧文件的行整块追加:标量行与嵌套 config 行都保留', () => {
   const old = `${TEMPLATE}- id: ops-appended
   name: '@eterna/ops-extra'
   disabled: false
 `
-  const nested = `${TEMPLATE}- id: broken-block
-  config:
-    providers:
-      x: 1
-`
   const simple = transplantPatch(TEMPLATE, old)
   assert.match(simple.text, /- id: ops-appended\n {2}name: '@eterna\/ops-extra'/)
-  const skipped = transplantPatch(TEMPLATE, nested)
-  assert.doesNotMatch(skipped.text, /broken-block/)
+})
+
+// 2026-12-02 「每次部署主题回默认」回归:设置页把偏好写成嵌套 config 行,
+// 旧实现按「纯标量」窄收,把整行丢弃。下列用例钉住新口径。
+test('设置页写入的嵌套 config 行跨升级保留(主题偏好回归)', () => {
+  const old = `${TEMPLATE}- id: ui-theme
+  name: "@deepseek-ai/dsh-client-ui-theme"
+  config:
+    preference: dark
+`
+  const { text } = transplantPatch(TEMPLATE, old)
+  assert.match(text, /^- id: ui-theme$/m)
+  assert.match(text, /^ {2}config:\n {4}preference: dark$/m)
+  assert.equal(text.match(/^- id: ui-theme$/gm)?.length, 1, '不得重复根行')
+})
+
+test('深一档嵌套(列表/块标量/注释)整块逐字保留', () => {
+  const old = `${TEMPLATE}- id: deep-row
+  name: '@eterna/deep'
+  config:
+    # 块内注释
+    items:
+      - id: a
+      - id: b
+    note: |
+      第一行
+      第二行
+`
+  const { text } = transplantPatch(TEMPLATE, old)
+  assert.match(text, /- id: deep-row\n {2}name: '@eterna\/deep'/)
+  assert.match(text, /^ {6}- id: b$/m)
+  assert.match(text, /^ {6}第二行$/m)
+})
+
+test('半截结构仍拒收:悬挂键、跳档缩进、顶格散行', () => {
+  const truncate = `${TEMPLATE}- id: truncated-row
+  config:
+    providers:
+`
+  const badIndent = `${TEMPLATE}- id: bad-indent
+  name: '@eterna/x'
+     config: stray
+`
+  const stray = `${TEMPLATE}- id: stray-row
+  name: '@eterna/y'
+not-indented: 1
+`
+  assert.doesNotMatch(transplantPatch(TEMPLATE, truncate).text, /truncated-row/)
+  assert.doesNotMatch(transplantPatch(TEMPLATE, badIndent).text, /bad-indent/)
+  assert.doesNotMatch(transplantPatch(TEMPLATE, stray).text, /stray-row/)
+})
+
+test('有上一版模板快照时,模板主动删除的行不复活', () => {
+  const prevTemplate = `${TEMPLATE}- id: retired-row
+  name: '@eterna/retired'
+  config:
+    preference: dark
+`
+  const old = `${prevTemplate}`
+  // 新模板(TEMPLATE)已无 retired-row,且上一版模板有 → 不得复活。
+  const withSnapshot = transplantPatch(TEMPLATE, old, prevTemplate)
+  assert.doesNotMatch(withSnapshot.text, /retired-row/)
+  // 同一份旧渲染,快照缺席(存量卷)→ 退回一律保留。
+  const noSnapshot = transplantPatch(TEMPLATE, old)
+  assert.match(noSnapshot.text, /- id: retired-row/)
+})
+
+test('用户写入的行即使上一版模板也有 id 也照常保留(仅模板删除才拦)', () => {
+  const prevTemplate = TEMPLATE // 上一版模板里没有 ui-theme
+  const old = `${TEMPLATE}- id: ui-theme
+  name: "@deepseek-ai/dsh-client-ui-theme"
+  config:
+    preference: dark
+`
+  const { text } = transplantPatch(TEMPLATE, old, prevTemplate)
+  assert.match(text, /- id: ui-theme/)
+  assert.match(text, /preference: dark/)
 })
 
 test('新模板缺 llm-pi-ai 行:只告警不炸,其余移植照常', () => {
