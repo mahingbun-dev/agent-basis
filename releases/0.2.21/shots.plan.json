@@ -1,0 +1,58 @@
+{
+  "viewport": { "width": 1440, "height": 900 },
+  "scenes": [
+    {
+      "id": "presence-settings",
+      "file": "01-presence-settings.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2600 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 700 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { document.querySelector('button[aria-label=\"偏好设置\"]')?.click(); return 'gear' })()" },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { const rows=[...document.querySelectorAll('[role=\"dialog\"] button,[role=\"dialog\"] [role=\"tab\"],[role=\"dialog\"] a,[role=\"dialog\"] li')]; const t=rows.find(e=>(e.textContent||'').trim()==='会话间协作'); if(!t) return 'no-section'; t.click(); return 'section' })()" },
+        { "waitMs": 2200 },
+        { "evalJs": "(() => { const input=document.querySelector('[data-settings-input=\"claimTtl\"]'); if(!input) return 'no-input'; const setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set; setter.call(input,'25'); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return 'edited' })()" },
+        { "waitMs": 900 },
+        { "evalJs": "(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').trim()==='保存' && !x.disabled); if(!b) return 'no-save-enabled'; b.click(); return 'saved' })()" },
+        { "waitMs": 2000 },
+        { "evalJs": "(() => { const root=document.querySelector('[data-eterna-presence=\"settings\"]'); const inputs=[...document.querySelectorAll('[data-settings-input]')].map(e=>e.dataset.settingsInput); const alerts=[...document.querySelectorAll('[data-settings-error]')].map(e=>e.textContent); return JSON.stringify({inputs, alerts, claim: document.querySelector('[data-settings-input=\"claimTtl\"]')?.value}) })()" }
+      ]
+    },
+    {
+      "id": "presence-page",
+      "file": "02-presence-page.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2400 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 600 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { const item=[...document.querySelectorAll('button,a,[role=\"button\"],[role=\"menuitem\"]')].find(e=>(e.textContent||'').trim()==='会话协作'); if(!item) return 'no-entry'; item.click(); return 'opened' })()" },
+        { "waitMs": 2600 },
+        { "evalJs": "(() => { const root=document.querySelector('[data-eterna-presence]'); return JSON.stringify({mounted: root!==null, text: (root?.innerText||document.body.innerText).slice(0,220)}) })()" }
+      ]
+    },
+    {
+      "id": "presence-error-copy",
+      "file": "03-presence-error-copy.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2400 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 600 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1000 },
+        { "evalJs": "(() => { document.querySelector('button[aria-label=\"偏好设置\"]')?.click(); return 'gear' })()" },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { const rows=[...document.querySelectorAll('[role=\"dialog\"] button,[role=\"dialog\"] [role=\"tab\"],[role=\"dialog\"] a,[role=\"dialog\"] li')]; const t=rows.find(e=>(e.textContent||'').trim()==='会话间协作'); if(!t) return 'no-section'; t.click(); return 'section' })()" },
+        { "waitMs": 2400 },
+        { "evalJs": "(() => { const root=document.querySelector('[data-eterna-presence=\"settings\"]'); const inputs=[...document.querySelectorAll('[data-settings-input]')]; const save=[...document.querySelectorAll('button')].filter(b=>(b.textContent||'').trim()==='保存').map(b=>({disabled:b.disabled})); return JSON.stringify({root: root!==null, inputs: inputs.map(e=>e.dataset.settingsInput), save, note: (root?.innerText||'').slice(0,180)}) })()" }
+      ]
+    }
+  ]
+}
