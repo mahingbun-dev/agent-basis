@@ -181,4 +181,58 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
     expect(save.ok).toBe(false)
     expect(save.error?.message).toContain('面板网关未挂载')
   })
+
+  it('流程启动条:多账号各解析到独立 root,配置绝不互相可见(2026-12-02 用户要求)', async () => {
+    // 建第二个普通账号:两个 user 角色账号 + 一个 admin,三次调用必须拿到三个不同 root。
+    const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8', role: 'user' })
+    const bobId = bob.user.id
+    // 真实落盘面(不用桩):网关方法直接读写守卫解析出的 root
+    const files = new Map<string, unknown>()
+    services['eternaPanel'] = {
+      chipsForUser: (face: never) => {
+        const f = face as { account: string; root: string }
+        return files.get(`${f.account}@${f.root}`) ?? { revision: 0, visible: true, chips: [] }
+      },
+      saveChipsForUser: (face: never, input: unknown) => {
+        const f = face as { account: string; root: string }
+        files.set(`${f.account}@${f.root}`, { revision: 1, ...(input as object) })
+        return { ok: true, config: { revision: 1, ...(input as object) } }
+      },
+    }
+
+    const callAsBob = async (path: string, payloadArgs: Record<string, unknown>) => {
+      const handler = routes.get(path)
+      if (handler === undefined) throw new Error(`route not registered: ${path}`)
+      const user = store.getUserById(bobId)
+      const response = await handler.fetch(new Request(`http://app.local${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `eterna_session=${session.issue({ userId: bobId, passwordVersion: user?.passwordVersion ?? 1 })}` },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'g1', method: path.slice(5), payload: { args: payloadArgs } }),
+      }))
+      const result = JSON.parse(await response.text()) as { result?: unknown }
+      return result.result as { ok?: boolean; value?: unknown }
+    }
+
+    // alice 写自己的;bob 首读必须为空(不继承)
+    await call('/api/eternaPanel/chipsSave', 'user', {
+      input: { revision: 0, visible: true, chips: [{ id: 'c-alice', title: 'Alice流程', kickoff: 'alice', enabled: true }] },
+    })
+    const bobFirst = await callAsBob('/api/eternaPanel/chips', {})
+    expect((bobFirst.value as { chips?: unknown[] }).chips).toEqual([])
+
+    // bob 写入后:两边各归各
+    await callAsBob('/api/eternaPanel/chipsSave', {
+      input: { revision: 0, visible: true, chips: [{ id: 'c-bob', title: 'Bob流程', kickoff: 'bob', enabled: true }] },
+    })
+    const aliceBack = await call('/api/eternaPanel/chips', 'user', {})
+    const bobBack = await callAsBob('/api/eternaPanel/chips', {})
+    expect((aliceBack.value as { chips: { id: string }[] }).chips.map(c => c.id)).toEqual(['c-alice'])
+    expect((bobBack.value as { chips: { id: string }[] }).chips.map(c => c.id)).toEqual(['c-bob'])
+
+    // 落盘键含 account + root:三个账号 = 三个独立命名空间,不可能撞
+    const keys = [...files.keys()]
+    expect(keys).toContain('alice@' + join(dir, 'workspaces', 'alice'))
+    expect(keys).toContain('bob@' + join(dir, 'workspaces', 'bob'))
+    expect(new Set(keys.map(k => k.split('@')[1])).size).toBe(keys.length)
+  })
 })

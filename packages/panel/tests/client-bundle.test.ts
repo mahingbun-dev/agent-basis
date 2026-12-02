@@ -79,6 +79,10 @@ describe('模块装载冒烟(vm)', () => {
     const sandboxDocument = {
       querySelector: () => null,
       getElementById: () => null,
+      // 2026-12-02 跨标签同步:apply() 注册 visibilitychange(真浏览器必有)
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      visibilityState: 'visible',
       createElement: () => {
         const node = { id: '', textContent: '', setAttribute: () => {}, remove: () => {} }
         created.push(node)
@@ -103,5 +107,32 @@ describe('模块装载冒烟(vm)', () => {
     expect(chipsCss).toContain('--dsh-composer-side-clearance')
     expect(chipsCss).toContain('--dsh-composer-card-max-width')
     expect(chipsCss).toContain('container-type: inline-size')
+  })
+
+  it('跨标签同步:apply() 注册 visibilitychange 且暴露广播频道(2026-12-02 隔离配套)', () => {
+    // 每用户配置是远端状态:别的标签/设备保存后,本页 chipsState 仍是旧快照。
+    // 护栏 = apply() 必须注册 visibilitychange 重拉,并经由一个具名频道广播。
+    const listeners: string[] = []
+    const sandboxDocument = {
+      querySelector: () => null,
+      getElementById: () => null,
+      addEventListener: (name: string) => { listeners.push(name) },
+      removeEventListener: () => {},
+      visibilityState: 'visible',
+      createElement: () => ({ id: '', textContent: '', setAttribute: () => {}, remove: () => {} }),
+      head: { append: () => {} },
+    }
+    const exports = loadBundle({ document: sandboxDocument })
+    const ctx = {
+      slots: {
+        inject: (_name: string, contribute: () => unknown) => { contribute(); return () => {} },
+        register: () => () => {},
+      },
+      locale: { register: () => () => {}, bind: () => (key: string) => key },
+      connection: { rpc: { call: () => Promise.resolve({ ok: false }) } },
+    }
+    ;(exports.apply as (context: unknown) => void)(ctx)
+    expect(listeners).toContain('visibilitychange')
+    expect(exports.CHIPS_BROADCAST_CHANNEL).toBe('eterna-chips')
   })
 })

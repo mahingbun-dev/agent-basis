@@ -27,6 +27,8 @@ export interface ChipsSettingsSectionProps {
   readonly connection: ConnectionFace
   /** 保存成功后同步 composer 触发条(apply() 注入)。 */
   readonly refreshChips?: () => void
+  /** 保存成功后通知同浏览器其它标签重拉(apply() 注入;缺席=只同步本页)。 */
+  readonly broadcastChipsChange?: () => void
 }
 
 /** 开关(button role=switch;access plugins-manager 同式,触达 ≥36px)。 */
@@ -86,7 +88,7 @@ function TwoClickButton(props: {
 
 /** 设置分区「流程启动条」(每用户各自一套;初始为空)。 */
 export function ChipsSettingsSection(props: ChipsSettingsSectionProps): ReactElement {
-  const { t, connection, refreshChips } = props
+  const { t, connection, refreshChips, broadcastChipsChange } = props
   const [saved, setSaved] = useState<ChipsConfig | null>(null)
   const [visible, setVisible] = useState(true)
   const [drafts, setDrafts] = useState<readonly ChipDraft[]>([])
@@ -171,6 +173,7 @@ export function ChipsSettingsSection(props: ChipsSettingsSectionProps): ReactEle
         setDrafts(draftsFromConfig(config))
         setFeedback({ ok: true, text: t('chips.saved') })
         refreshChips?.()
+        broadcastChipsChange?.()
       } else if (result.ok && value?.ok === false && value.code === 'conflict' && typeof value.config === 'object' && value.config !== null) {
         // 并发互踩:载入最新 revision(保存钮随即恢复可用,再按即以本人草稿覆盖
         // 最新版——last-writer-wins,文案如实告知)。

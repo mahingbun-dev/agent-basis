@@ -102,3 +102,59 @@ describe('saveChipsConfig(CAS + 原子写)', () => {
     expect(leftovers).toEqual([])
   })
 })
+
+// 2026-12-02 用户要求「每个用户都应该有自己的启动条」:守卫按 cookie 身份解析
+// userRoot(<tenantRoot>/<account>),本模块只认传入 root。这里把隔离钉在落盘层:
+// 两个账号根互不可见,任一方写入绝不改变另一方的配置。
+describe('每用户隔离(两个用户根互不可见)', () => {
+  it('各自 root 独立:alice 写入不影响 bob,bob 首读仍为空', () => {
+    const tenantRoot = freshRoot()
+    const aliceRoot = join(tenantRoot, 'alice')
+    const bobRoot = join(tenantRoot, 'bob')
+
+    expect(saveChipsConfig(aliceRoot, { revision: 0, visible: true, chips: [chipA] })).toMatchObject({ ok: true })
+    // bob 从未写过:读到默认空配置(不是 alice 的)
+    expect(readChipsConfig(bobRoot)).toEqual(DEFAULT_CHIPS_CONFIG)
+
+    const bobSave = saveChipsConfig(bobRoot, { revision: 0, visible: true, chips: [chipB] })
+    expect(bobSave).toMatchObject({ ok: true, config: { revision: 1 } })
+
+    // 回读:各归各,条目内容与 revision 都不串
+    expect(readChipsConfig(aliceRoot).chips).toEqual([chipA])
+    expect(readChipsConfig(bobRoot).chips).toEqual([chipB])
+    expect(readChipsConfig(aliceRoot).revision).toBe(1)
+    expect(readChipsConfig(bobRoot).revision).toBe(1)
+
+    // 落盘位置在各自根下,且是两份不同文件
+    expect(chipsFilePath(aliceRoot)).toBe(join(aliceRoot, '.eterna', 'panel', 'chips.json'))
+    expect(chipsFilePath(bobRoot)).toBe(join(bobRoot, '.eterna', 'panel', 'chips.json'))
+    expect(chipsFilePath(aliceRoot)).not.toBe(chipsFilePath(bobRoot))
+    expect(existsSync(chipsFilePath(aliceRoot))).toBe(true)
+    expect(existsSync(chipsFilePath(bobRoot))).toBe(true)
+  })
+
+  it('同一 revision 值在两个账号上互不构成 CAS 冲突(版本号各算各的)', () => {
+    const tenantRoot = freshRoot()
+    const aliceRoot = join(tenantRoot, 'alice')
+    const bobRoot = join(tenantRoot, 'bob')
+    // 两边都从 revision 0 起写:若共享一份配置,第二个必然 conflict
+    expect(saveChipsConfig(aliceRoot, { revision: 0, visible: true, chips: [chipA] })).toMatchObject({ ok: true })
+    expect(saveChipsConfig(bobRoot, { revision: 0, visible: true, chips: [chipB] })).toMatchObject({ ok: true })
+    expect(readChipsConfig(aliceRoot).chips).toEqual([chipA])
+    expect(readChipsConfig(bobRoot).chips).toEqual([chipB])
+  })
+
+  it('一个账号清空不影响另一个', () => {
+    const tenantRoot = freshRoot()
+    const aliceRoot = join(tenantRoot, 'alice')
+    const bobRoot = join(tenantRoot, 'bob')
+    saveChipsConfig(aliceRoot, { revision: 0, visible: true, chips: [chipA] })
+    saveChipsConfig(bobRoot, { revision: 0, visible: true, chips: [chipB] })
+    expect(saveChipsConfig(aliceRoot, { revision: 1, visible: false, chips: [] })).toMatchObject({ ok: true })
+    expect(readChipsConfig(aliceRoot).chips).toEqual([])
+    expect(readChipsConfig(aliceRoot).visible).toBe(false)
+    // bob 毫发无损
+    expect(readChipsConfig(bobRoot)).toMatchObject({ visible: true })
+    expect(readChipsConfig(bobRoot).chips).toEqual([chipB])
+  })
+})
