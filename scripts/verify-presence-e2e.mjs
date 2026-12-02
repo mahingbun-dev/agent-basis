@@ -20,6 +20,7 @@
  *   PRES-008  别人的/不存在的会话 id → 同一状态码（不泄漏存在性）
  *   PRES-008b 无 eterna_session cookie → 401
  *   PRES-009  服务面在场：settings 回生效配置
+ *   PRES-009b 设置写面 save-settings → 200 且回读生效（方法名漂移回归）
  *   PRES-010  重启容器后旧会话仍在花名册（冷会话回填，P3 承诺；--restart）
  *
  * ## 明明不做
@@ -31,8 +32,13 @@
  *   node scripts/verify-presence-e2e.mjs \
  *     --base http://127.0.0.1:3130 \
  *     --container eterna-presence-e2e \
- *     --accounts-file ~/eterna-data/test-presence-e2e/.test-accounts.json \
+ *     --accountsFile ~/eterna-data/test-presence-e2e/.test-accounts.json \
  *     [--restart] [--json artifacts/presence-e2e/report.json]
+ *
+ *   ⚠️ 参数名是 **--accountsFile**(驼峰),不是 --accounts-file。parseArgs 只把
+ *   `--name` 原样当键,不做 kebab→camel 转换;写成 kebab 时它**静默被忽略**,
+ *   脚本回落到默认路径,报"账号文件不存在"——看起来像文件没准备好,其实是参数
+ *   没被认领(2026-12-02 实测踩到)。同理 --restart/--json 本身就是单词,不受影响。
  *
  * ## 容器必须与生产同构:两条容易漏的配置
  * 1. **working_dir 必须是 /data**(= $DSH_HOME)。governance-plugin 读
@@ -352,6 +358,36 @@ async function main() {
       settings.status === 200 && typeof settings.body?.defaultMode === 'string',
       `status=200 defaultMode=${String(settings.body?.defaultMode)}`,
       `status=${settings.status} body=${shape(settings.text)}`,
+    )
+  })
+
+  // PRES-009b:设置写面(2026-12-02 线上缺陷回归)。
+  // 缺陷形态:access 按 `saveSettings` 调、服务面实现 `saveConfigFor`,调用抛
+  // TypeError 被兜底成 503,UI 显示「会话协作内核未就绪」——读面(PRES-009)
+  // 全绿,只有写面炸。故写面必须有独立用例,且要**回读**证明真的落库了:
+  // 只看 200 不成立,写接口可以"返回成功但什么都没写"。
+  //
+  // 只用回归用例自己的字段 + 用完即恢复:claimTtlMs/messageTtlMs 属于该账号的
+  // 持久配置,写脏会影响后续用例(PRES-002 的重叠判定吃 claimTtlMs)。
+  await report.run('PRES-009b', 'P0', '设置写面 save-settings → 200 且回读生效（方法名漂移回归）', async () => {
+    const before = await presenceJson(auth.a, 'settings', { session: S.a1 })
+    const original = before.body?.claimTtlMs
+    // claimTtlMs 部署值 30 分钟,钳制区间 [0.5×, 2×] = [15min, 60min];取 20 分钟必在区间内。
+    const target = 20 * 60_000
+    const saved = await presenceJson(auth.a, 'save-settings', { session: S.a1, claimTtlMs: target })
+    const after = await presenceJson(auth.a, 'settings', { session: S.a1 })
+    // 恢复**原来的生效值**(不固定写 null:该账号若本来就有覆盖,删掉会改变后续用例
+    // 看到的值;写回原值对下游语义等价,且不依赖"之前有没有覆盖")。
+    const restored = typeof original === 'number'
+      ? await presenceJson(auth.a, 'save-settings', { session: S.a1, claimTtlMs: original })
+      : { status: 0 }
+    const back = await presenceJson(auth.a, 'settings', { session: S.a1 })
+    const wrote = after.status === 200 && after.body?.claimTtlMs === target
+    const reverted = back.status === 200 && back.body?.claimTtlMs === original
+    return verdict(
+      saved.status === 200 && wrote && reverted,
+      `写=${saved.status} 回读 claimTtlMs=${String(after.body?.claimTtlMs)} 恢复=${restored.status} 回读=${String(back.body?.claimTtlMs)}(原 ${String(original)})`,
+      `写=${saved.status} 回读=${String(after.body?.claimTtlMs)}(期望 ${target});恢复=${restored.status} 回读=${String(back.body?.claimTtlMs)}(期望 ${String(original)});写 body=${shape(saved.text)}`,
     )
   })
 
