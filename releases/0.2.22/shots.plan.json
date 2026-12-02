@@ -1,0 +1,70 @@
+{
+  "viewport": { "width": 1440, "height": 900 },
+  "scenes": [
+    {
+      "id": "companion-empty",
+      "file": "01-companion-empty.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2600 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 700 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { const b=document.querySelector('button[aria-label=\"偏好设置\"]'); if(!b) return 'no-gear'; b.click(); return 'gear' })()" },
+        { "waitMs": 1500 },
+        { "evalJs": "(() => { const rows=[...document.querySelectorAll('[role=\"dialog\"] button,[role=\"dialog\"] [role=\"tab\"],[role=\"dialog\"] a,[role=\"dialog\"] li')]; const t=rows.find(e=>(e.textContent||'').trim()==='账号'); if(!t) return 'no-section'; t.click(); return 'section' })()" },
+        { "waitMs": 2400 },
+        { "evalJs": "(() => { const card=[...document.querySelectorAll('h3')].find(h=>(h.textContent||'').trim()==='浏览器执行面'); if(!card) return 'no-card'; card.scrollIntoView({block:'center'}); return 'scrolled' })()" },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { const root=document.querySelector('[data-eterna-settings-section=\"account\"]'); const txt=(root?.innerText||''); return JSON.stringify({empty: txt.includes('还没有添加设备'), hint: txt.includes('一台电脑一条令牌')}) })()" }
+      ]
+    },
+    {
+      "id": "companion-devices",
+      "file": "02-companion-devices.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2400 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 600 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { document.querySelector('button[aria-label=\"偏好设置\"]')?.click(); return 'gear' })()" },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { const rows=[...document.querySelectorAll('[role=\"dialog\"] button,[role=\"dialog\"] [role=\"tab\"],[role=\"dialog\"] a,[role=\"dialog\"] li')]; const t=rows.find(e=>(e.textContent||'').trim()==='账号'); if(!t) return 'no-section'; t.click(); return 'section' })()" },
+        { "waitMs": 2200 },
+        { "evalJs": "(() => { const btn=[...document.querySelectorAll('button')].find(b=>(b.textContent||'').trim()==='添加这台电脑'); if(!btn) return 'no-add'; btn.click(); return 'add-1' })()" },
+        { "waitMs": 1600 },
+        { "evalJs": "(() => { const add=[...document.querySelectorAll('button')].find(b=>(b.textContent||'').trim()==='添加这台电脑'); const addDisabled=add?.disabled; return JSON.stringify({addDisabled}) })()" },
+        { "evalJs": "(() => new Promise(r=>setTimeout(()=>{ const unsel=[...document.querySelectorAll('button')].find(b=>(b.textContent||'').trim()==='设为执行设备'); r(JSON.stringify({hasUnselected: unsel!==undefined})) },300)))()" },
+        { "evalJs": "(() => { const card=[...document.querySelectorAll('h3')].find(h=>(h.textContent||'').trim()==='浏览器执行面'); card?.scrollIntoView({block:'center'}); return 'scrolled' })()" },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { const root=document.querySelector('[data-eterna-settings-section=\"account\"]'); const rows=[...document.querySelectorAll('[data-eterna-settings-section=\"account\"] li')].map(li=>(li.innerText||'').replace(/\\n/g,'|').slice(0,90)); return JSON.stringify({rows}) })()" }
+      ]
+    },
+    {
+      "id": "companion-rotate",
+      "file": "03-companion-rotate.webp",
+      "steps": [
+        { "goto": "/" },
+        { "waitMs": 2400 },
+        { "closeReleaseNotes": true },
+        { "waitMs": 600 },
+        { "waitFor": "[data-eterna-access-role]", "timeout": 30000 },
+        { "waitMs": 1200 },
+        { "evalJs": "(() => { document.querySelector('button[aria-label=\"偏好设置\"]')?.click(); return 'gear' })()" },
+        { "waitMs": 1400 },
+        { "evalJs": "(() => { const rows=[...document.querySelectorAll('[role=\"dialog\"] button,[role=\"dialog\"] [role=\"tab\"],[role=\"dialog\"] a,[role=\"dialog\"] li')]; const t=rows.find(e=>(e.textContent||'').trim()==='账号'); if(!t) return 'no-section'; t.click(); return 'section' })()" },
+        { "waitMs": 2200 },
+        { "evalJs": "(() => { const btn=[...document.querySelectorAll('button')].find(b=>(b.textContent||'').trim()==='添加这台电脑'); if(!btn) return 'no-add'; btn.click(); return 'add' })()" },
+        { "waitMs": 1800 },
+        { "evalJs": "(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').trim()==='重置令牌'); if(!b) return 'no-rotate'; b.click(); return 'armed' })()" },
+        { "waitMs": 900 },
+        { "evalJs": "(() => { const card=[...document.querySelectorAll('h3')].find(h=>(h.textContent||'').trim()==='浏览器执行面'); const box=card?.closest('.ea-card'); if(!box) return 'no-card'; box.scrollIntoView({block:'start'}); return 'scrolled' })()" },
+        { "waitMs": 900 },
+        { "evalJs": "(() => { const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').trim()==='再点一次确认'); return JSON.stringify({armedVisible: b!==undefined, text:(b?.textContent||'').trim()}) })()" }
+      ]
+    }
+  ]
+}

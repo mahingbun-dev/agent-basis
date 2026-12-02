@@ -1,0 +1,16 @@
+{
+  "version": "0.2.22",
+  "form": "base",
+  "capturedAt": "2026-12-02T10:32:04.128Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-companion-empty.webp": "7cc4c5fd1fc90125154f859919da1480d4bf0ffe741666afdcdfb067dcb0a519",
+    "02-companion-devices.webp": "34100ccbbeec2ecd59418362a65b56cc82c9039858815962eeba0c46aef17c9e",
+    "03-companion-rotate.webp": "e94eb20d990c9c651378e42ec69c10227d2a5786fe566cbdbe564020ce11e9bd"
+  },
+  "skipped": []
+}
