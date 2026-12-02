@@ -37,6 +37,9 @@ export const CHIPS_ENDPOINT = 'eternaPanel/chips'
 /** 流程启动条配置·写端点(守卫落本人用户根;wire args={input:{revision,visible,chips}})。 */
 export const CHIPS_SAVE_ENDPOINT = 'eternaPanel/chipsSave'
 
+/** 流程启动条跨标签同步频道(同浏览器多标签;board 的 'eterna-board' 同式)。 */
+export const CHIPS_BROADCAST_CHANNEL = 'eterna-chips'
+
 // ── 登录账号路由三端点(23 号 M-T2/S-6:access 守卫面,身份=cookie)────────
 // endpoint 段不带 `/api` 前缀:dsh 浏览器 caller assertTarget 禁空段(前导 `/`
 // 必抛 "invalid RPC target /api//api/…"),wire 路径由 channel('/api')+endpoint 拼出,
@@ -124,6 +127,10 @@ export function apply(ctx: PanelClientContext): () => void {
   // refreshChips() 同步。守卫失败/网关缺席 → error 态(触发条隐藏,不炸输入区)。
   let chipsState: ChipsClientState = { status: 'loading' }
   const chipsListeners = new Set<() => void>()
+  /** 设置分区保存成功后广播给同浏览器其它标签(index.ts 下方跨标签块回填)。 */
+  let broadcastChipsChange: () => void = () => undefined
+  /** 跨标签同步的监听回收(visibilitychange + BroadcastChannel)。 */
+  let chipsSyncDispose: () => void = () => undefined
   const chipsSource = {
     getSnapshot: (): ChipsClientState => chipsState,
     subscribe: (listener: () => void): (() => void) => {
@@ -148,6 +155,41 @@ export function apply(ctx: PanelClientContext): () => void {
     })
   }
   refreshChips()
+
+  // 跨标签同步(2026-12-02):配置是每用户的远端状态,别的标签页/设备保存后本页
+  // 的 chipsState 还是旧快照——切回本页时重拉(visibilitychange,board 同式),
+  // 同浏览器保存时再经 BroadcastChannel 立刻通知其它标签。两者都只读守卫端点,
+  // 失败静默保留旧值(触发条不因一次网络抖动消失)。
+  {
+    const onVisible = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') refreshChips()
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    let chipsChannel: { close(): void } | undefined
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const channel = new BroadcastChannel(CHIPS_BROADCAST_CHANNEL)
+        channel.onmessage = (): void => { refreshChips() }
+        chipsChannel = channel
+      }
+    } catch {
+      chipsChannel = undefined // 隐私模式等:靠 visibilitychange
+    }
+    // 保存成功侧(设置分区)经此广播;disposer 与文档监听一起回收。
+    broadcastChipsChange = (): void => {
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          new BroadcastChannel(CHIPS_BROADCAST_CHANNEL).postMessage('changed')
+        }
+      } catch {
+        // 广播不可用:其它标签回车/切页时仍会拉到
+      }
+    }
+    chipsSyncDispose = (): void => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      chipsChannel?.close()
+    }
+  }
 
   // 记忆裁决(M-M2 T9 审批闭环):调宿主 eternaPanel/review;成功后立即刷新
   // 快照(队列即时出队)。防重复点击由调用侧 busy 态负责,这里不改全局态。
@@ -206,8 +248,8 @@ export function apply(ctx: PanelClientContext): () => void {
   }, PanelPage))
   // 对话框一键触发条(官方席位 conversation.input.dock:composer 卡上方整宽常驻条,
   // session 作用域;hero 首屏与对话内都渲染,官方 Todo/Goal/Queue 同席位先例)。
-  // 官方 SessionStandardProps 注入 inputActions(setDraft/submit = 用户按 Enter
-  // 的同一条路径,R3 照常走审批)。
+  // 官方 SessionStandardProps 注入 inputActions(setDraft = 只填草稿;发送仍由
+  // 用户按 Enter 走同一条路径,R3 照常走审批;2026-12-02 起点击不再自动发送)。
   //
   // 席位选择记录(2026-11-17 实测):曾挂 conversation.input.right,但该席位契约是
   // "submit 前的紧凑控件",宿主把整组包进 .trailing{flex:0 0 auto}(不可收缩);
@@ -229,7 +271,7 @@ export function apply(ctx: PanelClientContext): () => void {
     id: 'eternaPanel.chips',
     order: 46,
     locale: NS,
-    inject: () => ({ t, connection: ctx.connection, refreshChips }),
+    inject: () => ({ t, connection: ctx.connection, refreshChips, broadcastChipsChange }),
     label: () => t('chips.section'),
   }, ChipsSettingsSection))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
@@ -239,5 +281,5 @@ export function apply(ctx: PanelClientContext): () => void {
     locale: NS,
     label: () => t('panel'),
   }, PanelIcon))
-  return disposeLocale
+  return () => { chipsSyncDispose(); disposeLocale() }
 }

@@ -350,7 +350,8 @@ try {
 
       // ② 对话内(docked composer):点侧栏会话行(role=treeitem,类名含
       // sessionRow;"新会话"行是 hero 态,排除)。按文本点会误中
-      // [data-eterna-panel='chip'] 的流程启动条(点了会真的发一轮对话)。
+      // [data-eterna-panel='chip'] 的流程启动条(点击只填草稿、不发送,但仍会
+      // 覆盖用户正在写的草稿,审计流程不该动它)。
       const sessionRow = page.locator('[role="treeitem"][class*="sessionRow"]')
         .filter({ hasNotText: /^新会话$/u }).first()
       if (await sessionRow.isVisible().catch(() => false)) {

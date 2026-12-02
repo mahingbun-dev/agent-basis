@@ -56,7 +56,7 @@ ${panelRows}
 <button type="button" class="m-rowitem" style="border-radius:0"><span class="m-mono" style="flex:none;width:76px;color:var(--et-accent)">/adviser</span><span class="m-rowitem-label">开一个参谋会话</span></button>
 </div>`
       : ''
-    return `<div class="m-dock"><span class="m-dock-label">流程启动（Agent 会先向你确认所需信息）：</span>
+    return `<div class="m-dock"><span class="m-dock-label">流程启动（点击填入对话框，可修改后发送）：</span>
 <button type="button" class="m-chip is-soft">${ic('memory', 16)}记忆检索</button>
 <button type="button" class="m-chip is-soft">${ic('knowledge', 16)}知识检索</button>
 <button type="button" class="m-chip is-soft">${ic('chart', 16)}预算计算</button></div>${suggestBox}<div class="m-composer">
@@ -300,7 +300,7 @@ ${stepsCollapsed}
 <div class="m-step" style="padding-left:0"><span class="m-step-name">eterna-adviser</span><span class="m-step-state is-done">运行中</span></div>
 </div>
 <div class="m-card"><div class="m-card-title-row"><h3>操作指引</h3></div>
-<p class="m-small">首屏点「流程启动」下的能力条，Agent 会先向你确认所需信息；高风险动作在输入卡上方出示决策卡。</p></div>
+<p class="m-small">首屏点「流程启动」下的能力条，启动语会填进输入框，按实际情况补全后自己发送；高风险动作在输入卡上方出示决策卡。</p></div>
 <div class="m-card"><div class="m-card-title-row"><h3>记忆裁决</h3><span class="m-meta">3 条待定</span></div>
 <p class="m-small">候选记忆按域分组，逐条采纳或丢弃；裁决结果写回当前账号的记忆库。</p>
 <div class="m-actions" style="margin-top:var(--et-space-3)"><button type="button" class="m-btn m-btn--secondary">稍后处理</button><button type="button" class="m-btn m-btn--primary">逐条审阅</button></div></div>

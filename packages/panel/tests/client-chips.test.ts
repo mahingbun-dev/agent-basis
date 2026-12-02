@@ -4,6 +4,8 @@
  * 本仓客户端测试不做组件渲染(react-dom 由宿主壳提供),纯函数直测
  * (memory client-sources/client-settings 同款拆法)。
  */
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   BUILTIN_CHIP_TEMPLATES, GUIDE_PROMPTS,
@@ -123,6 +125,29 @@ describe('CHIPS_SETTINGS_CSS(令牌纪律断言)', () => {
   it('无新增叠层(无 z-index);reduced-motion 全覆盖', () => {
     expect(css).not.toContain('z-index')
     expect(css).toContain('prefers-reduced-motion')
+  })
+})
+
+describe('触发条点击语义(只填不发,2026-12-02 用户定版)', () => {
+  // 反向护栏:启动语里常有需要按实际情况补的空,自动发送等于不给修改机会。
+  // 回归形态 = 点击写草稿后再起一个定时器调 submit()。这道断言同时盯产物
+  // (lib/client.js,用户实际跑的东西)与源码,任何一侧出现 submit 调用即红。
+  const here = import.meta.dirname
+  const read = (relative: string): string => readFileSync(join(here, '..', relative), 'utf8')
+
+  it('成品 bundle 与组件源码都不含 submit 调用', () => {
+    const bundle = read('lib/client.js')
+    // 源码里只允许注释提到 submit(说明"不调它"),不允许真实调用形态
+    const source = read('src/client/ComposerChips.tsx')
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+    expect(code).not.toContain('submit')
+    expect(bundle).not.toMatch(/\.submit\(/u)
+  })
+
+  it('组件只声明 setDraft 一个输入动作(不含 submit 面)', () => {
+    const source = read('src/client/ComposerChips.tsx')
+    expect(source).toContain('setDraft(text: string): void')
+    expect(source).not.toContain('submit(): void')
   })
 })
 

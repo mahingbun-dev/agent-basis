@@ -16,7 +16,7 @@ export interface GuidePrompt {
   readonly prompt: string
   /** 红线/注意事项(可选)。 */
   readonly note?: string
-  /** 流程启动语(chip 点击用):引导 Agent 先向用户确认所需信息,再执行。 */
+  /** 流程启动语(chip 点击用):点击后填入输入框,可留出需要按实际情况补充的内容。 */
   readonly kickoff?: string
 }
 

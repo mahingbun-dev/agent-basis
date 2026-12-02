@@ -14,7 +14,7 @@ export interface ChipConfig {
   readonly id: string
   /** chip 短标题(1..24 字符,trim 后)。 */
   readonly title: string
-  /** 流程启动语(点击 chip 写入草稿并自动发送;1..500 字符,trim 后)。 */
+  /** 流程启动语(点击 chip 只填入输入框草稿,用户按实际情况补全后手动发送;1..500 字符,trim 后)。 */
   readonly kickoff: string
   /** 备注(可选;设置分区行卡说明,≤120 字符)。 */
   readonly note?: string
