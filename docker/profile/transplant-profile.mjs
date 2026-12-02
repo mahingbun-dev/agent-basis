@@ -13,8 +13,14 @@
  *
  * 移植面(窄而可证,全部文本级、幂等):
  *   1. 顶层行的显式 disabled: 标记——插件启停跨升级持久(历史行为,逐字保留);
- *   2. 仅存在于旧文件的顶层行(简单标量形状的运维追加覆写行;含 !! 表达式/嵌套形状不搬,
- *      历史行为,逐字保留);
+ *   2. 仅存在于旧文件的顶层行(整块逐字搬,前提是行形状经 rowShapeError 判定可安全追加)。
+ *      2026-12-02 扩容:原守卫只认「纯标量形状」(缩进 2 的 `key: 非空值`),设置页写入的
+ *      带 config 嵌套行(典型:`- id: ui-theme / config: {preference: dark}`)被判为形状
+ *      可疑而丢弃——生产实证「每次部署后主题都回默认」。现改为结构校验:行内每行必须是
+ *      缩进 ≥2 的映射项/序列项/注释或块标量正文,末尾悬挂 `key:`(截断写特征)与顶层散行
+ *      仍拒收(整块逐字追加,才能保住主题这类一层嵌套的持久化设置)。
+ *      同 providers 的既知局限:无「上一版模板」快照,模板主动删除过的行会被旧渲染复活,
+ *      需管理员在设置页/插件页手动清一次;
  *   3. llm-pi-ai 行 config.providers 下「模板没有、旧文件有」的路由(用户新增 provider)——
  *      整块(含 models/兼容项)搬进新模板 providers 末尾。模板已有的路由一律用模板值
  *      (产品目录升级照常落地;用户对模板路由的局部修改仍重置——既有口径:模型行 config
@@ -159,8 +165,76 @@ function preserveUserProviders(templateLines, oldLines) {
   return missing
 }
 
-/** Marker transplant (disabled flags, user-only top-level rows, manifests) on template lines. */
-function transplantMarkers(templateLines, oldLines) {
+/**
+ * 判定一个「仅存在于旧文件」的顶层行能否逐字追加进新模板。
+ *
+ * 2026-12-02(主题设置重启即丢):原实现只认「缩进 2 的 key: 非空标量」,把设置页写入的
+ * 嵌套 config 行整块丢弃——`- id: ui-theme / config: {preference: dark}` 就是这一类,
+ * 生产每次部署后主题回到默认。实测 configEditor 对「没有根级同名行的插件」一律在文件
+ * 末尾追加这种带嵌套 config 的行(dsh-config-editor lib/index.js:97-100 只认根级非
+ * insert 行,insert 块内挂载的插件必然走追加),所以受影响的远不止主题:任何 insert
+ * 挂载插件的设置都会在升级时静默丢失。
+ *
+ * 现改为结构校验(不再按形状窄收):
+ *   - 续行必须缩进 ≥2,或为空行/顶格注释;
+ *   - 缩进必须构成合法阶梯(只允许「深一档」或「退回到栈上某档」,不允许跳到未开档的
+ *     浅缩进——那是两个不同 YAML 节点被拼在一起的特征);
+ *   - 末尾悬挂 `key:` 或空序列项 `- `(半截写/截断特征)拒收——追加后会被解析成 null,
+ *     静默改变语义。
+ * 通过校验的行整块(含注释、块标量正文、!!js 表达式)逐字追加,与重渲染前内容一致。
+ * @param blockLines - 旧文件里的顶层块(首行 `- id: x` 已由 blockId 校验)。
+ * @returns 拒收原因;可安全追加时为 null。
+ */
+function rowShapeError(blockLines) {
+  const tail = [...blockLines]
+  while (tail.length > 0 && tail[tail.length - 1].trim() === '') tail.pop()
+  if (tail.length < 2) return null // 只有 `- id: x`:合法(裸禁用/启用标记行)
+  const stack = [2]
+  /** 上一行的缩进与其值是否为标量(标量后禁止再加深——块映射键必须同缩进)。 */
+  let prevIndent = 0
+  let prevScalar = false
+  /** 块标量正文区间(`|`/`>` 之后任意缩进都是内容,不做结构判定)。 */
+  let blockScalarIndent = -1
+  for (let i = 1; i < tail.length; i++) {
+    const line = tail[i]
+    if (isBlank(line)) continue
+    if (blockScalarIndent >= 0) {
+      if (indentOf(line) > blockScalarIndent) continue
+      blockScalarIndent = -1
+    }
+    if (/^#/.test(line)) continue // 顶格注释:YAML 忽略,追加无害
+    const indent = indentOf(line)
+    if (indent < 2) return `第 ${i + 1} 行顶格散行`
+    if (prevScalar && indent > prevIndent) return `第 ${i + 1} 行在标量值后加深缩进`
+    while (stack.length > 1 && indent < stack[stack.length - 1]) stack.pop()
+    const top = stack[stack.length - 1]
+    if (indent > top) stack.push(indent)
+    else if (indent < top) return `第 ${i + 1} 行缩进 ${indent} 未回到任何已开档位`
+    prevIndent = indent
+    // `key: |` / `key: >` / `key: |-`:其后是块标量正文。
+    const blockScalar = /:\s*[|>][+-]?\s*$/.test(line)
+    if (blockScalar) blockScalarIndent = indent
+    // 标量值判定:`key: 非空文本` 或 `- 非空文本`(不含引号内冒号的复杂情形,
+    // 那一类交给 YAML 自身;此处只拦明显非法结构)。
+    prevScalar = !blockScalar && /^\s*(?:-\s+)?[^:#][^:]*:\s*\S/.test(line) === true
+      || /^\s*-\s+\S/.test(line)
+  }
+  // 截断特征:最后一行是空值键或空序列项——嵌套内容缺失,追加即静默改成 null。
+  const last = tail[tail.length - 1]
+  if (/^\s*(-\s*|[A-Za-z_$][\w.$-]*:\s*)$/.test(last)) return '末行悬挂键值(疑似截断)'
+  return null
+}
+
+/**
+ * Marker transplant (disabled flags, user-only top-level rows, manifests) on template lines.
+ * @param templateLines - new template lines (mutated in place).
+ * @param oldLines - previous rendered patch lines.
+ * @param previousTemplateLines - template that produced `oldLines` when known; a row the
+ *   previous template owned but the new template dropped is template-owned and must NOT be
+ *   resurrected from the old render. When unknown (legacy volumes, first upgrade) every
+ *   user-only row is kept — the documented trade-off.
+ */
+function transplantMarkers(templateLines, oldLines, previousTemplateLines) {
   const template = splitBlocks(templateLines)
   const old = splitBlocks(oldLines)
   const templateById = new Map()
@@ -168,13 +242,21 @@ function transplantMarkers(templateLines, oldLines) {
     const id = blockId(block.lines)
     if (id !== null && !templateById.has(id)) templateById.set(id, block)
   }
+  const previousTemplateIds = new Set()
+  if (previousTemplateLines !== null) {
+    for (const block of splitBlocks(previousTemplateLines)) {
+      const id = blockId(block.lines)
+      if (id !== null) previousTemplateIds.add(id)
+    }
+  }
   const edits = []
   for (const block of old) {
     const id = blockId(block.lines)
+    if (id === null) continue
     const oldDisabled = explicitDisabled(block.lines)
-    if (id === null || oldDisabled === null) continue
     const templateBlock = templateById.get(id)
     if (templateBlock !== undefined) {
+      if (oldDisabled === null) continue
       if (explicitDisabled(templateBlock.lines) === oldDisabled) continue
       let replaced = false
       for (let k = 1; k < templateBlock.lines.length; k++) {
@@ -185,14 +267,26 @@ function transplantMarkers(templateLines, oldLines) {
         }
       }
       if (!replaced) edits.push({ at: templateBlock.start + 1, kind: 'insertBefore', text: `  disabled: ${oldDisabled}` })
+      continue
+    }
+    // 仅存于旧文件:新模板没有这一行。两种来源——用户写入(设置页对 insert 挂载插件
+    // 的 config 追加)与「旧模板有、新模板删」。有上一版模板快照时按 id 区分;无快照
+    // (本机制上线前的存量卷)一律保留,宁可多留一次也不丢用户的主题/模型选择。
+    // llm-pi-ai 例外:它是根级覆写行,用户新增 provider 由 preserveUserProviders 窄移植,
+    // 整块追加会与模板 providers 重复,故这里跳过。
+    if (id === LLM_ROW_ID) continue
+    if (previousTemplateIds.has(id)) {
+      log(`跳过已被新模板删除的行 ${id}(模板主动移除,不复活)`)
+      continue
+    }
+    const appended = [...block.lines]
+    while (appended.length > 0 && appended[appended.length - 1].trim() === '') appended.pop()
+    // 整块逐字搬(含嵌套 config):行形状经结构校验,见 rowShapeError 头注。
+    const shapeError = rowShapeError(appended)
+    if (shapeError === null) {
+      edits.push({ at: -1, kind: 'append', text: appended.join('\n') })
     } else {
-      const appended = [...block.lines]
-      while (appended.length > 0 && appended[appended.length - 1].trim() === '') appended.pop()
-      // 只搬简单标量形状的运维追加行:含 !! 表达式/嵌套 map/序列的行(模型 config 等)不搬,
-      // 避免把半截结构搬进新模板(模型面由 preserveUserProviders 窄移植)。
-      if (appended.every((line, k) => k === 0 || line.trim() === '' || /^#/.test(line) || /^ {2}[A-Za-z][\w-]*: (?!!!)\S/.test(line))) {
-        edits.push({ at: -1, kind: 'append', text: appended.join('\n') })
-      }
+      log(`WARNING 跳过仅存于旧文件的行 ${id}(${shapeError};半截结构不搬)`)
     }
   }
   for (const edit of edits.sort((a, b) => b.at - a.at)) {
@@ -206,12 +300,19 @@ function transplantMarkers(templateLines, oldLines) {
   return edits.length
 }
 
-/** Pure patch-mode transplant; returns the rendered text plus what was preserved. */
-export function transplantPatch(tplText, oldText) {
+/**
+ * Pure patch-mode transplant; returns the rendered text plus what was preserved.
+ * @param tplText - new template text.
+ * @param oldText - previous rendered patch text.
+ * @param prevTemplateText - template behind `oldText` when known (guards against
+ *   resurrecting rows the new template intentionally removed).
+ */
+export function transplantPatch(tplText, oldText, prevTemplateText = null) {
   const templateLines = tplText.split('\n')
   while (templateLines.length > 0 && templateLines[templateLines.length - 1] === '') templateLines.pop()
   const oldLines = oldText.split('\n')
-  const edits = transplantMarkers(templateLines, oldLines)
+  const previousTemplateLines = prevTemplateText === null ? null : prevTemplateText.split('\n')
+  const edits = transplantMarkers(templateLines, oldLines, previousTemplateLines)
   const preserved = preserveUserProviders(templateLines, oldLines)
   templateLines.push('')
   return { text: templateLines.join('\n'), edits, preserved }
@@ -229,9 +330,9 @@ export function transplantManifest(tplText, oldText) {
 }
 
 function main() {
-  const [tplPath, dstPath, mode] = process.argv.slice(2)
+  const [tplPath, dstPath, mode, prevTemplateArg] = process.argv.slice(2)
   if (tplPath === undefined || dstPath === undefined || mode === undefined) {
-    console.error(`${TAG}: 用法: transplant-profile.mjs <模板路径> <旧渲染产物路径> <patch|manifest>`)
+    console.error(`${TAG}: 用法: transplant-profile.mjs <模板路径> <旧渲染产物路径> <patch|manifest> [上一版模板路径|--]`)
     process.exit(1)
   }
   let tplText
@@ -240,6 +341,12 @@ function main() {
   } catch (err) {
     console.error(`${TAG}: 模板不可读(${tplPath}):${err?.message ?? err}`)
     process.exit(1)
+  }
+  let prevTemplateText = null
+  if (prevTemplateArg !== undefined && prevTemplateArg !== '--') {
+    try {
+      prevTemplateText = readFileSync(prevTemplateArg, 'utf8')
+    } catch { /* 快照不可读:按「无快照」处理,退回一律保留 */ }
   }
   const oldText = readFileSync(dstPath, 'utf8') // 调用点已确认存在;不可读即 exit 1 走直拷回落
   if (mode === 'manifest') {
@@ -250,7 +357,7 @@ function main() {
     console.error(`${TAG}: 未知模式 ${mode}(仅 patch|manifest)`)
     process.exit(1)
   }
-  const { text, edits, preserved } = transplantPatch(tplText, oldText)
+  const { text, edits, preserved } = transplantPatch(tplText, oldText, prevTemplateText)
   writeFileSync(dstPath, text)
   log(`标记 ${edits} 处${preserved.length > 0 ? ` | 保留用户新增 LLM provider: ${preserved.join(',')}` : ''}`)
 }

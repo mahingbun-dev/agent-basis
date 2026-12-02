@@ -133,7 +133,7 @@ PREV_PATCH=""
 PREV_ARG="--"
 
 ensure_rendered() {
-  tpl="$1"; dst="$2"; hashfile="$3"; mode="$4"
+  tpl="$1"; dst="$2"; hashfile="$3"; mode="$4"; snapfile="$5"
   want="$( { cat "$tpl"; printf '%s' "$RENDER_SALT"; if [ "$mode" = "patch" ]; then cat "$DISABLED_FILE" "$REMOVED_FILE" 2>/dev/null; fi; } | sha256sum | cut -d' ' -f1 )"
   if [ -f "$dst" ] && [ -f "$hashfile" ] && [ "$(cat "$hashfile")" = "$want" ]; then
     log "[entrypoint] profile 渲染:模板未变,保留用户文件 $(basename "$dst")(启停/模型设置跨重启持久)"
@@ -141,11 +141,18 @@ ensure_rendered() {
   fi
   if [ -f "$dst" ]; then
     log "[entrypoint] profile 渲染:模板变更/首启接管,移植用户标记后重渲染 $(basename "$dst")"
-    node /repo/docker/profile/transplant-profile.mjs "$tpl" "$dst" "$mode" || cp "$tpl" "$dst"
+    # 上一版模板快照(2026-12-02):移植脚本据此区分「用户写入的行」与「旧模板有、新
+    # 模板删的行」——后者不能被旧渲染复活。快照缺席(本机制上线前的存量卷)= -- ,
+    # 退回「一律保留」的老行为(宁可多留一次,也不丢用户的主题/模型选择)。
+    node /repo/docker/profile/transplant-profile.mjs "$tpl" "$dst" "$mode" \
+      "$( [ -n "$snapfile" ] && [ -f "$snapfile" ] && printf '%s' "$snapfile" || printf '%s' "--" )" \
+      || cp "$tpl" "$dst"
   else
     log "[entrypoint] profile 渲染:全新卷,直拷模板 $(basename "$dst")"
     cp "$tpl" "$dst"
   fi
+  # 快照必须在渲染成功后写入:它描述的是「此刻 dst 来自哪份模板」,供下次升级比对。
+  if [ -n "$snapfile" ]; then cp "$tpl" "$snapfile"; fi
   printf '%s' "$want" > "$hashfile"
 }
 
@@ -173,7 +180,7 @@ render_profile() {
   #
   # manifest 模板按形态取值(base/super=package.json,acp=package.acp.json;
   # 50 §3.7)。哈希文件 .rendered.*.sha256 随 profile 目录自然隔离(40 号 §9 Q2)。
-  ensure_rendered "$PROFILE_PACKAGE" "$PROFILE_DIR/package.json" "$PROFILE_DIR/.rendered.package.json.sha256" manifest
+  ensure_rendered "$PROFILE_PACKAGE" "$PROFILE_DIR/package.json" "$PROFILE_DIR/.rendered.package.json.sha256" manifest ""
   # 工坊托管值移植(2026-11-18):渲染前快照旧 patch → 渲染后按基线判定把用户改过的
   # persona/section/maxBytes 搬进新渲染。时序纪律:必须在 2.5 启停裁剪之前(其后会按
   # disabled/removed 清单再裁,移植不会复活停用行),也必须在下方 relay token sed 之前
@@ -185,7 +192,7 @@ render_profile() {
     cp "$PROFILE_DIR/cordis.patch.yml" "$PREV_PATCH"
     PREV_ARG="$PREV_PATCH"
   fi
-  ensure_rendered "$PATCH_TEMPLATE" "$PROFILE_DIR/cordis.patch.yml" "$PROFILE_DIR/.rendered.cordis.patch.yml.sha256" patch
+  ensure_rendered "$PATCH_TEMPLATE" "$PROFILE_DIR/cordis.patch.yml" "$PROFILE_DIR/.rendered.cordis.patch.yml.sha256" patch "$PROFILE_DIR/.rendered.cordis.patch.template.snapshot"
   # acp:模板无 preset/工坊托管行(ACP 不挂 prompt-studio),跳过移植,避免无谓写读。
   if [ "$ETERNA_FORM" = "acp" ]; then
     log "[entrypoint] form=acp:跳过工坊托管值移植(ACP 模板无 preset/studio 行)"
