@@ -2,7 +2,7 @@
 // SW 每次唤醒都会重新执行本文件（无状态）：连接由 RelayClient 重建，attach 状态按需重建。
 
 import { CdpBridge } from './cdp.ts'
-import { isEligibleUrl, PROTO_VERSION, type ExtToRelay, type RelayToExt, type TabInfo } from './protocol.ts'
+import { deviceNameFromUa, isEligibleUrl, PROTO_VERSION, type ExtToRelay, type RelayToExt, type TabInfo } from './protocol.ts'
 import { RelayClient } from './relay-client.ts'
 import { getSettings, setConnState } from './state.ts'
 
@@ -19,6 +19,7 @@ const client = new RelayClient({
     ext: 'eterna-companion',
     extVersion: chrome.runtime.getManifest().version,
     chromeVersion: chromeVersion(),
+    deviceName: deviceNameFromUa(navigator.userAgent),
   }),
   onPing: () => ({ t: 'pong' }),
   onFrame: (frame: RelayToExt) => {

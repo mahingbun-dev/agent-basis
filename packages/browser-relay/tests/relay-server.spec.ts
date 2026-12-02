@@ -1,5 +1,6 @@
-// RelayServer 集成测试（E4）：HTTP 凭据校验（/api/tools 401/放行）、tokensFile
-// 用户清单命中、同令牌 ws 二接入 409、多连接 status 汇总。
+// RelayServer 集成测试（E4；2026-12-02 每设备令牌）：HTTP 凭据校验（/api/tools 401/放行）、
+// tokensFile v1/v2 双形态、同账号多设备令牌各自接入（核心回归）、同令牌 ws 二接入 409、
+// 多连接 status 汇总、按令牌探测的设备视图。
 // 起真实 http server（随机端口），ws 用 ws 库客户端。
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -41,8 +42,20 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
   let port = 0
 
   beforeAll(async () => {
+    // 混合形态：v2 用户（两台设备，同账号两条令牌）+ v1 遗留用户（单条令牌）——
+    // 一次覆盖双形态解析与「同账号多设备并存」。
     writeFileSync(tokensFile, JSON.stringify({
-      '7': { token: 'tok-user-7', createdAt: '2026-11-11T00:00:00Z' },
+      version: 2,
+      users: {
+        '7': {
+          selected: 'dv-7b',
+          devices: [
+            { id: 'dv-7a', name: 'macOS', token: 'tok-user-7-a', createdAt: '2026-11-11T00:00:00Z' },
+            { id: 'dv-7b', name: 'Windows', token: 'tok-user-7-b', createdAt: '2026-11-12T00:00:00Z' },
+          ],
+        },
+      },
+      '8': { token: 'tok-legacy-8', createdAt: '2026-11-11T00:00:00Z' },
     }))
     server = new RelayServer({
       port: 0,
@@ -82,13 +95,15 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
     expect(body.error?.code).toBe('NO_EXTENSION')
   })
 
-  it('/api/tools 用户清单 token header 命中 → 放行', async () => {
-    const res = await fetch(`${base()}/api/tools`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7' },
-      body: '{"name":"browser_snapshot","args":{}}',
-    })
-    expect(res.status).toBe(200)
+  it('/api/tools 用户清单 token header 命中 → 放行（v2 与 v1 两形态）', async () => {
+    for (const token of ['tok-user-7-a', 'tok-user-7-b', 'tok-legacy-8']) {
+      const res = await fetch(`${base()}/api/tools`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-relay-token': token },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      expect(res.status).toBe(200)
+    }
   })
 
   it('/api/tools 非清单 token → 401', async () => {
@@ -100,66 +115,152 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
     expect(res.status).toBe(401)
   })
 
-  it('/extension ws：主 token 与用户 token 并行接入，同 token 二接入 409', async () => {
-    const b = `ws://127.0.0.1:${String(port)}`
-    const hold = (token: string): Promise<{ ws: WebSocket; helloed: Promise<void> }> => {
-      return new Promise((resolve) => {
-        const ws = new WebSocket(`${b}/extension?token=${encodeURIComponent(token)}`)
-        const helloed = new Promise<void>((res) => {
-          ws.on('open', () => {
-            ws.send(JSON.stringify({ t: 'hello', proto: 1, ext: 'test', extVersion: '0.1.0', chromeVersion: '157.0.0.0' }))
-            setTimeout(res, 200)
-          })
+  type Held = { ws: WebSocket; helloed: Promise<void> }
+  const hold = (token: string, deviceName?: string): Promise<Held> => {
+    return new Promise((resolve) => {
+      const b = `ws://127.0.0.1:${String(port)}`
+      const ws = new WebSocket(`${b}/extension?token=${encodeURIComponent(token)}`)
+      const helloed = new Promise<void>((res) => {
+        ws.on('open', () => {
+          ws.send(JSON.stringify({
+            t: 'hello', proto: 1, ext: 'test', extVersion: '0.1.0', chromeVersion: '157.0.0.0',
+            ...(deviceName !== undefined ? { deviceName } : {}),
+          }))
+          setTimeout(res, 200)
         })
-        ws.on('error', () => {})
-        resolve({ ws, helloed })
       })
+      ws.on('error', () => {})
+      resolve({ ws, helloed })
+    })
+  }
+
+  /** 关闭并等到 relay 侧确认该命名空间已释放（否则下一用例会撞 409 假红）。 */
+  const release = async (token: string, held: Held): Promise<void> => {
+    held.ws.close()
+    for (let i = 0; i < 50 && server.core.nsConnected(token); i += 1) {
+      await new Promise(r => setTimeout(r, 20))
     }
+  }
+
+  it('核心回归：同账号两台设备的两条令牌可同时接入（不再抢座）', async () => {
+    const a = await hold('tok-user-7-a', 'macOS · Chrome 143')
+    const b = await hold('tok-user-7-b', 'Windows · Chrome 143')
+    await a.helloed
+    await b.helloed
+    expect(server.core.nsConnected('tok-user-7-a')).toBe(true)
+    expect(server.core.nsConnected('tok-user-7-b')).toBe(true)
+    // 设备名按各自连接记在各自命名空间
+    expect(server.core.deviceInfo('tok-user-7-a').deviceName).toBe('macOS · Chrome 143')
+    expect(server.core.deviceInfo('tok-user-7-b').deviceName).toBe('Windows · Chrome 143')
+    await release('tok-user-7-a', a)
+    await release('tok-user-7-b', b)
+  })
+
+  it('/extension ws：主 token 与用户 token 并行接入，同 token 二接入 409', async () => {
     const c1 = await hold('tok-primary')
-    const c2 = await hold('tok-user-7')
+    const c2 = await hold('tok-user-7-a')
     await c1.helloed
     await c2.helloed
     expect(server.core.connectedCount).toBe(2)
-    // 同 token 第二接入：upgrade 层 409（该令牌已有浏览器接入）
-    const r3 = await withWs(`${b}/extension?token=tok-user-7`)
+    // 同 token 第二接入：upgrade 层 409（该设备令牌已有浏览器接入）
+    const b = `ws://127.0.0.1:${String(port)}`
+    const r3 = await withWs(`${b}/extension?token=tok-user-7-a`)
     expect(r3.code).toBe(409)
     const r4 = await withWs(`${b}/extension?token=tok-not-in-list`)
     expect(r4.code).toBe(401)
-    c1.ws.close()
-    c2.ws.close()
+    await release('tok-primary', c1)
+    await release('tok-user-7-a', c2)
   })
 
-  it('/api/status 多连接汇总', async () => {
+  it('/api/status 多连接汇总（含每连接设备名）', async () => {
     const res = await fetch(`${base()}/api/status`)
-    const body = await res.json() as { connectedBrowsers?: number; browsers?: unknown[] }
+    const body = await res.json() as { connectedBrowsers?: number; browsers?: Array<{ deviceName?: string | null }> }
     // 上一个用例的 ws 已随 withWs resolve 关闭（close 已发），状态以最终 close 后为准
     expect(body.browsers).toBeInstanceOf(Array)
     expect(typeof body.connectedBrowsers).toBe('number')
+    for (const browser of body.browsers ?? []) {
+      expect('deviceName' in browser).toBe(true)
+    }
   })
 
-  it('/api/status?token= 按令牌探测自己的扩展在线（tokenConnected）', async () => {
-    const b = `ws://127.0.0.1:${String(port)}`
-    // 占住连接：open 后立即 hello 才在 relay 注册命名空间（扩展真实行为）
-    const ws = new WebSocket(`${b}/extension?token=${encodeURIComponent('tok-user-7')}`)
-    await new Promise<void>((resolve) => {
-      ws.on('open', () => {
-        ws.send(JSON.stringify({ t: 'hello', proto: 1, ext: 'test', extVersion: '0.1.0', chromeVersion: '157.0.0.0' }))
-        setTimeout(resolve, 200)
-      })
-      ws.on('error', () => {})
-    })
+  it('/api/status?token= 按令牌探测自己的扩展在线（tokenConnected + device 视图）', async () => {
+    const ws = await hold('tok-user-7-b', 'Windows · Chrome 143')
+    await ws.helloed
     try {
-      const mine = await fetch(`${base()}/api/status?token=${encodeURIComponent('tok-user-7')}`)
-      const mineBody = await mine.json() as { tokenConnected?: boolean }
+      const mine = await fetch(`${base()}/api/status?token=${encodeURIComponent('tok-user-7-b')}`)
+      const mineBody = await mine.json() as {
+        tokenConnected?: boolean
+        device?: { connected: boolean; deviceName: string | null; connectedAt: string | null }
+      }
       expect(mineBody.tokenConnected).toBe(true)
+      expect(mineBody.device?.connected).toBe(true)
+      expect(mineBody.device?.deviceName).toBe('Windows · Chrome 143')
+      expect(typeof mineBody.device?.connectedAt).toBe('string')
+
+      // 同账号另一台设备（未连接）探测结果必须是「在线=false」——严格按设备路由的依据
+      const sibling = await fetch(`${base()}/api/status?token=${encodeURIComponent('tok-user-7-a')}`)
+      const siblingBody = await sibling.json() as { tokenConnected?: boolean; device?: { connected: boolean } }
+      expect(siblingBody.tokenConnected).toBe(false)
+      expect(siblingBody.device?.connected).toBe(false)
+
       const other = await fetch(`${base()}/api/status?token=tok-not-connected`)
       const otherBody = await other.json() as { tokenConnected?: boolean }
       expect(otherBody.tokenConnected).toBe(false)
       const bare = await fetch(`${base()}/api/status`)
       const bareBody = await bare.json() as { tokenConnected?: boolean }
       expect('tokenConnected' in bareBody).toBe(false)
+      expect('device' in bareBody).toBe(false)
     } finally {
-      ws.close()
+      await release('tok-user-7-b', ws)
+    }
+  })
+
+  it('token 清单热更新：移除设备令牌后该令牌 401（无需重启 relay）', async () => {
+    const before = await fetch(`${base()}/api/tools`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+      body: '{"name":"browser_snapshot","args":{}}',
+    })
+    expect(before.status).toBe(200)
+
+    // 模拟 access 侧移除设备：改清单后再命中
+    writeFileSync(tokensFile, JSON.stringify({
+      version: 2,
+      users: {
+        '7': {
+          selected: 'dv-7b',
+          devices: [{ id: 'dv-7b', name: 'Windows', token: 'tok-user-7-b', createdAt: '2026-11-12T00:00:00Z' }],
+        },
+      },
+    }))
+    try {
+      const after = await fetch(`${base()}/api/tools`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      expect(after.status).toBe(401)
+      // 未被移除的设备令牌仍有效
+      const kept = await fetch(`${base()}/api/tools`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-b' },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      expect(kept.status).toBe(200)
+    } finally {
+      writeFileSync(tokensFile, JSON.stringify({
+        version: 2,
+        users: {
+          '7': {
+            selected: 'dv-7b',
+            devices: [
+              { id: 'dv-7a', name: 'macOS', token: 'tok-user-7-a', createdAt: '2026-11-11T00:00:00Z' },
+              { id: 'dv-7b', name: 'Windows', token: 'tok-user-7-b', createdAt: '2026-11-12T00:00:00Z' },
+            ],
+          },
+        },
+        '8': { token: 'tok-legacy-8', createdAt: '2026-11-11T00:00:00Z' },
+      }))
     }
   })
 })

@@ -518,8 +518,10 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // 1. 惰性安装 wrap（幂等 + 一次性审计，沿 ensureMux 模式。首调发生在
       //    prepare 瀑布、先于 dispatch，时序成立；ctx.tools 在 apply 时点可能
       //    尚未就绪，故不设在 apply）；
-      // 2. fail-closed deny 判定（已知归属未生成令牌 → deny，保持在人审之前）。
+      // 2. fail-closed deny 判定（已知归属但一台设备都没添加 → deny，保持在人审之前）。
       // 语义不变：未知会话（系统任务等）→ 不注入（主域，同历史行为）。
+      // 令牌取「当前选中的执行设备」（companion.ts v2 令牌簿；每台电脑一条，
+      // 2026-12-02 起同账号多设备各自接入，不再抢同一命名空间）。
       const companionDeps = {
         sessionOwner: (id: string) => store.sessionOwner(id),
         tokenOf: (id: number) => companionTokenOf(dir, id)?.token,

@@ -8,6 +8,7 @@
 
 - 扩展端 Service Worker → 服务端 WebSocket：URL 形如 `ws://127.0.0.1:9310/extension`（开发模式，默认仅本机回环）。
 - 鉴权：URL 查询参数 `?token=`（开发模式可空；E4-T1 起强制 eterna-access 会话令牌）。令牌不出现在日志。
+  **令牌语义 = 一台浏览器设备**（2026-12-02 起每台电脑一条令牌，同账号多设备各自接入、互不抢座；同令牌第二接入 409）。
 - 保活：扩展端每 20s 发 `{t:"ping"}`，服务端回 `{t:"pong"}`；另用 `chrome.alarms`（30s）兜底唤醒 SW。
 - 帧：单条 JSON 文本消息；所有请求帧带单调递增 `id`，响应帧带同 `id`。
 
@@ -15,7 +16,7 @@
 
 | 帧 | 字段 | 语义 |
 |---|---|---|
-| `hello` | `proto, ext, extVersion, chromeVersion?` | 握手；`proto≠1` 服务端拒绝断开 |
+| `hello` | `proto, ext, extVersion, chromeVersion?, deviceName?` | 握手；`proto≠1` 服务端拒绝断开。`deviceName` 可选（2026-12-02 每设备令牌）：扩展自报的 `平台 · Chrome 主版本`，仅供设置卡辨认「哪台电脑」，**不参与鉴权、proto 不递增**——老扩展不发送时服务端按未知处理 |
 | `pong` | — | 保活应答 |
 | `result` | `id, ok, result? \| error:{code,message}` | 服务端请求帧的应答 |
 | `event` | `tabId, method, params` | chrome.debugger 事件原样转发 |

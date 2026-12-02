@@ -18,7 +18,7 @@ export interface TabInfo {
 }
 
 export type ExtToRelay =
-  | { t: 'hello'; proto: number; ext: string; extVersion: string; chromeVersion?: string | undefined }
+  | { t: 'hello'; proto: number; ext: string; extVersion: string; chromeVersion?: string | undefined; deviceName?: string | undefined }
   | { t: 'pong' }
   | { t: 'result'; id: number; ok: true; result: unknown }
   | { t: 'result'; id: number; ok: false; error: RelayError }
