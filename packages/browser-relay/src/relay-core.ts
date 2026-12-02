@@ -39,6 +39,10 @@ interface NsState {
   link: ExtLink | null
   extVersion?: string | undefined
   chromeVersion?: string | undefined
+  /** 扩展自报的设备名（hello.deviceName；老扩展不发送 ← undefined）。 */
+  deviceName?: string | undefined
+  /** 本连接建立时间（ISO8601；设置卡展示「最近连接」用）。 */
+  connectedAt?: string | undefined
   extPending: Map<number, PendingExt>
   extSeq: number
   /** CDP sessionId → tabId */
@@ -106,6 +110,29 @@ export class RelayCore {
     return (this.nsStates.get(ns)?.link ?? null) !== null
   }
 
+  /**
+   * 单个命名空间的设备视图（设置卡在线状态展示；不含凭据）。
+   * 未建立的 ns 返回 connected:false 的空壳。
+   */
+  deviceInfo(ns: string): {
+    connected: boolean
+    deviceName: string | null
+    extVersion: string | null
+    chromeVersion: string | null
+    tabCount: number
+    connectedAt: string | null
+  } {
+    const s = this.nsStates.get(ns)
+    return {
+      connected: (s?.link ?? null) !== null,
+      deviceName: s?.deviceName ?? null,
+      extVersion: s?.extVersion ?? null,
+      chromeVersion: s?.chromeVersion ?? null,
+      tabCount: s?.knownTabs.size ?? 0,
+      connectedAt: s?.connectedAt ?? null,
+    }
+  }
+
   /** 任一命名空间有连接（/api/status 汇总用） */
   get extensionConnected(): boolean {
     for (const s of this.nsStates.values()) {
@@ -131,6 +158,8 @@ export class RelayCore {
       out.push({
         extVersion: s.extVersion ?? null,
         chromeVersion: s.chromeVersion ?? null,
+        deviceName: s.deviceName ?? null,
+        connectedAt: s.connectedAt ?? null,
         tabCount: s.knownTabs.size,
         primary: ns === this.defaultNs,
       })
@@ -143,7 +172,7 @@ export class RelayCore {
   setExt(ns: string, link: ExtLink | null): void {
     const s = this.state(ns)
     if (s.link !== null && link !== null) {
-      throw new CdpError(-32000, '该令牌已有浏览器连接，拒绝同令牌的第二接入（每令牌一台浏览器）')
+      throw new CdpError(-32000, '该设备令牌已有浏览器连接，拒绝同令牌的第二接入（每台电脑一条令牌）')
     }
     s.link = link
     if (link === null) {
@@ -181,6 +210,9 @@ export class RelayCore {
     const s = this.state(ns)
     s.extVersion = link.extVersion
     s.chromeVersion = link.chromeVersion
+    // deviceName 可选（老扩展不发送）：仅在新值出现时更新，断开后保留最后一次上报。
+    if (frame.deviceName !== undefined && frame.deviceName !== '') s.deviceName = frame.deviceName
+    s.connectedAt = new Date().toISOString()
     this.setExt(ns, link)
     // 重连后刷新 tab 快照
     try {

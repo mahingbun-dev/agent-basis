@@ -9,7 +9,10 @@ import {
   clientIp, errorReply, htmlResponse, isSameOrigin, jsonResponse, parseAvatarDataUrl, parseJsonBody,
   redirectReply, requestOrigin, type AccessReply, type AccessRequest,
 } from './http.ts'
-import { companionGuideUrl, companionTokenOf, resetCompanionToken } from './companion.ts'
+import {
+  COMPANION_MAX_DEVICES, companionDevicesOf, companionGuideUrl, createCompanionDevice, removeCompanionDevice,
+  resetCompanionToken, rotateCompanionDeviceToken, selectCompanionDevice, selectedCompanionDevice,
+} from './companion.ts'
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
@@ -332,6 +335,12 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname.startsWith('/access/api/users/') && method === 'DELETE') return handleUserDelete(deps, req, ip)
   if (req.pathname === '/access/api/companion' && method === 'GET') return handleCompanionView(deps, req)
   if (req.pathname === '/access/api/companion/reset' && method === 'POST') return handleCompanionReset(deps, req, ip)
+  // 每设备令牌（2026-12-02）：一台电脑一条令牌，relay 以令牌作命名空间天然隔离；
+  // 同账号多设备各自接入，工具按「当前选中设备」路由（严格不自动回退）。
+  if (req.pathname === '/access/api/companion/devices' && method === 'POST') return handleCompanionDeviceCreate(deps, req, ip)
+  if (req.pathname === '/access/api/companion/devices/select' && method === 'POST') return handleCompanionDeviceSelect(deps, req, ip)
+  if (req.pathname === '/access/api/companion/devices/remove' && method === 'POST') return handleCompanionDeviceRemove(deps, req, ip)
+  if (req.pathname === '/access/api/companion/devices/rotate' && method === 'POST') return handleCompanionDeviceRotate(deps, req, ip)
   if (req.pathname === '/access/api/approvals/tool-pending' && method === 'GET') return handleToolApprovalsPending(deps, req)
   if (req.pathname === '/access/api/approvals/tool-decide' && method === 'POST') return handleToolApprovalDecide(deps, req)
   if (req.pathname === '/access/api/questions/pending' && method === 'GET') return handleQuestionsPending(deps, req)
@@ -880,15 +889,27 @@ async function runAdviser<Value>(
   }
 }
 
-/** companion 浏览器执行面:当前用户的令牌视图(未生成=null;不含他人令牌)。 */
+/**
+ * companion 浏览器执行面:当前用户的设备视图(不含他人令牌)。
+ * 顶层 `token`/`createdAt` 恒为**当前选中的执行设备**(未添加设备=null)——保持
+ * `link-opening.ts` 等既有消费方零改动。
+ */
 function handleCompanionView(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
-  const entry = companionTokenOf(deps.dataDir, user.id)
+  const devices = companionDevicesOf(deps.dataDir, user.id)
+  const selected = selectedCompanionDevice(deps.dataDir, user.id)
   return jsonResponse(200, {
-    token: entry?.token ?? null,
-    createdAt: entry?.createdAt ?? null,
+    token: selected?.token ?? null,
+    createdAt: selected?.createdAt ?? null,
     guideUrl: companionGuideUrl(deps.relayPublicWsUrl),
+    devices: devices.map(device => ({
+      id: device.id,
+      name: device.name,
+      token: device.token,
+      createdAt: device.createdAt,
+      selected: device.id === selected?.id,
+    })),
   })
 }
 
@@ -1085,13 +1106,92 @@ function handleReleaseNotesAsset(deps: AccessDeps, req: AccessRequest): AccessRe
   }
 }
 
-/** companion 令牌生成/重置(覆盖旧值即刻失效);审计只记动作不记令牌值。 */
+/** companion 兼容入口:无设备时创建一台,已有设备时轮换当前选中设备令牌。
+ *  审计只记动作与设备 id,不记令牌值。 */
 function handleCompanionReset(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
-  const entry = resetCompanionToken(deps.dataDir, user.id)
-  deps.audit({ kind: 'access.companion.token', account: user.account, ip, detail: { action: 'reset' } })
-  return jsonResponse(200, { ok: true, token: entry.token, createdAt: entry.createdAt, guideUrl: companionGuideUrl(deps.relayPublicWsUrl) })
+  const device = resetCompanionToken(deps.dataDir, user.id)
+  deps.audit({
+    kind: 'access.companion.token', account: user.account, ip,
+    detail: { action: 'reset', deviceId: device.id },
+  })
+  return jsonResponse(200, {
+    ok: true, token: device.token, createdAt: device.createdAt,
+    deviceId: device.id, guideUrl: companionGuideUrl(deps.relayPublicWsUrl),
+  })
+}
+
+/** 从 body 取设备名(缺省按请求来源猜一台;空串=未命名)。 */
+function deviceNameOf(req: AccessRequest): string {
+  const name = parseJsonBody(req.body)?.['name']
+  return typeof name === 'string' ? name : ''
+}
+
+function deviceIdOf(req: AccessRequest): string | undefined {
+  const id = parseJsonBody(req.body)?.['deviceId']
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+/** 添加一台设备(每台电脑一条令牌,自动设为当前执行设备);超上限 409。 */
+function handleCompanionDeviceCreate(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  const device = createCompanionDevice(deps.dataDir, user.id, deviceNameOf(req))
+  if (device === undefined) return errorReply(409, `设备数已达上限（${String(COMPANION_MAX_DEVICES)} 台），请先移除不用的设备`)
+  deps.audit({
+    kind: 'access.companion.device', account: user.account, ip,
+    detail: { action: 'create', deviceId: device.id },
+  })
+  return jsonResponse(200, {
+    ok: true, device: { id: device.id, name: device.name, token: device.token, createdAt: device.createdAt },
+    guideUrl: companionGuideUrl(deps.relayPublicWsUrl),
+  })
+}
+
+/** 切换当前执行设备(严格:选定的设备离线即报错,不自动回退)。 */
+function handleCompanionDeviceSelect(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  const deviceId = deviceIdOf(req)
+  if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
+  if (!selectCompanionDevice(deps.dataDir, user.id, deviceId)) return errorReply(404, '设备不存在')
+  deps.audit({
+    kind: 'access.companion.device', account: user.account, ip,
+    detail: { action: 'select', deviceId },
+  })
+  return jsonResponse(200, { ok: true, selected: deviceId })
+}
+
+/** 移除设备(令牌即刻失效);删掉选中项时自动改选最后一台。 */
+function handleCompanionDeviceRemove(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  const deviceId = deviceIdOf(req)
+  if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
+  if (!removeCompanionDevice(deps.dataDir, user.id, deviceId)) return errorReply(404, '设备不存在')
+  deps.audit({
+    kind: 'access.companion.device', account: user.account, ip,
+    detail: { action: 'remove', deviceId },
+  })
+  return jsonResponse(200, { ok: true })
+}
+
+/** 轮换单台设备令牌(旧令牌即刻失效,该设备需重新填写)。 */
+function handleCompanionDeviceRotate(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const user = requireUser(deps, req)
+  if (user === undefined) return errorReply(401, '未登录')
+  const deviceId = deviceIdOf(req)
+  if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
+  const device = rotateCompanionDeviceToken(deps.dataDir, user.id, deviceId)
+  if (device === undefined) return errorReply(404, '设备不存在')
+  deps.audit({
+    kind: 'access.companion.device', account: user.account, ip,
+    detail: { action: 'rotate', deviceId },
+  })
+  return jsonResponse(200, {
+    ok: true, device: { id: device.id, name: device.name, token: device.token, createdAt: device.createdAt },
+  })
 }
 
 /** 插件启停清单(登录即可读;停用/删除仍 admin——T6.2 全员可见只读)。含红线标记;

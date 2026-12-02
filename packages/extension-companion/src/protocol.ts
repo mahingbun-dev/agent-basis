@@ -18,7 +18,7 @@ export interface TabInfo {
 }
 
 export type ExtToRelay =
-  | { t: 'hello'; proto: number; ext: string; extVersion: string; chromeVersion?: string | undefined }
+  | { t: 'hello'; proto: number; ext: string; extVersion: string; chromeVersion?: string | undefined; deviceName?: string | undefined }
   | { t: 'pong' }
   | { t: 'result'; id: number; ok: true; result: unknown }
   | { t: 'result'; id: number; ok: false; error: RelayError }
@@ -49,6 +49,24 @@ export function isEligibleUrl(url: string): boolean {
   if (u.startsWith('about:') || u.startsWith('devtools://')) return false
   if (u.startsWith('https://chromewebstore.google.com') || u.startsWith('https://chrome.google.com/webstore')) return false
   return true
+}
+
+/**
+ * 设备名（可选 hello.deviceName，2026-12-02）：`<平台> · Chrome <主版本>`。
+ * 只供设置卡辨认「哪台电脑」，不含任何机器指纹/序列号——relay 仅回显展示，
+ * 不用于鉴权（鉴权仍是令牌）。UA 不匹配时回落「未知平台」。
+ */
+export function deviceNameFromUa(ua: string): string {
+  const platform =
+    /Windows/u.test(ua) ? 'Windows'
+      : /Macintosh|Mac OS X/u.test(ua) ? 'macOS'
+        : /CrOS/u.test(ua) ? 'ChromeOS'
+          : /Android/u.test(ua) ? 'Android'
+            : /iPad|iPhone|iPod/u.test(ua) ? 'iOS'
+              : /Linux/u.test(ua) ? 'Linux'
+                : '未知平台'
+  const chrome = /Chrome\/(\d+)/u.exec(ua)?.[1]
+  return chrome === undefined ? platform : `${platform} · Chrome ${chrome}`
 }
 
 /** CDP 层错误（回给 playwright 客户端的 JSON-RPC error） */

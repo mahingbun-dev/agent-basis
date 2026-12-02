@@ -5,7 +5,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Icon } from '@eterna/ui/icons'
 import { api, fileToAvatarDataUrl, type CompanionView, type Me, type UserRowView } from './api.ts'
-import { DeleteButton, TwoClickButton } from './confirm-button.tsx'
+import { ArmedDelete, DeleteButton, TwoClickButton } from './confirm-button.tsx'
+import { relayBaseFromGuideUrl } from './link-opening.ts'
 import type { UserRole } from '../store.ts'
 import type { Translate } from './i18n.ts'
 
@@ -62,75 +63,193 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-/** 浏览器执行面卡:令牌(等宽展示+一键复制)+生成/重置(两击确认)+指引页跳转。 */
+/** 本机默认设备名（添加设备时的预填值；只用 UA，不采集任何机器指纹）。 */
+function localDeviceName(): string {
+  const ua = navigator.userAgent
+  const platform =
+    /Windows/u.test(ua) ? 'Windows'
+      : /Macintosh|Mac OS X/u.test(ua) ? 'macOS'
+        : /CrOS/u.test(ua) ? 'ChromeOS'
+          : /Android/u.test(ua) ? 'Android'
+            : /iPad|iPhone|iPod/u.test(ua) ? 'iOS'
+              : /Linux/u.test(ua) ? 'Linux'
+                : '浏览器'
+  return `${platform}（这台电脑）`
+}
+
+/** 在线状态轮询间隔（设置分区挂载期间）。 */
+const COMPANION_PROBE_MS = 15_000
+
+interface CompanionDeviceRow {
+  readonly id: string
+  readonly name: string
+  readonly token: string
+  readonly createdAt: string
+  readonly selected: boolean
+}
+
+/**
+ * 浏览器执行面卡（2026-12-02 每设备令牌）：一台电脑一条令牌——同账号多台电脑
+ * 各自接入、互不抢座；工具按「当前执行设备」严格路由（选定设备离线即报错，
+ * 不自动回退，避免任务莫名其妙跑到另一台电脑上）。
+ */
 export function CompanionCard(props: { readonly t: Translate }): React.JSX.Element {
   const { t } = props
   const [view, setView] = useState<CompanionView | null>(null)
+  const [online, setOnline] = useState<Record<string, boolean>>({})
   const [busy, setBusy] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ ok: boolean; text: string }>({ ok: true, text: '' })
 
-  useEffect(() => {
-    api.companion().then(setView).catch((error: unknown) => {
-      setMsg({ ok: false, text: error instanceof Error ? error.message : t('companion.readFailed') })
-    })
+  const reload = useCallback(async (): Promise<void> => {
+    const next = await api.companion()
+    setView(next)
   }, [])
 
-  const generate = async (): Promise<void> => {
+  useEffect(() => {
+    void reload().catch((error: unknown) => {
+      setMsg({ ok: false, text: error instanceof Error ? error.message : t('companion.readFailed') })
+    })
+  }, [reload])
+
+  // 在线状态：逐设备用 /api/status?token= 探测（relay 的 tokenConnected 语义，
+  // CORS 已开）。卸载即停；失败静默（探测失败不等于离线之外的信息）。
+  useEffect(() => {
+    if (view === null || view.devices.length === 0) return
+    const relayBase = relayBaseFromGuideUrl(view.guideUrl)
+    if (relayBase === '' || relayBase === view.guideUrl) return
+    let cancelled = false
+    const probe = async (): Promise<void> => {
+      const entries = await Promise.all(view.devices.map(async (device) => {
+        try {
+          const res = await fetch(`${relayBase}/api/status?token=${encodeURIComponent(device.token)}`, { credentials: 'omit' })
+          const body = await res.json() as { tokenConnected?: boolean }
+          return [device.id, body.tokenConnected === true] as const
+        } catch {
+          return [device.id, false] as const
+        }
+      }))
+      if (!cancelled) setOnline(Object.fromEntries(entries))
+    }
+    void probe()
+    const timer = window.setInterval(() => { void probe() }, COMPANION_PROBE_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [view])
+
+  const run = async (action: () => Promise<void>, okText: string, failText: string): Promise<void> => {
     setBusy(true)
     try {
-      const next = await api.resetCompanionToken()
-      setView({ token: next.token, createdAt: next.createdAt, guideUrl: next.guideUrl })
-      setMsg({ ok: true, text: t('companion.generated') })
+      await action()
+      setMsg({ ok: true, text: okText })
     } catch (error) {
-      setMsg({ ok: false, text: error instanceof Error ? error.message : t('companion.generateFailed') })
+      setMsg({ ok: false, text: error instanceof Error ? error.message : failText })
     } finally {
       setBusy(false)
     }
   }
 
-  const copy = async (): Promise<void> => {
-    if (view?.token === null || view?.token === undefined) return
-    const ok = await copyText(view.token)
-    setCopied(ok)
-    window.setTimeout(() => { setCopied(false) }, 2000)
+  const addDevice = (): Promise<void> => run(async () => {
+    await api.addCompanionDevice(localDeviceName())
+    await reload()
+  }, t('companion.added'), t('companion.addFailed'))
+
+  const selectDevice = (deviceId: string): void => {
+    void run(async () => {
+      await api.selectCompanionDevice(deviceId)
+      await reload()
+    }, t('companion.selectedOk'), t('companion.selectFailed'))
   }
+
+  const removeDevice = (deviceId: string): void => {
+    void run(async () => {
+      await api.removeCompanionDevice(deviceId)
+      await reload()
+    }, t('companion.removed'), t('companion.removeFailed'))
+  }
+
+  const rotateDevice = (deviceId: string): void => {
+    void run(async () => {
+      await api.rotateCompanionDevice(deviceId)
+      await reload()
+    }, t('companion.rotated'), t('companion.rotateFailed'))
+  }
+
+  const copy = async (device: CompanionDeviceRow): Promise<void> => {
+    const ok = await copyText(device.token)
+    if (!ok) return
+    setCopiedId(device.id)
+    window.setTimeout(() => { setCopiedId(prev => (prev === device.id ? null : prev)) }, 2000)
+  }
+
+  const devices = view?.devices ?? []
 
   return <div className="ea-card ea-card-wide">
     <h3 style={{ margin: '0 0 12px' }}>{t('companion.title')}</h3>
     <p className="ea-hint" style={{ margin: '0 0 8px' }}>{t('companion.desc')}</p>
     {view === null
       ? <p className="ea-hint">{t('companion.loading')}</p>
-      : view.token === null
-        ? <p className="ea-hint">{t('companion.empty')}</p>
-        : <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <code style={{
-              flex: 1, minWidth: 220, fontFamily: 'var(--et-font-mono)', fontSize: 'var(--et-text-meta)',
-              padding: '7px 10px', borderRadius: 'var(--et-radius-sm)',
-              border: '1px solid var(--et-border)',
-              background: 'var(--et-surface-2)',
-              wordBreak: 'break-all',
-            }}>{view.token}</code>
-            <button type="button" className="ea-btn" style={{ margin: 0 }} onClick={() => { void copy() }}>{copied ? t('companion.copied') : t('companion.copy')}</button>
-          </div>}
-    <div className="ea-row between" style={{ marginTop: 14 }}>
-      {view?.token !== null && view?.token !== undefined
-        ? <TwoClickButton
-            label={t('companion.reset')}
-            confirmLabel={t('companion.resetConfirm')}
-            className="ea-btn ghost"
-            armedClassName="ea-btn ea-btn-danger"
-            disabled={busy}
-            onConfirm={() => { void generate() }}
-          />
-        : <button type="button" className="ea-btn" disabled={busy} onClick={() => { void generate() }}>{t('companion.generate')}</button>}
-      {view !== null && <a href={view.guideUrl} target="_blank" rel="noopener noreferrer" style={{
-        fontSize: 'var(--et-text-caption)', color: 'var(--et-accent)', textDecoration: 'none',
-        // 行内链接默认只有文字高(22px),触屏上够不到 44。加高自身而非加伪元素:
-        // 链接内就是文本,伪元素会盖住可点文字。加高不改变横向布局。
-        display: 'inline-flex', alignItems: 'center', minHeight: 44,
-      }}>{t('companion.guide')}</a>}
-    </div>
+      : <>
+          {devices.length === 0
+            ? <p className="ea-hint">{t('companion.empty')}</p>
+            : <ul className="ea-list" style={{ margin: '4px 0 0', padding: 0, listStyle: 'none' }}>
+                {devices.map(device => <li key={device.id} className="ea-row" style={{ gap: 10 }}>
+                  <span
+                    aria-hidden="true"
+                    title={online[device.id] === true ? t('companion.online') : t('companion.offline')}
+                    style={{
+                      flex: 'none', width: 8, height: 8, borderRadius: 'var(--et-radius-pill)',
+                      background: online[device.id] === true ? 'var(--et-success)' : 'var(--et-border)',
+                    }}
+                  />
+                  <span className="ea-row-title">
+                    {device.name}
+                    {device.selected && <span className="ea-row-meta" style={{ marginLeft: 8 }}>{t('companion.executing')}</span>}
+                  </span>
+                  <span className="ea-row-meta">
+                    {online[device.id] === true ? t('companion.online') : t('companion.offline')}
+                  </span>
+                  <span className="ea-row-actions">
+                    <button type="button" className="ea-btn ghost" style={{ height: 36, minHeight: 36, padding: '0 10px' }}
+                      onClick={() => { void copy(device) }}>
+                      {copiedId === device.id ? t('companion.copied') : t('companion.copy')}
+                    </button>
+                    {!device.selected && <button type="button" className="ea-btn ghost" style={{ height: 36, minHeight: 36, padding: '0 10px' }}
+                      disabled={busy} onClick={() => { selectDevice(device.id) }}>
+                      {t('companion.setExecuting')}
+                    </button>}
+                    <TwoClickButton
+                      label={t('companion.rotate')}
+                      confirmLabel={t('companion.rotateConfirm')}
+                      className="ea-btn ghost"
+                      armedClassName="ea-btn ea-btn-danger"
+                      disabled={busy}
+                      ariaLabel={t('companion.rotateAria')}
+                      onConfirm={() => { rotateDevice(device.id) }}
+                    />
+                    <ArmedDelete
+                      busy={busy}
+                      label={t('companion.remove')}
+                      confirmLabel={t('companion.removeConfirm')}
+                      onConfirm={() => { removeDevice(device.id) }}
+                    />
+                  </span>
+                </li>)}
+              </ul>}
+          <div className="ea-row between" style={{ marginTop: 14 }}>
+            <button type="button" className="ea-btn" disabled={busy} onClick={() => { void addDevice() }}>
+              {t('companion.add')}
+            </button>
+            <a href={view.guideUrl} target="_blank" rel="noopener noreferrer" style={{
+              fontSize: 'var(--et-text-caption)', color: 'var(--et-accent)', textDecoration: 'none',
+              // 行内链接默认只有文字高(22px),触屏上够不到 44。加高自身而非加伪元素:
+              // 链接内就是文本,伪元素会盖住可点文字。加高不改变横向布局。
+              display: 'inline-flex', alignItems: 'center', minHeight: 44,
+            }}>{t('companion.guide')}</a>
+          </div>
+        </>}
     <p className={msg.ok ? 'ea-ok' : 'ea-err'}>{msg.text}</p>
   </div>
 }

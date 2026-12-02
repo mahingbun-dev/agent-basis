@@ -214,19 +214,45 @@ export class RelayServer {
     return false
   }
 
-  /** 读用户 token 清单（每次重读：access 侧重置后旧 token 即刻失效；文件频率低可容忍）。 */
+  /**
+   * 读用户 token 清单（每次重读：access 侧重置后旧 token 即刻失效；文件频率低可容忍）。
+   *
+   * 双形态兼容（2026-12-02 每设备令牌）：
+   * - v2 `{ version: 2, users: { "<userId>": { selected, devices: [{ id, token, ... }] } } }`
+   *   ——每台电脑一条令牌，全部收进清单（同账号多设备各自接入）；
+   * - v1 `{ "<userId>": { token, createdAt } }` ——按单设备呈现。
+   */
   private readUserTokens(): Map<string, { token: string; createdAt?: string }> {
     const path = this.opts.tokensFile
     if (path === undefined || path === '') return new Map()
     try {
-      const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { token?: unknown; createdAt?: unknown }>
+      const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
       const out = new Map<string, { token: string; createdAt?: string }>()
-      for (const [userId, entry] of Object.entries(raw)) {
-        if (typeof entry.token === 'string' && entry.token !== '') {
-          const entry2: { token: string; createdAt?: string } = { token: entry.token }
-          if (typeof entry.createdAt === 'string') entry2.createdAt = entry.createdAt
-          out.set(userId, entry2)
+      const addToken = (token: unknown, createdAt: unknown): void => {
+        if (typeof token !== 'string' || token === '') return
+        const entry: { token: string; createdAt?: string } = { token }
+        if (typeof createdAt === 'string') entry.createdAt = createdAt
+        out.set(token, entry)
+      }
+      // v2 users 段（存在即收，不 early-return——半迁移文件里可能残留 v1 形状条目）
+      const users = raw['users']
+      if (raw['version'] === 2 && users !== null && users !== undefined && typeof users === 'object') {
+        for (const userEntry of Object.values(users as Record<string, unknown>)) {
+          if (userEntry === null || typeof userEntry !== 'object') continue
+          const devices = (userEntry as { devices?: unknown }).devices
+          if (!Array.isArray(devices)) continue
+          for (const device of devices) {
+            if (device === null || typeof device !== 'object') continue
+            const d = device as { token?: unknown; createdAt?: unknown }
+            addToken(d.token, d.createdAt)
+          }
         }
+      }
+      // v1 顶层 `{ "<userId>": { token, createdAt } }`（v2 文件里 version/users 键自动跳过）
+      for (const [key, entry] of Object.entries(raw)) {
+        if (key === 'version' || key === 'users' || entry === null || typeof entry !== 'object') continue
+        const e = entry as { token?: unknown; createdAt?: unknown }
+        addToken(e.token, e.createdAt)
       }
       return out
     } catch {
@@ -246,6 +272,9 @@ export class RelayServer {
       const presented = new URL(url.startsWith('/') ? `ws://x${url}` : url, 'http://x').searchParams.get('token')
       const ns = presented ?? '__local__'
       if (this.core.nsConnected(ns)) {
+        // 2026-12-02：此前 409 完全静默，扩展侧只看到 1006，排障只能靠猜。
+        // 留下有信息量的日志（不落令牌：只报「已有设备在线」）。
+        this.log(`拒绝第二接入：该设备令牌已有浏览器在线（ns=${ns === '__local__' ? 'primary' : 'user'} 域；如需两台同时在线请各自生成设备令牌）`)
         socket.write('HTTP/1.1 409 Conflict\r\n\r\n')
         socket.destroy()
         return
@@ -361,7 +390,11 @@ export class RelayServer {
         connectedBrowsers: this.core.connectedCount,
         browsers: this.core.connections(),
         proto: PROTO_VERSION,
-        ...(statusToken !== null && statusToken !== '' ? { tokenConnected: this.core.nsConnected(statusToken) } : {}),
+        ...(statusToken !== null && statusToken !== '' ? {
+          tokenConnected: this.core.nsConnected(statusToken),
+          // 设备视图（设置卡逐台展示在线状态/版本；不含凭据）
+          device: this.core.deviceInfo(statusToken),
+        } : {}),
       })
       return
     }

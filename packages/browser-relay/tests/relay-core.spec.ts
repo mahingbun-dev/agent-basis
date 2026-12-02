@@ -200,6 +200,31 @@ describe('RelayCore（E4 多用户命名空间隔离）', () => {
     expect(core.nsFor('tok-user-a')).toBe('tok-user-a')
   })
 
+  it('deviceInfo：未连接的 ns 返回空壳；hello 上报的 deviceName/connectedAt 落在本域', async () => {
+    const core = new RelayCore('tok-primary')
+    expect(core.deviceInfo('tok-user-a').connected).toBe(false)
+    expect(core.deviceInfo('tok-user-a').deviceName).toBeNull()
+
+    const a = makeMockExt({ ns: 'tok-user-a', core })
+    await core.onExtHello(
+      a.link,
+      { t: 'hello', proto: 1, ext: 'eterna-companion', extVersion: '0.1.0', deviceName: 'macOS · Chrome 143' },
+      'tok-user-a',
+    )
+    const info = core.deviceInfo('tok-user-a')
+    expect(info.connected).toBe(true)
+    expect(info.deviceName).toBe('macOS · Chrome 143')
+    expect(typeof info.connectedAt).toBe('string')
+    expect(info.tabCount).toBe(2)
+
+    // 老扩展不发送 deviceName：保留既有值（不清空），连接状态照常
+    const again = makeMockExt({ ns: 'tok-user-b', core })
+    await core.onExtHello(again.link, { t: 'hello', proto: 1, ext: 'eterna-companion', extVersion: '0.1.0' }, 'tok-user-b')
+    expect(core.deviceInfo('tok-user-b').connected).toBe(true)
+    expect(core.deviceInfo('tok-user-b').deviceName).toBeNull()
+    expect(core.deviceInfo('tok-user-a').deviceName).toBe('macOS · Chrome 143')
+  })
+
   it('两个令牌的浏览器并行：tabs/cmd/生命周期互不可见', async () => {
     const core = new RelayCore('tok-primary')
     const a = makeMockExt({ ns: 'tok-user-a', core })

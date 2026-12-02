@@ -19,6 +19,7 @@ import { COMPANION_TOKEN_MISSING_REASON } from '../src/companion.ts'
 
 const deps: CompanionInjectDeps = {
   sessionOwner: id => (id === 's-known' ? 7 : undefined),
+  // 2026-12-02 每设备令牌：tokenOf 返回该用户「当前选中执行设备」的令牌。
   tokenOf: id => (id === 7 ? 'ec-token-7' : undefined),
 }
 
@@ -47,7 +48,7 @@ function recordingDef(): { def: ToolDefinitionLike & Record<string, unknown>; se
 }
 
 describe('companion:routeCompanion', () => {
-  it('未知会话/无会话 → passthrough；已知归属未生成令牌 → deny；有令牌 → inject', () => {
+  it('未知会话/无会话 → passthrough；已知归属但未添加设备 → deny；有选中设备 → inject', () => {
     expect(routeCompanion(deps, 's-unknown')).toEqual({ kind: 'passthrough' })
     expect(routeCompanion(deps, undefined)).toEqual({ kind: 'passthrough' })
     expect(routeCompanion(deps, '')).toEqual({ kind: 'passthrough' })

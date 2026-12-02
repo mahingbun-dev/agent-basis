@@ -85,7 +85,7 @@ export class BrowserTools {
   private async pickTab(ns: string, args: Record<string, unknown>): Promise<number> {
     if (!this.core.nsConnected(ns)) {
       const personal = ns !== this.core.defaultNs
-      throw Object.assign(new Error(`浏览器扩展未连接${personal ? '（你的令牌尚未有浏览器接入）' : ''}：请在浏览器安装 Eterna Companion 扩展并保持运行${this.guideUrl !== undefined ? `（安装指引与下载：${this.guideUrl}）` : ''}`), { code: 'NO_EXTENSION' })
+      throw Object.assign(new Error(`浏览器扩展未连接${personal ? '（选定的执行设备当前不在线）' : ''}：请确认该电脑上的 Eterna Companion 扩展已安装并运行，或在 设置 → 账号 → 浏览器执行面 切换到在线设备${this.guideUrl !== undefined ? `（安装指引与下载：${this.guideUrl}）` : ''}`), { code: 'NO_EXTENSION' })
     }
     const table = this.table(ns)
     const tabIdArg = args['tabId']

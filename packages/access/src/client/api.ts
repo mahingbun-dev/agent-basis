@@ -23,10 +23,21 @@ export interface UserRowView {
   readonly hasAvatar: boolean
 }
 
+/** 一台浏览器设备（每台电脑一条令牌，2026-12-02）。 */
+export interface CompanionDeviceView {
+  readonly id: string
+  readonly name: string
+  readonly token: string
+  readonly createdAt: string
+  readonly selected: boolean
+}
+
 export interface CompanionView {
+  /** 当前选中执行设备的令牌（无设备=null；link-opening 等既有消费方依赖此字段）。 */
   readonly token: string | null
   readonly createdAt: string | null
   readonly guideUrl: string
+  readonly devices: CompanionDeviceView[]
 }
 
 export interface PluginRowView {
@@ -74,6 +85,24 @@ export const api = {
   companion: (): Promise<CompanionView> => call('/access/api/companion'),
   resetCompanionToken: (): Promise<{ ok: true; token: string; createdAt: string; guideUrl: string }> =>
     call('/access/api/companion/reset', { method: 'POST' }),
+  /** 添加一台设备（每台电脑一条令牌，自动设为执行设备）。 */
+  addCompanionDevice: (name: string): Promise<{ ok: true; device: CompanionDeviceView; guideUrl: string }> =>
+    call('/access/api/companion/devices', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }),
+    }),
+  /** 切换当前执行设备（严格：该设备离线即工具报错，不自动回退）。 */
+  selectCompanionDevice: (deviceId: string): Promise<{ ok: true; selected: string }> =>
+    call('/access/api/companion/devices/select', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId }),
+    }),
+  removeCompanionDevice: (deviceId: string): Promise<{ ok: true }> =>
+    call('/access/api/companion/devices/remove', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId }),
+    }),
+  rotateCompanionDevice: (deviceId: string): Promise<{ ok: true; device: CompanionDeviceView }> =>
+    call('/access/api/companion/devices/rotate', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId }),
+    }),
   plugins: (): Promise<{ plugins: PluginRowView[] }> => call('/access/api/plugins'),
   togglePlugin: (id: string, action: 'disable' | 'enable'): Promise<{ ok: true; disabled: boolean; effectiveAfterRestart: boolean }> =>
     call(`/access/api/plugins/${id}/${action}`, { method: 'POST' }),
