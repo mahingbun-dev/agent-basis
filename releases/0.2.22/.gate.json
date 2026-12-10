@@ -1,8 +1,8 @@
 {
   "version": "0.2.22",
-  "checkedAt": "2026-12-02T10:29:09.410Z",
-  "manifestSha256": "3339f9942c87fef3aba50ee6796344c327aaa58c9e3482d164ff30694e3d4a20",
+  "checkedAt": "2026-12-10T09:59:23.022Z",
+  "manifestSha256": "e251b2b08ac347c00dc1e737dd125e4b0fec87bf090ffa3ff61afbb16c3bdb70",
   "slides": 5,
   "features": 3,
-  "assetBytes": 123268
+  "assetBytes": 122040
 }
