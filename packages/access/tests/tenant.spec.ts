@@ -131,6 +131,24 @@ describe('tenant 守卫', () => {
           return { skills: [{ name: 'smoke-skill' }] }
         },
       },
+      // 多模态目录管理面(2026-12-10):守卫只做角色门,数据面全委派本替身。
+      eternaImageGen: {
+        catalog: () => ({
+          image: [{ id: 'nano-banana-3', name: 'Nano Banana 3', kind: 'image', available: true }],
+          video: [{ id: 'magi-2', name: 'MAGI-2', kind: 'video', available: true }],
+          defaultImageModel: 'nano-banana-3',
+          defaultVideoModel: 'magi-2',
+        }),
+        catalogConfig: () => undefined,
+        saveCatalog: (input: unknown) => {
+          calls.push({ service: 'eternaImageGen', method: 'saveCatalog', params: [input] })
+          return { ok: true, catalog: { image: [{ id: 'x' }], video: [{ id: 'y' }] } }
+        },
+        discoverFromGateway: async (options: unknown) => {
+          calls.push({ service: 'eternaImageGen', method: 'discoverFromGateway', params: [options] })
+          return { ok: true, discovered: [{ id: 'new-one', kind: 'image' }], committed: true }
+        },
+      },
     }
     const reflect = { get: (key: string): unknown => services[key] }
     const registry: TenantFetchRegistry = {
@@ -661,5 +679,60 @@ describe('tenant 守卫', () => {
       .toStrictEqual({ sessionId: 's-skill-alice' })
     const denied = audits.filter(event => event.detail?.action === 'skills.list.denied')
     expect(denied.map(event => event.detail?.reason)).toStrictEqual(['owner', 'owner'])
+  })
+
+  it('imagegen/state:登录即可读目录(含 admin 标记);未登录拒绝', async () => {
+    const anon = await call('/api/imagegen/state', undefined, {})
+    expect(anon.result?.result).toMatchObject({ ok: false, error: { code: 'tenant/unauthenticated' } })
+
+    const member = await call('/api/imagegen/state', 'alice', {})
+    expect(member.result?.result).toMatchObject({
+      ok: true,
+      value: {
+        ok: true,
+        admin: false,
+        catalog: { defaultImageModel: 'nano-banana-3', defaultVideoModel: 'magi-2' },
+      },
+    })
+    store.setUserRole(aliceId, 'admin')
+    const admin = await call('/api/imagegen/state', 'alice', {})
+    expect(admin.result?.result).toMatchObject({ ok: true, value: { ok: true, admin: true } })
+  })
+
+  it('imagegen/updateConfig:非 admin 拒绝并审计;admin 载荷原样委派服务面', async () => {
+    const payload = { input: { models: [{ id: 'nano-banana-3', name: 'N', kind: 'image', available: true }], defaultImageModel: 'nano-banana-3' } }
+    const before = calls.filter(item => item.service === 'eternaImageGen').length
+    const denied = await call('/api/imagegen/updateConfig', 'bob', payload)
+    expect(denied.result?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(calls.filter(item => item.service === 'eternaImageGen')).toHaveLength(before)
+    expect(audits.some(event => event.detail?.action === 'imagegen.updateConfig.denied')).toBe(true)
+
+    store.setUserRole(bobId, 'admin')
+    const ok = await call('/api/imagegen/updateConfig', 'bob', payload)
+    expect(ok.result?.result).toMatchObject({ ok: true, value: { ok: true } })
+    const forwarded = calls.filter(item => item.service === 'eternaImageGen').at(-1)
+    expect(forwarded?.method).toBe('saveCatalog')
+    expect(forwarded?.params[0]).toEqual(payload.input)
+    expect(audits.some(event => event.detail?.action === 'imagegen.catalog.saved')).toBe(true)
+  })
+
+  it('imagegen/discover:仅 admin;commit 标记透传服务面', async () => {
+    const denied = await call('/api/imagegen/discover', 'alice', { input: { commit: true } })
+    expect(denied.result?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+
+    store.setUserRole(aliceId, 'admin')
+    const ok = await call('/api/imagegen/discover', 'alice', { input: { commit: true } })
+    expect(ok.result?.result).toMatchObject({ ok: true, value: { ok: true, committed: true } })
+    const forwarded = calls.filter(item => item.service === 'eternaImageGen').at(-1)
+    expect(forwarded?.method).toBe('discoverFromGateway')
+    expect(forwarded?.params[0]).toEqual({ commit: true })
+  })
+
+  it('imagegen/updateConfig 缺 input 对象 → 失败帧,不直调服务面', async () => {
+    store.setUserRole(aliceId, 'admin')
+    const before = calls.filter(item => item.service === 'eternaImageGen').length
+    const bad = await call('/api/imagegen/updateConfig', 'alice', {})
+    expect(bad.result?.result).toMatchObject({ ok: false, error: { code: 'gateway/internal' } })
+    expect(calls.filter(item => item.service === 'eternaImageGen')).toHaveLength(before)
   })
 })

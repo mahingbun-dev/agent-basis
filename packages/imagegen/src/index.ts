@@ -1,19 +1,25 @@
 /**
  * @eterna/imagegen Host 半边:OpenDesign 多模态生成插件(文生图 + 视频生成)。
  *
- * 四件事:
- * 1. 向宿主 `ctx.llm` 注册自定义多模态适配器 `opendesign-media`(9 个图片模型打
- *    「图片生成」标签 + 3 个视频模型打「视频生成」标签),使模型选择器原生可见并
- *    可在文生图/视频生成预设下直接调用;
+ * 五件事:
+ * 1. 向宿主 `ctx.llm` 注册自定义多模态适配器 `opendesign-media`(目录里的图片模型打
+ *    「图片生成」标签 + 视频模型打「视频生成」标签),使模型选择器原生可见并
+ *    可在文生图/视频生成预设下直接调用;**目录可配置**——真值在
+ *    `$DSH_HOME/.eterna/imagegen.catalog.json`(catalog-bridge.ts),设置分区
+ *    「多模态生成」可增删改条目与默认模型,保存即生效(适配器每次 listModels 读实时快照,
+ *    保存后由本插件主动句柄 `.replace()` 广播 `llm/adapters-updated`);
  * 2. 注册 `image_generate` 与 `video_generate` 两个工具,供普通对话会话或其它预设
- *    按需调用(密钥只经 env `OPENDESIGN_API_KEY` 读取,不落盘/不回传/不打日志);
+ *    按需调用(密钥只经 env `OPENDESIGN_API_KEY` 读取,不落盘/不回传/不打日志;
+ *    工具 description 按当前目录生成,变更后重注册);
  * 3. 监听 `agent/created` 与 `agent-preset/selected`:会话处于 `eterna-image-gen` /
  *    `eterna-video-gen` 预设且当前模型不匹配对应多模态能力时,自动切换到默认图片/
  *    视频模型(覆盖用户新建/切换预设以及 SuperAgent worker 委派子代理全路径);
  * 4. 产物落盘到 `<会话真实 cwd>/.eterna/{images,videos}/<时间戳>-<n>.<ext>`——会话 cwd
  *    取自会话持久化 header 的不可变 `cwd`(60 号 WP3);**解析不到就拒绝生成并报错**,
  *    不再回落到进程 cwd(旧行为在多账号部署下会把产物写到所有人共享的 /data)。
- *    另经 `ctx.provide('eternaImageGen', ...)` 暴露元数据只读面。
+ * 5. 经 `ctx.provide('eternaImageGen', ...)` 暴露管理面(目录读写 + 网关发现),
+ *    由 access 的守卫路由(`/api/imagegen/state|updateConfig|discover`)调用
+ *    ——路由面独占仍归 access(多租户铁律;本包不注册任何 HTTP 路由)。
  */
 import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -25,8 +31,20 @@ import {
   type SessionDirectoryPort,
 } from './artifact-dir.ts'
 import {
-  DEFAULT_IMAGE_MODEL,
-  IMAGE_MODELS,
+  readCatalogConfig,
+  readEffectiveCatalog,
+  writeCatalogConfig,
+} from './catalog-bridge.ts'
+import {
+  catalogConfigOf,
+  discoverMediaModels,
+  mergeDiscoveredCatalog,
+  resolveCatalog,
+  type MediaCatalog,
+  type MediaCatalogConfig,
+  type MediaCatalogEntry,
+} from './catalog.ts'
+import {
   ImageGenError,
   generateImages,
   normalizeInput,
@@ -35,11 +53,9 @@ import {
   type GenerateImageInput,
 } from './generate.ts'
 import {
-  DEFAULT_VIDEO_MODEL,
   IMAGE_GEN_PRESET_ID,
   MEDIA_PROVIDER_ID,
   VIDEO_GEN_PRESET_ID,
-  VIDEO_MODELS,
   generateVideo,
   normalizeVideoInput,
   type GenerateVideoInput,
@@ -51,6 +67,33 @@ import {
   persistImages,
   persistVideo,
 } from './adapter.ts'
+
+export {
+  CATALOG_FILE,
+  catalogPath,
+  readCatalogConfig,
+  readEffectiveCatalog,
+  resetCatalogCache,
+  writeCatalogConfig,
+} from './catalog-bridge.ts'
+export {
+  DEFAULT_CATALOG,
+  CatalogError,
+  availableEntries,
+  catalogConfigOf,
+  catalogKindOf,
+  discoverMediaModels,
+  findCatalogEntry,
+  mergeDiscoveredCatalog,
+  normalizeCatalogConfig,
+  normalizeCatalogEntry,
+  resolveCatalog,
+  type DiscoveredMediaModel,
+  type MediaCatalog,
+  type MediaCatalogConfig,
+  type MediaCatalogEntry,
+  type MediaModelKind,
+} from './catalog.ts'
 
 export {
   DEFAULT_IMAGE_MODEL,
@@ -144,7 +187,11 @@ interface PresetsFace {
 }
 
 interface LlmFace {
-  registerAdapter(providers: string[], adapter: LlmAdapter): () => void
+  registerAdapter(providers: string[], adapter: LlmAdapter): {
+    (): void
+    /** 句柄替换:重注册同一路由并广播 `llm/adapters-updated`(配置保存后让目录即时刷新)。 */
+    replace?(providers: string[]): void
+  }
 }
 
 /** 宿主上下文结构子集(cordis 4.1.0)。 */
@@ -157,15 +204,29 @@ export interface ImageGenContextLike {
   provide?(name: string, value: unknown): (() => void) | undefined
 }
 
-/** 进程内服务只读面(供诊断与可观测读取)。 */
+/** 进程内服务只读面 + 管理面(access 守卫路由调用;诊断/可观测亦读这里)。 */
 export interface EternaImageGenService {
   readonly providerId: string
   readonly imagePresetId: string
   readonly videoPresetId: string
   readonly defaultImageModel: string
   readonly defaultVideoModel: string
-  readonly imageModels: typeof IMAGE_MODELS
-  readonly videoModels: typeof VIDEO_MODELS
+  readonly imageModels: readonly MediaCatalogEntry[]
+  readonly videoModels: readonly MediaCatalogEntry[]
+  /** 当前生效目录(热读文件桥)。 */
+  catalog(): MediaCatalog
+  /** 用户配置(文件内容;缺席=未配置)。 */
+  catalogConfig(): MediaCatalogConfig | undefined
+  /** 整份保存目录(校验+原子落盘+重注册工具与适配器句柄)。 */
+  saveCatalog(input: unknown): { readonly ok: true; readonly catalog: MediaCatalog } | { readonly ok: false; readonly message: string }
+  /**
+   * 从网关拉取目录并入当前配置(新增缺失模型、纠正 kind;保留用户对已有条目的
+   * available/name/note 编辑)。`commit=false` 只返回合并预览。
+   */
+  discoverFromGateway(options?: { readonly commit?: boolean }): Promise<
+    | { readonly ok: true; readonly discovered: readonly MediaCatalogEntry[]; readonly catalog: MediaCatalog; readonly committed: boolean }
+    | { readonly ok: false; readonly message: string }
+  >
 }
 
 /** 真实取用面(生成用 POST)。 */
@@ -184,6 +245,8 @@ export interface ImageGenToolDeps {
   readonly apiKey: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
+  /** 生效目录快照(工具 description 与入参校验共用;缺省=种子表)。 */
+  readonly catalog?: () => MediaCatalog
   /**
    * ★60 号 WP3:产物目录按**本次调用的会话**解析(60 号 §9.2「直接工具 execute 必须接
    * 当前 ToolRunContext/agent」)。返回解析结果,解析失败即拒绝落盘并回可见错误。
@@ -198,6 +261,8 @@ export interface VideoGenToolDeps {
   readonly videoEndpoint: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
+  /** 生效目录快照(同 {@link ImageGenToolDeps.catalog})。 */
+  readonly catalog?: () => MediaCatalog
   /** 同 {@link ImageGenToolDeps.resolveOutputDir}。 */
   readonly resolveOutputDir: (sessionId: string | undefined) => Promise<MediaDirectoryResolution>
 }
@@ -248,12 +313,13 @@ async function sessionDirectoryFromPersistence(ctx: unknown, sessionId: string):
  * @param deps - 端点、凭据、取用面、产物目录解析。
  */
 export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition {
-  const available = IMAGE_MODELS.filter(m => m.available)
+  const catalog = deps.catalog?.() ?? resolveCatalog(undefined)
+  const available = catalog.image.filter(m => m.available)
   return {
     name: IMAGE_GENERATE_TOOL_NAME,
     description:
       '生成图片(文生图/图生图提示词),产物落工作区 .eterna/images 目录。'
-      + `可用模型:${available.map(m => `${m.id}(${m.name})`).join('、')};缺省 ${DEFAULT_IMAGE_MODEL}。`
+      + `可用模型:${available.map(m => `${m.id}(${m.name})`).join('、')};缺省 ${catalog.defaultImageModel}。`
       + 'prompt 写清主体、风格、构图、光线;需要特定宽高比时给 aspectRatio(如 16:9)。'
       + 'n 缺省 1(网关对多张并发易限流,最多 4)。密钥沿用 OPENDESIGN_API_KEY,无须在参数里传。',
     parameters: {
@@ -279,7 +345,7 @@ export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition 
         ...typeof request['aspectRatio'] === 'string' ? { aspectRatio: request['aspectRatio'] } : {},
       }
       try {
-        const normalized = normalizeInput(input)
+        const normalized = normalizeInput(input, deps.catalog?.() ?? resolveCatalog(undefined))
         // ★60 号 WP3:先定目录再生成——归属不明即拒绝(不写共享目录后再报成功)。
         const resolved = await deps.resolveOutputDir(toolRunSessionId(context))
         if (!resolved.ok) return `图片生成失败(artifact_dir_unresolved):${mediaDirectoryFailureMessage(resolved.reason)}`
@@ -305,17 +371,19 @@ export function defineImageGenerateTool(deps: ImageGenToolDeps): ToolDefinition 
  * @param deps - 端点、凭据、取用面、产物目录。
  */
 export function defineVideoGenerateTool(deps: VideoGenToolDeps): ToolDefinition {
+  const catalog = deps.catalog?.() ?? resolveCatalog(undefined)
+  const entries = catalog.video
   return {
     name: VIDEO_GENERATE_TOOL_NAME,
     description:
       '生成短视频(文生视频提示词),产物落工作区 .eterna/videos 目录。'
-      + `目录模型:${VIDEO_MODELS.map(m => `${m.id}(${m.name})`).join('、')};缺省 ${DEFAULT_VIDEO_MODEL}。`
-      + '需在环境配置 ETERNA_VIDEO_GEN_URL 兼容端点;未配置时会返回明确说明。',
+      + `目录模型:${entries.map(m => `${m.id}(${m.name})`).join('、')};缺省 ${catalog.defaultVideoModel}。`
+      + '视频生成端点可在「设置 → 多模态生成」配置(或环境变量 ETERNA_VIDEO_GEN_URL);未配置时会返回明确说明。',
     parameters: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '视频描述:主体、动作、场景、镜头运动、风格' },
-        model: { type: 'string', description: `视频模型 id;可选:${VIDEO_MODELS.map(m => m.id).join(', ')}` },
+        model: { type: 'string', description: `视频模型 id;可选:${entries.map(m => m.id).join(', ')}` },
         duration: { type: 'integer', description: '期望时长(秒),1..30' },
         aspectRatio: { type: 'string', description: '画幅比例,如 16:9 / 9:16 / 1:1' },
       },
@@ -334,7 +402,7 @@ export function defineVideoGenerateTool(deps: VideoGenToolDeps): ToolDefinition 
         ...typeof request['aspectRatio'] === 'string' ? { aspectRatio: request['aspectRatio'] } : {},
       }
       try {
-        const normalized = normalizeVideoInput(input)
+        const normalized = normalizeVideoInput(input, deps.catalog?.() ?? resolveCatalog(undefined))
         // ★60 号 WP3:先定目录再生成(视频尤甚:生成耗时数分钟,归属不明必须先拒)。
         const resolved = await deps.resolveOutputDir(toolRunSessionId(context))
         if (!resolved.ok) return `视频生成失败(artifact_dir_unresolved):${mediaDirectoryFailureMessage(resolved.reason)}`
@@ -373,22 +441,28 @@ function resolvePresetOfAgent(presets: PresetsFace | undefined, agent: AgentFace
   return typeof agent.options?.agentPreset === 'string' ? agent.options.agentPreset : undefined
 }
 
-/** 判断某预设是否要求特定多模态模型,并给出需自动对齐的默认路由。 */
+/**
+ * 判断某预设是否要求特定多模态模型,并给出需自动对齐的默认路由。
+ * @param presetId - 当前预设 id。
+ * @param current - 当前模型路由。
+ * @param catalog - 生效目录快照(缺省=种子表;默认模型与 kind 判定都从这里取)。
+ */
 export function requiredMediaRouteForPreset(
   presetId: string | undefined,
   current: { readonly provider?: string; readonly model?: string } | undefined,
+  catalog: MediaCatalog = resolveCatalog(undefined),
 ): { readonly provider: string; readonly model: string } | undefined {
   if (presetId === IMAGE_GEN_PRESET_ID) {
     const alreadyImage = current?.provider === MEDIA_PROVIDER_ID
       && typeof current.model === 'string'
-      && mediaKindOfModel(current.model) === 'image'
-    return alreadyImage ? undefined : { provider: MEDIA_PROVIDER_ID, model: DEFAULT_IMAGE_MODEL }
+      && mediaKindOfModel(current.model, catalog) === 'image'
+    return alreadyImage ? undefined : { provider: MEDIA_PROVIDER_ID, model: catalog.defaultImageModel }
   }
   if (presetId === VIDEO_GEN_PRESET_ID) {
     const alreadyVideo = current?.provider === MEDIA_PROVIDER_ID
       && typeof current.model === 'string'
-      && mediaKindOfModel(current.model) === 'video'
-    return alreadyVideo ? undefined : { provider: MEDIA_PROVIDER_ID, model: DEFAULT_VIDEO_MODEL }
+      && mediaKindOfModel(current.model, catalog) === 'video'
+    return alreadyVideo ? undefined : { provider: MEDIA_PROVIDER_ID, model: catalog.defaultVideoModel }
   }
   return undefined
 }
@@ -421,6 +495,19 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
       const configuredImageRoot = config.outputRoot
       const configuredVideoRoot = config.videoOutputRoot
 
+      /**
+       * 生效目录快照(每次现读文件桥 → 设置保存后无需重启即热生效)。
+       * 读失败/文件损坏在 bridge 内回退种子表,这里永不抛。
+       */
+      const catalogNow = (): MediaCatalog => readEffectiveCatalog()
+
+      /** 视频端点:目录配置优先(设置分区可填),其次插件配置,最后 env。 */
+      const videoEndpointNow = (): string | undefined => {
+        const configured = readCatalogConfig()?.videoEndpoint
+        if (configured !== undefined && configured !== '') return configured
+        return videoEndpoint()
+      }
+
       const agentsBySession = new Map<string, AgentFace>()
       /**
        * 会话 → 工作目录(60 号 §9.2 的真相源,按可靠性降序):
@@ -442,15 +529,62 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
         resolveMediaDirectory({ sessionId, kind, ports,
           ...(kind === 'images' ? { configuredRoot: configuredImageRoot } : { configuredRoot: configuredVideoRoot }) })
 
-      // 1. 提供进程内元数据服务
+      // 1. 提供进程内服务(元数据 + 管理面:access 守卫路由调用本面的 catalog 三方法)
+      let refreshRuntime = (): void => {}
       const service: EternaImageGenService = {
         providerId: MEDIA_PROVIDER_ID,
         imagePresetId: IMAGE_GEN_PRESET_ID,
         videoPresetId: VIDEO_GEN_PRESET_ID,
-        defaultImageModel: DEFAULT_IMAGE_MODEL,
-        defaultVideoModel: DEFAULT_VIDEO_MODEL,
-        imageModels: IMAGE_MODELS,
-        videoModels: VIDEO_MODELS,
+        get defaultImageModel() { return catalogNow().defaultImageModel },
+        get defaultVideoModel() { return catalogNow().defaultVideoModel },
+        get imageModels() { return catalogNow().image },
+        get videoModels() { return catalogNow().video },
+        catalog: catalogNow,
+        catalogConfig: readCatalogConfig,
+        saveCatalog(input: unknown) {
+          try {
+            const catalog = writeCatalogConfig(input)
+            refreshRuntime()
+            return { ok: true as const, catalog }
+          } catch (error) {
+            return { ok: false as const, message: error instanceof Error ? error.message : String(error) }
+          }
+        },
+        async discoverFromGateway(options) {
+          const key = apiKey()
+          if (key === undefined || key === '') {
+            return { ok: false as const, message: '缺少 OPENDESIGN_API_KEY,无法读取网关模型目录' }
+          }
+          try {
+            // /v1/models 只认 Bearer GET(2026-11-30 实测);FetchLike 是 POST-only 结构面,
+            // 故发现动作直用全局 fetch(与生成路径共用同一个网关 key)。
+            const response = await globalThis.fetch(`${baseURL.replace(/\/+$/, '')}/v1/models`, {
+              headers: { Authorization: `Bearer ${key}` },
+            })
+            if (!response.ok) return { ok: false as const, message: `网关模型目录 HTTP ${response.status}` }
+            const payload: unknown = await response.json()
+            const discovered = discoverMediaModels(payload)
+            if (discovered.length === 0) return { ok: false as const, message: '网关目录中没有图片/视频生成模型' }
+            const current = catalogNow()
+            const known = new Set([...current.image, ...current.video].map(entry => entry.id))
+            const addedEntries: MediaCatalogEntry[] = []
+            for (const item of discovered) {
+              if (known.has(item.id)) continue
+              addedEntries.push({ id: item.id, name: item.id, kind: item.kind, available: true })
+            }
+            const merged = mergeDiscoveredCatalog(current, discovered)
+            if (options?.commit === true) {
+              const existingEndpoint = readCatalogConfig()?.videoEndpoint
+              const saved = writeCatalogConfig(catalogConfigOf(merged,
+                existingEndpoint === undefined ? {} : { videoEndpoint: existingEndpoint }))
+              refreshRuntime()
+              return { ok: true as const, discovered: addedEntries, catalog: saved, committed: true }
+            }
+            return { ok: true as const, discovered: addedEntries, catalog: merged, committed: false }
+          } catch (error) {
+            return { ok: false as const, message: `读取网关模型目录失败:${error instanceof Error ? error.message : String(error)}` }
+          }
+        },
       }
       if (typeof ctx.provide === 'function') {
         try {
@@ -461,19 +595,23 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
         }
       }
 
-      // 2. 注册多模态 LlmAdapter(opendesign-media:9 图片模型 + 3 视频模型)
+      // 2. 注册多模态 LlmAdapter(opendesign-media:目录里的图片/视频模型)
+      let adapterHandle: { replace?(providers: string[]): void } | undefined
       if (ctx.llm !== undefined && typeof ctx.llm.registerAdapter === 'function') {
         const adapter = new OpenDesignMediaAdapter({
           baseURL,
           apiKey,
-          videoEndpoint,
+          videoEndpoint: videoEndpointNow,
           fetch: fetchImpl,
           download: downloadImpl,
+          catalog: catalogNow,
           resolveImageDir: sessionId => resolveMedia(sessionId, 'images'),
           resolveVideoDir: sessionId => resolveMedia(sessionId, 'videos'),
         })
         try {
-          disposers.push(ctx.llm.registerAdapter([MEDIA_PROVIDER_ID], adapter))
+          const handle = ctx.llm.registerAdapter([MEDIA_PROVIDER_ID], adapter)
+          adapterHandle = handle
+          disposers.push(() => { handle() })
         } catch (error) {
           ctx.logger?.warn('eterna-imagegen: 多模态 LlmAdapter 注册失败', error)
         }
@@ -481,24 +619,49 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
         ctx.logger?.warn('eterna-imagegen: 宿主无 llm 服务,多模态模型适配器未注册')
       }
 
-      // 3. 注册工具面(image_generate + video_generate)
-      if (ctx.tools !== undefined && typeof ctx.tools.register === 'function') {
-        disposers.push(ctx.tools.register(defineImageGenerateTool({
+      // 2.5 不在「设置 → 模型」登记可配置供应商:该页对未知命名空间只渲染提示且
+      //     禁用 Apply(ProviderEditor layout='unknown'),且它写入的凭据引用是
+      //     `OPENDESIGN_MEDIA_API_KEY`,与本插件实际读取的 env OPENDESIGN_API_KEY
+      //     不一致——登记会制造「填了 key 却不生效」的假象。目录编辑的唯一入口是
+      //     「设置 → 多模态生成」分区,这里不设假入口。
+
+      // 3. 注册工具面(image_generate + video_generate)。description 按当前目录生成:
+      //    保存目录后重注册(旧定义 dispose 后再 register),模型清单不陈旧。
+      let disposeTools: (() => void)[] = []
+      const mountTools = (): void => {
+        for (const dispose of disposeTools) {
+          try { dispose() } catch { /* 尽力而为 */ }
+        }
+        disposeTools = []
+        if (ctx.tools === undefined || typeof ctx.tools.register !== 'function') return
+        disposeTools.push(ctx.tools.register(defineImageGenerateTool({
           baseURL,
           apiKey,
           fetch: fetchImpl,
           download: downloadImpl,
+          catalog: catalogNow,
           resolveOutputDir: sessionId => resolveMedia(sessionId, 'images'),
         })))
-        disposers.push(ctx.tools.register(defineVideoGenerateTool({
+        disposeTools.push(ctx.tools.register(defineVideoGenerateTool({
           apiKey,
-          videoEndpoint,
+          videoEndpoint: videoEndpointNow,
           fetch: fetchImpl,
           download: downloadImpl,
+          catalog: catalogNow,
           resolveOutputDir: sessionId => resolveMedia(sessionId, 'videos'),
         })))
+      }
+      if (ctx.tools !== undefined && typeof ctx.tools.register === 'function') {
+        mountTools()
       } else {
         ctx.logger?.warn('eterna-imagegen: 宿主无 tools 服务,生成工具未注册')
+      }
+
+      // 保存目录后的运行态刷新:重挂工具 + 适配器句柄 replace(广播 llm/adapters-updated,
+      // 模型选择器与目录缓存即时跟随;没有 replace 的宿主(旧版/测试假体)静默跳过)。
+      refreshRuntime = (): void => {
+        mountTools()
+        try { adapterHandle?.replace?.([MEDIA_PROVIDER_ID]) } catch { /* 广播失败不阻断保存 */ }
       }
 
       // 4. 预设自动对齐模型:进入文生图/视频生成预设时自动切到匹配的默认多模态模型
@@ -506,7 +669,7 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
       const alignModel = (agent: AgentFace, presetId: string | undefined): void => {
         if (typeof agent.model?.select !== 'function') return
         const current = typeof agent.model.current === 'function' ? agent.model.current() : undefined
-        const target = requiredMediaRouteForPreset(presetId, current)
+        const target = requiredMediaRouteForPreset(presetId, current, catalogNow())
         if (target === undefined) return
         queueMicrotask(() => {
           try {
@@ -542,6 +705,12 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
 
       return () => {
         agentsBySession.clear()
+        for (const dispose of disposeTools.reverse()) {
+          try {
+            dispose()
+          } catch { /* 卸载尽力而为 */ }
+        }
+        disposeTools = []
         for (const dispose of disposers.reverse()) {
           try {
             dispose()

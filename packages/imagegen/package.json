@@ -1,6 +1,6 @@
 {
   "name": "@eterna/imagegen",
-  "description": "多模态生成插件(文生图 + 视频生成):注册 OpenDesign 多模态 LlmAdapter(9 图片模型「图片生成」+ 3 视频模型「视频生成」)、提供 image_generate/video_generate 工具、挂载文生图(eterna-image-gen)与视频生成(eterna-video-gen)两个 Agent 预设,并支持 SuperAgent worker 按需委派使用。",
+  "description": "多模态生成插件(文生图 + 视频生成):注册 OpenDesign 多模态 LlmAdapter(目录可配置,图片模型打「图片生成」+ 视频模型打「视频生成」)、提供 image_generate/video_generate 工具、挂载文生图(eterna-image-gen)与视频生成(eterna-video-gen)两个 Agent 预设,设置分区「多模态生成」可查看/增删改模型目录与默认模型(文件桥 $DSH_HOME/.eterna/imagegen.catalog.json,保存即生效)。",
   "version": "0.0.1",
   "private": true,
   "type": "module",
@@ -15,6 +15,8 @@
     },
     "client": {
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-gateway",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-primitives",
         "@deepseek-ai/dsh-client-ui-sidebar-documentpreview"

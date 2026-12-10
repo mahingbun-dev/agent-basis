@@ -14,7 +14,7 @@ import { installArtifactLinks } from './artifact-links.ts'
 import { installImageGenStyles } from './styles.ts'
 import { VIDEO_BODY_ID, VIDEO_PREVIEW_DEFINITION, VideoBody } from './video-preview.tsx'
 
-export const inject = ['slots']
+export const inject = ['slots', 'connection']
 
 /** 本插件的分区 id(宿主按它去重/排序)。 */
 export const SECTION_ID = 'eterna-imagegen.settings'
@@ -29,9 +29,17 @@ interface SlotsFace {
   register(options: Record<string, unknown>, component: unknown): () => void
 }
 
+/** 浏览器 rpc 面(设置分区数据面:imagegen/state|updateConfig|discover)。 */
+interface ConnectionFace {
+  readonly rpc: {
+    call(scope: string, endpoint: string, payload: { args: Record<string, unknown> }): Promise<unknown>
+  }
+}
+
 /** 延迟注入所需的最小上下文面。 */
 interface LateInjectContext {
   readonly slots?: SlotsFace
+  readonly connection?: ConnectionFace
   inject?(deps: readonly string[], cb: (scope: LateInjectContext) => void): unknown
   readonly documentPreviews?: DocumentPreviewsFace
   readonly sidebarRight?: SidebarRightFace
@@ -48,10 +56,12 @@ type Disposer = () => void
 export function apply(ctx: LateInjectContext): () => void {
   installImageGenStyles()
   const slots = ctx.slots as SlotsFace
+  const connection = ctx.connection
   const disposeSection = slots.inject('settings.section', () => slots.register({
     name: 'settings.section',
     id: SECTION_ID,
     order: 60,
+    inject: () => ({ connection }),
     label: () => '多模态生成',
   }, ImageGenSection))
 

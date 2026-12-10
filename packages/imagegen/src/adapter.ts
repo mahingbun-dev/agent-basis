@@ -1,12 +1,13 @@
 /**
  * OpenDesign 多模态自定义 LlmAdapter(`opendesign-media`):
- * - 向宿主 `ctx.llm` 注册 9 个图片生成模型(打「图片生成」标签)与 3 个视频生成模型
+ * - 向宿主 `ctx.llm` 注册目录里的图片生成模型(打「图片生成」标签)与视频生成模型
  *   (打「视频生成」标签),使模型选择器原生呈现这些多模态模型并在文生图/视频生成预设
- *   下可直接选用与执行。
+ *   下可直接选用与执行。**目录来自可配置快照**(`deps.catalog()`),保存后下一次
+ *   listModels/resolveModel 即生效;`available=false` 的条目不进模型选择器。
  * - `stream()` 将用户最后一条消息文本作为提示词,分别委派到图片生成(`/v1/images/generations`)
- *   或视频生成(`ETERNA_VIDEO_GEN_URL`),落盘到工作区 `.eterna/images` / `.eterna/videos`,
- *   并按 DSH StreamChunk 协议(`block-start` → `text-delta` → `block-end` → `usage` → `finish`)
- *   返回清晰中文结果(含产物路径与来源 URL)。
+ *   或视频生成(目录配置/`ETERNA_VIDEO_GEN_URL`),落盘到工作区 `.eterna/images`
+ *   / `.eterna/videos`,并按 DSH StreamChunk 协议(`block-start` → `text-delta` →
+ *   `block-end` → `usage` → `finish`)返回清晰中文结果(含产物路径与来源 URL)。
  * - 注意:不使用 TypeScript 参数属性(`constructor(private readonly ...)`),严格遵循
  *   DSH strip-only TS 加载规则。
  */
@@ -21,8 +22,8 @@ import {
   type RequestMessage,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { resolveCatalog, type MediaCatalog, type MediaCatalogEntry } from './catalog.ts'
 import {
-  IMAGE_MODELS,
   ImageGenError,
   generateImages,
   normalizeInput,
@@ -35,7 +36,6 @@ import {
   MEDIA_PROVIDER_ID,
   MEDIA_PROVIDER_NAME,
   VIDEO_GEN_BADGE,
-  VIDEO_MODELS,
   generateVideo,
   normalizeVideoInput,
   type GeneratedVideo,
@@ -49,6 +49,8 @@ export interface MediaAdapterDeps {
   readonly videoEndpoint: () => string | undefined
   readonly fetch: FetchLike
   readonly download: DownloadLike
+  /** 生效目录快照(设置分区保存后热读;缺省=种子表)。 */
+  readonly catalog?: () => MediaCatalog
   /** 图片落盘目录解析(60 号 WP3:返回解析结果而非裸 string——无法确定目录时必须失败并
    * 让调用方拒绝生成,不得回落到共享进程 cwd)。异步:真实会话投影本身是异步读取面。 */
   readonly resolveImageDir: (sessionId?: string) => Promise<MediaDirectoryResolution>
@@ -146,31 +148,36 @@ function extractAspectRatioHint(prompt: string): string | undefined {
   return match?.[1]
 }
 
-/** 构造所有注册到 `opendesign-media` 的模型列表(9 图片 + 3 视频)。 */
-export function buildMediaModelInfos(provider = MEDIA_PROVIDER_ID): LlmModelInfo[] {
-  const imageInfos: LlmModelInfo[] = IMAGE_MODELS.map(entry => ({
+/**
+ * 构造所有注册到 `opendesign-media` 的模型列表。
+ * @param provider - 供应商路由 id。
+ * @param catalog - 目录快照(缺省=种子表)。`available=false` 的条目不进选择器
+ *   (打「不可用」标签的模型仍会出现在宿主目录里却永远报错,体验更差)。
+ */
+export function buildMediaModelInfos(provider = MEDIA_PROVIDER_ID, catalog: MediaCatalog = resolveCatalog(undefined)): LlmModelInfo[] {
+  const toInfo = (entry: MediaCatalogEntry, badge: NonNullable<LlmModelInfo['badge']>, fallback: string): LlmModelInfo => ({
     provider,
     id: entry.id,
     name: entry.name,
-    description: entry.note ?? 'OpenDesign 图片生成模型',
+    description: entry.note ?? fallback,
     inputModalities: ['text', 'image'],
-    badge: IMAGE_GEN_BADGE,
-  }))
-  const videoInfos: LlmModelInfo[] = VIDEO_MODELS.map(entry => ({
-    provider,
-    id: entry.id,
-    name: entry.name,
-    description: entry.note ?? 'OpenDesign 视频生成模型',
-    inputModalities: ['text', 'image'],
-    badge: VIDEO_GEN_BADGE,
-  }))
+    badge,
+  })
+  const imageInfos = catalog.image.filter(entry => entry.available)
+    .map(entry => toInfo(entry, IMAGE_GEN_BADGE, 'OpenDesign 图片生成模型'))
+  const videoInfos = catalog.video.filter(entry => entry.available)
+    .map(entry => toInfo(entry, VIDEO_GEN_BADGE, 'OpenDesign 视频生成模型'))
   return [...imageInfos, ...videoInfos]
 }
 
-/** 判断模型 id 归属哪类多模态生成能力。 */
-export function mediaKindOfModel(modelId: string): 'image' | 'video' | undefined {
-  if (IMAGE_MODELS.some(m => m.id === modelId)) return 'image'
-  if (VIDEO_MODELS.some(m => m.id === modelId)) return 'video'
+/**
+ * 判断模型 id 归属哪类多模态生成能力。
+ * @param modelId - 模型 id。
+ * @param catalog - 目录快照(缺省=种子表)。
+ */
+export function mediaKindOfModel(modelId: string, catalog: MediaCatalog = resolveCatalog(undefined)): 'image' | 'video' | undefined {
+  if (catalog.image.some(m => m.id === modelId)) return 'image'
+  if (catalog.video.some(m => m.id === modelId)) return 'video'
   return undefined
 }
 
@@ -189,12 +196,17 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
     return { id: provider, name: MEDIA_PROVIDER_NAME }
   }
 
+  /** 生效目录快照(缺省=种子表)。 */
+  private catalogSnapshot(): MediaCatalog {
+    return this.deps.catalog?.() ?? resolveCatalog(undefined)
+  }
+
   override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    return Promise.resolve(buildMediaModelInfos(provider))
+    return Promise.resolve(buildMediaModelInfos(provider, this.catalogSnapshot()))
   }
 
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const info = buildMediaModelInfos(provider).find(item => item.id === model)
+    const info = buildMediaModelInfos(provider, this.catalogSnapshot()).find(item => item.id === model)
     return Promise.resolve({
       provider,
       id: model,
@@ -208,7 +220,8 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
 
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const prompt = extractLatestUserPrompt(options.messages)
-    const kind = mediaKindOfModel(options.model)
+    const catalog = this.catalogSnapshot()
+    const kind = mediaKindOfModel(options.model, catalog)
     let text: string
 
     if (prompt === '') {
@@ -220,7 +233,7 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
           prompt,
           model: options.model,
           ...aspectRatio === undefined ? {} : { aspectRatio },
-        })
+        }, catalog)
         const images = await generateImages(normalized, {
           fetch: this.deps.fetch,
           apiKey: this.deps.apiKey,
@@ -246,7 +259,7 @@ export class OpenDesignMediaAdapter extends LlmAdapter {
           prompt,
           model: options.model,
           ...aspectRatio === undefined ? {} : { aspectRatio },
-        })
+        }, catalog)
         const video = await generateVideo(normalized, {
           fetch: this.deps.fetch,
           apiKey: this.deps.apiKey,

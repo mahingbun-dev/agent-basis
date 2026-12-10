@@ -1,19 +1,25 @@
 /**
  * 多模态生成契约与视频模型目录(零 cordis 依赖,测试可直连)。
  *
- * 事实依据(2026-11-30 实测 OpenDesign 网关 GET /v1/models):
- * - 9 个图片生成模型(`output_modalities: ["image"]`)在 generate.ts 中维护;
- * - 3 个视频生成模型(`output_modalities: ["video"]`):
- *   `doubao-seedance-2-5-260628`、`doubao-seedance-2-5-flash-261115`、`wan-2.7`;
+ * 事实依据(2026-12-10 实测 OpenDesign 网关 GET /v1/models):
+ * - 11 个图片生成模型(`output_modalities: ["image"]`),种子表在 catalog.ts;
+ * - 6 个视频生成模型(`output_modalities: ["video"]`):
+ *   `doubao-seedance-2-5-260628`、`doubao-seedance-2-5-flash-261115`、`happywan`、
+ *   `happywan-lite`、`magi-2`、`wan-2.7`;
  * - 网关目前未暴露公开视频生成 HTTP 路由(实测 45+ 常见路径均 404),但允许通过
- *   `ETERNA_VIDEO_GEN_URL` 或插件配置 `videoEndpoint` 接入兼容端点(OpenAI/Seedance
- *   JSON 契约:POST { model, prompt, duration?, aspect_ratio? } → { data: [{ url }] } 或 { url })。
+ *   `ETERNA_VIDEO_GEN_URL` 或插件配置 `videoEndpoint`(设置分区亦可填)接入兼容端点
+ *   (OpenAI/Seedance JSON 契约:POST { model, prompt, duration?, aspect_ratio? }
+ *   → { data: [{ url }] } 或 { url })。
+ *
+ * 目录本身**可配置**(catalog.ts / catalog-bridge.ts),本文件的 `VIDEO_MODELS` /
+ * `DEFAULT_VIDEO_MODEL` 仅为种子表兼容导出;生成路径从调用方传入的目录快照校验。
  *
  * 预设常量同源导出,供 adapter / plugin / access 保持一致:
  * - `IMAGE_GEN_PRESET_ID = 'eterna-image-gen'`(文生图预设)
  * - `VIDEO_GEN_PRESET_ID = 'eterna-video-gen'`(视频生成预设)
  * - `MEDIA_PROVIDER_ID = 'opendesign-media'`(自定义 LlmAdapter 供应商 id)
  */
+import { DEFAULT_CATALOG, resolveCatalog, type MediaCatalog, type MediaCatalogEntry } from './catalog.ts'
 import { ImageGenError, type DownloadLike, type FetchLike } from './generate.ts'
 
 /** 多模态自定义 LlmAdapter 的供应商路由 id。 */
@@ -40,42 +46,17 @@ export const VIDEO_GEN_BADGE = {
   tone: 'warning',
 } as const
 
-/** 目录中的一个视频模型。 */
-export interface VideoModelEntry {
-  readonly id: string
-  readonly name: string
-  /** 网关当前是否已有公开视频生成端点(false = 目录已列出,需配置 videoEndpoint)。 */
-  readonly available: boolean
-  /** 当前状态说明,供 UI 与错误诊断直接展示。 */
-  readonly note?: string
-}
+/** 目录中的一个视频模型(结构同 MediaCatalogEntry,保留旧名兼容)。 */
+export type VideoModelEntry = MediaCatalogEntry
 
-/**
- * 视频模型表(2026-11-30 GET /v1/models 实测 output_modalities=['video'] 全部 3 个)。
- */
-export const VIDEO_MODELS: readonly VideoModelEntry[] = [
-  {
-    id: 'doubao-seedance-2-5-260628',
-    name: 'Doubao Seedance 2.5',
-    available: true,
-    note: '已纳入模型目录；OpenDesign 网关公开视频路由未开放时需通过 ETERNA_VIDEO_GEN_URL 指定兼容端点',
-  },
-  {
-    id: 'doubao-seedance-2-5-flash-261115',
-    name: 'Doubao Seedance 2.5 Flash',
-    available: true,
-    note: '已纳入模型目录；OpenDesign 网关公开视频路由未开放时需通过 ETERNA_VIDEO_GEN_URL 指定兼容端点',
-  },
-  {
-    id: 'wan-2.7',
-    name: 'Wan 2.7',
-    available: true,
-    note: '已纳入模型目录；OpenDesign 网关公开视频路由未开放时需通过 ETERNA_VIDEO_GEN_URL 指定兼容端点',
-  },
-]
+/** 种子视频模型表(旧公开面;运行时真值=可配置目录,见 catalog.ts)。 */
+export const VIDEO_MODELS: readonly VideoModelEntry[] = DEFAULT_CATALOG.video
 
-/** 默认视频模型 = 表首可用项。 */
-export const DEFAULT_VIDEO_MODEL = VIDEO_MODELS.find(m => m.available)?.id ?? VIDEO_MODELS[0]?.id ?? ''
+/** 种子默认视频模型(旧公开面;运行时真值=resolveCatalog().defaultVideoModel)。 */
+export const DEFAULT_VIDEO_MODEL: string = DEFAULT_CATALOG.defaultVideoModel
+
+/** 默认目录快照(未注入配置时的回落;与种子表同源)。 */
+const SEED_CATALOG: MediaCatalog = resolveCatalog(undefined)
 
 /** 一次视频生成请求。 */
 export interface GenerateVideoInput {
@@ -103,17 +84,24 @@ export interface GenerateVideoDeps {
   readonly download?: DownloadLike
 }
 
-/** 校验并规范化视频生成入参。 */
-export function normalizeVideoInput(input: GenerateVideoInput): GenerateVideoInput {
+/**
+ * 校验并规范化视频生成入参。
+ * @param input - 原始入参。
+ * @param catalog - 生效目录快照(缺省=内置种子表;宿主侧传实时目录)。
+ */
+export function normalizeVideoInput(input: GenerateVideoInput, catalog: MediaCatalog = SEED_CATALOG): GenerateVideoInput {
   const prompt = input.prompt.trim()
   if (prompt === '') throw new ImageGenError('prompt 不能为空', 'INVALID_INPUT')
-  const model = input.model === undefined || input.model === '' ? DEFAULT_VIDEO_MODEL : input.model
-  const known = VIDEO_MODELS.find(m => m.id === model)
+  const model = input.model === undefined || input.model === '' ? catalog.defaultVideoModel : input.model
+  const known = catalog.video.find(m => m.id === model)
   if (known === undefined) {
     throw new ImageGenError(
-      `未知视频模型 "${model}";可用:${VIDEO_MODELS.map(m => m.id).join(', ')}`,
+      `未知视频模型 "${model}";可用:${catalog.video.map(m => m.id).join(', ') || '(目录为空,请在设置→多模态生成中添加)'}`,
       'UNKNOWN_MODEL',
     )
+  }
+  if (!known.available) {
+    throw new ImageGenError(`模型 "${model}" 当前不可用:${known.note ?? '网关拒绝'}`, 'MODEL_UNAVAILABLE')
   }
   const duration = input.duration
   if (duration !== undefined && (!Number.isInteger(duration) || duration < 1 || duration > 30)) {
@@ -175,7 +163,7 @@ export async function generateVideo(
   if (endpoint === undefined || endpoint === '') {
     throw new ImageGenError(
       `当前 OpenDesign 网关尚未公开视频生成 HTTP 端点(模型 ${input.model ?? DEFAULT_VIDEO_MODEL} 已就绪);`
-      + '请在环境变量 ETERNA_VIDEO_GEN_URL 中配置兼容的视频生成接口地址后再重试。',
+      + '请在「设置 → 多模态生成」填写视频端点地址,或设置环境变量 ETERNA_VIDEO_GEN_URL 后再重试。',
       'VIDEO_ENDPOINT_UNCONFIGURED',
     )
   }
