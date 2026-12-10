@@ -1,50 +1,124 @@
 {
-  "viewport": { "width": 1440, "height": 900 },
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
   "scenes": [
     {
       "id": "catalog",
       "file": "01-catalog.webp",
       "steps": [
-        { "goto": "/" },
-        { "waitFor": "[data-eterna-access-role]" },
-        { "closeReleaseNotes": true },
-        { "click": { "selector": "button[aria-label=\"偏好设置\"]" } },
-        { "waitForText": "多模态生成" },
-        { "click": { "text": "多模态生成", "exact": true } },
-        { "waitFor": "[data-eig-root]" },
-        { "waitMs": 900 }
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]"
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "button[aria-label=\"偏好设置\"]"
+          }
+        },
+        {
+          "waitForText": "多模态生成"
+        },
+        {
+          "click": {
+            "text": "多模态生成",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eig-root]"
+        },
+        {
+          "waitMs": 900
+        }
       ]
     },
     {
       "id": "entries",
       "file": "02-entries.webp",
       "steps": [
-        { "goto": "/" },
-        { "waitFor": "[data-eterna-access-role]" },
-        { "closeReleaseNotes": true },
-        { "click": { "selector": "button[aria-label=\"偏好设置\"]" } },
-        { "waitForText": "多模态生成" },
-        { "click": { "text": "多模态生成", "exact": true } },
-        { "waitFor": "[data-eig-root]" },
-        { "waitMs": 600 },
-        { "evalJs": "(() => { const li = [...document.querySelectorAll('[data-eig-item]')].find(n => n.querySelector('code')?.textContent === 'nano-banana-2'); li?.scrollIntoView({ block: 'center' }); return li !== undefined })()" },
-        { "waitMs": 800 }
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]"
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "button[aria-label=\"偏好设置\"]"
+          }
+        },
+        {
+          "waitForText": "多模态生成"
+        },
+        {
+          "click": {
+            "text": "多模态生成",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eig-root]"
+        },
+        {
+          "waitMs": 600
+        },
+        {
+          "evalJs": "(() => { const li = [...document.querySelectorAll('[data-eig-item]')].find(n => n.querySelector('code')?.textContent === 'nano-banana-2'); li?.scrollIntoView({ block: 'center' }); return li !== undefined })()"
+        },
+        {
+          "waitMs": 800
+        }
       ]
     },
     {
       "id": "preset",
       "file": "03-preset.webp",
       "steps": [
-        { "goto": "/" },
-        { "waitFor": "[data-eterna-access-role]" },
-        { "closeReleaseNotes": true },
-        { "click": { "selector": "button[aria-label=\"选择新任务使用的 Agent 预设\"]" } },
-        { "waitForText": "文生图" },
-        { "click": { "text": "文生图", "exact": true } },
-        { "waitMs": 900 },
-        { "click": { "selector": "button[aria-label^=\"选择模型\"]" } },
-        { "waitForText": "图片生成" },
-        { "waitMs": 900 }
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]"
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "标准模式",
+            "exact": true
+          }
+        },
+        {
+          "waitForText": "文生图"
+        },
+        {
+          "click": {
+            "text": "文生图",
+            "exact": true
+          }
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "click": {
+            "selector": "button[aria-label^=\"选择模型\"], button[aria-label=\"请选择模型\"]"
+          }
+        },
+        {
+          "waitMs": 1500
+        }
       ]
     }
   ]
