@@ -896,6 +896,80 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     return okFrame(rpcId, outcome)
   })
 
+  // ── 多模态目录端点(@eterna/imagegen,2026-12-10)──────────────────────────
+  // 用户反馈「文生图和视频生成的模型列表无法在配置中查看和配置修改」。目录真值在
+  // imagegen 宿主侧($DSH_HOME/.eterna/imagegen.catalog.json,文件桥),本守卫只做
+  // 身份与角色门,不复制任何校验(数据面全部委派 'eternaImageGen' 服务面):
+  // - state:全员登录可读(查看目录/默认模型/端点配置——目录是产品说明性信息);
+  // - updateConfig/discover:管理员专属(改目录影响全体用户的模型选择器与工具描述,
+  //   与 llm-pi-ai/mcp-manager 同属全局配置面);成功/失败均落审计。
+  // 前端走这三个守卫端(rpc.call '/api');宿主侧无 Remote 标记的裸网关直调不可达。
+  type ImageGenFace = {
+    catalog?: () => unknown
+    catalogConfig?: () => unknown
+    saveCatalog?: (input: unknown) => unknown
+    discoverFromGateway?: (options: { commit?: boolean }) => Promise<unknown>
+  }
+  const imageGenFace = (): ImageGenFace | undefined => serviceOf(deps, 'eternaImageGen')
+  const imageGenState = (face: ImageGenFace, admin: boolean): unknown => ({
+    ok: true,
+    admin,
+    catalog: face.catalog?.() ?? null,
+    config: face.catalogConfig?.() ?? null,
+  })
+  register('/api/imagegen/state', (rpcId, _args, ctx) => {
+    const face = imageGenFace()
+    if (face?.catalog === undefined) {
+      return failureFrame(rpcId, new Error('多模态生成插件未挂载(eterna-imagegen 未启用)'))
+    }
+    // admin 标记供前端决定编辑控件是否渲染;越权写仍由下方写端点的角色门兜底。
+    return okFrame(rpcId, imageGenState(face, deps.store.getUserById(ctx.userId)?.role === 'admin'))
+  })
+  register('/api/imagegen/updateConfig', async (rpcId, args, ctx) => {
+    if (deps.store.getUserById(ctx.userId)?.role !== 'admin') {
+      tenantAudit(deps, 'imagegen.updateConfig.denied', ctx.account, {})
+      return deniedFrame(rpcId, '需要管理员权限')
+    }
+    const face = imageGenFace()
+    if (face?.saveCatalog === undefined) {
+      return failureFrame(rpcId, new Error('多模态生成插件未挂载(eterna-imagegen 未启用)'))
+    }
+    const input = (args as { input?: unknown }).input ?? (args as { payload?: unknown }).payload
+    if (typeof input !== 'object' || input === null) {
+      return failureFrame(rpcId, new Error('请求体缺少 input 对象'))
+    }
+    const outcome = await Promise.resolve(face.saveCatalog(input)) as
+      { ok?: boolean; message?: string; catalog?: unknown } | undefined
+    if (outcome?.ok === true) {
+      tenantAudit(deps, 'imagegen.catalog.saved', ctx.account, {
+        image: Array.isArray((outcome.catalog as { image?: unknown[] } | undefined)?.image)
+          ? (outcome.catalog as { image: unknown[] }).image.length : 0,
+        video: Array.isArray((outcome.catalog as { video?: unknown[] } | undefined)?.video)
+          ? (outcome.catalog as { video: unknown[] }).video.length : 0,
+      })
+      return okFrame(rpcId, outcome.catalog === undefined ? { ok: true } : { ok: true, catalog: outcome.catalog })
+    }
+    return okFrame(rpcId, { ok: false, message: outcome?.message ?? '目录保存失败' })
+  })
+  register('/api/imagegen/discover', async (rpcId, args, ctx) => {
+    if (deps.store.getUserById(ctx.userId)?.role !== 'admin') {
+      tenantAudit(deps, 'imagegen.discover.denied', ctx.account, {})
+      return deniedFrame(rpcId, '需要管理员权限')
+    }
+    const face = imageGenFace()
+    if (face?.discoverFromGateway === undefined) {
+      return failureFrame(rpcId, new Error('多模态生成插件未挂载(eterna-imagegen 未启用)'))
+    }
+    const input = (args as { input?: unknown }).input
+    const commit = typeof input === 'object' && input !== null && (input as { commit?: unknown }).commit === true
+    const outcome = await face.discoverFromGateway({ commit })
+    tenantAudit(deps, 'imagegen.discover.done', ctx.account, {
+      commit,
+      ok: (outcome as { ok?: boolean } | undefined)?.ok === true,
+    })
+    return okFrame(rpcId, outcome)
+  })
+
   // ── 知识库管理端点(@eterna/knowledge-admin,2026-11-18):17 方法守卫面 ──
   // 知识库管理是全员可用面(普通账号读写**本人**分库),不能整面 admin-only;守卫只做
   // ①cookie 身份(store.getUserById→{account,admin,userId})②显式跨账号兜底(非 admin 且

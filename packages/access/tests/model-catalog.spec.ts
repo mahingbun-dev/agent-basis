@@ -149,6 +149,17 @@ describe('多模态能力分类与按预设过滤', () => {
     expect(classifyModelCapability({ id: 'gpt-5.4', badge: VISION_BADGE })).toBe('chat')
   })
 
+  it('2026-12-10 网关新增条目的无 badge 兜底分类(id 集合已同步)', () => {
+    expect(classifyModelCapability({ id: 'nano-banana-3' })).toBe('image-gen')
+    expect(classifyModelCapability({ id: 'nano-banana-3-lite' })).toBe('image-gen')
+    expect(classifyModelCapability({ id: 'happywan' })).toBe('video-gen')
+    expect(classifyModelCapability({ id: 'happywan-lite' })).toBe('video-gen')
+    expect(classifyModelCapability({ id: 'magi-2' })).toBe('video-gen')
+    // 用户在设置里新增的自定义模型:无 badge、不在集合内 → 按对话处理(不会误入生成预设);
+    // 适配器自带 badge 时(实际运行路径)按 badge 分类,见上一用例。
+    expect(classifyModelCapability({ id: 'user-added-image' })).toBe('chat')
+  })
+
   it('文生图预设仅保留图片生成模型并剔除非多模态供应商', () => {
     const out = filterModelCatalogForPreset(fullCatalog, IMAGE_GEN_PRESET_ID)
     expect(out.groups.map(g => g.id)).toEqual(['opendesign-media'])

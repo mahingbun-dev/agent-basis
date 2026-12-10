@@ -645,6 +645,25 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         }
       }
       ensureMux()
+      // ── 账本变更 → 访问快照推流(2026-12-04)────────────────────────────────
+      // 上游客户端只在 remoteAccess/follow 流**开头**收一次 baseline,之后只靠
+      // 服务端 invalidate() 推 upsert/remove 增量(api-remote-access
+      // src/index.ts:170-181:「业务包须在每次授权、撤销、模式变更时调用」)。
+      // 本包此前一次都没调 ⇒ 会话/工作区入账后客户端仍持旧快照,新会话在该快照
+      // 里没有任何 session 绑定;而 useAccess 实为
+      // `ctx.remoteAccess.source('session', <id>, <action>)`,资源缺失即 false ⇒
+      // 新会话上 fileUploads/upload、session/prompt、session/cancel 一组门全拒
+      // (附件按钮、「+」菜单文件项、整页拖拽、发送/停止同源),刷新重取 baseline
+      // 才恢复。对照实验:无修复 access 流帧数 1→1 且新会话不在快照;有修复 1→3。
+      // 这里把 store 的账本写入(recordSession/recordWorkspace/
+      // recordChildSession)转成按 principal 的 invalidate:绑定下一次判定生效
+      // 的同时,把增量推给该用户已打开的页面。按 principal 精确失效,不扰他人。
+      disposers.push(store.onLedgerChange((change) => {
+        const remoteAccess = ctx.reflect.get('remoteAccess', false) as
+          { invalidate?: (principal?: unknown) => void } | undefined
+        if (typeof remoteAccess?.invalidate !== 'function') return
+        remoteAccess.invalidate({ kind: 'eterna-user', userId: change.userId })
+      }))
       // ── B16 chat-import 租户桥(2026-11-20,T30;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6)──
       // 上游 POST /api/deepseek-chat-import/archive 只有 owner 检查(unary HTTP 恒 owner
       // Peer = 对本品登录用户等于没有租户校验),且导入直写 sessionPersistence 绕过

@@ -9,10 +9,19 @@
  *   错误 { error: { code, message } },HTTP 非 200(404=model_not_found,
  *   400=provider_error,429 级=upstream_rate_limited)。
  *
- * 模型目录真值取 `GET /v1/models` 里 output_modalities 含 image 的 9 个;
- * 实测 seedream-5.0 回 400 provider_error(同名族里只有 flash/pro/5.5 可用),
- * 故模型表标注 available 而保留目录条目,避免用户选了才发现不可用。
+ * 模型目录真值取 `GET /v1/models` 里 output_modalities 含 image 的条目;目录本身
+ * 已**改为可配置**(catalog.ts / catalog-bridge.ts),本文件只从调用方传入的
+ * 目录快照做入参校验——`IMAGE_MODELS` / `DEFAULT_IMAGE_MODEL` 仅作为种子表展示
+ * (旧调用点兼容),生成路径不再读它们。实测 seedream-5.0 回 400 provider_error
+ * (同名族里只有 flash/pro/5.5 可用),种子表标注 available:false 保留目录条目,
+ * 避免用户选了才发现不可用;设置分区可随时改回可用。
  */
+import {
+  DEFAULT_CATALOG,
+  resolveCatalog,
+  type MediaCatalog,
+  type MediaCatalogEntry,
+} from './catalog.ts'
 
 /** 网关封装的错误(MISSING_KEY / MODEL_NOT_FOUND / UPSTREAM 等)。 */
 export class ImageGenError extends Error {
@@ -32,39 +41,17 @@ export type FetchLike = (input: string, init: {
   signal?: AbortSignal
 }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 
-/** 目录中的一个图片模型。 */
-export interface ImageModelEntry {
-  readonly id: string
-  readonly name: string
-  /** 实测是否真能出图(false = 目录列出但当前网关拒绝)。 */
-  readonly available: boolean
-  /** 不可用时的实测原因,供 UI 直接展示。 */
-  readonly note?: string
-}
+/** 目录中的一个图片模型(结构同 MediaCatalogEntry,保留旧名兼容)。 */
+export type ImageModelEntry = MediaCatalogEntry
 
-/**
- * 图片模型表(2026-11-30 逐个 POST 实测:8/9 返回 data[0].url)。
- * 顺序按能力从高到低,第一个作默认。
- */
-export const IMAGE_MODELS: readonly ImageModelEntry[] = [
-  { id: 'nano-banana-2', name: 'Nano Banana 2', available: true },
-  { id: 'nano-banana-2-lite', name: 'Nano Banana 2 Lite', available: true },
-  { id: 'seedream-5.5', name: 'Seedream 5.5', available: true },
-  { id: 'seedream-5.0-pro', name: 'Seedream 5.0 Pro', available: true },
-  { id: 'seedream-5.0-flash', name: 'Seedream 5.0 Flash', available: true },
-  {
-    id: 'seedream-5.0',
-    name: 'Seedream 5.0',
-    available: false,
-    note: '网关实测回 400 provider_error(同族的 flash/pro/5.5 可用)',
-  },
-  { id: 'gpt-image-2', name: 'GPT Image 2', available: true },
-  { id: 'gpt-image-2.6-flare', name: 'GPT Image 2.6 Flare', available: true },
-  { id: 'gpt-image-2.6-sunburst', name: 'GPT Image 2.6 Sunburst', available: true },
-]
+/** 种子图片模型表(旧公开面;运行时真值=可配置目录,见 catalog.ts)。 */
+export const IMAGE_MODELS: readonly ImageModelEntry[] = DEFAULT_CATALOG.image
 
-/** 默认模型 = 第一个可用项(表内恒有可用项,故取不到时退回表首)。 */
-export const DEFAULT_IMAGE_MODEL = IMAGE_MODELS.find(m => m.available)?.id ?? IMAGE_MODELS[0]?.id ?? ''
+/** 种子默认模型(旧公开面;运行时真值=resolveCatalog().defaultImageModel)。 */
+export const DEFAULT_IMAGE_MODEL: string = DEFAULT_CATALOG.defaultImageModel
+
+/** 默认目录快照(未注入配置时的回落;与种子表同源)。 */
+const SEED_CATALOG: MediaCatalog = resolveCatalog(undefined)
 
 /** 一次生成请求。 */
 export interface GenerateImageInput {
@@ -101,15 +88,20 @@ export type DownloadLike = (url: string) => Promise<{
   headers: { get(name: string): string | null }
 }>
 
-/** 校验并规范化入参(纯函数;UI 与工具共用)。 */
-export function normalizeInput(input: GenerateImageInput): GenerateImageInput {
+/**
+ * 校验并规范化入参(纯函数;UI 与工具共用)。
+ * @param input - 原始入参。
+ * @param catalog - 生效目录快照(缺省=内置种子表;宿主侧传实时目录)。
+ */
+export function normalizeInput(input: GenerateImageInput, catalog: MediaCatalog = SEED_CATALOG): GenerateImageInput {
   const prompt = input.prompt.trim()
   if (prompt === '') throw new ImageGenError('prompt 不能为空', 'INVALID_INPUT')
-  const model = input.model === undefined || input.model === '' ? DEFAULT_IMAGE_MODEL : input.model
-  const known = IMAGE_MODELS.find(m => m.id === model)
+  const available = catalog.image.filter(m => m.available)
+  const model = input.model === undefined || input.model === '' ? catalog.defaultImageModel : input.model
+  const known = catalog.image.find(m => m.id === model)
   if (known === undefined) {
     throw new ImageGenError(
-      `未知图片模型 "${model}";可用:${IMAGE_MODELS.filter(m => m.available).map(m => m.id).join(', ')}`,
+      `未知图片模型 "${model}";可用:${available.map(m => m.id).join(', ') || '(目录为空,请在设置→多模态生成中添加)'}`,
       'UNKNOWN_MODEL',
     )
   }

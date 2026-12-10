@@ -164,6 +164,37 @@ describe('UserStore 用户存储', () => {
     expect(store.sessionsOfOwner(alice.id)).toEqual([])
   })
 
+  it('onLedgerChange:会话/工作区/子会话边写入各推送一次(推流给 remoteAccess.invalidate)', () => {
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' }).user
+    const changes: string[] = []
+    const off = store.onLedgerChange((change) => { changes.push(`${String(change.userId)}:${change.kind}`) })
+
+    store.recordWorkspace('ws-a', alice.id, '/home/alice')
+    store.recordSession('sess-a', alice.id, 'ws-a')
+    expect(changes).toEqual([`${String(alice.id)}:workspace`, `${String(alice.id)}:session`])
+
+    // 子会话边:归属经父链解析,推送 session-child(否则子智能体历史要刷新才可读)
+    store.recordChildSession('child-a', 'sess-a')
+    expect(changes.at(-1)).toBe(`${String(alice.id)}:session-child`)
+    // 自环不入账也不推送
+    const before = changes.length
+    store.recordChildSession('sess-a', 'sess-a')
+    expect(changes).toHaveLength(before)
+
+    // 退订后不再推送
+    off()
+    store.recordSession('sess-b', alice.id, null)
+    expect(changes.at(-1)).toBe(`${String(alice.id)}:session-child`)
+  })
+
+  it('onLedgerChange:监听器抛错不阻断账本写入(推流失败不可回滚归属)', () => {
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' }).user
+    const off = store.onLedgerChange(() => { throw new Error('invalidate boom') })
+    expect(() => { store.recordSession('sess-throw', alice.id, null) }).not.toThrow()
+    expect(store.sessionOwner('sess-throw')).toBe(alice.id)
+    off()
+  })
+
   it('头像 BLOB 往返与重置;昵称策略', () => {
     const { user } = store.createUserWithSuffix({ account: 'dave', password: 'password8' })
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])

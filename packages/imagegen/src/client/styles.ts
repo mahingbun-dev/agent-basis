@@ -35,6 +35,62 @@ const CSS = `
   font: inherit;
 }
 [data-eig-select]:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 2px; }
+[data-eig-select]:disabled { opacity: 0.6; cursor: not-allowed; }
+[data-eig-input] {
+  width: 100%; box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-sm);
+  background: var(--et-surface);
+  color: var(--et-fg);
+  font: inherit;
+}
+[data-eig-input]:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 1px; border-color: var(--et-accent); }
+[data-eig-input]:disabled { opacity: 0.6; cursor: not-allowed; }
+[data-eig-idline] { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+[data-eig-idline] code {
+  flex: none; font-size: var(--et-text-meta); color: var(--et-fg-2);
+  padding: 2px 6px; border-radius: var(--et-radius-xs); background: var(--et-surface-2);
+}
+[data-eig-idline] [data-eig-input] { min-width: 0; }
+[data-eig-row] { display: flex; align-items: center; gap: 10px; flex: none; }
+[data-eig-toggle] {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: var(--et-text-meta); color: var(--et-fg-2); cursor: pointer; white-space: nowrap;
+}
+[data-eig-toggle] input[type='checkbox'] { width: 15px; height: 15px; margin: 0; accent-color: var(--et-accent); }
+[data-eig-toggle] input[type='checkbox']:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 2px; }
+[data-eig-btn] {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 6px 12px;
+  border: 1px solid var(--et-border);
+  border-radius: var(--et-radius-sm);
+  background: var(--et-surface);
+  color: var(--et-fg);
+  font: inherit; font-size: var(--et-text-caption); font-weight: var(--et-weight-emphasis);
+  cursor: pointer; white-space: nowrap;
+}
+[data-eig-btn]:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 2px; }
+[data-eig-btn]:disabled { opacity: 0.55; cursor: not-allowed; }
+[data-eig-btn='primary'] { border-color: var(--et-accent); color: var(--et-accent); background: var(--et-accent-soft); }
+/* 破坏性操作两击确认:首击进入 armed 态用 danger 字色 + 软底,再击才执行
+   (DSH 桥接 danger 禁实心填充压白字,见 dsh-bridge-danger 记忆先例)。 */
+[data-eig-btn='danger'] { color: var(--et-danger); }
+[data-eig-btn='danger'][data-armed='true'] {
+  color: var(--et-danger);
+  background: color-mix(in oklab, var(--et-danger), transparent 88%);
+  border-color: var(--et-danger);
+}
+[data-eig-toolbar] { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+[data-eig-add] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 调整候选行(新模型 id/展示名):覆盖 [data-eig-input] 的满宽,单行放得下时并排 */
+[data-eig-add] [data-eig-input] { flex: 1 1 160px; min-width: 120px; width: auto; }
+[data-eig-actions] { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+/* 列表条目在窄屏改为纵向堆叠(编辑态才有输入框,行宽会超) */
+@media (max-width: 640px) {
+  [data-eig-item] { flex-direction: column; align-items: stretch; gap: 8px; }
+  [data-eig-row] { justify-content: space-between; }
+}
 [data-eig-list] { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 [data-eig-item] {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -52,6 +108,9 @@ const CSS = `
   margin: 0; font-size: var(--et-text-meta); line-height: var(--et-leading-snug);
   color: var(--et-muted); overflow-wrap: anywhere;
 }
+[data-eig-note][data-tone='true'] { color: var(--et-accent); }
+[data-eig-note][data-tone='false'] { color: var(--et-danger); }
+[data-eig-note][data-tone='danger'] { color: var(--et-danger); }
 [data-eig-hint] {
   margin: 0; padding: 8px 10px;
   border-radius: var(--et-radius-sm);

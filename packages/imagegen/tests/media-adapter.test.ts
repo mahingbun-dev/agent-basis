@@ -7,19 +7,19 @@ import {
   DEFAULT_VIDEO_MODEL,
   IMAGE_GEN_BADGE,
   IMAGE_GEN_PRESET_ID,
-  IMAGE_MODELS,
   MEDIA_PROVIDER_ID,
   OpenDesignMediaAdapter,
   VIDEO_GEN_BADGE,
   VIDEO_GEN_PRESET_ID,
-  VIDEO_MODELS,
   buildMediaModelInfos,
   defineImageGenPlugin,
   extractLatestUserPrompt,
   extractVideoUrl,
   generateVideo,
+  mediaKindOfModel,
   normalizeVideoInput,
   requiredMediaRouteForPreset,
+  resolveCatalog,
 } from '../src/index.ts'
 import type { GenerateOptions, LlmAdapter, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -39,21 +39,39 @@ function makeTempDir(): string {
 }
 
 describe('多模态模型目录与标签', () => {
-  it('buildMediaModelInfos 注册 9 个图片模型与 3 个视频模型并打正确标签', () => {
+  it('buildMediaModelInfos 只登记可用条目并打正确标签(种子:10 图 + 6 视频)', () => {
     const models = buildMediaModelInfos()
-    expect(models).toHaveLength(IMAGE_MODELS.length + VIDEO_MODELS.length)
-
     const imageEntries = models.filter(m => m.badge === IMAGE_GEN_BADGE)
     const videoEntries = models.filter(m => m.badge === VIDEO_GEN_BADGE)
-    expect(imageEntries).toHaveLength(9)
-    expect(videoEntries).toHaveLength(3)
+    // 种子目录 11 个图片条目里 seedream-5.0 标记不可用(网关 400),不进选择器。
+    expect(imageEntries).toHaveLength(10)
+    expect(videoEntries).toHaveLength(6)
+    expect(models).toHaveLength(16)
     expect(IMAGE_GEN_BADGE.text.zh).toBe('图片生成')
     expect(VIDEO_GEN_BADGE.text.zh).toBe('视频生成')
     expect(videoEntries.map(v => v.id)).toEqual([
       'doubao-seedance-2-5-260628',
       'doubao-seedance-2-5-flash-261115',
+      'happywan',
+      'happywan-lite',
+      'magi-2',
       'wan-2.7',
     ])
+  })
+
+  it('buildMediaModelInfos 跟随传入目录快照(设置保存后热生效的最小证据)', () => {
+    const catalog = resolveCatalog({
+      models: [
+        { id: 'only-image', name: 'Only Image', kind: 'image', available: true },
+        { id: 'dead-video', name: 'Dead Video', kind: 'video', available: false, note: '下线' },
+      ],
+      defaultImageModel: 'only-image',
+    })
+    const models = buildMediaModelInfos(MEDIA_PROVIDER_ID, catalog)
+    expect(models.map(m => m.id)).toEqual(['only-image'])
+    expect(mediaKindOfModel('only-image', catalog)).toBe('image')
+    expect(mediaKindOfModel('dead-video', catalog)).toBe('video')
+    expect(mediaKindOfModel('nano-banana-2', catalog)).toBeUndefined()
   })
 
   it('requiredMediaRouteForPreset 为文生图/视频生成预设自动对齐默认模型', () => {
@@ -73,6 +91,23 @@ describe('多模态模型目录与标签', () => {
     })
     expect(requiredMediaRouteForPreset(VIDEO_GEN_PRESET_ID, { provider: MEDIA_PROVIDER_ID, model: 'wan-2.7' })).toBeUndefined()
     expect(requiredMediaRouteForPreset('standard', { provider: 'opendesign', model: 'gpt-5.4' })).toBeUndefined()
+  })
+
+  it('requiredMediaRouteForPreset 用配置后的默认模型(而不是种子常量)', () => {
+    const catalog = resolveCatalog({
+      models: [
+        { id: 'custom-image', name: 'Custom', kind: 'image', available: true },
+        { id: 'custom-video', name: 'Custom V', kind: 'video', available: true },
+      ],
+      defaultImageModel: 'custom-image',
+      defaultVideoModel: 'custom-video',
+    })
+    expect(requiredMediaRouteForPreset(IMAGE_GEN_PRESET_ID, undefined, catalog)).toEqual({
+      provider: MEDIA_PROVIDER_ID,
+      model: 'custom-image',
+    })
+    // 已在自定义图片模型上时不再对齐。
+    expect(requiredMediaRouteForPreset(IMAGE_GEN_PRESET_ID, { provider: MEDIA_PROVIDER_ID, model: 'custom-image' }, catalog)).toBeUndefined()
   })
 })
 

@@ -24,10 +24,20 @@ export const IMAGE_GEN_PRESET_ID = 'eterna-image-gen'
 export const VIDEO_GEN_PRESET_ID = 'eterna-video-gen'
 export const MEDIA_PROVIDER_ID = 'opendesign-media'
 
-/** OpenDesign 网关图片生成模型 id 集合(2026-11-30 GET /v1/models 实测 9 项)。 */
+/**
+ * OpenDesign 网关图片生成模型 id 集合(2026-12-10 GET /v1/models 实测 11 项;
+ * 与 @eterna/imagegen 种子表同源的人工副本)。
+ *
+ * ⚠ 目录已可在「设置 → 多模态生成」配置(条目可增删、可改可用性),本集合只是
+ * **无 badge 目录的兜底分类**;正常路径走 badge 文案优先(`classifyModelCapability`),
+ * 适配器自带「图片生成」/「视频生成」标签,所以用户新增的模型无需改这里也能正确
+ * 过滤/守卫。新增内置种子模型时请同步本集合,保持无 badge 路径一致。
+ */
 export const IMAGE_GEN_MODEL_IDS: ReadonlySet<string> = new Set([
   'nano-banana-2',
   'nano-banana-2-lite',
+  'nano-banana-3',
+  'nano-banana-3-lite',
   'seedream-5.5',
   'seedream-5.0-pro',
   'seedream-5.0-flash',
@@ -37,10 +47,13 @@ export const IMAGE_GEN_MODEL_IDS: ReadonlySet<string> = new Set([
   'gpt-image-2.6-sunburst',
 ])
 
-/** OpenDesign 网关视频生成模型 id 集合(2026-11-30 GET /v1/models 实测 3 项)。 */
+/** OpenDesign 网关视频生成模型 id 集合(2026-12-10 GET /v1/models 实测 6 项;同源副本,口径同上)。 */
 export const VIDEO_GEN_MODEL_IDS: ReadonlySet<string> = new Set([
   'doubao-seedance-2-5-260628',
   'doubao-seedance-2-5-flash-261115',
+  'happywan',
+  'happywan-lite',
+  'magi-2',
   'wan-2.7',
 ])
 
