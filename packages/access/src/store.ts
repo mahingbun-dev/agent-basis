@@ -244,8 +244,59 @@ interface StoredRow {
   readonly password_version: number
 }
 
+/**
+ * 归属账本变更形状——mux 租户绑定的唯一事实源,变更后必须推流(见
+ * ClientAccessState 的 baseline/increment 语义)。
+ */
+export interface LedgerChange {
+  /** 受影响的用户 id(行归属者)。 */
+  readonly userId: number
+  /** 变更的账本面。 */
+  readonly kind: 'session' | 'workspace' | 'session-child'
+}
+
+/** 账本变更监听器(plugin 侧接 remoteAccess.invalidate 推流)。 */
+export type LedgerListener = (change: LedgerChange) => void
+
 export class UserStore {
   private readonly db: DatabaseSync
+  private readonly ledgerListeners: LedgerListener[] = []
+
+  /**
+   * 订阅归属账本变更(会话/工作区/子会话边写入)。
+   *
+   * **为什么必须有这一层**(2026-12-04):mux 的 bindingsFor 每次判定现读账本,
+   * 但客户端只在 `remoteAccess/follow` 流的**开头**收到一次 baseline,此后只靠
+   * 服务端 `invalidate()` 推增量。上游语义要求业务方在「每一次授权、撤销、模式
+   * 变更」时调用 invalidate(api-remote-access src/index.ts:170-181 注释)。本包
+   * 此前没有任何调用点 ⇒ 会话/工作区入账后客户端拿到的仍是旧快照。
+   *
+   * 缺陷判定依据(2026-12-04 对照实验,同脚本 stash 前后各跑一遍独立实例):
+   * 无修复时 access 流帧数恒 `1 → 1`,新建会话不在客户端快照;有修复时 `1 → 3`
+   * 且新会话全部在快照内。客户端 `useAccess` 的实现在
+   * `ctx.remoteAccess.source('session', <id>, <action>)`——资源不在快照即为 false,
+   * 故新会话上的 fileUploads/upload、session/prompt、session/cancel 一组门全部
+   * 判拒(附件按钮/拖拽/发送同源),直到刷新重取 baseline。
+   * 修复=账本写入即通知,plugin 侧转成 remoteAccess.invalidate(principal)。
+   * @param listener - 变更回调;返回退订函数。
+   * @returns 退订函数。
+   */
+  onLedgerChange(listener: LedgerListener): () => void {
+    this.ledgerListeners.push(listener)
+    return () => {
+      const index = this.ledgerListeners.indexOf(listener)
+      if (index >= 0) this.ledgerListeners.splice(index, 1)
+    }
+  }
+
+  /** 广播账本变更;监听器异常不得影响账本写入本身(写入已落库)。 */
+  private notifyLedger(change: LedgerChange): void {
+    for (const listener of [...this.ledgerListeners]) {
+      try {
+        listener(change)
+      } catch { /* 推流失败不回滚账本;下一次变更或刷新仍可自愈 */ }
+    }
+  }
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true })
@@ -523,6 +574,8 @@ export class UserStore {
       'INSERT INTO workspaces (workspace_id, owner_id, path) VALUES (?, ?, ?) ' +
       'ON CONFLICT(workspace_id) DO UPDATE SET owner_id = excluded.owner_id, path = excluded.path',
     ).run(workspaceId, ownerId, path)
+    // 新工作区=新 workspace 资源绑定 ⇒ 推流(否则侧栏工作区行「+」与工作区动作在刷新前不可用)。
+    this.notifyLedger({ userId: ownerId, kind: 'workspace' })
   }
 
   forgetWorkspace(workspaceId: string): void {
@@ -563,6 +616,10 @@ export class UserStore {
       'INSERT INTO sessions (session_id, owner_id, workspace_id) VALUES (?, ?, ?) ' +
       'ON CONFLICT(session_id) DO UPDATE SET owner_id = excluded.owner_id, workspace_id = excluded.workspace_id',
     ).run(sessionId, ownerId, workspaceId)
+    // 新会话=新 session 资源绑定 ⇒ 必须推流。缺这一步时客户端仍持旧 baseline:
+    // 新会话的 fileUploads/upload、session/prompt、session/cancel 恒 false,
+    // 表现为附件按钮置灰 + 整页拖拽全拒,直到刷新重取 baseline(2026-12-04 实测)。
+    this.notifyLedger({ userId: ownerId, kind: 'session' })
   }
 
   /**
@@ -653,6 +710,10 @@ export class UserStore {
       'INSERT INTO session_children (session_id, parent_session_id) VALUES (?, ?) ' +
       'ON CONFLICT(session_id) DO UPDATE SET parent_session_id = excluded.parent_session_id',
     ).run(childSessionId, parentSessionId)
+    // 子会话经父链获得绑定(sessionIdsAccessibleBy 展开后代)⇒ 新增边后推流,
+    // 否则点开子智能体历史仍是 session/follow 无授权,要刷新才恢复。
+    const owner = this.sessionOwner(parentSessionId)
+    if (owner !== undefined) this.notifyLedger({ userId: owner, kind: 'session-child' })
   }
 
   /** 已记的子代理父子边数量(回填幂等判定/观测用)。 */
