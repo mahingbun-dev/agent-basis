@@ -117,6 +117,30 @@ describe('checkNow 自动适配流程', () => {
     const report = await gateway.checkNow()
     expect(report.lastError).toContain('configEditor 服务缺席')
   })
+  it('保存模型清单后 health 立即返回新目录(不等 volatile-update 防抖复检)', async () => {
+    // 2026-12-15 用户反馈:设置→模型改动供应商模型列表后点「测试」,出现旧列表。
+    // 服务端路由快照此前只在 checkNow 里更新,而 volatile-update 复检有 400ms 防抖;
+    // health 改为按当前配置同步重建 routes,读到的必须是刚保存的清单。
+    const fakeFetch: FetchLike = async () => new Response('', { status: 405 })
+    const rows = [{ id: PI_AI_ENTRY_ID, override: structuredClone(GATEWAY_CONFIG) }]
+    const { face } = fakeEditor(rows)
+    const gateway = new LlmDoctorGateway(ctxWithEditor(face))
+    gateway.fetchImpl = fakeFetch
+    await gateway.checkNow()
+    expect(gateway.report().routes[0]?.models).toEqual(['deepseek-flash'])
+    rows[0]!.override = {
+      providers: {
+        mimo: {
+          api: 'anthropic-messages',
+          baseURL: 'http://gw.test/v1',
+          apiKeyEnv: 'MIMO_API_KEY',
+          models: [{ id: 'deepseek-flash' }, { id: 'mimo-v2.6-pro' }],
+        },
+      },
+    }
+    const report = gateway.report()
+    expect(report.routes[0]?.models).toEqual(['deepseek-flash', 'mimo-v2.6-pro'])
+  })
 })
 
 describe('probeModel 端点', () => {

@@ -1,0 +1,61 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "models-test",
+      "file": "01-models-test.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "button[aria-label=\"偏好设置\"]"
+          }
+        },
+        {
+          "waitForText": "模型"
+        },
+        {
+          "click": {
+            "text": "模型",
+            "exact": true
+          }
+        },
+        {
+          "waitForText": "DeepSeek（官方直连）",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1400
+        },
+        {
+          "evalJs": "(() => { const btn = document.querySelector('[data-bdoc-toggle]'); if (!btn) return 'no-toggle'; btn.click(); return 'toggled' })()"
+        },
+        {
+          "waitFor": "[data-bdoc-root]",
+          "timeout": 10000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "evalJs": "(() => { const root = document.querySelector('[data-bdoc-root]'); root?.scrollIntoView({ block: 'center' }); const rows = [...document.querySelectorAll('[data-bdoc-row]')]; return JSON.stringify({ rows: rows.length, names: rows.map(r => r.querySelector('[data-bdoc-name]')?.textContent), title: document.querySelector('[data-bdoc-title]')?.textContent }) })()"
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    }
+  ]
+}
