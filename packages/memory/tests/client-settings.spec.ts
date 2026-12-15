@@ -107,6 +107,16 @@ describe('域 chip 纯逻辑(T12-③)', () => {
     expect(distillRpcArgs(undefined)).toEqual({})
     expect(distillRpcArgs({ enabled: true })).toEqual({ payload: { enabled: true } })
   })
+
+  it('域菜单样式:限高可滚、项左对齐单行省略(防主题多时撑出视口)', () => {
+    const menuRule = CHIP_CSS.match(/\[data-eterna-memory='domain-menu'\]\s*\{[^}]+\}/u)?.[0] ?? ''
+    expect(menuRule).toContain('max-height:')
+    expect(menuRule).toContain('overflow-y: auto')
+    expect(menuRule).toContain('max-width:')
+    expect(CHIP_CSS).toContain("[data-eterna-memory='domain-menu'] button")
+    expect(CHIP_CSS).toContain('text-overflow: ellipsis')
+    expect(CHIP_CSS).toContain('text-align: left')
+  })
 })
 
 describe('画像纠正预填桥(T12-② 显式通道交接)', () => {

@@ -1,0 +1,15 @@
+{
+  "version": "0.2.27",
+  "form": "super",
+  "capturedAt": "2026-12-15T06:45:01.797Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-domain-menu-scroll.webp": "45e461a0f5ae67b6ae67e428eb9c80f1e7d9588e14b3bb56c42a11abeb6efe82"
+  },
+  "skipped": [],
+  "note": "隔离实例预置 20 个主题(domain_registry)后真拍，验证限高滚动与行项排版"
+}

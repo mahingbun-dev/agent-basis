@@ -88,9 +88,15 @@ export const CHIP_CSS = `
 [data-eterna-memory='domain-chip'] button > svg { flex: none; }
 [data-eterna-memory='domain-toggle'] > [data-eterna-memory='domain-label'] { flex: 0 1 auto; }
 [data-eterna-memory='correction-chip'] { border-style: dashed; }
-[data-eterna-memory='domain-menu'] { position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; display: grid; min-width: 160px; padding: 4px; gap: 2px; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm); background: var(--et-surface); box-shadow: var(--et-shadow-raised); }
-[data-eterna-memory='domain-menu'] button { justify-content: flex-start; border: 0; background: none; }
-@media (hover: hover) and (pointer: fine) { [data-eterna-memory='domain-menu'] button:hover:not(:disabled) { background: var(--et-surface-2); } }
+/* 域菜单(2026-12-15 样式修复):最大高度+内部滚动,宽度随内容但有上限,
+   避免主题多时撑出视口;项统一左对齐单行省略(宿主 button 样式会居中/撑高,
+   这里用更高特异度全部重置)。 */
+[data-eterna-memory='domain-menu'] { position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; display: flex; flex-direction: column; gap: 2px; width: max-content; min-width: 176px; max-width: min(280px, calc(100vw - 32px)); max-height: min(256px, 45vh); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; box-sizing: border-box; padding: 4px; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm); background: var(--et-surface); box-shadow: var(--et-shadow-raised); }
+[data-eterna-memory='domain-chip'] [data-eterna-memory='domain-menu'] button { display: flex; align-items: center; justify-content: flex-start; flex: none; gap: 0; width: 100%; max-width: 100%; min-width: 0; min-height: 0; box-sizing: border-box; margin: 0; padding: 6px 10px; border: 0; border-radius: var(--et-radius-sm); background: transparent; color: var(--et-fg); font-family: var(--et-font-body); font-size: var(--et-text-caption); font-weight: 400; line-height: 1.35; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+[data-eterna-memory='domain-chip'] [data-eterna-memory='domain-menu'] button:focus-visible { outline: 2px solid var(--et-accent); outline-offset: -2px; }
+[data-eterna-memory='domain-chip'] [data-eterna-memory='domain-menu'] button:disabled { opacity: 0.55; cursor: not-allowed; }
+[data-eterna-memory='domain-menu'] [data-eterna-memory='domain-item-label'] { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (hover: hover) and (pointer: fine) { [data-eterna-memory='domain-chip'] [data-eterna-memory='domain-menu'] button:hover:not(:disabled) { background: var(--et-surface-2); } }
 [data-eterna-memory='sources-row'] { margin: var(--et-space-2) 0; font-family: var(--et-font-body); font-size: var(--et-text-meta); color: var(--et-muted); }
 [data-eterna-memory='sources-toggle'] { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 0; background: none; color: var(--et-muted); font: inherit; cursor: pointer; }
 [data-eterna-memory='sources-toggle']:focus-visible { outline: 2px solid var(--et-accent); outline-offset: 1px; }

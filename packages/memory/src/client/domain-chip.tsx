@@ -183,8 +183,9 @@ export function DomainChip(props: DomainChipProps): ReactElement | null {
           {registeredDomainsOf(domains).map(item => (
             <button type="button" role="menuitem" key={item.domainKey}
               data-eterna-memory="domain-item" data-eterna-memory-domain={item.domainKey}
+              title={item.label}
               disabled={busy} onClick={() => { applyDomain(item.domainKey) }}>
-              {item.label}
+              <span data-eterna-memory="domain-item-label">{item.label}</span>
             </button>
           ))}
         </div>
