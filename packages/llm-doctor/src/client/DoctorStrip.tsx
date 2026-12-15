@@ -37,8 +37,13 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
   const toggleRef = useRef<() => void>(() => {})
   toggleRef.current = () => { setExpanded(value => !value) }
 
-  useEffect(() => {
-    if (ctx === undefined) return
+  /**
+   * 拉取最新体检报告(含路由模型目录)。原先只在挂载时拉一次:设置页保存
+   * 模型清单后服务端路由已变,浏览器仍留着挂载时快照,展开「测试」面板看到
+   * 的模型列表不更新(2026-12-15 用户反馈)。改为每次展开都重新拉取。
+   */
+  const loadHealth = useCallback((): (() => void) => {
+    if (ctx === undefined) return () => {}
     let alive = true
     void ctx.callDoctor('llmDoctor/health').then((result) => {
       if (!alive) return
@@ -51,6 +56,12 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
     })
     return () => { alive = false }
   }, [ctx])
+
+  // 展开即重取:保存模型清单后不用刷新整页,点「测试」展开就是当前目录。
+  useEffect(() => {
+    if (!expanded) return
+    return loadHealth()
+  }, [expanded, loadHealth])
 
   const test = useCallback((model: string) => {
     if (ctx === undefined) return

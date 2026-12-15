@@ -140,6 +140,32 @@ function readRows(configEditor: ConfigEditorFace): { entry: { options: { id: str
   return out
 }
 
+/** 从承载行 override 提取 provider→模型目录快照(health 与复检共用)。 */
+function routesFromOverride(override: Record<string, unknown>): DoctorRouteSnapshot[] {
+  const providers = (override as { providers?: Record<string, ProviderRouteConfig> }).providers ?? {}
+  return Object.entries(providers).map(([provider, route]) => ({
+    provider,
+    displayName: route.displayName,
+    api: route.api,
+    baseURL: route.baseURL,
+    models: (route.models ?? []).map(entry => entry.id),
+  }))
+}
+
+/**
+ * 按当前配置同步重建路由目录快照;承载行缺席返回空表,配置不可读返回 undefined。
+ * health 端点每次都调用它:设置页保存模型清单后 volatile-update 复检有 400ms
+ * 防抖,而浏览器展开「测试」面板时读到的必须是刚保存的模型清单。
+ */
+function snapshotRoutes(configEditor: ConfigEditorFace): DoctorRouteSnapshot[] | undefined {
+  try {
+    const row = readRows(configEditor).find(candidate => candidate.entry.options.id === PI_AI_ENTRY_ID)
+    return row === undefined ? [] : routesFromOverride(row.override)
+  } catch {
+    return undefined
+  }
+}
+
 /** 凭据服务消费面(结构子集:credentials.resolve(ref)→{value};测试注入同构假体)。 */
 export interface CredentialsFace {
   resolve(ref: string): Promise<{ readonly value?: unknown } | undefined>
@@ -233,13 +259,7 @@ export class LlmDoctorGateway extends TypertRemoteService {
         return this.report()
       }
       const providers = (row.override as { providers?: Record<string, ProviderRouteConfig> }).providers ?? {}
-      this.routes = Object.entries(providers).map(([provider, route]) => ({
-        provider,
-        displayName: route.displayName,
-        api: route.api,
-        baseURL: route.baseURL,
-        models: (route.models ?? []).map(entry => entry.id),
-      }))
+      this.routes = routesFromOverride(row.override)
       const outcome = await normalizeConfig({ providers }, this.fetchImpl)
       this.health = outcome.health
       if (outcome.next !== null) {
@@ -297,6 +317,13 @@ export class LlmDoctorGateway extends TypertRemoteService {
 
   /** SRC 端点:llmDoctor/health——逐路由体检报告(不写回)。 */
   report(): DoctorHealthReport {
+    // 路由目录每次按当前配置同步刷新(纯读):点开「测试」面板必须看到刚保存的
+    // 模型清单,而不是挂载时或上一轮防抖复检的旧快照。
+    const editor = resolveConfigEditor(this.doctorCtx)
+    if (editor !== undefined) {
+      const fresh = snapshotRoutes(editor)
+      if (fresh !== undefined) this.routes = fresh
+    }
     return {
       watchedEntryId: this.watchedEntryId,
       checkedAt: this.checkedAt,
