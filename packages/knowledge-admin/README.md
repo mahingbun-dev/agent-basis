@@ -3,7 +3,8 @@
 知识底座插件(**唯一宿主**;2026-11-19 与 glue `knowledge-plugin` 融合):本地知识库四工具
 `knowledge_search / knowledge_read / knowledge_status / knowledge_propose` + 管理工具
 `knowledge_admin` + 侧栏「知识库」keyed 工作台(文档浏览/编辑/废弃与撤销、提案审批、检索问答、
-Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)。
+Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)+ 侧栏「文档库」原始文档只读页
+(按登录账号读取该账号自己的 knowledge-reader 库,物理隔离)。
 
 - **装载形态**:内置 baked row —— profile 模板 / `profiles/eterna-{web,super}` 内
   `- id: eterna-knowledge` / `name: '@eterna/knowledge-admin'`。装载 id 与显示名「知识底座」
@@ -37,13 +38,13 @@ Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)。
 
 | 面 | 入口 | 身份来源 |
 |---|---|---|
-| Remote 网关 | `EternaKnowledgeAdminGateway extends TypertRemoteService`,`eternaKnowledgeAdmin/<method>` × 18 | 网关无 cookie 身份 → 恒 `LOCAL_CALLER`(Agent/SRC 面,`human:false`) |
-| 路由面 | `KnowledgeAdminRouteFace`,`/api/knowledgeAdmin/<method>` × 18 | **access 守卫**注入 `{ account, admin, userId, human:true }` |
+| Remote 网关 | `EternaKnowledgeAdminGateway extends TypertRemoteService`,`eternaKnowledgeAdmin/<method>` × 20 | 网关无 cookie 身份 → 恒 `LOCAL_CALLER`(Agent/SRC 面,`human:false`) |
+| 路由面 | `KnowledgeAdminRouteFace`,`/api/knowledgeAdmin/<method>` × 20 | **access 守卫**注入 `{ account, admin, userId, human:true }` |
 | 工具面 | 库层四工具(facade 复用同一 pool)+ `knowledge_admin` | `exec.agent.session.id` → users.db 反查账号(`routing.ts`) |
 
 浏览器**只走**路由面(守卫注入真人身份);网关面给 Agent/SRC。
 
-## 18 个方法与字段契约(wire 参数键 `args`)
+## 20 个方法与字段契约(wire 参数键 `args`)
 
 统一封套:`{ ok: true, value }` | `{ ok: false, code, message }`,`code ∈ forbidden | unauthorized | invalid | unavailable | not_found | state | internal`。
 所有分库方法通用可选字段 `account`(目标账号;缺省 = 管理员全局库 `*`、普通账号本人)。
@@ -68,6 +69,8 @@ Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)。
 | 16 | `setMember` | **写** | `account?, member_user_id, level: 'owner'\|'editor'\|'viewer'\|'remove'` | `member?, removed?` |
 | 17 | `listAudit` | 否 | `account?, action?, since?, until?, limit?, offset?` | `items, total, has_more` |
 | 18 | `testSource` | 否 | `account?, source?, base_url?, bearer_ref?, owner?, repo?` | `source: SourceStatus` |
+| 19 | `listRawDocs` | 否 | `account?, limit?, offset?` | `account, global, available, database_path, totals, items, offset, limit, total, has_more`(只读 `<tenantRoot>/<account>/plugins/knowledge-reader/data/knowledge.db`) |
+| 20 | `searchRawDocs` | 否 | `account?, query, limit?` | `account, global, available, query, documents, occurrences, truncated, hits[]`(命中按文档分组,带页/行/块与摘录) |
 
 ### 语义要点
 
@@ -81,6 +84,10 @@ Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)。
 - 越权:非管理员的目标账号只能是本人(或空),`*` 仅管理员 → 否则 `forbidden`。
 - `deprecateDoc` 返回 30 分钟一次性 `undo_token`;面板的「撤销废弃」按钮回传
   `undoDeprecate({ account, undo_token })`。
+- 文档库 `listRawDocs` / `searchRawDocs`:只读打开 knowledge-reader 库,按账号物理隔离;
+  管理员缺省 `*` 全局视图不读任何账号(`available:false`),必须显式切换具体账号;
+  普通账号指向他人或 `*` → `forbidden`;未安装/未导入 → `available:false` 空清单,
+  绝不回落其他账号库。
 
 ## 工具面(5 个)
 
@@ -101,6 +108,7 @@ Markdown 与仓库导入、成员权限、审计、DeepWiki 源探测)。
 | 内容 | 路径 |
 |---|---|
 | 账号分库 | `<tenantRoot>/<account>/knowledge.wiki` + `.eterna/knowledge.sqlite3` |
+| 文档库(原始文档只读源) | `<tenantRoot>/<account>/plugins/knowledge-reader/data/knowledge.db`(只读打开,绝不写入) |
 | 全局库(管理员) | `<cwd>/knowledge.wiki` + `<cwd>/.eterna/knowledge.sqlite3` |
 | 成员权限表 | `$DSH_HOME/knowledge-admin/access.sqlite3`(`knowledge_permissions(account, member_user_id, level, updated_at)`) |
 | 审计 jsonl | `$DSH_HOME/knowledge-admin/knowledge-audit.jsonl`(detail 已脱敏 Bearer/长串/token=) |

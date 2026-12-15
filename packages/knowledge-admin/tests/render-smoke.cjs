@@ -2,7 +2,7 @@
 //
 // 2026-11-19 融合改造后读**构建产物** lib/client.js(esbuild 打包,@eterna/ui/icon-data 已内联),
 // 并新增两项契约断言:
-//  1. 面板驱动过的 RPC 方法集合 ≡ 18 个端点(每个 ui 动作至少覆盖一次;方法名漂移即红);
+//  1. 面板驱动过的 RPC 方法集合 ≡ 20 个端点(知识库 18 + 文档库 2;每个 ui 动作至少覆盖一次;方法名漂移即红);
 //  2. 账号作用域:除 listAccounts 外,每个请求都显式带 `account`(admin 切换器/普通本人);
 //     账号切换器仅在管理员态渲染(details/listbox),普通账号只显示静态标签。
 const fs = require('fs'), vm = require('vm')
@@ -37,12 +37,12 @@ function render(node, depth) {
   return `<${type}${attrs}>${kids}</${type}>`
 }
 
-/** 面板可调用的 18 端点(与 types.ts KNOWLEDGE_ADMIN_METHOD_SPECS 逐字同步;漂移即红)。 */
+/** 面板可调用的 20 端点(与 types.ts KNOWLEDGE_ADMIN_METHOD_SPECS 逐字同步;漂移即红)。 */
 const METHODS = [
   'listAccounts', 'overview', 'listDocs', 'readDoc', 'saveDoc',
   'deprecateDoc', 'undoDeprecate', 'listProposals', 'reviewProposal', 'discardProposal',
   'search', 'ask', 'importMarkdown', 'importRepo', 'listMembers',
-  'setMember', 'listAudit', 'testSource',
+  'setMember', 'listAudit', 'testSource', 'listRawDocs', 'searchRawDocs',
 ]
 
 const grabbed = []
@@ -68,6 +68,22 @@ const ctx = {
             { account: '*', global: true, available: true, self: false, wiki_dir: '/x', db_path: '/x' },
             { account: 'alice', global: false, available: true, self: true, wiki_dir: '/a', db_path: '/a' },
           ] } } })
+        }
+        if (endpoint === 'knowledgeAdmin/listRawDocs') {
+          return Promise.resolve({ ok: true, value: { ok: true, value: {
+            account: payload.args.account, global: false, available: true,
+            database_path: '/a/plugins/knowledge-reader/data/knowledge.db',
+            totals: { documents: 1, blocks: 2, anchors: 0 },
+            items: [{ id: 1, title: '原始文档', format: 'pdf', pages: 2, blocks: 2, chars: 20, anchors: 0, imported_at: null }],
+            total: 1, offset: 0, limit: 200, has_more: false,
+          } } })
+        }
+        if (endpoint === 'knowledgeAdmin/searchRawDocs') {
+          return Promise.resolve({ ok: true, value: { ok: true, value: {
+            account: payload.args.account, global: false, available: true, query: payload.args.query,
+            documents: 1, occurrences: 1, truncated: false,
+            hits: [{ id: 1, title: '原始文档', format: 'pdf', points: [{ page: 1, line: null, ord: 0, excerpt: '命中原文' }] }],
+          } } })
         }
         return Promise.resolve({ ok: true, value: { ok: true, value: {} } })
       },
@@ -96,7 +112,7 @@ function makeReactFactory(name) {
 }
 if (typeof plugin.apply !== 'function') throw new Error('apply missing')
 plugin.apply(ctx)
-if (slots_.length < 2) throw new Error('slots registered: ' + slots_.length)
+if (slots_.length < 4) throw new Error('slots registered: ' + slots_.length)
 
 const dict = dictionaries['eternaKnowledgeAdmin']
 const needed = []
@@ -107,8 +123,12 @@ zhKeys.concat(enKeys).forEach((k) => { if (needed.indexOf(k) < 0) needed.push(k)
 
 const main = slots_.filter((g) => g.options.name === 'main')[0]
 const sidebar = slots_.filter((g) => g.options.name === 'sidebar.panellist')[0]
-if (!main || !sidebar) throw new Error('missing slot registration')
+const docMain = slots_.filter((g) => g.options.name === 'main' && g.options.key === 'eterna-doc-library')[0]
+const docSidebar = slots_.filter((g) => g.options.name === 'sidebar.panellist' && g.options.id === 'eterna-doc-library')[0]
+if (!main || !sidebar || !docMain || !docSidebar) throw new Error('missing slot registration')
 if (main.options.key !== 'eterna-knowledge-admin' || sidebar.options.id !== 'eterna-knowledge-admin') throw new Error('slot key/id mismatch')
+if (docMain.options.key !== 'eterna-doc-library' || docSidebar.options.id !== 'eterna-doc-library') throw new Error('doc library slot key/id mismatch')
+if (docSidebar.options.order !== 31) throw new Error('doc library sidebar order: ' + docSidebar.options.order)
 
 const injected = main.options.inject()
 const t = injected.t
@@ -120,7 +140,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 ;(async () => {
   await tick() // 初次 loadAccounts → overview → listDocs 链
 
-  // 驱动全部 ui 动作(每个动作至少触发一次端点;方法集合必须恰好 18 个)
+  // 驱动全部 ui 动作(每个动作至少触发一次端点;方法集合必须恰好 20 个)
   ui.refresh()
   ui.setTab('proposals'); await tick()
   ui.setTab('members'); await tick()
@@ -141,6 +161,12 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
   ui.setRepoPath('projects/x'); ui.importRepo(); await tick()
   ui.setMemberDraft({ userId: '7' }); ui.addMember(); await tick()
   ui.testSource(); await tick()
+  // 文档库(原始文档)动作:列表/检索/执行(桥缺席退回复制)/复制
+  ui.refreshDocLib(); await tick()
+  ui.setDocLibQuery('关键词'); ui.searchRawDocs(); await tick()
+  if (!S().docLib.search || S().docLib.search.hits.length !== 1) throw new Error('文档库检索结果未落入状态')
+  ui.clearDocLibSearch(); await tick()
+  ui.runDocInstruction('执行'); ui.copyDocInstruction('复制'); await tick()
   // 管理员态 + 账号切换:切到 alice 会把后续分库请求带上 alice
   hook.publish((s) => Object.assign({}, s, {
     auth: 'authenticated', admin: true,
@@ -166,6 +192,9 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
   if (unscoped.length > 0) throw new Error('分库请求未显式带 account: ' + unscoped.map((c) => c.endpoint).join(','))
   if (!rpcCalls.some((c) => c.endpoint === 'knowledgeAdmin/listDocs' && c.payload.args.account === 'alice')) {
     throw new Error('切换账号后请求未带新 account(alice)')
+  }
+  if (!rpcCalls.some((c) => c.endpoint === 'knowledgeAdmin/listRawDocs' && c.payload.args.account === 'alice')) {
+    throw new Error('切换账号后文档库请求未带新 account(alice)')
   }
 
   // 渲染:各 tab + 匿名 + 管理员切换器 + 普通静态标签
@@ -194,6 +223,43 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
   trees.push(anonymousTree)
   html += render(anonymousTree, 0)
   html += render(sidebar.component({ size: 20 }), 0)
+  html += render(docSidebar.component({ size: 20 }), 0)
+
+  // 文档库面板:就绪态(清单 + 检索 + 引导 + 动作)+ 管理员全局提示 + 匿名
+  const docReadyState = Object.assign({}, adminState, {
+    admin: true, account: 'alice',
+    accounts: [
+      { account: '*', global: true, available: true, self: false },
+      { account: 'alice', global: false, available: true, self: true },
+    ],
+    docLib: {
+      phase: 'ready', available: true, databasePath: '/a/plugins/knowledge-reader/data/knowledge.db',
+      totals: { documents: 1, blocks: 2, anchors: 0 },
+      documents: [{ id: 1, title: '原始文档', format: 'pdf', pages: 2, blocks: 2, chars: 20, anchors: 0, imported_at: null }],
+      total: 1, query: '关键词', error: '', busy: false, running: false, flash: '已复制',
+      search: {
+        query: '关键词', documents: 1, occurrences: 1, truncated: false,
+        hits: [{ id: 1, title: '原始文档', format: 'pdf', points: [{ page: 1, line: null, ord: 0, excerpt: '命中原文' }] }],
+      },
+    },
+  })
+  const docReadyTree = docMain.component({ t, ui, state: docReadyState, useKbState: (sel) => sel(docReadyState) })
+  trees.push(docReadyTree)
+  const docReadyHtml = render(docReadyTree, 0)
+  if (!docReadyHtml.includes('原始文档')) throw new Error('文档库未渲染文档清单')
+  if (!docReadyHtml.includes('命中原文')) throw new Error('文档库未渲染检索命中')
+  if (!docReadyHtml.includes('data-kb="switcher"')) throw new Error('文档库管理员态未渲染账号切换器')
+  html += docReadyHtml
+  const docGlobalState = Object.assign({}, docReadyState, {
+    docLib: Object.assign({}, docReadyState.docLib, { phase: 'global', documents: [], total: 0, search: null }),
+  })
+  const docGlobalTree = docMain.component({ t, ui, state: docGlobalState, useKbState: (sel) => sel(docGlobalState) })
+  trees.push(docGlobalTree)
+  html += render(docGlobalTree, 0)
+  const docAnonymousState = Object.assign({}, docReadyState, { auth: 'anonymous' })
+  const docAnonymousTree = docMain.component({ t, ui, state: docAnonymousState, useKbState: (sel) => sel(docAnonymousState) })
+  trees.push(docAnonymousTree)
+  html += render(docAnonymousTree, 0)
 
   const broken = html.match(/\[![^\]]+\]/g) || []
   if (broken.length) throw new Error('missing dictionary keys: ' + broken.join(','))

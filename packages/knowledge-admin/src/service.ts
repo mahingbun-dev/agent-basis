@@ -24,6 +24,7 @@
  */
 import * as nodeFs from 'node:fs'
 import { mkdirSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -41,7 +42,8 @@ import { DeepWikiBackend, describeError, matchPages, toSourceStatus } from './de
 import { collectStubFragments, type ImportFragment } from './import-stub.ts'
 import {
   GLOBAL_ACCOUNT, accountIsOpen, isValidAccountName, isDirectory, knowledgeAdminHome, listAccountNames,
-  resolveAccountPath, resolveGlobalPath, resolveTenantRoot, type KnowledgeAdminPathsConfig, type ResolvedWikiPath,
+  resolveAccountPath, resolveGlobalPath, resolveRawDocsDbPath, resolveTenantRoot,
+  type KnowledgeAdminPathsConfig, type ResolvedWikiPath,
 } from './paths.ts'
 import { BackendPool } from './pool.ts'
 import { createKnowledgeCallerRouter, type KnowledgeCallerRouter } from './routing.ts'
@@ -57,9 +59,11 @@ import type {
   KnowledgeAdminMemberLevel, KnowledgeAdminPage, KnowledgeAdminProposal,
   KnowledgeAdminProvenance, KnowledgeAdminSourceStatus, KnowledgeAdminTrustLevel, KnowledgeResult,
   ListAccountsArgs, ListAccountsValue, ListAuditArgs, ListAuditValue, ListDocsArgs, ListDocsValue,
-  ListMembersArgs, ListMembersValue, ListProposalsArgs, ListProposalsValue, OverviewArgs, OverviewValue,
+  ListMembersArgs, ListMembersValue, ListProposalsArgs, ListProposalsValue, ListRawDocsArgs,
+  ListRawDocsValue, OverviewArgs, OverviewValue, RawDocHit, RawDocSummary, RawDocsTotals,
   ReadDocArgs, ReadDocValue, ReviewProposalArgs, ReviewProposalValue, SaveDocArgs, SaveDocValue,
-  SearchArgs, SearchValue, SetMemberArgs, SetMemberValue, TestSourceArgs, TestSourceValue,
+  SearchArgs, SearchRawDocsArgs, SearchRawDocsValue, SearchValue, SetMemberArgs, SetMemberValue,
+  TestSourceArgs, TestSourceValue,
 } from './types.ts'
 
 /** 单页默认/上限(list 类方法共用;越界按上限截断并如实回显)。 */
@@ -71,6 +75,14 @@ const ASK_TOP_K_MAX = 10
 const ASK_CONTEXT_MAX_CHARS = 24_000
 /** undo 句柄存活时长(过期后前端"撤销"按钮失效,人需重新走流程)。 */
 const UNDO_TTL_MS = 30 * 60 * 1000
+/** 文档库(原始文档)检索上限:查询长度 / 扫描行 / 分组文档 / 每文档命中点 / 摘录窗口。 */
+const RAW_DOCS_MAX_QUERY_CHARS = 100
+const RAW_DOCS_MAX_SEARCH_ROWS = 400
+const RAW_DOCS_MAX_SEARCH_DOCS = 20
+const RAW_DOCS_MAX_POINTS_PER_DOC = 6
+const RAW_DOCS_EXCERPT_BEFORE = 30
+const RAW_DOCS_EXCERPT_AFTER = 80
+const EMPTY_RAW_DOCS_TOTALS: RawDocsTotals = { documents: 0, blocks: 0, anchors: 0 }
 
 /** wiki-local 的 gate 归一(approve 原样,其余给明确原因)。 */
 function adminGate(trust: KnowledgeAdminTrustLevel): { kind: 'approve'; trust?: 'verified' | 'official' } | { kind: 'reject'; reason: string } {
@@ -830,6 +842,75 @@ export class KnowledgeAdminService {
     return ok({ source: toSourceStatus(probe) })
   }
 
+  // ── 文档库(原始文档:knowledge-reader 只读库,按账号物理隔离) ───────────────────
+
+  /**
+   * 列原始文档(只读)。账号由 `#sanitize` 解析:普通账号恒本人;管理员缺省 `*`
+   * (全局视图没有原始文档库 → available=false,须显式切到具体账号)。
+   */
+  listRawDocs(caller: KnowledgeAdminCaller, args: ListRawDocsArgs): Promise<KnowledgeResult<ListRawDocsValue>> {
+    const gate = this.#sanitize(caller, args.account)
+    if (gate.kind === 'fail') return Promise.resolve(gate.result)
+    if (gate.account === GLOBAL_ACCOUNT) {
+      const page = paginate([], args.offset, args.limit)
+      return Promise.resolve(ok({
+        account: GLOBAL_ACCOUNT, global: true, available: false, database_path: null,
+        totals: EMPTY_RAW_DOCS_TOTALS, ...page,
+      }))
+    }
+    const dbPath = resolveRawDocsDbPath(this.#paths, gate.account)
+    if (dbPath === undefined) return Promise.resolve(fail('invalid', `账号名非法:${gate.account}`))
+    try {
+      const library = readRawDocsLibrary(dbPath)
+      const page = paginate(library.documents, args.offset, args.limit)
+      return Promise.resolve(ok({
+        account: gate.account, global: false, available: library.available,
+        database_path: library.database_path, totals: library.totals, ...page,
+      }))
+    } catch (cause) {
+      return Promise.resolve(fail('internal', `读文档库失败:${describeError(cause)}`))
+    }
+  }
+
+  /**
+   * 检索原始文档(只读;按文档分组、按页/行/块去重并附摘录)。
+   * 与 listRawDocs 同一账号解析与失败口径;绝不跨账号回退。
+   */
+  searchRawDocs(caller: KnowledgeAdminCaller, args: SearchRawDocsArgs): Promise<KnowledgeResult<SearchRawDocsValue>> {
+    const gate = this.#sanitize(caller, args.account)
+    if (gate.kind === 'fail') return Promise.resolve(gate.result)
+    const query = wireString(args.query).replace(/\s+/g, ' ').trim().slice(0, RAW_DOCS_MAX_QUERY_CHARS)
+    if (query.length === 0) return Promise.resolve(fail('invalid', 'query 必填(非空)'))
+    if (gate.account === GLOBAL_ACCOUNT) {
+      return Promise.resolve(ok({
+        account: GLOBAL_ACCOUNT, global: true, available: false, query,
+        documents: 0, occurrences: 0, truncated: false, hits: [],
+      }))
+    }
+    const dbPath = resolveRawDocsDbPath(this.#paths, gate.account)
+    if (dbPath === undefined) return Promise.resolve(fail('invalid', `账号名非法:${gate.account}`))
+    const limit = clamp(args.limit ?? RAW_DOCS_MAX_SEARCH_DOCS, 1, RAW_DOCS_MAX_SEARCH_DOCS)
+    try {
+      if (!nodeFs.existsSync(dbPath)) {
+        return Promise.resolve(ok({
+          account: gate.account, global: false, available: false, query,
+          documents: 0, occurrences: 0, truncated: false, hits: [],
+        }))
+      }
+      const db = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        db.exec('PRAGMA busy_timeout = 2000')
+        const documents = db.prepare(RAW_DOCS_SOURCES_SQL).all().map(row => toRawDocSummary(row))
+        const search = searchRawDocsIn(db, documents, query, limit)
+        return Promise.resolve(ok({ account: gate.account, global: false, available: true, query, ...search }))
+      } finally {
+        db.close()
+      }
+    } catch (cause) {
+      return Promise.resolve(fail('internal', `检索文档库失败:${describeError(cause)}`))
+    }
+  }
+
   // ── Agent 工具面(复用同一批方法;工具不实现 UI 专属 ask/权限写) ──────────────────
 
   /**
@@ -1336,6 +1417,181 @@ export function runChildProcess(
     })
     options.signal?.addEventListener('abort', () => { child.kill('SIGTERM') }, { once: true })
   })
+}
+
+// ── 文档库(原始文档)只读 SQL 与投影 ─────────────────────────────────────────
+
+/** 文档清单:与 knowledge-reader 的 sources 表逐列对应(标注数按 source 现场计数)。 */
+const RAW_DOCS_SOURCES_SQL = `
+SELECT s.id            AS id,
+       s.title         AS title,
+       s.format        AS format,
+       s.page_count    AS page_count,
+       s.block_count   AS block_count,
+       s.char_count    AS char_count,
+       s.imported_at   AS imported_at,
+       (SELECT count(*) FROM anchors a WHERE a.source_id = s.id) AS anchor_count
+FROM sources s
+ORDER BY s.id DESC`
+
+const RAW_DOCS_TOTALS_SQL = `
+SELECT (SELECT count(*) FROM sources) AS documents,
+       (SELECT count(*) FROM blocks)  AS blocks,
+       (SELECT count(*) FROM anchors) AS anchors`
+
+/** 原文命中:只取定位与正文,不取任何写入面。 */
+const RAW_DOCS_SEARCH_SQL = `
+SELECT b.source_id AS source_id,
+       b.ord       AS ord,
+       b.page      AS page,
+       b.style     AS style,
+       b.text      AS text
+FROM blocks b
+WHERE b.text LIKE ? ESCAPE '\\'
+ORDER BY b.source_id DESC, b.ord ASC
+LIMIT ?`
+
+interface RawDocsLibrary {
+  readonly database_path: string
+  readonly available: boolean
+  readonly documents: readonly RawDocSummary[]
+  readonly totals: RawDocsTotals
+}
+
+interface RawDocsSearchOutcome {
+  readonly documents: number
+  readonly occurrences: number
+  readonly truncated: boolean
+  readonly hits: readonly RawDocHit[]
+}
+
+/** 只读打开账号原始文档库并读清单 + 总量;文件不存在返回 available=false(不抛)。 */
+function readRawDocsLibrary(dbPath: string): RawDocsLibrary {
+  if (!nodeFs.existsSync(dbPath)) {
+    return { database_path: dbPath, available: false, documents: [], totals: EMPTY_RAW_DOCS_TOTALS }
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout = 2000')
+    const documents = db.prepare(RAW_DOCS_SOURCES_SQL).all().map(row => toRawDocSummary(row))
+    const totalsRow = db.prepare(RAW_DOCS_TOTALS_SQL).get()
+    return {
+      database_path: dbPath,
+      available: true,
+      documents,
+      totals: toRawDocsTotals(totalsRow),
+    }
+  } finally {
+    db.close()
+  }
+}
+
+function toRawDocSummary(row: Record<string, unknown>): RawDocSummary {
+  const title = typeof row.title === 'string' ? row.title : ''
+  const format = typeof row.format === 'string' ? row.format : ''
+  const importedAt = typeof row.imported_at === 'string' ? row.imported_at : null
+  return {
+    id: Number(row.id ?? 0),
+    title,
+    format,
+    pages: row.page_count === null || row.page_count === undefined ? null : Number(row.page_count),
+    blocks: Number(row.block_count ?? 0),
+    chars: Number(row.char_count ?? 0),
+    anchors: Number(row.anchor_count ?? 0),
+    imported_at: importedAt,
+  }
+}
+
+function toRawDocsTotals(row: Record<string, unknown> | null | undefined): RawDocsTotals {
+  if (row === null || row === undefined) return EMPTY_RAW_DOCS_TOTALS
+  return {
+    documents: Number(row.documents ?? 0),
+    blocks: Number(row.blocks ?? 0),
+    anchors: Number(row.anchors ?? 0),
+  }
+}
+
+/**
+ * 原文关键词命中:按文档分组、按页/行/块去重,每处带原文摘录。
+ * 与旧文档库页口径一致:先整串匹配,无命中且含空白时去掉空白再匹配一次。
+ */
+function searchRawDocsIn(
+  db: DatabaseSync,
+  documents: readonly RawDocSummary[],
+  query: string,
+  maxDocs: number,
+): RawDocsSearchOutcome {
+  const byId = new Map(documents.map(document => [document.id, document]))
+  let rows = findRawDocsMatchingRows(db, query)
+  if (rows.length === 0 && /\s/.test(query)) rows = findRawDocsMatchingRows(db, query.replace(/\s+/g, ''))
+  const groups = new Map<number, {
+    id: number
+    title: string
+    format: string
+    points: RawDocHit['points'][number][]
+    seen: Set<string>
+  }>()
+  let occurrences = 0
+  for (const row of rows) {
+    const sourceId = Number(row.source_id)
+    const document = byId.get(sourceId)
+    if (document === undefined) continue
+    const text = typeof row.text === 'string' ? row.text : ''
+    const page = row.page === null || row.page === undefined ? null : Number(row.page)
+    const line = page === null ? rawDocsLineOf(row.style) : null
+    const ord = Number(row.ord ?? 0)
+    const locatorKey = page !== null ? `p:${page}` : line !== null ? `l:${line}` : `o:${ord}`
+    occurrences += 1
+    let group = groups.get(sourceId)
+    if (group === undefined) {
+      group = { id: sourceId, title: document.title, format: document.format, points: [], seen: new Set() }
+      groups.set(sourceId, group)
+    }
+    if (group.seen.has(locatorKey) || group.points.length >= RAW_DOCS_MAX_POINTS_PER_DOC) continue
+    group.seen.add(locatorKey)
+    group.points.push({ page, line, ord, excerpt: rawDocsExcerptOf(text, query) })
+  }
+  const ordered = [...groups.values()]
+  const hits: RawDocHit[] = ordered.slice(0, maxDocs).map(group => ({
+    id: group.id,
+    title: group.title,
+    format: group.format,
+    points: group.points,
+  }))
+  return {
+    documents: ordered.length,
+    occurrences,
+    truncated: ordered.length > hits.length || rows.length >= RAW_DOCS_MAX_SEARCH_ROWS,
+    hits,
+  }
+}
+
+function findRawDocsMatchingRows(db: DatabaseSync, needle: string): readonly Record<string, unknown>[] {
+  const trimmed = needle.trim()
+  if (trimmed === '') return []
+  const pattern = `%${trimmed.replace(/[\\%_]/g, match => `\\${match}`)}%`
+  return db.prepare(RAW_DOCS_SEARCH_SQL).all(pattern, RAW_DOCS_MAX_SEARCH_ROWS)
+}
+
+function rawDocsLineOf(style: unknown): number | null {
+  if (typeof style !== 'string' || style === '') return null
+  try {
+    const parsed: unknown = JSON.parse(style)
+    const line = typeof parsed === 'object' && parsed !== null ? (parsed as { line?: unknown }).line : undefined
+    return typeof line === 'number' && Number.isFinite(line) ? line : null
+  } catch {
+    return null
+  }
+}
+
+function rawDocsExcerptOf(text: string, needle: string): string {
+  const flattened = text.replace(/\s+/g, ' ').trim()
+  const target = needle.trim()
+  const at = target === '' ? -1 : flattened.indexOf(target)
+  const anchor = at < 0 ? 0 : at
+  const start = Math.max(0, anchor - RAW_DOCS_EXCERPT_BEFORE)
+  const end = Math.min(flattened.length, start + RAW_DOCS_EXCERPT_BEFORE + target.length + RAW_DOCS_EXCERPT_AFTER)
+  return `${start > 0 ? '…' : ''}${flattened.slice(start, end)}${end < flattened.length ? '…' : ''}`
 }
 
 // ── 纯工具函数(导出便于单测) ─────────────────────────────────────────────────
