@@ -1,0 +1,15 @@
+{
+  "version": "0.2.26",
+  "form": "super",
+  "capturedAt": "2026-12-15T06:22:07.409Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-domain-menu.webp": "30e71dfc3daf1a39964f4a0028e491f3c1154766a47ed85dd9baa6ce7f55af38"
+  },
+  "skipped": [],
+  "note": "隔离实例预置 workspaces/shots-admin/.eterna/memory.sqlite3(domain_registry: 部署/合同审查/知识库/周报写作)以展示主题标签菜单"
+}
