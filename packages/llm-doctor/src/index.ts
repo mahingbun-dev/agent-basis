@@ -211,6 +211,8 @@ export class LlmDoctorGateway extends TypertRemoteService {
   // receiver shadow 上读取即抛 "Cannot read private member"(probeModel 实测踩中)。
   readonly doctorCtx: DoctorContextLike
   checking: boolean = false
+  /** 进行中的体检轮次:health 端点/防抖复检/首检同时触发时复用同一轮。 */
+  inflightCheck: Promise<DoctorHealthReport> | undefined
   debounceTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(ctx: DoctorContextLike) {
@@ -240,14 +242,28 @@ export class LlmDoctorGateway extends TypertRemoteService {
     return this.resolveApiKey(apiKeyEnv)
   }
 
-  /** 体检 + 必要时自动适配写回。幂等:路径已存在时无动作。 */
+  /** 体检 + 必要时自动适配写回。幂等:路径已存在时无动作;并发调用复用同一轮。 */
   async checkNow(): Promise<DoctorHealthReport> {
+    if (this.inflightCheck !== undefined) return this.inflightCheck
+    this.checking = true
+    const run = this.performCheck()
+    this.inflightCheck = run
+    try {
+      return await run
+    } finally {
+      if (this.inflightCheck === run) this.inflightCheck = undefined
+      this.checking = false
+    }
+  }
+
+  /** 单轮体检执行体(由 {@link checkNow} 加并发守卫后调用)。 */
+  async performCheck(): Promise<DoctorHealthReport> {
     this.checkedAt = new Date().toISOString()
     const editor = resolveConfigEditor(this.doctorCtx)
     if (editor === undefined) {
       this.lastError = 'configEditor 服务缺席——只体检不写回'
       this.health = []
-      return this.report()
+      return this.buildReport()
     }
     try {
       const rows = readRows(editor)
@@ -256,7 +272,7 @@ export class LlmDoctorGateway extends TypertRemoteService {
         this.health = []
         this.routes = []
         this.lastError = undefined
-        return this.report()
+        return this.buildReport()
       }
       const providers = (row.override as { providers?: Record<string, ProviderRouteConfig> }).providers ?? {}
       this.routes = routesFromOverride(row.override)
@@ -295,7 +311,7 @@ export class LlmDoctorGateway extends TypertRemoteService {
       this.lastError = error instanceof Error ? error.message : String(error)
       console.error(`llm-doctor: 体检失败 — ${this.lastError}`)
     }
-    return this.report()
+    return this.buildReport()
   }
 
   /** 防抖复检(volatile-update 监听入口)。 */
@@ -315,8 +331,8 @@ export class LlmDoctorGateway extends TypertRemoteService {
     try { await run } finally { this.checking = false }
   }
 
-  /** SRC 端点:llmDoctor/health——逐路由体检报告(不写回)。 */
-  report(): DoctorHealthReport {
+  /** 当前体检快照(同步读,不发起探测;路由目录按当前配置刷新)。 */
+  buildReport(): DoctorHealthReport {
     // 路由目录每次按当前配置同步刷新(纯读):点开「测试」面板必须看到刚保存的
     // 模型清单,而不是挂载时或上一轮防抖复检的旧快照。
     const editor = resolveConfigEditor(this.doctorCtx)
@@ -332,6 +348,18 @@ export class LlmDoctorGateway extends TypertRemoteService {
       lastAutoFix: this.lastAutoFix,
       lastError: this.lastError,
     }
+  }
+
+  /**
+   * SRC 端点:llmDoctor/health——逐路由体检报告(每次展开面板先按当前配置复检)。
+   *
+   * 旧实现只返回 boot / volatile-update 时算好的缓存:启动期一次瞬时网络失败会让
+   * 「网关不可达」永久留在面板上(2026-12-15 用户反馈 OpenDesign 单模测试成功但
+   * 路径体检恒显示不可达)。复检幂等(路径已存在无动作;path-missing 才写回),
+   * 并发调用由 {@link checkNow} 复用同一轮。
+   */
+  async report(): Promise<DoctorHealthReport> {
+    return this.checkNow()
   }
 
   /** SRC 端点:llmDoctor/probe——逐模型连通性测试(真发极小补全)。 */
