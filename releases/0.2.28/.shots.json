@@ -1,0 +1,15 @@
+{
+  "version": "0.2.28",
+  "form": "super",
+  "capturedAt": "2026-12-15T08:45:16.423Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-domain-menu-upward.webp": "a013b15513afacd40da6d94adee3c34f3fcb29279e13aa644708a9d88ad83bcb"
+  },
+  "skipped": [],
+  "note": "隔离实例预置 20 个主题后真拍；另在会话页贴底输入框布局验证菜单 rect top=570 bottom=826 < innerH 900"
+}
