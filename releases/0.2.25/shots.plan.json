@@ -1,0 +1,61 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "health-recheck",
+      "file": "01-health-recheck.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "selector": "button[aria-label=\"偏好设置\"]"
+          }
+        },
+        {
+          "waitForText": "模型"
+        },
+        {
+          "click": {
+            "text": "模型",
+            "exact": true
+          }
+        },
+        {
+          "waitForText": "OpenDesign（Go 套餐）",
+          "timeout": 20000
+        },
+        {
+          "waitMs": 1400
+        },
+        {
+          "evalJs": "(() => { const card = [...document.querySelectorAll('li')].find(li => (li.textContent || '').includes('OpenDesign（Go 套餐）')); const btn = card?.querySelector('[data-bdoc-toggle]'); if (!btn) return JSON.stringify({ state: 'no-toggle' }); btn.click(); return JSON.stringify({ state: 'toggled' }) })()"
+        },
+        {
+          "waitFor": "[data-bdoc-root]",
+          "timeout": 10000
+        },
+        {
+          "waitMs": 1800
+        },
+        {
+          "evalJs": "(() => { const root = document.querySelector('[data-bdoc-root]'); root?.scrollIntoView({ block: 'center' }); const chip = root?.querySelector('[data-bdoc-health]'); const rows = [...(root?.querySelectorAll('[data-bdoc-row]') ?? [])]; return JSON.stringify({ chip: chip?.textContent, rows: rows.length }) })()"
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    }
+  ]
+}
