@@ -1,0 +1,48 @@
+{
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "scenes": [
+    {
+      "id": "domain-menu-upward",
+      "file": "01-domain-menu-upward.webp",
+      "steps": [
+        {
+          "goto": "/"
+        },
+        {
+          "waitFor": "[data-eterna-access-role]",
+          "timeout": 30000
+        },
+        {
+          "waitMs": 1200
+        },
+        {
+          "closeReleaseNotes": true
+        },
+        {
+          "click": {
+            "text": "新会话",
+            "exact": true
+          }
+        },
+        {
+          "waitFor": "[data-eterna-memory=\"domain-toggle\"]",
+          "timeout": 15000
+        },
+        {
+          "waitMs": 2200
+        },
+        {
+          "click": {
+            "selector": "[data-eterna-memory=\"domain-toggle\"]"
+          }
+        },
+        {
+          "waitMs": 900
+        }
+      ]
+    }
+  ]
+}
