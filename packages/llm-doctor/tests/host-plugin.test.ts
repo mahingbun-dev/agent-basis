@@ -127,7 +127,7 @@ describe('checkNow 自动适配流程', () => {
     const gateway = new LlmDoctorGateway(ctxWithEditor(face))
     gateway.fetchImpl = fakeFetch
     await gateway.checkNow()
-    expect(gateway.report().routes[0]?.models).toEqual(['deepseek-flash'])
+    expect((await gateway.report()).routes[0]?.models).toEqual(['deepseek-flash'])
     rows[0]!.override = {
       providers: {
         mimo: {
@@ -138,8 +138,34 @@ describe('checkNow 自动适配流程', () => {
         },
       },
     }
-    const report = gateway.report()
+    const report = await gateway.report()
     expect(report.routes[0]?.models).toEqual(['deepseek-flash', 'mimo-v2.6-pro'])
+  })
+  it('health 每次重新探测:瞬时不可达恢复后不再永久显示 unreachable', async () => {
+    // 2026-12-15 用户反馈:OpenDesign 模型测试成功,但路径体检一直挂「网关不可达」。
+    // 旧实现 health 只返回 boot 时缓存的体检结果,启动期一次瞬时网络失败会永久残留;
+    // 现改为每次 health 端点都重新探测。
+    let failing = true
+    const fakeFetch: FetchLike = async (url) => {
+      if (failing && url.includes('open-design')) throw new TypeError('fetch failed')
+      return new Response('', { status: 405 })
+    }
+    const override = {
+      providers: {
+        opendesign: { api: 'anthropic-messages', baseURL: 'https://amr-link.open-design.ai' },
+        mimo: { api: 'anthropic-messages', baseURL: 'http://gw.test/v1' },
+      },
+    }
+    const { face } = fakeEditor([{ id: PI_AI_ENTRY_ID, override }])
+    const gateway = new LlmDoctorGateway(ctxWithEditor(face))
+    gateway.fetchImpl = fakeFetch
+    const first = await gateway.report()
+    expect(first.health.find(entry => entry.provider === 'opendesign')?.verdict).toBe('unreachable')
+    expect(first.health.find(entry => entry.provider === 'mimo')?.verdict).toBe('ok')
+    failing = false
+    const second = await gateway.report()
+    expect(second.health.find(entry => entry.provider === 'opendesign')?.verdict).toBe('ok')
+    expect(second.health.find(entry => entry.provider === 'opendesign')?.ok).toBe(true)
   })
 })
 

@@ -1,0 +1,14 @@
+{
+  "version": "0.2.25",
+  "form": "base",
+  "capturedAt": "2026-12-15T02:33:27.367Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "theme": "light",
+  "files": {
+    "01-health-recheck.webp": "0708bcd04e96abacb4dfff4082976caacff6d3418375eabcd781f90e56104ff7"
+  },
+  "skipped": []
+}

@@ -30,23 +30,28 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
   const ownerProvider = props.provider?.provider ?? ''
   const [expanded, setExpanded] = useState(false)
   const [health, setHealth] = useState<HealthReport>()
+  const [refreshing, setRefreshing] = useState(false)
   const [failed, setFailed] = useState<string | undefined>()
   const [states, setStates] = useState<Record<string, ModelState>>({})
   const hostRef = useRef<HTMLDivElement | null>(null)
+  /** 体检请求序号:折叠/重复展开时丢弃过期响应(只认最后一次请求)。 */
+  const healthRequest = useRef(0)
   /** 折叠态下 host 不渲染内容,但切换引用必须存活——经 ref 中转。 */
   const toggleRef = useRef<() => void>(() => {})
   toggleRef.current = () => { setExpanded(value => !value) }
 
   /**
-   * 拉取最新体检报告(含路由模型目录)。原先只在挂载时拉一次:设置页保存
-   * 模型清单后服务端路由已变,浏览器仍留着挂载时快照,展开「测试」面板看到
-   * 的模型列表不更新(2026-12-15 用户反馈)。改为每次展开都重新拉取。
+   * 拉取最新体检报告(含路由模型目录与路径复检)。每次展开面板都重新拉取:
+   * 服务端 health 端点会按当前配置重新探测路径+重建目录,不再返回挂载或启动时
+   * 的旧缓存(2026-12-15 用户反馈:模型清单旧、OpenDesign 路径体检恒显示不可达)。
    */
   const loadHealth = useCallback((): (() => void) => {
     if (ctx === undefined) return () => {}
-    let alive = true
+    const request = ++healthRequest.current
+    setRefreshing(true)
     void ctx.callDoctor('llmDoctor/health').then((result) => {
-      if (!alive) return
+      if (request !== healthRequest.current) return
+      setRefreshing(false)
       if (result.ok && typeof result.value === 'object' && result.value !== null) {
         setHealth(result.value as HealthReport)
         setFailed(undefined)
@@ -54,10 +59,10 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
         setFailed(result.message ?? '诊断服务不可达')
       }
     })
-    return () => { alive = false }
+    return () => { if (request === healthRequest.current) healthRequest.current += 1 }
   }, [ctx])
 
-  // 展开即重取:保存模型清单后不用刷新整页,点「测试」展开就是当前目录。
+  // 展开即重取:保存模型清单后不用刷新整页,点「测试」展开就是当前目录与新体检。
   useEffect(() => {
     if (!expanded) return
     return loadHealth()
@@ -72,6 +77,9 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
         if (ping.ok === true) {
           const okState: ModelState = { status: 'ok', ...(ping.latencyMs !== undefined ? { latencyMs: ping.latencyMs } : {}), ...(ping.preview !== undefined && ping.preview !== '' ? { preview: ping.preview } : {}) }
           setStates((prev) => ({ ...prev, [model]: okState }))
+          // 模型请求成功即证明网关与端点路径可达:若路径体检仍挂着「不可达」
+          // (单次探测瞬失残留),顺手复检一次把 chip 纠正回来。
+          if (health?.health?.find((entry) => entry.provider === ownerProvider)?.verdict === 'unreachable') loadHealth()
         } else {
           setStates((prev) => ({ ...prev, [model]: { status: 'fail', error: ping.error ?? '失败' } }))
         }
@@ -79,7 +87,7 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
         setStates((prev) => ({ ...prev, [model]: { status: 'fail', error: result.message ?? 'RPC 失败' } }))
       }
     })
-  }, [ctx, ownerProvider])
+  }, [ctx, ownerProvider, health, loadHealth])
 
   // 「测试」按钮插入卡片头部「编辑」隔壁:克隆编辑按钮节点(继承原生样式)换
   // 文案,点击经 toggleRef 切换面板。React 重渲染可能丢弃插入节点——每次渲染
@@ -120,7 +128,8 @@ export function DoctorStrip(props: CardOwnerProps & { slotCtx?: DoctorClientCont
   if (ctx === undefined) return null
   const route = health?.routes?.find((entry) => entry.provider === ownerProvider)
   const routeHealth = health?.health?.find((entry) => entry.provider === ownerProvider)
-  const chip = healthView(routeHealth?.verdict)
+  // 复检进行中显示「体检中…」,避免旧缓存里的「网关不可达」在等待期间继续误导。
+  const chip = refreshing || health === undefined ? healthView(undefined) : healthView(routeHealth?.verdict)
   const fixes = health?.lastAutoFix?.filter((fix) => fix.provider === ownerProvider) ?? []
   const models = route?.models ?? []
 

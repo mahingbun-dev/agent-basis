@@ -19,8 +19,12 @@ export const API_ENDPOINT_PATHS: Readonly<Record<string, string>> = {
   'anthropic-messages': 'v1/messages',
 } as const
 
-/** 探测超时(路径存在性 GET;毫秒)。 */
-export const PROBE_TIMEOUT_MS = 3500
+/**
+ * 探测超时(路径存在性 GET;毫秒)。原 3500ms 对跨境网关偶发慢连接偏紧
+ * (2026-12-15 OpenDesign 启动期一次探测超时被误判为网关不可达),抬到 6000ms;
+ * health 端点已改为并发探测,单轮最坏耗时不再随路由数线性放大。
+ */
+export const PROBE_TIMEOUT_MS = 6000
 /** 连通性测试超时(真实模型调用;毫秒)。 */
 export const PING_TIMEOUT_MS = 12000
 
@@ -154,12 +158,18 @@ export type NormalizeResult = NormalizeOutcome & { next: { providers: Record<str
 
 export async function normalizeConfig(config: ConfigWithProviders, fetchImpl: FetchLike): Promise<NormalizeResult> {
   const providers = config.providers ?? {}
+  // 逐路由并发探测:health 端点每次展开面板都会复检,串行会把每条路由的
+  // 超时窗口叠加成 N×PROBE_TIMEOUT_MS;结果仍按配置条目顺序返回。
+  const entries = await Promise.all(Object.entries(providers).map(async ([provider, route]) => ({
+    provider,
+    route,
+    result: await checkRoute(provider, route, fetchImpl),
+  })))
   const health: RouteHealth[] = []
   const fixes: AutoFixRecord[] = []
   const nextProviders: Record<string, ProviderRouteConfig> = {}
   let changed = false
-  for (const [provider, route] of Object.entries(providers)) {
-    const result = await checkRoute(provider, route, fetchImpl)
+  for (const { provider, route, result } of entries) {
     health.push(result)
     if (result.verdict === 'path-missing' && result.suggestedBaseURL !== undefined) {
       nextProviders[provider] = { ...route, baseURL: result.suggestedBaseURL }
