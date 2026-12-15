@@ -220,8 +220,8 @@ describe('stub 导入', () => {
 })
 
 describe('端点契约 pin(access 守卫按此合并)', () => {
-  it('18 方法:endpoint=eternaKnowledgeAdmin/<m>、guard=/api/knowledgeAdmin/<m>、wireKey=args', () => {
-    expect(KNOWLEDGE_ADMIN_METHOD_SPECS).toHaveLength(18)
+  it('20 方法:endpoint=eternaKnowledgeAdmin/<m>、guard=/api/knowledgeAdmin/<m>、wireKey=args', () => {
+    expect(KNOWLEDGE_ADMIN_METHOD_SPECS).toHaveLength(20)
     for (const spec of KNOWLEDGE_ADMIN_METHOD_SPECS) {
       expect(spec.endpoint).toBe(`eternaKnowledgeAdmin/${spec.method}`)
       expect(spec.guarded).toBe(`/api/knowledgeAdmin/${spec.method}`)
@@ -231,7 +231,7 @@ describe('端点契约 pin(access 守卫按此合并)', () => {
     expect(KNOWLEDGE_ADMIN_METHOD_SPECS.map(spec => spec.method)).toEqual([
       'listAccounts', 'overview', 'listDocs', 'readDoc', 'saveDoc', 'deprecateDoc', 'undoDeprecate',
       'listProposals', 'reviewProposal', 'discardProposal', 'search', 'ask', 'importMarkdown', 'importRepo',
-      'listMembers', 'setMember', 'listAudit', 'testSource',
+      'listMembers', 'setMember', 'listAudit', 'testSource', 'listRawDocs', 'searchRawDocs',
     ])
     expect(KNOWLEDGE_ADMIN_METHOD_SPECS.find(spec => spec.method === 'undoDeprecate')?.mutating).toBe(true)
   })
@@ -250,7 +250,7 @@ describe('路由面 & 工具面契约', () => {
     const service = new KnowledgeAdminService(rig.deps())
     const face = new KnowledgeAdminRouteFace(service, { id: 'eternaKnowledgeAdmin', methods: KNOWLEDGE_ADMIN_METHODS })
     try {
-      expect(face.methods).toHaveLength(18)
+      expect(face.methods).toHaveLength(20)
       const unknown = await face.call('nope', {}, userCaller('alice'))
       expect(unknown.ok).toBe(false)
       if (!unknown.ok) expect(unknown.code).toBe('invalid')

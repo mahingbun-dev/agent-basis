@@ -3,7 +3,7 @@
  *
  * ## 一个插件,三张脸
  * 1. **Remote 网关**(`EternaKnowledgeAdminGateway extends TypertRemoteService`):
- *    `eternaKnowledgeAdmin/<method>` × 18(Agent/SRC 模式调用面)。
+ *    `eternaKnowledgeAdmin/<method>` × 20(Agent/SRC 模式调用面)。
  *    端点清单直接由 `KNOWLEDGE_ADMIN_METHOD_SPECS` 派生 —— 加方法只改 types.ts。
  * 2. **路由面**(`KnowledgeAdminRouteFace`):`ctx.provide('eterna-knowledge-admin', face)`,
  *    access 守卫按 `/api/knowledgeAdmin/<method>` 取它(合并片段见 README)。
@@ -43,10 +43,11 @@ import type {
   AskArgs, AskValue, DeprecateDocArgs, DeprecateDocValue, DiscardProposalArgs, DiscardProposalValue,
   ImportMarkdownArgs, ImportMarkdownValue, ImportRepoArgs, ImportRepoValue, KnowledgeAdminCaller,
   KnowledgeResult, ListAccountsArgs, ListAccountsValue, ListAuditArgs, ListAuditValue, ListDocsArgs,
-  ListDocsValue, ListMembersArgs, ListMembersValue, ListProposalsArgs, ListProposalsValue, OverviewArgs,
+  ListDocsValue, ListMembersArgs, ListMembersValue, ListProposalsArgs, ListProposalsValue, ListRawDocsArgs,
+  ListRawDocsValue, OverviewArgs,
   OverviewValue, ReadDocArgs, ReadDocValue, ReviewProposalArgs, ReviewProposalValue, SaveDocArgs,
-  SaveDocValue, SearchArgs, SearchValue, SetMemberArgs, SetMemberValue, TestSourceArgs, TestSourceValue,
-  UndoDeprecateArgs, UndoDeprecateValue,
+  SaveDocValue, SearchArgs, SearchRawDocsArgs, SearchRawDocsValue, SearchValue, SetMemberArgs, SetMemberValue,
+  TestSourceArgs, TestSourceValue, UndoDeprecateArgs, UndoDeprecateValue,
 } from './types.ts'
 
 /** 手工施加 @Remote 装饰器(panel 同款:初始化器在接收者原型上落 typertRemote marker)。 */
@@ -67,7 +68,7 @@ function applyRemoteMarker(prototype: object, method: string, name: string): voi
 }
 
 /**
- * Typert Remote 网关(SRC 模式的 18 个端点)。
+ * Typert Remote 网关(SRC 模式的 20 个端点)。
  *
  * 身份语义:**网关通道的调用者恒为本地单用户**(`human:false`) —— 浏览器不使用它
  * (浏览器走 access 守卫 → 路由面);网关通道给 Agent/SRC 场景,故按 {@link LOCAL_CALLER}
@@ -97,7 +98,7 @@ export class EternaKnowledgeAdminGateway extends TypertRemoteService {
     return this.#service
   }
 
-  // ── 18 个 Remote 方法(逐个转发 service;gateway caller = LOCAL_CALLER) ──────────
+  // ── 20 个 Remote 方法(逐个转发 service;gateway caller = LOCAL_CALLER) ──────────
 
   async listAccounts(args: ListAccountsArgs = {}): Promise<KnowledgeResult<ListAccountsValue>> {
     return await this.#service.listAccounts(LOCAL_CALLER, args)
@@ -171,6 +172,14 @@ export class EternaKnowledgeAdminGateway extends TypertRemoteService {
     return await this.#service.testSource(LOCAL_CALLER, args)
   }
 
+  async listRawDocs(args: ListRawDocsArgs = {}): Promise<KnowledgeResult<ListRawDocsValue>> {
+    return await this.#service.listRawDocs(this.#caller(args.account), args)
+  }
+
+  async searchRawDocs(args: SearchRawDocsArgs): Promise<KnowledgeResult<SearchRawDocsValue>> {
+    return await this.#service.searchRawDocs(this.#caller(args.account), args)
+  }
+
   /**
    * 网关通道的调用者投影(恒本地单用户、非真人)。`args.account` 由服务面 `#sanitize`
    * 按 admin 语义处理(空 → 全局 `*`);这里不再自行收窄,避免与路由面口径漂移。
@@ -180,7 +189,7 @@ export class EternaKnowledgeAdminGateway extends TypertRemoteService {
   }
 }
 
-// 网关 18 端点 marker(SRC 模式描述符由此派生;端点名 = eternaKnowledgeAdmin/<method>)
+// 网关 20 端点 marker(SRC 模式描述符由此派生;端点名 = eternaKnowledgeAdmin/<method>)
 for (const spec of KNOWLEDGE_ADMIN_METHOD_SPECS) {
   applyRemoteMarker(EternaKnowledgeAdminGateway.prototype, spec.method, spec.method)
 }

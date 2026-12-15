@@ -37,6 +37,7 @@ export type IconName =
   | 'memory'
   | 'bookmark'
   | 'knowledge'
+  | 'document'
   | 'domain'
   | 'log'
   | 'bell'
@@ -207,6 +208,12 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
     { tag: 'circle', attrs: { cx: 8.2, cy: 12.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
     { tag: 'circle', attrs: { cx: 12, cy: 12.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
     { tag: 'circle', attrs: { cx: 15.8, cy: 12.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+  ],
+  /* 文档库:折角文档 + 两行正文(与原始文档页图标同形;24 网格 / 1.6 描边)。 */
+  document: [
+    { tag: 'path', attrs: { d: 'M6 3.5h8.2L19 8.3V20.5H6z' } },
+    { tag: 'path', attrs: { d: 'M14 3.5v5h5' } },
+    { tag: 'path', attrs: { d: 'M9.2 12h6M9.2 15.5h4' } },
   ],
   /* 工作台日志监控(38 号 T10;原型 03 五视图内联 SVG 落库提案,iconography §6)。 */
   log: [

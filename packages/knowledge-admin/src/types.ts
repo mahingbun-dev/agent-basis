@@ -8,7 +8,7 @@
  * ## 端点命名(两面一致,改这里即两面同时生效)
  * - Typert 网关方法名:`eternaKnowledgeAdmin/<method>`(服务 key = `eternaKnowledgeAdmin`);
  * - access 守卫路径:`/api/knowledgeAdmin/<method>`(cookie 身份在守卫,见 README「接入 access 守卫」);
- * - 方法清单见 {@link KnowledgeAdminMethod}(18 个)。
+ * - 方法清单见 {@link KnowledgeAdminMethod}(20 个)。
  *
  * ## 统一封套
  * 每个方法返回 {@link KnowledgeResult} 封套:`{ ok: true, value } | { ok: false, code, message }`。
@@ -90,7 +90,7 @@ export type KnowledgeAdminErrorCode =
   /** 其余未分类失败(实现细节在 message 里,绝不回显令牌)。 */
   | 'internal'
 
-/** 统一返回封套(全部 18 个方法同形)。 */
+/** 统一返回封套(全部 20 个方法同形)。 */
 export type KnowledgeResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly code: KnowledgeAdminErrorCode; readonly message: string }
@@ -279,6 +279,77 @@ export interface ListDocsArgs {
 }
 
 export type ListDocsValue = KnowledgeAdminPage<KnowledgeAdminDocSummary>
+
+/** 文档库(原始文档):knowledge-reader 库内单份文档的只读投影。 */
+export interface RawDocSummary {
+  readonly id: number
+  readonly title: string
+  readonly format: string
+  readonly pages: number | null
+  readonly blocks: number
+  readonly chars: number
+  readonly anchors: number
+  readonly imported_at: string | null
+}
+
+/** 文档库总量(只读计数)。 */
+export interface RawDocsTotals {
+  readonly documents: number
+  readonly blocks: number
+  readonly anchors: number
+}
+
+/** `listRawDocs` 入参(分页;`account` 缺省按调用者身份解析)。 */
+export interface ListRawDocsArgs {
+  readonly account?: string | undefined
+  readonly limit?: number | undefined
+  readonly offset?: number | undefined
+}
+
+/** `listRawDocs` 返回值(文档清单 + 库是否存在 + 总量)。 */
+export interface ListRawDocsValue extends KnowledgeAdminPage<RawDocSummary> {
+  readonly account: string
+  readonly global: boolean
+  /** 账号原始文档库文件是否存在且可读(未安装 knowledge-reader / 未导入 → false)。 */
+  readonly available: boolean
+  readonly database_path: string | null
+  readonly totals: RawDocsTotals
+}
+
+/** 文档库检索命中点(按页/行/块定位,附原文摘录)。 */
+export interface RawDocHitPoint {
+  readonly page: number | null
+  readonly line: number | null
+  readonly ord: number
+  readonly excerpt: string
+}
+
+/** 文档库检索命中分组(按文档聚合)。 */
+export interface RawDocHit {
+  readonly id: number
+  readonly title: string
+  readonly format: string
+  readonly points: readonly RawDocHitPoint[]
+}
+
+/** `searchRawDocs` 入参。 */
+export interface SearchRawDocsArgs {
+  readonly account?: string | undefined
+  readonly query: string
+  readonly limit?: number | undefined
+}
+
+/** `searchRawDocs` 返回值(只读原文命中)。 */
+export interface SearchRawDocsValue {
+  readonly account: string
+  readonly global: boolean
+  readonly available: boolean
+  readonly query: string
+  readonly documents: number
+  readonly occurrences: number
+  readonly truncated: boolean
+  readonly hits: readonly RawDocHit[]
+}
 
 /** `readDoc` 入参。 */
 export interface ReadDocArgs {
@@ -569,7 +640,7 @@ export interface TestSourceValue {
 // 方法名 union + 端点表(守卫与 client 都照这张表走)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 18 个方法名(顺序即 README 契约表顺序)。 */
+/** 20 个方法名(顺序即 README 契约表顺序)。 */
 export type KnowledgeAdminMethod =
   | 'listAccounts'
   | 'overview'
@@ -589,6 +660,8 @@ export type KnowledgeAdminMethod =
   | 'setMember'
   | 'listAudit'
   | 'testSource'
+  | 'listRawDocs'
+  | 'searchRawDocs'
 
 /** 方法名 → 元数据(守卫合并表 + client 路由表单一来源)。 */
 export interface KnowledgeAdminMethodSpec<Args, Value> {
@@ -629,6 +702,8 @@ export interface KnowledgeAdminMethodMap {
   readonly setMember: MethodEntry<SetMemberArgs, SetMemberValue, true, false>
   readonly listAudit: MethodEntry<ListAuditArgs, ListAuditValue, false, false>
   readonly testSource: MethodEntry<TestSourceArgs, TestSourceValue, false, false>
+  readonly listRawDocs: MethodEntry<ListRawDocsArgs, ListRawDocsValue, false, false>
+  readonly searchRawDocs: MethodEntry<SearchRawDocsArgs, SearchRawDocsValue, false, false>
 }
 
 /** 方法表条目形态(args/value 型别 + 是否写面;字面量布尔保持 MethodSpec 消费口径)。 */
@@ -669,6 +744,8 @@ export const KNOWLEDGE_ADMIN_METHOD_SPECS: readonly {
     setMember: { mutating: true, adminOnly: false },
     listAudit: { mutating: false, adminOnly: false },
     testSource: { mutating: false, adminOnly: false },
+    listRawDocs: { mutating: false, adminOnly: false },
+    searchRawDocs: { mutating: false, adminOnly: false },
   }) as readonly (readonly [KnowledgeAdminMethod, { mutating: boolean; adminOnly: boolean }])[])
 ).map(([method, flags]) => ({
   method,
@@ -746,4 +823,6 @@ export interface KnowledgeAdminClientContext {
   readonly setMember: (args: SetMemberArgs) => Promise<KnowledgeResult<SetMemberValue>>
   readonly listAudit: (args: ListAuditArgs) => Promise<KnowledgeResult<ListAuditValue>>
   readonly testSource: (args: TestSourceArgs) => Promise<KnowledgeResult<TestSourceValue>>
+  readonly listRawDocs: (args: ListRawDocsArgs) => Promise<KnowledgeResult<ListRawDocsValue>>
+  readonly searchRawDocs: (args: SearchRawDocsArgs) => Promise<KnowledgeResult<SearchRawDocsValue>>
 }
