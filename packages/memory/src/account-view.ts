@@ -230,7 +230,11 @@ function readPortraitView(portraitPath: string): MemoryAccountView['portrait'] {
   }
 }
 
-/** 域浏览投影(registry 全量 + 每域待审数;防御旧库缺表/缺列)。 */
+/**
+ * 域浏览投影(registry 全量 + 每域待审/已生效计数;防御旧库缺表/缺列)。
+ * 2026-12-15 修复:域注册表按账号分库后账号库可能尚未回填/旧库无表——从
+ * memory_entity.domain_key 派生兜底(memoryCount 不再信任恒 0 的废弃列)。
+ */
 function readDomainBrowse(db: DatabaseSync): MemoryAccountView['domains'] {
   let rows: unknown[] = []
   try {
@@ -239,7 +243,7 @@ function readDomainBrowse(db: DatabaseSync): MemoryAccountView['domains'] {
       + ' FROM domain_registry ORDER BY (registered IS NULL), COALESCE(last_used_at, created_at) DESC, domain_key ASC',
     ).all()
   } catch {
-    return []
+    rows = [] // 账号库无 domain_registry 表(旧库/未回填):走记忆派生兜底
   }
   const pendingByDomain = new Map<string, number>()
   try {
@@ -256,7 +260,26 @@ function readDomainBrowse(db: DatabaseSync): MemoryAccountView['domains'] {
   } catch {
     // 旧库无 review_state 列:待审数留 0
   }
+  const liveByDomain = new Map<string, number>()
+  const sessionsByDomain = new Map<string, number>()
+  const lastAtByDomain = new Map<string, number>()
+  try {
+    for (const row of db.prepare(`
+      SELECT domain_key, COUNT(*) AS c, COUNT(DISTINCT origin_session_id) AS sessions, MAX(updated_at) AS last_at
+      FROM memory_entity WHERE invalid_at IS NULL AND review_state = 'approved'
+      AND scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default' GROUP BY domain_key
+    `).all()) {
+      const record = row as { domain_key?: unknown; c?: unknown; sessions?: unknown; last_at?: unknown }
+      if (typeof record.domain_key !== 'string') continue
+      if (typeof record.c === 'number') liveByDomain.set(record.domain_key, record.c)
+      if (typeof record.sessions === 'number') sessionsByDomain.set(record.domain_key, record.sessions)
+      if (typeof record.last_at === 'number') lastAtByDomain.set(record.domain_key, record.last_at)
+    }
+  } catch {
+    // 旧 schema:liveByDomain 留空,退回 registry.memory_count
+  }
   const views: MemoryAccountView['domains'] = []
+  const seen = new Set<string>()
   for (const row of rows) {
     const record = row as {
       domain_key?: unknown
@@ -268,17 +291,54 @@ function readDomainBrowse(db: DatabaseSync): MemoryAccountView['domains'] {
       last_used_at?: unknown
     }
     if (typeof record.domain_key !== 'string' || typeof record.label !== 'string') continue
+    seen.add(record.domain_key)
+    const rawMemoryCount = typeof record.memory_count === 'number' ? record.memory_count : 0
     views.push({
       domainKey: record.domain_key,
       label: record.label,
       source: typeof record.source === 'string' ? record.source : 'free',
       registered: typeof record.registered === 'number' ? record.registered : null,
       sessionCount: typeof record.session_count === 'number' ? record.session_count : 0,
-      memoryCount: typeof record.memory_count === 'number' ? record.memory_count : 0,
-      lastUsedAt: typeof record.last_used_at === 'number' ? record.last_used_at : null,
+      memoryCount: liveByDomain.get(record.domain_key) ?? rawMemoryCount,
+      lastUsedAt: typeof record.last_used_at === 'number'
+        ? record.last_used_at
+        : (lastAtByDomain.get(record.domain_key) ?? null),
       pendingCount: pendingByDomain.get(record.domain_key) ?? 0,
     })
   }
+  let derivedRows: Record<string, unknown>[] = []
+  try {
+    derivedRows = db.prepare(`
+      SELECT domain_key, MIN(created_at) AS first_at, MAX(updated_at) AS last_at
+      FROM memory_entity WHERE scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default'
+      AND invalid_at IS NULL GROUP BY domain_key
+    `).all()
+  } catch {
+    derivedRows = []
+  }
+  for (const row of derivedRows) {
+    const key = typeof row['domain_key'] === 'string' ? row['domain_key'] : ''
+    if (key.length === 0 || seen.has(key)) continue
+    seen.add(key)
+    const lastAt = typeof row['last_at'] === 'number' ? row['last_at'] : null
+    views.push({
+      domainKey: key,
+      label: key,
+      source: 'free',
+      registered: lastAt ?? 1,
+      sessionCount: sessionsByDomain.get(key) ?? 0,
+      memoryCount: liveByDomain.get(key) ?? 0,
+      lastUsedAt: lastAt,
+      pendingCount: pendingByDomain.get(key) ?? 0,
+    })
+  }
+  views.sort((a, b) => {
+    if ((a.registered === null) !== (b.registered === null)) return a.registered === null ? 1 : -1
+    const left = a.lastUsedAt ?? a.registered ?? 0
+    const right = b.lastUsedAt ?? b.registered ?? 0
+    if (left !== right) return right - left
+    return a.domainKey < b.domainKey ? -1 : a.domainKey > b.domainKey ? 1 : 0
+  })
   return views
 }
 

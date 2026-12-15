@@ -181,6 +181,14 @@ export interface DistillReportSectionProps {
   readonly connection: ConnectionRpc
 }
 
+/**
+ * Typert 网关 args 载荷:带参端点签名均为 (payload) → 必须包一层 payload;
+ * 零参端点(view/report/candidates/run)只能传空 args。导出纯函数供单测钉住契约。
+ */
+export function distillRpcArgs(payload?: unknown): { payload?: unknown } {
+  return payload === undefined ? {} : { payload }
+}
+
 /** 侧栏「插件」页「全局蒸馏」页签(admin 内容;403 → 无权文案)。 */
 export function DistillReportSection(props: DistillReportSectionProps): React.JSX.Element {
   const { t, connection } = props
@@ -196,8 +204,8 @@ export function DistillReportSection(props: DistillReportSectionProps): React.JS
    *  而不是把 forbidden 静默吞成空表(前者是「看到空 admin 界面」的既有缺陷)。 */
   const [denied, setDenied] = useState(false)
 
-  const call = useCallback(async (endpoint: string, payload: unknown): Promise<unknown> => {
-    const result = await connection.rpc.call('/api', endpoint, { args: payload })
+  const call = useCallback(async (endpoint: string, payload?: unknown): Promise<unknown> => {
+    const result = await connection.rpc.call('/api', endpoint, { args: distillRpcArgs(payload) })
     if (!result.ok) throw new Error(result.error?.message ?? t('distillActionFailed'))
     return result.value
   }, [connection, t])
@@ -205,9 +213,9 @@ export function DistillReportSection(props: DistillReportSectionProps): React.JS
   const load = useCallback(async (): Promise<void> => {
     try {
       const [viewValue, reportValue, candidatesValue] = await Promise.all([
-        call(MEMORY_DISTILL_VIEW_ENDPOINT, {}) as Promise<MemoryDistillViewData>,
-        call(MEMORY_DISTILL_REPORT_ENDPOINT, {}) as Promise<{ ok: true; report: DistillReportView | null } | MemoryStateErrorLike>,
-        call(MEMORY_DISTILL_CANDIDATES_ENDPOINT, {}) as Promise<{ ok: true; candidates: readonly { meta: DistillCandidateMetaView; ledgerStatus: string }[] } | MemoryStateErrorLike>,
+        call(MEMORY_DISTILL_VIEW_ENDPOINT) as Promise<MemoryDistillViewData>,
+        call(MEMORY_DISTILL_REPORT_ENDPOINT) as Promise<{ ok: true; report: DistillReportView | null } | MemoryStateErrorLike>,
+        call(MEMORY_DISTILL_CANDIDATES_ENDPOINT) as Promise<{ ok: true; candidates: readonly { meta: DistillCandidateMetaView; ledgerStatus: string }[] } | MemoryStateErrorLike>,
       ])
       setView(viewValue)
       setReport(reportValue.ok === true ? reportValue.report : null)
@@ -232,7 +240,7 @@ export function DistillReportSection(props: DistillReportSectionProps): React.JS
     return () => { alive = false }
   }, [load])
 
-  const act = async (endpoint: string, payload: unknown, doneText: string): Promise<void> => {
+  const act = async (endpoint: string, payload: unknown | undefined, doneText: string): Promise<void> => {
     if (busy) return
     setBusy(true)
     setFeedback({ ok: null, text: '' })
@@ -314,7 +322,7 @@ export function DistillReportSection(props: DistillReportSectionProps): React.JS
           )}
         <div className="em-row" style={{ marginTop: 'var(--et-space-3)' }}>
           <button type="button" className="em-btn" disabled={busy}
-            onClick={() => { void act(MEMORY_DISTILL_RUN_ENDPOINT, {}, tr('distillActionDone')) }}>
+            onClick={() => { void act(MEMORY_DISTILL_RUN_ENDPOINT, undefined, tr('distillActionDone')) }}>
             <Icon name="check" size={12} />{busy ? tr('distillRunning') : tr('distillRunNow')}
           </button>
           <button type="button" className="em-btn ghost" disabled={busy} onClick={() => { void load() }}>

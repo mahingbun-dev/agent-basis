@@ -15,9 +15,9 @@ import {
 import {
   CSS as DISTILL_CSS, DISTILL_LOCALES, MEMORY_DISTILL_CANDIDATES_ENDPOINT, MEMORY_DISTILL_ENABLE_ENDPOINT,
   MEMORY_DISTILL_RELEASE_ENDPOINT, MEMORY_DISTILL_REJECT_ENDPOINT, MEMORY_DISTILL_REPORT_ENDPOINT,
-  MEMORY_DISTILL_RUN_ENDPOINT, MEMORY_DISTILL_TAB_ID,
+  MEMORY_DISTILL_RUN_ENDPOINT, MEMORY_DISTILL_TAB_ID, distillRpcArgs,
 } from '../src/client/distill-report.tsx'
-import { domainChipLabel, registeredDomainsOf } from '../src/client/domain-chip.tsx'
+import { domainChipLabel, registeredDomainsOf, selectDomainRpcArgs, sessionDomainRpcArgs } from '../src/client/domain-chip.tsx'
 import {
   clearCorrectionPrefill, isMemoryCorrectionPrefill, MEMORY_CORRECTION_BRIDGE_KEY,
   MEMORY_CORRECTION_EVENT, setCorrectionPrefill, takeCorrectionPrefill,
@@ -97,6 +97,15 @@ describe('域 chip 纯逻辑(T12-③)', () => {
       { domainKey: 'review', label: '合同审查', registered: null },
     ]
     expect(registeredDomainsOf(domains).map(item => item.domainKey)).toEqual(['deploy'])
+  })
+
+  it('RPC 载荷按 Typert 形参名包 payload 字段(裸 sessionId/裸 id 会被 gateway/arguments-invalid 拒)', () => {
+    expect(sessionDomainRpcArgs('s1')).toEqual({ payload: { sessionId: 's1' } })
+    expect(selectDomainRpcArgs('s1', 'deploy')).toEqual({ payload: { sessionId: 's1', domainKey: 'deploy' } })
+    expect(selectDomainRpcArgs('s1', null)).toEqual({ payload: { sessionId: 's1', domainKey: null } })
+    // 蒸馏:零参端点空 args、带参端点包 payload
+    expect(distillRpcArgs(undefined)).toEqual({})
+    expect(distillRpcArgs({ enabled: true })).toEqual({ payload: { enabled: true } })
   })
 })
 

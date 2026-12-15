@@ -150,52 +150,6 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // Memory 服务按注册表+唯一 ID 形态 provide(memory.ts 头注既定对外形态):
       // 面板 eternaPanel/review 经 ctx.get('@eterna/memory') 调 Memory.review。
       const disposeService = ctx.provide(MEMORY_SERVICE_ID, auditedMemory)
-      // M-M3 T10:域注册表与解析接线(config.domain 缺省开;停用即无域上下文,
-      // 索引退回单区锚点形态,回滚面 19 §7)。打标模型缺省回落 consolidation.model。
-      const domainConfig: MemoryDomainConfig = config.domain ?? {}
-      const domainRegistry = domainConfig.enabled === false
-        ? null
-        : new DomainRegistryStore(dbPath, {
-          ...(domainConfig.minSessionsForNewDomain !== undefined
-            && { minSessionsForNewDomain: domainConfig.minSessionsForNewDomain }),
-        })
-      // 打标模型:domain.model 覆写 → consolidation.model(T7 配置面)→ Flash(库内缺省)
-      const taggerModel = domainConfig.model ?? config.consolidation?.model
-      const domainWire = domainRegistry === null
-        ? null
-        : wireDomainContext(ctx, domainRegistry, {
-          ...(domainConfig.workspaceName !== undefined && { workspaceName: domainConfig.workspaceName }),
-          ...(taggerModel !== undefined && { model: taggerModel }),
-          // T13:域解析定格写审计行(打标准确率样本;账本写入 fail-open 不炸解析)。
-          audit,
-        })
-      // T12-③ 会话域切换面(域识别 chip 的数据面):以 'eternaMemorySession' 服务
-      // 形态对外(宿主 eternaMemory 网关的 sessionDomain/selectDomain 端点经它转发);
-      // 域识别未挂载(config.domain.enabled=false)时无此服务——网关端点回 unavailable。
-      const disposeSessionFace = domainWire === null
-        ? null
-        : ctx.provide(ETERNA_MEMORY_SESSION_SERVICE_ID, domainWire.sessionFace)
-      const resolveIndexOptions = (assembly?: MemoryAssemblyContext): MemoryIndexOptions => {
-        // 会话域上下文(T10):装配面反查会话 id → 域绑定;不可归属/未绑定/未
-        // 解析出结果时缺席 → 索引退回单区锚点形态(与 T10 之前逐字节一致)。
-        // T12-① 热改键:domainEnabled=false 关闸即省略域区(portraitEnabled=false
-        // 同理省略画像区)——每次装配现读 overrides 文件,设置分区保存即生效。
-        const flags = hotFlags()
-        const sessionId = assemblySessionIdOf(assembly)
-        const domainKey = flags.domainEnabled && sessionId !== null ? domainWire?.domainOf(sessionId) : undefined
-        return {
-          ...(config.indexBudgetTokens !== undefined ? { budgetTokens: config.indexBudgetTokens } : {}),
-          ...(domainConfig.indexTokens !== undefined ? { domainBudgetTokens: domainConfig.indexTokens } : {}),
-          ...(flags.portraitEnabled ? readPortraitCache(join(dirname(dbPath), PORTRAIT_CACHE_FILENAME)) : {}),
-          ...(domainKey !== undefined ? { domainKey } : {}),
-        }
-      }
-      // domainOf 穿线(收窄进 const 后闭包引用,exactOptionalPropertyTypes 安全)
-      let domainOfFace: ((sessionId: string) => string | undefined) | undefined
-      if (domainWire !== null) {
-        const wire = domainWire
-        domainOfFace = (sessionId): string | undefined => wire.domainOf(sessionId)
-      }
       // ── 多租户分库路由(23 号 M-T1,方案 C)──────────────────────────
       // 身份解析直接只读 access 库(23 号 S-6/S-7 修复):宿主服务解析
       // (reflect.get('eternaAccessStore'))在 agent ctx 拿不到(access 宿主与
@@ -242,15 +196,27 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // 会话→账号解析(23 号 M-T1):路由块内赋值,块外路由面经它解析账号。
       let resolveAccount: ((sessionId: string) => string | undefined) | undefined
       const accountLedgers = new Map<string, MemoryAuditLedger>()
+      /** 账号目录(不存在返回 undefined;不隐式建——登录开通时创建)。 */
+      const accountDir = (account: string): string | undefined => {
+        const dir = join(tenantRoot, account)
+        return existsSync(dir) ? dir : undefined
+      }
+      /** 账号审计账本(与账号库同目录;提取/Dream/域解析/纠正共用)。 */
+      const ledgerForAccount = (account: string): MemoryAuditLedger => {
+        let ledger = accountLedgers.get(account)
+        if (ledger === undefined) {
+          ledger = new MemoryAuditLedger({ path: join(tenantRoot, account, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
+          accountLedgers.set(account, ledger)
+        }
+        return ledger
+      }
+      /** 路由当前是否生效(按调用判定;与 wireConsolidation 的 routing.active 同口径)。 */
+      const routingActive = (): boolean => routingMode === 'per-account' || (routingMode !== 'global' && existsSync(accessDbPath))
       if (routingMode !== 'global') {
         resolveAccount = (sessionId: string): string | undefined => {
           const userId = accessFace.sessionOwner(sessionId)
           if (userId === undefined) return undefined
           return accessFace.getUserById(userId)?.account
-        }
-        const accountDir = (account: string): string | undefined => {
-          const dir = join(tenantRoot, account)
-          return existsSync(dir) ? dir : undefined
         }
         router = new MemoryAccountRouter({
           dirOf: accountDir,
@@ -298,6 +264,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
           }
           const accountsFace = {
             accountOfUser: (userId: number): string | undefined => accessFace.getUserById(userId)?.account,
+            accountOfSession: (sessionId: string): string | undefined => resolveAccount?.(sessionId),
             memoryForAccount,
             dbPathForAccount,
             // S-6 修复(23 号 M-T2):unary 通道 principal 不带 userId——panel 的
@@ -318,6 +285,82 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
           }
           provide2('eterna-memory-accounts', accountsFace)
         }
+      }
+      // M-M3 T10 + 2026-12-15 分库修复(23 号 §3.2):域注册表**每账号一份**——
+      // 域是用户视角资产,与 memory_entity 同库(workspaces/<账号>/.eterna/)。
+      // 旧实现只在部署根库建 DomainRegistryStore,造成账号库缺表(面板域浏览空)、
+      // 记忆域键与注册表分裂、跨账号共享候选。现在按会话账号懒建/缓存注册表,
+      // 单库形态(本地 TUI / 身份源缺席 auto)回落根库;账号不可归属时 fail-closed
+      // (不解析不写入根库)。
+      const domainConfig: MemoryDomainConfig = config.domain ?? {}
+      const domainRegistryOptions = {
+        ...(domainConfig.minSessionsForNewDomain !== undefined
+          && { minSessionsForNewDomain: domainConfig.minSessionsForNewDomain }),
+      }
+      const rootDomainRegistry = domainConfig.enabled === false
+        ? null
+        : new DomainRegistryStore(dbPath, domainRegistryOptions)
+      const accountRegistries = new Map<string, DomainRegistryStore>()
+      const registryForAccount = (account: string): DomainRegistryStore | undefined => {
+        const existing = accountRegistries.get(account)
+        if (existing !== undefined) return existing
+        const dir = accountDir(account)
+        if (dir === undefined) return undefined
+        mkdirSync(join(dir, '.eterna'), { recursive: true })
+        const registry = new DomainRegistryStore(join(dir, '.eterna', 'memory.sqlite3'), domainRegistryOptions)
+        accountRegistries.set(account, registry)
+        return registry
+      }
+      const registryForSession = (sessionId: string | undefined): DomainRegistryStore | undefined => {
+        if (!routingActive()) return rootDomainRegistry ?? undefined
+        if (sessionId === undefined) return undefined
+        const account = resolveAccount?.(sessionId)
+        return account === undefined ? undefined : registryForAccount(account)
+      }
+      const auditForSession = (sessionId: string): MemoryAuditLedger => {
+        if (routingActive()) {
+          const account = resolveAccount?.(sessionId)
+          if (account !== undefined) return ledgerForAccount(account)
+        }
+        return audit
+      }
+      // 打标模型:domain.model 覆写 → consolidation.model(T7 配置面)→ Flash(库内缺省)
+      const taggerModel = domainConfig.model ?? config.consolidation?.model
+      const domainWire = rootDomainRegistry === null
+        ? null
+        : wireDomainContext(ctx, registryForSession, {
+          ...(domainConfig.workspaceName !== undefined && { workspaceName: domainConfig.workspaceName }),
+          ...(taggerModel !== undefined && { model: taggerModel }),
+          // T13:域解析定格写审计行(打标准确率样本;账本写入 fail-open 不炸解析)。
+          audit,
+          auditForSession,
+        })
+      // T12-③ 会话域切换面(域识别 chip 的数据面):以 'eternaMemorySession' 服务
+      // 形态对外(宿主 eternaMemory 网关的 sessionDomain/selectDomain 端点经它转发);
+      // 域识别未挂载(config.domain.enabled=false)时无此服务——网关端点回 unavailable。
+      const disposeSessionFace = domainWire === null
+        ? null
+        : ctx.provide(ETERNA_MEMORY_SESSION_SERVICE_ID, domainWire.sessionFace)
+      const resolveIndexOptions = (assembly?: MemoryAssemblyContext): MemoryIndexOptions => {
+        // 会话域上下文(T10):装配面反查会话 id → 域绑定;不可归属/未绑定/未
+        // 解析出结果时缺席 → 索引退回单区锚点形态(与 T10 之前逐字节一致)。
+        // T12-① 热改键:domainEnabled=false 关闸即省略域区(portraitEnabled=false
+        // 同理省略画像区)——每次装配现读 overrides 文件,设置分区保存即生效。
+        const flags = hotFlags()
+        const sessionId = assemblySessionIdOf(assembly)
+        const domainKey = flags.domainEnabled && sessionId !== null ? domainWire?.domainOf(sessionId) : undefined
+        return {
+          ...(config.indexBudgetTokens !== undefined ? { budgetTokens: config.indexBudgetTokens } : {}),
+          ...(domainConfig.indexTokens !== undefined ? { domainBudgetTokens: domainConfig.indexTokens } : {}),
+          ...(flags.portraitEnabled ? readPortraitCache(join(dirname(dbPath), PORTRAIT_CACHE_FILENAME)) : {}),
+          ...(domainKey !== undefined ? { domainKey } : {}),
+        }
+      }
+      // domainOf 穿线(收窄进 const 后闭包引用,exactOptionalPropertyTypes 安全)
+      let domainOfFace: ((sessionId: string) => string | undefined) | undefined
+      if (domainWire !== null) {
+        const wire = domainWire
+        domainOfFace = (sessionId): string | undefined => wire.domainOf(sessionId)
       }
       const detachMemory = attachMemory(dshHost(ctx), auditedMemory, {
         index: resolveIndexOptions,
@@ -376,17 +419,11 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
           ...(sessionResolver !== undefined && router !== undefined && {
             routing: {
               // auto 模式身份源在场才走账号路径(缺席=单库形态,见 routingActive)
-              active: (): boolean => routingMode === 'per-account' || existsSync(accessDbPath),
+              active: routingActive,
               accountOfSession: (sessionId: string): string | undefined => resolveAccount?.(sessionId),
               memoryForAccount: (account: string): Memory | undefined => router.forAccount(account),
-              ledgerFor: (account: string): MemoryAuditLedger => {
-                let ledger = accountLedgers.get(account)
-                if (ledger === undefined) {
-                  ledger = new MemoryAuditLedger({ path: join(tenantRoot, account, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
-                  accountLedgers.set(account, ledger)
-                }
-                return ledger
-              },
+              ledgerFor: ledgerForAccount,
+              registryForAccount,
               /** Dream 遍历面(Q2:活跃账号=租户根下已有记忆库的账号;>20 按日分片)。 */
               allAccounts: (): readonly { account: string; dir: string }[] => {
                 try {
@@ -414,7 +451,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
               ...(config.promotion?.userPromotionSampleRate !== undefined
                 && { userPromotionSampleRate: config.promotion.userPromotionSampleRate }),
               ...(config.portrait?.enabled !== undefined && { portraitEnabled: config.portrait.enabled }),
-              ...(domainRegistry !== null && { registry: domainRegistry }),
+              ...(rootDomainRegistry !== null && { registry: rootDomainRegistry }),
               agentsPath: join(cwd, 'AGENTS.md'),
               notesDir: config.notesDir ?? join(cwd, 'NOTES'),
             },
@@ -428,7 +465,9 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         disposeSessionFace?.()
         detachConsolidation?.()
         detachMemory()
-        domainRegistry?.close()
+        for (const registry of accountRegistries.values()) registry.close()
+        accountRegistries.clear()
+        rootDomainRegistry?.close()
         disposeService()
       }
     },
@@ -540,6 +579,8 @@ interface ConsolidationWiring {
     accountOfSession(sessionId: string): string | undefined
     memoryForAccount(account: string): Memory | undefined
     ledgerFor(account: string): MemoryAuditLedger
+    /** 账号域注册表(每账号一份;Dream 画像工作区索引节按账号投影)。 */
+    registryForAccount?(account: string): DomainRegistryStore | undefined
     allAccounts(): readonly { account: string; dir: string }[]
   }
   /**
@@ -634,6 +675,10 @@ function wireConsolidation(
         mkdirSync(join(dir, '.eterna'), { recursive: true })
         const accountMeta = new ConsolidationMetaStore(join(dir, '.eterna', 'memory.sqlite3'))
         try {
+          // 域注册表按账号:账号库内的注册表(分库后域是用户视角资产,23 号 §3.2);
+          // 缺席回落 root registry(单库形态)。
+          const accountRegistry = routing.registryForAccount?.(account)
+          const registryForDream = accountRegistry ?? dream.registry
           const task = createDreamTask({
             ctx,
             memory: accountMemory,
@@ -641,7 +686,7 @@ function wireConsolidation(
             logger: ctx.logger,
             audit: routing.ledgerFor(account),
             portraitPath: join(dir, '.eterna', PORTRAIT_CACHE_FILENAME),
-            ...(dream.registry !== undefined ? { registry: dream.registry } : {}),
+            ...(registryForDream !== undefined ? { registry: registryForDream } : {}),
             ...(dream.agentsPath !== undefined ? { agentsPath: join(dir, 'AGENTS.md') } : {}),
             ...(dream.notesDir !== undefined ? { notesDir: join(dir, 'NOTES') } : {}),
             ...(dream.maxTurns !== undefined && { maxTurns: dream.maxTurns }),
@@ -807,37 +852,30 @@ function sessionIdOf(session: Session): string | null {
   return typeof id === 'string' ? id : null
 }
 
-/** 会话域视图纯函数(override 优先,其次自动解析 bound 域;sessionFace 两方法共用)。 */
-function sessionDomainViewOf(
-  states: Map<string, SessionDomainState>,
-  sessionId: string,
-): { domainKey: string | null; overridden: boolean } {
-  const state = states.get(sessionId)
-  if (state?.override !== undefined) return { domainKey: state.override, overridden: true }
-  const resolution = state?.resolution
-  const domainKey = resolution !== undefined && resolution.bound && resolution.domainKey !== null
-    ? resolution.domainKey
-    : null
-  return { domainKey, overridden: false }
-}
-
 // ---------- M-M3 T10:会话域解析接线 ----------
 
 /** 会话域接线入参(workspace 显式域 + 打标模型覆写)。 */
 interface DomainWireOptions {
   readonly workspaceName?: string
   readonly model?: string
-  /** T13 指标埋点:域解析定格审计账本(缺席不记,不影响解析主流程)。 */
+  /** T13 指标埋点:域解析定格审计账本(单库形态/账号解析失败回落;缺席不记)。 */
   readonly audit?: MemoryAuditLedger
+  /** 按会话选择账号级审计账本(分库形态;缺席回落 audit)。 */
+  readonly auditForSession?: (sessionId: string) => MemoryAuditLedger | undefined
 }
 
 /** 单会话域状态:解析定格结果(含 none)、在跑 promise(失败重试去重)与人工切换(T12-③)。 */
 interface SessionDomainState {
   resolution?: DomainResolution | undefined
   inFlight?: Promise<void> | undefined
+  /** none 判定后的重试计数(单会话最多 MAX_NONE_ATTEMPTS 次,防每轮消息都花打标调用)。 */
+  attempts?: number | undefined
   /** 人工切换的域键(域识别 chip;null 值用独立布尔区分——undefined=未切换)。 */
   override?: string | undefined
 }
+
+/** none 判定的重试上限:首条消息可能只是寒暄/上下文不足,后续消息再试。 */
+const MAX_NONE_ATTEMPTS = 3
 
 /**
  * 会话域上下文接线(T10):首条真人类用户消息触发 resolveDomain——workspace
@@ -858,7 +896,7 @@ interface SessionDomainState {
  */
 function wireDomainContext(
   ctx: Context,
-  registry: DomainRegistryStore,
+  registryFor: (sessionId: string | undefined) => DomainRegistryStore | undefined,
   options: DomainWireOptions,
 ): {
   domainOf(sessionId: string): string | undefined
@@ -866,7 +904,7 @@ function wireDomainContext(
   sessionFace: {
     sessionDomainView(sessionId: string): { domainKey: string | null; overridden: boolean }
     overrideDomain(sessionId: string, domainKey: string | null): { domainKey: string | null }
-    listRegisteredDomains(): readonly { domainKey: string; label: string }[]
+    listRegisteredDomains(sessionId?: string): readonly { domainKey: string; label: string }[]
   }
   detach(): void
 } {
@@ -884,19 +922,73 @@ function wireDomainContext(
     return tagger
   }
 
-  const offEvent = ctx.on('session/event', (session, event) => {
-    const sessionId = sessionIdOf(session)
-    if (sessionId === null) return
-    if (event.type !== 'user/message') return
+  const stateOf = (sessionId: string): SessionDomainState => {
     let state = states.get(sessionId)
     if (state === undefined) {
       state = {}
       states.set(sessionId, state)
     }
-    // 已定格(含 none)或在跑:不再触发(每会话一次;失败重试见 catch 分支)
-    if (state.resolution !== undefined || state.inFlight !== undefined) return
+    return state
+  }
+
+  /**
+   * 自动域(非人工 override)的生效值:
+   * 1. 内存态已绑定 → 用内存态;
+   * 2. 内存态是候选域 → 查注册表现状(可能已在别的会话转正,旧会话同步生效);
+   * 3. 进程重启/内存态丢失 → 按持久命中标记反查已注册域(2026-12-15 修复;
+   *    存量账号库在 DomainRegistryStore 开库回填后可从记忆域键恢复)。
+   */
+  const autoDomainOf = (sessionId: string): { domainKey: string; label: string; source: DomainResolution['source'] } | null => {
+    const state = states.get(sessionId)
+    const registry = registryFor(sessionId)
+    const resolution = state?.resolution
+    if (resolution !== undefined && resolution.domainKey !== null) {
+      if (resolution.bound) {
+        return { domainKey: resolution.domainKey, label: resolution.label ?? resolution.domainKey, source: resolution.source }
+      }
+      const record = registry?.resolve(resolution.domainKey) ?? null
+      if (record !== null && record.registered !== null) {
+        return { domainKey: record.domainKey, label: record.label, source: 'merged' }
+      }
+    }
+    const persisted = registry?.resolveSessionDomain(sessionId) ?? null
+    if (persisted !== null) {
+      return { domainKey: persisted.domainKey, label: persisted.label, source: persisted.source === 'workspace' ? 'workspace' : 'merged' }
+    }
+    return null
+  }
+
+  const offEvent = ctx.on('session/event', (session, event) => {
+    const sessionId = sessionIdOf(session)
+    if (sessionId === null) return
+    if (event.type !== 'user/message') return
+    const state = stateOf(sessionId)
+    if (state.inFlight !== undefined || state.override !== undefined) return
+    // 持久域恢复:旧会话(重启后内存态为空,或此前的候选域已转正)直接采纳,不再花打标调用
+    if (state.resolution === undefined) {
+      const recovered = autoDomainOf(sessionId)
+      if (recovered !== null) {
+        state.resolution = {
+          domainKey: recovered.domainKey,
+          label: recovered.label,
+          source: recovered.source,
+          bound: true,
+          counted: false,
+        }
+        return
+      }
+    }
+    // 已定格(bound/candidate)不再触发;none 允许下一条用户消息重试(有限次,防每轮烧调用)
+    if (state.resolution !== undefined && state.resolution.source !== 'none') return
+    if (state.resolution !== undefined && (state.attempts ?? 0) >= MAX_NONE_ATTEMPTS) return
     const message = userMessageTextOf(event)
     if (message.trim().length === 0) return
+    const registry = registryFor(sessionId)
+    if (registry === undefined) {
+      logger?.warn?.(`[memory] 会话域解析跳过:账号归属不可用(${sessionId})`)
+      return
+    }
+    state.attempts = (state.attempts ?? 0) + 1
     state.inFlight = resolveDomain(
       {
         registry,
@@ -910,7 +1002,8 @@ function wireDomainContext(
         state.resolution = resolution
         // T13 指标埋点:解析定格即记一行(含 none/candidate——准确率的分母是全部
         // 定格;人工切换不是打标不记;账本 fail-open,写入失败不炸域解析)。
-        options.audit?.recordDomainResolve({
+        const ledger = options.auditForSession?.(sessionId) ?? options.audit
+        ledger?.recordDomainResolve({
           sessionId,
           domainKey: resolution.domainKey,
           source: resolution.source,
@@ -940,38 +1033,43 @@ function wireDomainContext(
   })
 
   return {
-    /** 会话绑定域(override 优先;无 override 时仅 bound;候选期/未解析/无域=undefined)。 */
+    /** 会话绑定域(override 优先;无 override 时自动域:已绑定/候选已转正/持久恢复;否则 undefined)。 */
     domainOf(sessionId: string): string | undefined {
       const state = states.get(sessionId)
       if (state?.override !== undefined) return state.override
-      const resolution = state?.resolution
-      return resolution !== undefined && resolution.bound && resolution.domainKey !== null
-        ? resolution.domainKey
-        : undefined
+      return autoDomainOf(sessionId)?.domainKey
     },
     /**
-     * T12-③ 会话域切换面(域识别 chip 数据面;宿主 eternaMemory 网关转发):
-     * - sessionDomainView:当前域视图(override 优先,其次自动解析的 bound 域;
+     * T12-03 会话域切换面(域识别 chip 数据面;宿主 eternaMemory 网关转发):
+     * - sessionDomainView:当前域视图(override 优先,其次自动域含持久恢复;
      *   都无 → domainKey=null);
      * - overrideDomain:domainKey=null 清除切换回自动;非 null 必须**已转正注册**
      *   (候选/未知键 RangeError 拒绝),命中即 touchUsed(写 last_used + session_count)
-     *   并记会话 override——下次索引装配即用新域。
-     * - listRegisteredDomains:已转正域清单(chip 列表;注册表 list(true) 同源)。
+     *   并记会话 override——下次索引装配即用新域;注册表按会话账号解析。
+     * - listRegisteredDomains:已转正域清单(chip 列表;账号级注册表 list(true) 同源)。
      */
     sessionFace: {
       sessionDomainView(sessionId: string): { domainKey: string | null; overridden: boolean } {
-        return sessionDomainViewOf(states, sessionId)
+        const state = states.get(sessionId)
+        if (state?.override !== undefined) return { domainKey: state.override, overridden: true }
+        return { domainKey: autoDomainOf(sessionId)?.domainKey ?? null, overridden: false }
       },
       overrideDomain(sessionId: string, domainKey: string | null): { domainKey: string | null } {
-        let state = states.get(sessionId)
-        if (state === undefined) {
-          state = {}
-          states.set(sessionId, state)
-        }
+        const state = stateOf(sessionId)
         if (domainKey === null) {
           delete state.override
-          return { domainKey: sessionDomainViewOf(states, sessionId).domainKey }
+          return {
+            domainKey: (() => {
+              const current = states.get(sessionId)
+              return current?.override !== undefined ? current.override : autoDomainOf(sessionId)?.domainKey ?? null
+            })(),
+          }
         }
+        const registry = registryFor(sessionId)
+        if (registry === undefined) {
+          throw new RangeError('[memory] 会话账号归属不可用,不能切换会话域')
+        }
+        registry.syncFromMemories()
         const record = registry.resolve(domainKey)
         if (record === null || record.registered === null) {
           throw new RangeError(`[memory] 域 ${domainKey} 未注册(候选中或不存在),不能切换为当前会话域`)
@@ -980,7 +1078,10 @@ function wireDomainContext(
         state.override = domainKey
         return { domainKey }
       },
-      listRegisteredDomains(): readonly { domainKey: string; label: string }[] {
+      listRegisteredDomains(sessionId?: string): readonly { domainKey: string; label: string }[] {
+        const registry = registryFor(sessionId)
+        if (registry === undefined) return []
+        registry.syncFromMemories()
         return registry.list(true).map(item => ({ domainKey: item.domainKey, label: item.label }))
       },
     },

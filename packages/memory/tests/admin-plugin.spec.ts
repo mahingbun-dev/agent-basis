@@ -60,7 +60,12 @@ function fakeCtxOf(options: {
   } as never
 }
 
-function gatewayOf(ctx: never, sessionDomainFace?: () => unknown, dbPathOverride?: string): EternaMemoryGateway {
+function gatewayOf(
+  ctx: never,
+  sessionDomainFace?: () => unknown,
+  dbPathOverride?: string,
+  accountsFace?: () => unknown,
+): EternaMemoryGateway {
   const gateway = Object.create(EternaMemoryGateway.prototype) as EternaMemoryGateway
   Object.defineProperty(gateway, 'ctx', { value: ctx })
   const fallbackFace = (): unknown => (ctx as { get(name: string): unknown }).get(ETERNA_MEMORY_SESSION_SERVICE_ID)
@@ -68,6 +73,7 @@ function gatewayOf(ctx: never, sessionDomainFace?: () => unknown, dbPathOverride
     value: {
       dbPath: dbPathOverride ?? dbPath,
       sessionDomainFace: sessionDomainFace ?? fallbackFace,
+      ...(accountsFace !== undefined && { accountsFace }),
     },
   })
   return gateway
@@ -181,6 +187,42 @@ describe('domains(域清单只读投影)与 memoryStatsOf(统计面)', () => {
     const view = gatewayOf(fakeCtxOf()).domains()
     expect(view.ok).toBe(true)
     if (view.ok) expect(view.domains).toHaveLength(2)
+  })
+
+  it('domains(sessionId) 按会话账号库投影:派生兜底可见 + 计数按 memory_entity 现算', () => {
+    const account = mkdtempSync(join(tmpdir(), 'eterna-memory-admin-account-'))
+    try {
+      mkdirSync(join(account, '.eterna'), { recursive: true })
+      const accountDb = join(account, '.eterna', 'memory.sqlite3')
+      const store = new EntityMemoryStore(accountDb, { now: () => 1_000 })
+      store.write({ subject: 'domain:dsh-agui', key: 'a1', content: '已审事实', kind: 'semantic', scope: 'domain', domainKey: 'dsh-agui', reviewState: 'approved' })
+      store.write({ subject: 'domain:dsh-agui', key: 'a2', content: '待审事实', kind: 'semantic', scope: 'domain', domainKey: 'dsh-agui', reviewState: 'pending' })
+      store.close()
+
+      const accountsFace = (): unknown => ({
+        accountOfUser: () => 'alice',
+        accountOfSession: (sessionId: string) => sessionId === 's-alice' ? 'alice' : undefined,
+        dbPathForAccount: (accountName: string) => accountName === 'alice' ? accountDb : undefined,
+      })
+      const gateway = gatewayOf(fakeCtxOf(), () => undefined, join(account, 'empty-root.sqlite3'), accountsFace)
+      const view = gateway.domains({ sessionId: 's-alice' })
+      expect(view.ok).toBe(true)
+      if (view.ok) {
+        const agui = view.domains.find(domain => domain.domainKey === 'dsh-agui')
+        expect(agui).toBeDefined()
+        expect(agui?.registered).not.toBeNull() // 旧库无 registry 表:派生兜底视为已生效域
+        expect(agui?.memoryCount).toBe(1)
+        expect(agui?.pendingCount).toBe(1)
+      }
+      // 账号面解析不到会话 → 回落根库(空)
+      const unknownView = gateway.domains({ sessionId: 's-unknown' })
+      expect(unknownView.ok).toBe(true)
+      if (unknownView.ok) expect(unknownView.domains).toEqual([])
+      // 统计面域数:memory_entity 派生兜底(无 registry 表也如实计数)
+      expect(memoryStatsOf(accountDb)).toMatchObject({ entityCount: 1, pendingCount: 1, domainCount: 1 })
+    } finally {
+      rmSync(account, { recursive: true, force: true })
+    }
   })
 })
 

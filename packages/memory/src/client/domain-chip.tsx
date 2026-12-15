@@ -47,6 +47,23 @@ export function domainChipLabel(domainKey: string | null, overridden: boolean): 
 }
 
 /**
+ * Typert 网关按 SRC 方法形参名匹配 args 字段(memory 网关三个域端点的形参名
+ * 都是 payload)——载荷必须是 { payload: {...} };裸字段会被 gateway/arguments-invalid
+ * 拒绝、chip 永远显示「未识别」。导出纯函数供单测钉住契约。
+ */
+export function sessionDomainRpcArgs(sessionId: string): { payload: { sessionId: string } } {
+  return { payload: { sessionId } }
+}
+
+/** selectDomain 的网关 args 载荷(同 sessionDomainRpcArgs 口径)。 */
+export function selectDomainRpcArgs(
+  sessionId: string,
+  domainKey: string | null,
+): { payload: { sessionId: string; domainKey: string | null } } {
+  return { payload: { sessionId, domainKey } }
+}
+
+/**
  * 域列表收窄(chip 菜单只列**已转正**注册域;候选域 registered=null 不进列表,
  * 与 T10 打标归并候选集同口径)。
  */
@@ -70,12 +87,14 @@ export function DomainChip(props: DomainChipProps): ReactElement | null {
   useEffect(() => {
     if (typeof sessionId !== 'string' || connection === undefined) return
     let alive = true
-    connection.rpc.call('/api', MEMORY_SESSION_DOMAIN_ENDPOINT, { args: { sessionId } }).then(result => {
+    // Typert 网关按 SRC 方法形参名匹配 args 字段:网关方法签名是 (payload),
+    // 所以参数字段名必须是 payload(裸字段 sessionId 会被 gateway/arguments-invalid 拒绝)。
+    connection.rpc.call('/api', MEMORY_SESSION_DOMAIN_ENDPOINT, { args: sessionDomainRpcArgs(sessionId) }).then(result => {
       if (alive && result.ok && typeof result.value === 'object' && result.value !== null) {
         setView(result.value as SessionDomainView)
       }
     }).catch(() => { /* 域识别未挂载:chip 保持未识别态,不炸输入行 */ })
-    connection.rpc.call('/api', MEMORY_DOMAINS_ENDPOINT, { args: {} }).then(result => {
+    connection.rpc.call('/api', MEMORY_DOMAINS_ENDPOINT, { args: sessionDomainRpcArgs(sessionId) }).then(result => {
       if (alive && result.ok && typeof result.value === 'object' && result.value !== null) {
         const value = result.value as { domains?: readonly DomainChipItem[] }
         setDomains(value.domains ?? [])
@@ -107,7 +126,7 @@ export function DomainChip(props: DomainChipProps): ReactElement | null {
   const applyDomain = (domainKey: string | null): void => {
     if (connection === undefined || busy) return
     setBusy(true)
-    connection.rpc.call('/api', MEMORY_SELECT_DOMAIN_ENDPOINT, { args: { sessionId, domainKey } })
+    connection.rpc.call('/api', MEMORY_SELECT_DOMAIN_ENDPOINT, { args: selectDomainRpcArgs(sessionId, domainKey) })
       .then(result => {
         if (result.ok && typeof result.value === 'object' && result.value !== null) {
           setView(result.value as SessionDomainView)

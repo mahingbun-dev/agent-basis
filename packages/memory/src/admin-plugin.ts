@@ -79,8 +79,8 @@ export interface MemorySessionDomainFace {
   readonly sessionDomainView: (sessionId: string) => { domainKey: string | null; overridden: boolean }
   /** 切换会话域(已注册域键;null=清除 override 回自动)。非法域键抛 RangeError。 */
   readonly overrideDomain: (sessionId: string, domainKey: string | null) => { domainKey: string | null }
-  /** 已转正注册域清单(域 chip 列表;与 domain_registry 同源)。 */
-  readonly listRegisteredDomains: () => readonly { domainKey: string; label: string }[]
+  /** 已转正注册域清单(域 chip 列表;与 domain_registry 同源;sessionId 用于按账号库解析)。 */
+  readonly listRegisteredDomains: (sessionId?: string) => readonly { domainKey: string; label: string }[]
 }
 
 /** 蒸馏面的结构消费面(glue 'eternaMemoryDistill' provide;M-M4,鸭子一致)。 */
@@ -99,6 +99,8 @@ export interface MemoryDistillFace {
 export interface MemoryAccountsFaceLike {
   readonly accountOfUser: (userId: number) => string | undefined
   readonly dbPathForAccount: (account: string) => string | undefined
+  /** 可选:会话 → 账号(记忆网关按会话解析账号库用,如 domains(sessionId))。 */
+  readonly accountOfSession?: (sessionId: string) => string | undefined
   /** 缺席可选(开通面;setDistillParticipate 用它懒开通无库账号)。 */
   readonly memoryForAccount?: (account: string) => unknown
 }
@@ -219,14 +221,35 @@ export function memoryStatsOf(dbPath: string): { entityCount: number; pendingCou
       db,
       "SELECT COUNT(*) AS c FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL",
     )
-    const domainCount = countQuery(db, 'SELECT COUNT(*) AS c FROM domain_registry WHERE registered IS NOT NULL')
-    return { entityCount, pendingCount, domainCount }
+    // 域数 = 注册表已转正域 ∪ 记忆里出现过的域键(账号库表尚未回填时也能如实计数)
+    const keys = new Set<string>()
+    try {
+      for (const row of db.prepare(
+        'SELECT domain_key FROM domain_registry WHERE registered IS NOT NULL',
+      ).all() as { domain_key?: unknown }[]) {
+        if (typeof row.domain_key === 'string') keys.add(row.domain_key)
+      }
+    } catch { /* 无注册表(旧库/未回填):走记忆派生 */ }
+    try {
+      for (const row of db.prepare(
+        "SELECT DISTINCT domain_key FROM memory_entity WHERE scope = 'domain' AND domain_key IS NOT NULL"
+        + " AND domain_key <> 'default' AND invalid_at IS NULL",
+      ).all() as { domain_key?: unknown }[]) {
+        if (typeof row.domain_key === 'string') keys.add(row.domain_key)
+      }
+    } catch { /* 旧 schema:保持注册表计数 */ }
+    return { entityCount, pendingCount, domainCount: keys.size }
   } finally {
     db.close()
   }
 }
 
-/** 域清单只读投影(转正+候选全列;待审数逐域计数)。 */
+/**
+ * 域清单只读投影(转正+候选全列;待审/已生效数逐域计数)。
+ * 2026-12-15 修复:域注册表按账号分库后,账号库与旧库可能尚无 registry 行或表
+ * ——从 memory_entity 的 domain_key 派生兜底(registered 非 null 视作已生效域),
+ * memoryCount 也不再信任恒 0 的废弃列,改为按 memory_entity 现算。
+ */
 export function listDomainViews(dbPath: string): readonly MemoryDomainView[] {
   if (!existsSync(dbPath)) return []
   let db: DatabaseSync
@@ -243,7 +266,7 @@ export function listDomainViews(dbPath: string): readonly MemoryDomainView[] {
         + ' FROM domain_registry ORDER BY COALESCE(last_used_at, created_at) DESC, domain_key ASC',
       ).all()
     } catch {
-      return [] // domain_registry 表缺失(旧库):无域
+      rows = [] // domain_registry 表缺失(旧库/未回填):允许 memory_entity 派生兜底
     }
     const pendingByDomain = new Map<string, number>()
     try {
@@ -261,7 +284,26 @@ export function listDomainViews(dbPath: string): readonly MemoryDomainView[] {
     } catch {
       // memory_entity 无 review_state 列(旧库):待审数留 0
     }
+    const liveByDomain = new Map<string, number>()
+    const sessionsByDomain = new Map<string, number>()
+    const lastAtByDomain = new Map<string, number>()
+    try {
+      for (const row of db.prepare(`
+        SELECT domain_key, COUNT(*) AS c, COUNT(DISTINCT origin_session_id) AS sessions, MAX(updated_at) AS last_at
+        FROM memory_entity WHERE invalid_at IS NULL AND review_state = 'approved'
+        AND scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default' GROUP BY domain_key
+      `).all()) {
+        const record = row as { domain_key?: unknown; c?: unknown; sessions?: unknown; last_at?: unknown }
+        if (typeof record.domain_key !== 'string') continue
+        if (typeof record.c === 'number') liveByDomain.set(record.domain_key, record.c)
+        if (typeof record.sessions === 'number') sessionsByDomain.set(record.domain_key, record.sessions)
+        if (typeof record.last_at === 'number') lastAtByDomain.set(record.domain_key, record.last_at)
+      }
+    } catch {
+      // 旧 schema 缺 review_state 列:liveByDomain 留空,退回 registry.memory_count
+    }
     const views: MemoryDomainView[] = []
+    const seen = new Set<string>()
     for (const row of rows) {
       const record = row as {
         domain_key?: unknown
@@ -273,17 +315,55 @@ export function listDomainViews(dbPath: string): readonly MemoryDomainView[] {
         last_used_at?: unknown
       }
       if (typeof record.domain_key !== 'string' || typeof record.label !== 'string') continue
+      seen.add(record.domain_key)
+      const rawMemoryCount = typeof record.memory_count === 'number' ? record.memory_count : 0
       views.push({
         domainKey: record.domain_key,
         label: record.label,
         source: typeof record.source === 'string' ? record.source : 'free',
         registered: typeof record.registered === 'number' ? record.registered : null,
         sessionCount: typeof record.session_count === 'number' ? record.session_count : 0,
-        memoryCount: typeof record.memory_count === 'number' ? record.memory_count : 0,
-        lastUsedAt: typeof record.last_used_at === 'number' ? record.last_used_at : null,
+        memoryCount: liveByDomain.get(record.domain_key) ?? rawMemoryCount,
+        lastUsedAt: typeof record.last_used_at === 'number'
+          ? record.last_used_at
+          : (lastAtByDomain.get(record.domain_key) ?? null),
         pendingCount: pendingByDomain.get(record.domain_key) ?? 0,
       })
     }
+    // 兜底:记忆里已有但注册表尚无行的域(账号库未回填/旧库)——派生为已生效域
+    let derivedRows: Record<string, unknown>[] = []
+    try {
+      derivedRows = db.prepare(`
+        SELECT domain_key, MIN(created_at) AS first_at, MAX(updated_at) AS last_at
+        FROM memory_entity WHERE scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default'
+        AND invalid_at IS NULL GROUP BY domain_key
+      `).all()
+    } catch {
+      derivedRows = []
+    }
+    for (const row of derivedRows) {
+      const key = typeof row['domain_key'] === 'string' ? row['domain_key'] : ''
+      if (key.length === 0 || seen.has(key)) continue
+      seen.add(key)
+      const lastAt = typeof row['last_at'] === 'number' ? row['last_at'] : null
+      views.push({
+        domainKey: key,
+        label: key,
+        source: 'free',
+        registered: lastAt ?? 1,
+        sessionCount: sessionsByDomain.get(key) ?? 0,
+        memoryCount: liveByDomain.get(key) ?? 0,
+        lastUsedAt: lastAt,
+        pendingCount: pendingByDomain.get(key) ?? 0,
+      })
+    }
+    views.sort((a, b) => {
+      if ((a.registered === null) !== (b.registered === null)) return a.registered === null ? 1 : -1
+      const left = a.lastUsedAt ?? a.registered ?? 0
+      const right = b.lastUsedAt ?? b.registered ?? 0
+      if (left !== right) return right - left
+      return a.domainKey < b.domainKey ? -1 : a.domainKey > b.domainKey ? 1 : 0
+    })
     return views
   } finally {
     db.close()
@@ -466,8 +546,25 @@ export class EternaMemoryGateway extends TypertRemoteService {
     return this.state()
   }
 
-  domains(): MemoryDomainsView | MemoryStateError {
-    return { ok: true, domains: listDomainViews(this.deps.dbPath) }
+  /**
+   * 域清单(域 chip 菜单数据面)。2026-12-15 修复:分库后域注册表/记忆都在账号库,
+   * 不再只读部署根库——payload.sessionId 经账号面解析该会话所属账号库;缺席时
+   * 用当前登录者账号库兜底;本地单库形态回落根库。
+   */
+  domains(payload?: unknown): MemoryDomainsView | MemoryStateError {
+    const sessionId = optionalSessionArgOf(payload)
+    const face = this.accountsFace()
+    let dbPath: string | undefined
+    if (sessionId !== null && face?.accountOfSession !== undefined) {
+      try {
+        const account = face.accountOfSession(sessionId)
+        if (account !== undefined) dbPath = face.dbPathForAccount(account)
+      } catch {
+        // 账号面异常:回落登录者账号库/根库
+      }
+    }
+    const fallback = dbPath ?? this.viewerAccountDbPath() ?? this.deps.dbPath
+    return { ok: true, domains: listDomainViews(fallback) }
   }
 
   sessionDomain(payload: unknown): MemorySessionDomainView | MemoryStateError {
@@ -551,15 +648,23 @@ export class EternaMemoryGateway extends TypertRemoteService {
       : undefined
   }
 
-  /** 本人账号目录(principal → 账号 → workspace 根;不可解析/未开通 → undefined)。 */
-  private viewerAccountDir(): string | undefined {
+  /** 本人账号的 memory.sqlite3 路径(domain 列表/统计面按登录者账号路由)。 */
+  private viewerAccountDbPath(): string | undefined {
     const userId = this.viewerIdOf()
     if (userId === undefined) return undefined
     const face = this.accountsFace()
     if (face === undefined) return undefined
-    const account = face.accountOfUser(userId)
-    if (account === undefined) return undefined
-    const dbPath = face.dbPathForAccount(account)
+    try {
+      const account = face.accountOfUser(userId)
+      return account === undefined ? undefined : face.dbPathForAccount(account)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 本人账号目录(principal → 账号 → workspace 根;不可解析/未开通 → undefined)。 */
+  private viewerAccountDir(): string | undefined {
+    const dbPath = this.viewerAccountDbPath()
     return dbPath === undefined ? undefined : dirname(dirname(dbPath))
   }
 
@@ -746,11 +851,16 @@ export class EternaMemoryGateway extends TypertRemoteService {
   }
 }
 
-/** sessionDomain 载荷防御收窄({ args: { sessionId } } 的命名参数形态)。 */
+/** sessionDomain 载荷防御收窄({ sessionId } 命名参数形态)。 */
 function sessionArgOf(payload: unknown): string | null {
   if (typeof payload !== 'object' || payload === null) return null
   const input = payload as Record<string, unknown>
   return typeof input.sessionId === 'string' && input.sessionId.length > 0 ? input.sessionId : null
+}
+
+/** domains 的可选 sessionId(缺省/空 = 不按会话解析,回落登录者账号库/根库)。 */
+function optionalSessionArgOf(payload: unknown): string | null {
+  return sessionArgOf(payload)
 }
 
 /** 布尔载荷防御收窄(裸布尔或 { enabled }/{ participate } 命名参数形态)。 */
