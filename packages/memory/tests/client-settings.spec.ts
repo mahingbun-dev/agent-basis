@@ -108,11 +108,13 @@ describe('域 chip 纯逻辑(T12-③)', () => {
     expect(distillRpcArgs({ enabled: true })).toEqual({ payload: { enabled: true } })
   })
 
-  it('域菜单样式:限高可滚、项左对齐单行省略(防主题多时撑出视口)', () => {
+  it('域菜单样式:限高可滚、项左对齐单行省略、向上展开(防会话页吸底时被视口裁掉)', () => {
     const menuRule = CHIP_CSS.match(/\[data-eterna-memory='domain-menu'\]\s*\{[^}]+\}/u)?.[0] ?? ''
     expect(menuRule).toContain('max-height:')
     expect(menuRule).toContain('overflow-y: auto')
     expect(menuRule).toContain('max-width:')
+    expect(menuRule).toContain('bottom: calc(100% + 4px)')
+    expect(menuRule).not.toMatch(/[;{]\s*top:\s*calc\(100% \+ 4px\)/u)
     expect(CHIP_CSS).toContain("[data-eterna-memory='domain-menu'] button")
     expect(CHIP_CSS).toContain('text-overflow: ellipsis')
     expect(CHIP_CSS).toContain('text-align: left')
