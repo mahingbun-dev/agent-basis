@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   buildDomainTaggingUserText, DEFAULT_MIN_SESSIONS_FOR_NEW_DOMAIN, DomainRegistryStore,
   DomainTagParseError, DOMAIN_TAGGING_PROMPT, DOMAIN_TAG_CANDIDATE_LIMIT,
-  DOMAIN_TAG_MESSAGE_MAX_CHARS, parseDomainTagOutput, resolveDomain, workspaceDomainKey,
+  DOMAIN_TAG_MESSAGE_MAX_CHARS, EntityMemoryStore, parseDomainTagOutput, resolveDomain, workspaceDomainKey,
 } from '../src/index.ts'
 import type { DomainRecord } from '../src/index.ts'
 
@@ -424,5 +424,91 @@ describe('M-M3 T10 resolveDomain:workspace 直注 / 打标归并 / 候选转正'
       },
       { maxCandidates: 2 },
     )
+  })
+})
+
+describe('DomainRegistryStore:存量记忆回填与会话域恢复(2026-12-15 账号分库修复)', () => {
+  it('开库时把 memory_entity 的 domain_key 回填为已注册域并回填会话命中标记', () => {
+    const dbPath = join(dir, 'account-memory.sqlite3')
+    const entities = new EntityMemoryStore(dbPath, { now: () => 5_000 })
+    entities.write({
+      subject: 'domain:dsh-agui', key: 'fact-a', content: 'AGI UI 调研结论',
+      kind: 'semantic', scope: 'domain', domainKey: 'dsh-agui',
+      reviewState: 'approved', originSessionId: 'session-old',
+    })
+    entities.write({
+      subject: 'domain:dsh-agui', key: 'fact-b', content: 'AGI UI 补充结论',
+      kind: 'semantic', scope: 'domain', domainKey: 'dsh-agui',
+      reviewState: 'approved', originSessionId: 'session-old-2',
+    })
+    entities.write({
+      subject: 'domain:dsh-plugins', key: 'fact-c', content: '插件开发事实',
+      kind: 'semantic', scope: 'domain', domainKey: 'dsh-plugins',
+      reviewState: 'approved', originSessionId: 'session-old',
+    })
+    // default 兜底域不回填进注册表;user 层无域键
+    entities.write({
+      subject: 'domain:default', key: 'fact-default', content: '无主题会话',
+      kind: 'episodic', scope: 'domain', domainKey: 'default',
+      reviewState: 'approved', originSessionId: 'session-default',
+    })
+    entities.close()
+
+    const registry = new DomainRegistryStore(dbPath, { now: () => 9_000 })
+    try {
+      const all = registry.list()
+      expect(all.map(row => row.domainKey).sort()).toEqual(['dsh-agui', 'dsh-plugins'])
+      for (const row of all) {
+        expect(row.registered).toBe(9_000)
+        expect(row.hitSessions).toBeGreaterThanOrEqual(1)
+      }
+      const dshAgui = registry.resolve('dsh-agui')
+      expect(dshAgui?.hitSessions).toBe(2)
+      expect(dshAgui?.sessionCount).toBe(2)
+      expect(registry.resolve('default')).toBeNull()
+      // 会话域恢复:按持久命中标记反查已注册域(默认域无标记,按另一域回退)
+      expect(registry.resolveSessionDomain('session-old-2')?.domainKey).toBe('dsh-agui')
+      expect(registry.sessionHitAt('dsh-agui', 'session-old')).not.toBeNull()
+      expect(registry.resolveSessionDomain('session-default')).toBeNull()
+    } finally {
+      registry.close()
+    }
+  })
+
+  it('重复开库幂等;已有候选域在出现记忆后被提升为已注册', () => {
+    const dbPath = join(dir, 'promote-memory.sqlite3')
+    const first = new DomainRegistryStore(dbPath, { now: () => 1_000 })
+    first.recordHit('contract-review', '合同审查')
+    expect(first.resolve('contract-review')?.registered).toBeNull()
+    first.close()
+
+    const entities = new EntityMemoryStore(dbPath, { now: () => 2_000 })
+    entities.write({
+      subject: 'domain:contract-review', key: 'fact-1', content: '合同审查要点',
+      kind: 'semantic', scope: 'domain', domainKey: 'contract-review',
+      reviewState: 'approved', originSessionId: 'session-c',
+    })
+    entities.close()
+
+    const second = new DomainRegistryStore(dbPath, { now: () => 3_000 })
+    try {
+      const record = second.resolve('contract-review')
+      expect(record?.registered).toBe(3_000)
+      expect(record?.label).toBe('合同审查') // 保留既有展示名
+      expect(record?.hitSessions).toBe(1)
+      expect(second.resolveSessionDomain('session-c')?.domainKey).toBe('contract-review')
+      // 再开一次不重复/不翻新
+      second.close()
+      const third = new DomainRegistryStore(dbPath, { now: () => 4_000 })
+      try {
+        expect(third.resolve('contract-review')?.registered).toBe(3_000)
+        expect(third.list()).toHaveLength(1)
+      } finally {
+        third.close()
+      }
+    } catch (error) {
+      second.close()
+      throw error
+    }
   })
 })

@@ -67,8 +67,11 @@ export const CHIP_CSS = `
 /* min-width:0 必填:inline-flex 的自动最小尺寸是「内容宽」,在 composer 卡的列向
    容器里不会自动收缩,长域名(如「域:未识别」+ 长尾)会把 chip 撑出卡片右缘
    (2026-11-30 iPhone 14 仿真:scrollOverflow 5–6px)。overflow:hidden 配合
-   domain-label 的 ellipsis 才真正截断。 */
-[data-eterna-memory='domain-chip'] { position: relative; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; overflow: hidden; font-family: var(--et-font-body); font-size: var(--et-text-meta); color: var(--et-fg-2); }
+   domain-label 的 ellipsis 才真正截断。
+   2026-12-15:根容器必须 overflow:visible,否则绝对定位的 domain-menu 被裁掉
+   ——菜单在 DOM 里存在、rect 正确但永远看不见(域列表"打不开"的真因之一);
+   截断由内层 button(overflow:hidden + min-width:0)承担。 */
+[data-eterna-memory='domain-chip'] { position: relative; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; overflow: visible; font-family: var(--et-font-body); font-size: var(--et-text-meta); color: var(--et-fg-2); }
 /* overflow:hidden 与 button 的 min-width:0 缺一不可:chip 是 flex 容器,内层 button
    的自动最小尺寸仍按内容宽算,label 的 ellipsis 在缺少可收缩边界时不会触发,
    表现为 chip 内溢出 5–6px(2026-11-30 iPhone 14 仿真实测 scrollWidth>clientWidth)。
@@ -85,7 +88,7 @@ export const CHIP_CSS = `
 [data-eterna-memory='domain-chip'] button > svg { flex: none; }
 [data-eterna-memory='domain-toggle'] > [data-eterna-memory='domain-label'] { flex: 0 1 auto; }
 [data-eterna-memory='correction-chip'] { border-style: dashed; }
-[data-eterna-memory='domain-menu'] { position: absolute; top: calc(100% + 4px); right: 0; z-index: 30; display: grid; min-width: 160px; padding: 4px; gap: 2px; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm); background: var(--et-surface); box-shadow: var(--et-shadow-raised); }
+[data-eterna-memory='domain-menu'] { position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; display: grid; min-width: 160px; padding: 4px; gap: 2px; border: 1px solid var(--et-border); border-radius: var(--et-radius-sm); background: var(--et-surface); box-shadow: var(--et-shadow-raised); }
 [data-eterna-memory='domain-menu'] button { justify-content: flex-start; border: 0; background: none; }
 @media (hover: hover) and (pointer: fine) { [data-eterna-memory='domain-menu'] button:hover:not(:disabled) { background: var(--et-surface-2); } }
 [data-eterna-memory='sources-row'] { margin: var(--et-space-2) 0; font-family: var(--et-font-body); font-size: var(--et-text-meta); color: var(--et-muted); }

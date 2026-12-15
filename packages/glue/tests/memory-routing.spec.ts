@@ -12,9 +12,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { ETERNA_MEMORY_SESSION_SERVICE_ID } from '@eterna/memory'
 import { defineMemoryPlugin } from '../src/plugins/memory-plugin.ts'
 import { makePluginHarness } from './memory-plugin-harness.ts'
 
@@ -222,6 +223,74 @@ describe('memory 插件多租户路由(config.routing per-account)', () => {
       expect(face?.accountOfUser(1)).toBe('alice')
       expect(face?.dbPathForAccount('alice')).toBe(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))
       expect(face?.memoryForAccount('alice')).not.toBeNull()
+    } finally {
+      dispose()
+    }
+  })
+
+  it('域注册表按账号分库(23 号 §3.2):会话域解析落账号库、账号间独立、根库不落域', async () => {
+    const harness = makePluginHarness()
+    seedAccess()
+    const plugin = defineMemoryPlugin({
+      notesDir: join(dir, 'NOTES'),
+      dbPath: join(dir, 'global.sqlite3'),
+      consolidation: { enabled: false },
+      // 显式 workspace 域:跳过打标直接注册绑定(零 LLM,聚焦分库路由)
+      domain: { workspaceName: 'acme-site' },
+      routing: {
+        mode: 'per-account',
+        tenantRoot: join(dir, 'workspaces'),
+        accessDbPath: join(dir, 'access', 'users.db'),
+      },
+    })
+    const dispose = plugin.apply(harness.fake as unknown as Context)
+    try {
+      const userProse = (text: string, seq: number) => ({
+        type: 'user/message',
+        seq,
+        time: 1_793_760_000_000 + seq,
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] },
+      })
+      const regRow = (account: string): Record<string, unknown> | undefined => {
+        const dbFile = join(dir, 'workspaces', account, '.eterna', 'memory.sqlite3')
+        if (!existsSync(dbFile)) return undefined
+        const db = new DatabaseSync(dbFile, { readOnly: true })
+        try {
+          return db.prepare("SELECT domain_key, registered FROM domain_registry WHERE domain_key = 'acme-site'").get()
+        } catch {
+          return undefined
+        } finally {
+          db.close()
+        }
+      }
+      harness.emitSession(userProse('任意首条消息', 1), { id: 'sess-alice' })
+      harness.emitSession(userProse('任意首条消息', 1), { id: 'sess-bob' })
+      await vi.waitFor(() => {
+        expect(regRow('alice')?.registered).toBeTypeOf('number')
+        expect(regRow('bob')?.registered).toBeTypeOf('number')
+      })
+      // 根库不落该域(域注册表不跨账号共享)
+      const rootDbFile = join(dir, 'global.sqlite3')
+      let rootHasDomain = false
+      if (existsSync(rootDbFile)) {
+        const rootDb = new DatabaseSync(rootDbFile, { readOnly: true })
+        try {
+          const count = rootDb.prepare("SELECT COUNT(*) AS c FROM domain_registry WHERE domain_key = 'acme-site'").get()?.['c']
+          rootHasDomain = typeof count === 'number' && count > 0
+        } catch {
+          rootHasDomain = false
+        } finally {
+          rootDb.close()
+        }
+      }
+      expect(rootHasDomain).toBe(false)
+      const face = harness.service(ETERNA_MEMORY_SESSION_SERVICE_ID) as {
+        sessionDomainView(id: string): { domainKey: string | null; overridden: boolean }
+        listRegisteredDomains(id?: string): readonly { domainKey: string; label: string }[]
+      }
+      expect(face.sessionDomainView('sess-alice')).toEqual({ domainKey: 'acme-site', overridden: false })
+      expect(face.listRegisteredDomains('sess-alice').map(item => item.domainKey)).toContain('acme-site')
+      expect(face.listRegisteredDomains('sess-bob').map(item => item.domainKey)).toContain('acme-site')
     } finally {
       dispose()
     }

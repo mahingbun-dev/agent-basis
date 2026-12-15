@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { DomainRegistryStore, readMemoryAuditEvents } from '@eterna/memory'
+import { DomainRegistryStore, EntityMemoryStore, ETERNA_MEMORY_SESSION_SERVICE_ID, readMemoryAuditEvents } from '@eterna/memory'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { defineMemoryPlugin } from '../src/plugins/memory-plugin.ts'
 import { makePluginHarness } from './memory-plugin-harness.ts'
@@ -258,7 +258,7 @@ describe('memory 插件 M-M3 T10 域解析挂载(config.domain)', () => {
     dispose()
   })
 
-  it('session/disposed 摘状态:已定格会话 dispose 后同 id 重新触发解析', async () => {
+  it('session/disposed 摘内存状态:同 id 再来用户消息按持久命中标记恢复,不重复打标', async () => {
     seedDomain('deploy', '部署')
     const harness = makePluginHarness()
     harness.setTagReply('{"match":"deploy"}')
@@ -266,11 +266,62 @@ describe('memory 插件 M-M3 T10 域解析挂载(config.domain)', () => {
     harness.emitSession(userProse('帮我把部署脚本改成蓝绿', 1), { id: 'session-a' })
     await waitForSessionHit('deploy', 'session-a')
     harness.emitDisposed({ id: 'session-a' })
-    // 同 id 再来一条用户消息:状态已摘,重新解析(同会话 id 不会重复计数——持久 marker)
+    // 同 id 再来一条用户消息:内存态已摘,按持久命中标记恢复已注册域(2026-12-15:
+    // 不再重复打标;会话域视图仍显示 deploy)
     harness.setTagReply('{"new":{"key":"deploy"}}')
     harness.emitSession(userProse('又一条部署消息', 2), { id: 'session-a' })
     await new Promise(resolve => setTimeout(resolve, 25))
-    expect(harness.llmPrepared).toHaveLength(2) // 二次打标调用发生(状态确已摘除)
+    expect(harness.llmPrepared).toHaveLength(1)
+    const face = harness.service(ETERNA_MEMORY_SESSION_SERVICE_ID) as {
+      sessionDomainView(id: string): { domainKey: string | null; overridden: boolean }
+    }
+    expect(face.sessionDomainView('session-a')).toEqual({ domainKey: 'deploy', overridden: false })
+    dispose()
+  })
+
+  it('重启/内存态丢失:既有记忆回填域与命中标记,旧会话直接恢复显示域(零打标调用)', async () => {
+    const dbFile = join(dir, 'memory.sqlite3')
+    // 模拟分库前的存量账号库:已有记忆带 domain_key,但 domain_registry 尚不存在
+    const store = new EntityMemoryStore(dbFile)
+    store.write({
+      subject: 'domain:dsh-agui', key: 'old-fact', content: '旧会话的 AGI UI 结论',
+      kind: 'semantic', scope: 'domain', domainKey: 'dsh-agui',
+      reviewState: 'approved', originSessionId: 'session-old',
+    })
+    store.close()
+    const harness = makePluginHarness()
+    const dispose = applyPlugin(harness)
+    const face = harness.service(ETERNA_MEMORY_SESSION_SERVICE_ID) as {
+      sessionDomainView(id: string): { domainKey: string | null; overridden: boolean }
+    }
+    expect(face.sessionDomainView('session-old')).toEqual({ domainKey: 'dsh-agui', overridden: false })
+    seedMemoryFact(harness, 'dsh-agui', 'agui-fact')
+    expect(renderIndex(harness, 'session-old')).toContain('## 当前域索引(dsh-agui)')
+    expect(harness.llmPrepared).toHaveLength(0)
+    dispose()
+  })
+
+  it('首条消息判 none 不永久定格:后续用户消息重试打标;连续 none 达上限后停止重试', async () => {
+    seedDomain('deploy', '部署')
+    const harness = makePluginHarness()
+    harness.setTagReply('{}')
+    const dispose = applyPlugin(harness)
+    const resolves = () => readMemoryAuditEvents(join(dir, 'memory-audit.jsonl'))
+      .filter(entry => (entry as { kind?: string }).kind === 'domain-resolve')
+    harness.emitSession(userProse('你好', 1), { id: 'session-retry' })
+    await vi.waitFor(() => { expect(resolves()).toHaveLength(1) })
+    harness.emitSession(userProse('问个问题', 2), { id: 'session-retry' })
+    await vi.waitFor(() => { expect(resolves()).toHaveLength(2) })
+    harness.emitSession(userProse('再问个问题', 3), { id: 'session-retry' })
+    await vi.waitFor(() => { expect(resolves()).toHaveLength(3) })
+    harness.emitSession(userProse('第四条', 4), { id: 'session-retry' })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(harness.llmPrepared).toHaveLength(3) // 上限 3 次,不再烧打标调用
+    // 新会话仍会重新打标并归并已注册域
+    harness.setTagReply('{"match":"deploy"}')
+    harness.emitSession(userProse('帮我把部署脚本改成蓝绿', 1), { id: 'session-retry-2' })
+    await waitForSessionHit('deploy', 'session-retry-2')
+    expect(harness.llmPrepared).toHaveLength(4)
     dispose()
   })
 

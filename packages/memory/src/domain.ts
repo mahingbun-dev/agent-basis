@@ -108,6 +108,106 @@ export class DomainRegistryStore {
         PRIMARY KEY (domain_key, session_id)
       );
     `)
+    this.syncFromMemories()
+  }
+
+  /**
+   * 存量记忆回填(2026-12-15 修复,域注册表按账号分库配套):
+   * 多租户分库后记忆落各账号库,但旧实现域注册表只在部署根库——账号库里
+   * `memory_entity` 已有大量 domain_key(如 dsh-plugins/dsh-agui)却从不进注册表,
+   * 面板域浏览空、chip 选不到、打标候选集为空导致碎片化。开库时把库里已有
+   * 域键幂等回填为已注册域(已有记忆证明该域已被使用),并按 origin_session_id
+   * 回填 domain_hit_sessions 标记(重启/状态丢失后可按会话反查所属域)。
+   * 幂等可重入(开库自动调用;提取/写入新增域键后由消费面再调一次同步)。
+   * 只读查询失败(全新库/旧 schema)静默跳过;键不合 kebab 规范的行忽略。
+   */
+  syncFromMemories(): void {
+    let rows: Record<string, SQLOutputValue>[]
+    let markers: Record<string, SQLOutputValue>[]
+    try {
+      rows = this.#db.prepare(`
+        SELECT domain_key,
+               COUNT(DISTINCT COALESCE(origin_session_id, 'row:' || id)) AS sessions,
+               MIN(created_at) AS first_at,
+               MAX(updated_at) AS last_at
+        FROM memory_entity
+        WHERE scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default'
+        GROUP BY domain_key
+      `).all()
+      markers = this.#db.prepare(`
+        SELECT domain_key, origin_session_id, MAX(updated_at) AS hit_at
+        FROM memory_entity
+        WHERE scope = 'domain' AND domain_key IS NOT NULL AND domain_key <> 'default'
+          AND origin_session_id IS NOT NULL AND origin_session_id <> ''
+          AND origin_session_id NOT IN ('dream', 'distill')
+        GROUP BY domain_key, origin_session_id
+      `).all()
+    } catch {
+      return // 全新库/旧 schema:无 memory_entity 或无相关列
+    }
+    if (rows.length === 0) return
+    const now = this.#now()
+    const valid = rows
+      .map(raw => ({
+        key: typeof raw['domain_key'] === 'string' ? raw['domain_key'] : '',
+        sessions: toNumber(raw['sessions']),
+        firstAt: toNumber(raw['first_at']),
+        lastAt: toNumber(raw['last_at']),
+      }))
+      .filter(row => DOMAIN_KEY_PATTERN.test(row.key) && row.key.length <= FIELD_LIMITS.domainKey && row.key !== 'default')
+    if (valid.length === 0) return
+    this.#transaction(() => {
+      const select = this.#db.prepare('SELECT * FROM domain_registry WHERE domain_key = ?')
+      const insert = this.#db.prepare(`
+        INSERT INTO domain_registry (
+          domain_key, label, source, hit_sessions, registered, session_count, memory_count, last_used_at, created_at
+        ) VALUES (?, ?, 'free', ?, ?, ?, 0, ?, ?)
+      `)
+      const refresh = this.#db.prepare(`
+        UPDATE domain_registry SET
+          registered = COALESCE(registered, ?),
+          hit_sessions = MAX(hit_sessions, ?),
+          session_count = MAX(session_count, ?),
+          last_used_at = CASE WHEN last_used_at IS NULL OR last_used_at < ? THEN ? ELSE last_used_at END
+        WHERE domain_key = ?
+      `)
+      for (const row of valid) {
+        const existing = select.get(row.key)
+        if (existing === undefined) {
+          insert.run(row.key, row.key, row.sessions, now, row.sessions, row.lastAt, row.firstAt)
+        } else {
+          refresh.run(now, row.sessions, row.sessions, row.lastAt, row.lastAt, row.key)
+        }
+      }
+      const marker = this.#db.prepare(
+        'INSERT OR IGNORE INTO domain_hit_sessions (domain_key, session_id, hit_at) VALUES (?, ?, ?)',
+      )
+      for (const raw of markers) {
+        const key = typeof raw['domain_key'] === 'string' ? raw['domain_key'] : ''
+        const sessionId = typeof raw['origin_session_id'] === 'string' ? raw['origin_session_id'].trim() : ''
+        if (!DOMAIN_KEY_PATTERN.test(key) || key.length > FIELD_LIMITS.domainKey || key === 'default') continue
+        if (sessionId.length === 0 || sessionId.length > SESSION_ID_MAX_CHARS) continue
+        marker.run(key, sessionId, toNumber(raw['hit_at']))
+      }
+    })
+  }
+
+  /**
+   * 会话域恢复(重启/内存态丢失后的持久证据反查):该会话命中过且已注册的域,
+   * 按最近命中倒序取第一条。只读;未命中/仅候选 → null。
+   */
+  resolveSessionDomain(sessionId: string): DomainRecord | null {
+    this.#assertOpen()
+    const session = validateSessionId(sessionId)
+    this.syncFromMemories() // 读取前同步:提取/写入新增的域键与命中标记也能被看到
+    const row = this.#db.prepare(`
+      SELECT r.* FROM domain_hit_sessions h
+      JOIN domain_registry r ON r.domain_key = h.domain_key
+      WHERE h.session_id = ? AND r.registered IS NOT NULL
+      ORDER BY h.hit_at DESC, r.domain_key ASC
+      LIMIT 1
+    `).get(session)
+    return row === undefined ? null : this.#withLiveCount(toDomainRecord(row))
   }
 
   /**
@@ -409,7 +509,7 @@ export const DOMAIN_TAGGING_PROMPT = [
   '',
   '- 先归并:若消息主题落在「已注册域清单」中的某个域,必须选它,不得另起新名或近似变体。',
   '- 只有消息围绕一个明确、可跨会话复用的主题域,且不在清单中时,才提议新域;域要概括主题,不要复述消息细节。',
-  '- 闲聊、单次小任务、上下文不足无法判断主题的消息,不要打标。',
+  '- 除纯粹的寒暄问候或无主题闲谈外,不要轻易判定不打标:一次具体的开发/调研/运维/写作任务也应归入其主题域(已有对应域时直接归并)。',
   '',
   '## 输出格式(严格)',
   '',
@@ -598,6 +698,8 @@ export async function resolveDomain(
 ): Promise<DomainResolution> {
   const { registry, sessionId } = input
   validateSessionId(sessionId)
+  // 打标前同步存量记忆域键:候选清单/归并面包含最近提取写入的域,避免重复造新域
+  registry.syncFromMemories()
   const workspaceName = input.workspaceName?.trim()
   if (workspaceName !== undefined && workspaceName.length > 0) {
     // 显式域:登记即注册(重复 ensure 幂等),每会话一次绑定计数
