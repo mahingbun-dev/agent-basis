@@ -2561,23 +2561,27 @@ describe('M-M3 T11 Dream 四阶段(dream.ts;19 号 §5-T11 四阶段 + 18 §13 �
   })
 
   describe('applyDreamConsolidation(①晋升 ②偏好 ⑤回收;Q3 采样)', () => {
-    it('晋升 → domain semantic/procedural pending(审批卡片);正文相对日期转绝对;provenance=dream', () => {
+    it('晋升 → 高置信 domain semantic/procedural 自动生效(分诊);低置信仍待审;正文相对日期转绝对;provenance=dream', () => {
       const memory = makeMemory('apply-promote')
       const report = applyDreamConsolidation(memory, {
-        promotions: [{ domainKey: 'deploy', kind: 'procedural', key: 'rollback-check', content: '回滚前查配置(昨天起)', summary: '回滚前查配置', confidence: 0.8 }],
+        promotions: [
+          { domainKey: 'deploy', kind: 'procedural', key: 'rollback-check', content: '回滚前查配置(昨天起)', summary: '回滚前查配置', confidence: 0.8 },
+          { domainKey: 'deploy', kind: 'semantic', key: 'maybe-window', content: '可能周三凌晨发布', confidence: 0.4 },
+        ],
         preferences: [],
         retractions: [],
         dropped: 0,
       }, { runAt: T0 })
-      expect(report.promotions).toBe(1)
-      expect(report.pending).toHaveLength(1)
+      expect(report.promotions).toBe(2)
+      expect(report.pending.map(row => row.key)).toEqual(['maybe-window'])
       const row = memory.readEntity('domain:deploy', 'rollback-check')
-      expect(row?.reviewState).toBe('pending')
+      expect(row?.reviewState).toBe('approved')
       expect(row?.kind).toBe('procedural')
       expect(row?.source).toBe('consolidation')
       expect(row?.originSessionId).toBe(DREAM_CURSOR_SESSION_ID)
       expect(row?.originTurnRef).toBe(`dream:${T0}`)
       expect(row?.content).toContain(`昨天(${isoDate(T0, -1)})`)
+      expect(memory.readEntity('domain:deploy', 'maybe-window')?.reviewState).toBe('pending')
     })
 
     it('偏好 → user 层;Q3 rate=1.0 全审(pending);rate=0 免审自动生效(approved live)', () => {
@@ -2865,9 +2869,9 @@ describe('M-M3 T11 Dream 四阶段(dream.ts;19 号 §5-T11 四阶段 + 18 §13 �
       const classifyText = classifyOptions.messages[0]?.content[0]?.text ?? ''
       expect(classifyText).toContain('deploy-window')
       expect(classifyText).toContain('editor-vim')
-      // 落库:晋升 pending / 偏好 pending(Q3 全审)/ 回收软失效 / FLAG 标注
+      // 落库:高置信晋升自动生效 / 偏好 pending(Q3 全审)/ 回收软失效 / FLAG 标注
       const promotion = memory.readEntity('domain:deploy', 'rollback-check')
-      expect(promotion?.reviewState).toBe('pending')
+      expect(promotion?.reviewState).toBe('approved')
       expect(memory.readEntity('user', 'weekly-report-language')?.reviewState).toBe('pending')
       expect(memory.entities.readAll('domain:deploy', 'stale-fact')[0]?.invalidAt).not.toBeNull()
       const flagged = memory.readEntity('user', 'deploy-window')
@@ -2889,7 +2893,7 @@ describe('M-M3 T11 Dream 四阶段(dream.ts;19 号 §5-T11 四阶段 + 18 §13 �
       expect(events[0]).toMatchObject({
         kind: 'dream', runAt: T0, promotions: 1, preferences: 1, retractions: 1,
         conflictFlags: 1, portraitRegenerated: true, llmCalls: 3,
-        pending: [expect.objectContaining({ key: 'rollback-check' }), expect.objectContaining({ key: 'weekly-report-language' })],
+        pending: [expect.objectContaining({ key: 'weekly-report-language' })],
       })
     })
 

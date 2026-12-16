@@ -81,16 +81,39 @@ export const MEMORY_PER_DOMAIN_LIVE_LIMIT = 200
 export const MEMORY_GM1_JUDGE_MIN_OVERLAP = 0.3
 
 /**
+ * 自动+审批档(缺省)下,domain 层 semantic/procedural 自动生效的置信度阈值。
+ * 主题事实/做法(高可信)由写入口直接生效,不再堆积到审批队列;只有
+ * user 层偏好(画像)、低置信条目、压缩摘要来源才进待审——把人的注意力
+ * 留给真正需要判断的记忆(2026-12-16 审批队列治理)。
+ */
+export const MEMORY_AUTO_APPROVE_CONFIDENCE = 0.75
+
+/**
+ * 待审队列兜底上限:超过后自动软失效最低优先级/最旧的待审行。
+ * 优先级(低→高):高置信主题事实/做法 < 低置信 < user 层画像 < 压缩摘要来源。
+ * 目的:防止待审队列无限增长,保证用户打开面板时看到的是可处理的工作量。
+ */
+export const MEMORY_PENDING_MAX_ITEMS = 50
+
+/** 待审条目最长停留天数:超过未处理自动软失效(可追溯,不算人工拒绝)。 */
+export const MEMORY_PENDING_TTL_DAYS = 14
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/**
  * review_state 写入口判定(19 号 §3-T2.5,分级卡控;T12-① 增部署级写入策略档位):
  * - policy='explicit-only'(仅显式)→ 非 explicit 来源一律 pending(最大审批面);
  * - policy='full-auto'(全自动)→ 除 compaction 外不再产生 pending(17 §7.1-L3
  *   摘要来源投毒防线不随档位放宽,仍强制 pending);
- * - policy='auto-review'/缺席(自动+审批,现行规则):
+ * - policy='auto-review'/缺席(自动+审批,缺省规则,2026-12-16 分诊升级):
  *   - source='compaction' → 强制 pending(摘要来源不直接生效);
  *   - 显式 reviewState(内部调用面;模型工具无此参数)→ 照传;
  *   - source='explicit'(用户显式「记住」)→ approved;
- *   - 其余(agent/consolidation):domain+episodic → approved(08 §5.4 静默档),
- *     user 层或 semantic/procedural → pending(08 §5.4 审批档)。
+ *   - domain+episodic → approved(08 §5.4 静默档);
+ *   - domain+semantic/procedural 且 confidence ≥ MEMORY_AUTO_APPROVE_CONFIDENCE
+ *     → approved(高可信主题事实/做法自动生效,不再淹没审批队列);
+ *   - 其余(user 层画像偏好、domain 低置信 semantic/procedural)→ pending
+ *     (把人的注意力留给需要判断的记忆)。
  * 档位语义与档位全集见 config-bridge.ts(设置分区「记忆」的热改键)。
  */
 export function resolveWriteReviewState(input: EntityWriteInput, policy?: MemoryWritePolicy): EntityReviewState {
@@ -101,7 +124,13 @@ export function resolveWriteReviewState(input: EntityWriteInput, policy?: Memory
   if (input.source === 'explicit') return 'approved'
   const scope = input.scope ?? 'domain'
   const kind = input.kind ?? 'semantic'
-  return scope === 'domain' && kind === 'episodic' ? 'approved' : 'pending'
+  if (scope === 'domain') {
+    if (kind === 'episodic') return 'approved'
+    // entity-store 缺省 confidence=0.8;这里沿用同口径判定,避免缺省信心的
+    // 主题事实意外落到待审队列。
+    if ((input.confidence ?? 0.8) >= MEMORY_AUTO_APPROVE_CONFIDENCE) return 'approved'
+  }
+  return 'pending'
 }
 
 /**
@@ -175,6 +204,21 @@ export interface MemorySearchOptions extends EntitySearchOptions {
   readonly includeNotes?: boolean
 }
 
+/** 待审队列 TTL/容量清理选项(缺省取模块常量;测试可注入)。 */
+export interface PendingPruneOptions {
+  readonly maxItems?: number
+  readonly ttlMs?: number
+  readonly now?: number
+}
+
+/** 待审队列清理结果(自动软失效行数;不计入人工审批采纳率)。 */
+export interface PendingPruneResult {
+  readonly expired: number
+  readonly overflow: number
+  readonly expiredIds: readonly number[]
+  readonly overflowIds: readonly number[]
+}
+
 /** Memory 服务接口(M1 NotesStore + M2 EntityMemoryStore 的门面)。 */
 export interface Memory {
   readonly id: typeof MEMORY_SERVICE_ID
@@ -203,6 +247,11 @@ export interface Memory {
   review(id: number, decision: EntityReviewDecision): EntityRecord | null
   /** 评审队列读取(管理面专用,不经模型工具;19 号 §3-T2.6)。 */
   listForReview(state: EntityReviewState, limit?: number): readonly EntityRecord[]
+  /**
+   * 待审队列治理(2026-12-16):超 TTL 自动软失效 + 超上限按低优先级/最旧
+   * 顺序软失效。返回本次清理的 id 清单并写 `pending-prune` 审计行。
+   */
+  prunePending(options?: PendingPruneOptions): PendingPruneResult
   /** 命中强化:live 行 use_count+1、last_used_at=now(18 §4.2);返回实际强化行数。 */
   touch(ids: readonly number[]): number
   /** Gm1 软失效入口:live 行打 invalid_at(不动 review_state);非 live 返回 null。 */
@@ -257,6 +306,10 @@ export interface MemoryOptions {
   readonly contentMaxChars?: number
   /** Gm0 单域 live 上限(缺省 MEMORY_PER_DOMAIN_LIVE_LIMIT=200;19 §10-#1 配置键)。 */
   readonly perDomainLimit?: number
+  /** 待审队列上限(缺省 MEMORY_PENDING_MAX_ITEMS=50;超限自动软失效最低优先级)。 */
+  readonly pendingMaxItems?: number
+  /** 待审 TTL 毫秒(缺省 MEMORY_PENDING_TTL_DAYS=14 天;超期自动软失效)。 */
+  readonly pendingTtlMs?: number
 }
 
 /** 组装 Memory 服务实例(纯对象门面,无隐藏全局)。 */
@@ -270,9 +323,61 @@ export function createMemory(options: MemoryOptions): Memory {
   const limits = {
     contentMaxChars: options.contentMaxChars ?? MEMORY_CONTENT_MAX_CHARS,
     perDomainLimit: options.perDomainLimit ?? MEMORY_PER_DOMAIN_LIVE_LIMIT,
+    pendingMaxItems: options.pendingMaxItems ?? MEMORY_PENDING_MAX_ITEMS,
+    pendingTtlMs: options.pendingTtlMs ?? MEMORY_PENDING_TTL_DAYS * DAY_MS,
   }
   const audit = options.audit ?? new MemoryAuditLedger({ path: defaultMemoryAuditPath(options.dbPath) })
   let disposed = false
+
+  const prunePending = (pruneOptions: PendingPruneOptions = {}): PendingPruneResult => {
+    if (disposed) return { expired: 0, overflow: 0, expiredIds: [], overflowIds: [] }
+    const nowMs = pruneOptions.now ?? now()
+    const ttlMs = pruneOptions.ttlMs ?? limits.pendingTtlMs
+    const maxItems = pruneOptions.maxItems ?? limits.pendingMaxItems
+    const pending = entities.listForReview('pending', 1_000_000).filter(record => record.invalidAt === null)
+    if (pending.length === 0) return { expired: 0, overflow: 0, expiredIds: [], overflowIds: [] }
+    const toAudit = (record: EntityRecord) => ({
+      id: record.id,
+      subject: record.subject,
+      key: record.key,
+      scope: record.scope,
+      kind: record.kind,
+      source: record.source,
+      confidence: record.confidence,
+    })
+    const expiredRecords = ttlMs > 0 && nowMs > 0
+      ? pending.filter(record => nowMs - record.updatedAt > ttlMs)
+      : []
+    for (const record of expiredRecords) entities.review(record.id, 'rejected')
+    if (expiredRecords.length > 0) {
+      audit.recordPendingPrune({ reason: 'ttl', items: expiredRecords.map(toAudit) })
+    }
+    const expiredSet = new Set(expiredRecords.map(record => record.id))
+    const remaining = pending.filter(record => !expiredSet.has(record.id))
+    let overflowRecords: EntityRecord[] = []
+    if (maxItems >= 0 && remaining.length > maxItems) {
+      // 最低优先级先清理:高置信主题事实/做法(旧策略遗留)→ low-confidence →
+      // user 画像 → 压缩摘要(安全底线,最后才动);同级按最旧优先。
+      const rank = (record: EntityRecord): number => {
+        if (record.source === 'compaction') return 3
+        if (record.scope === 'user') return 2
+        if (record.confidence < MEMORY_AUTO_APPROVE_CONFIDENCE) return 1
+        return 0
+      }
+      overflowRecords = [...remaining]
+        .sort((a, b) => rank(a) - rank(b) || a.updatedAt - b.updatedAt || a.id - b.id)
+        .slice(0, remaining.length - maxItems)
+      for (const record of overflowRecords) entities.review(record.id, 'rejected')
+      audit.recordPendingPrune({ reason: 'overflow', items: overflowRecords.map(toAudit) })
+    }
+    return {
+      expired: expiredRecords.length,
+      overflow: overflowRecords.length,
+      expiredIds: expiredRecords.map(record => record.id),
+      overflowIds: overflowRecords.map(record => record.id),
+    }
+  }
+
   return {
     id: MEMORY_SERVICE_ID,
     notes,
@@ -290,7 +395,12 @@ export function createMemory(options: MemoryOptions): Memory {
         throw new RangeError(`[memory] 单条记忆正文超长(${contentLength} > ${limits.contentMaxChars} 字):请拆分为多条一个事实的记忆,或先整固既有条目`)
       }
       // 写入策略档位(T12-①):每次写入现取(glue 文件桥热应用;缺席=现行规则)。
-      return decideAndWrite(entities, input, writePolicyOf?.(), limits)
+      const result = decideAndWrite(entities, input, writePolicyOf?.(), limits)
+      // 待审队列兜底治理(2026-12-16):每次写入后顺手做 TTL/上限清理,
+      // 保证队列不会无限堆积——即使本次写入自动生效(不新增待审),也能
+      // 把旧策略遗留或超期的待审积压自动归档(只软失效,记 pending-prune 审计)。
+      prunePending()
+      return result
     },
     async writeNote(file: string, content: string): Promise<NoteWriteResult> {
       return notes.write(file, content)
@@ -333,6 +443,7 @@ export function createMemory(options: MemoryOptions): Memory {
     listForReview(state: EntityReviewState, limit?: number): readonly EntityRecord[] {
       return entities.listForReview(state, limit)
     },
+    prunePending,
     touch(ids: readonly number[]): number {
       return entities.touch(ids)
     },

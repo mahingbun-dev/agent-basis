@@ -232,11 +232,14 @@ export type {
 export { MEMORY_INDEX_BUDGET_TOKENS, estimateTokens } from './tokens.ts'
 export {
   createMemory, dedupTokens, mergeMemoryContents, MEMORY_SERVICE_ID,
-  MEMORY_CONTENT_MAX_CHARS, MEMORY_DEDUP_MERGE_OVERLAP, MEMORY_DEDUP_NOOP_OVERLAP,
-  MEMORY_GM1_JUDGE_MIN_OVERLAP, MEMORY_PER_DOMAIN_LIVE_LIMIT,
+  MEMORY_AUTO_APPROVE_CONFIDENCE, MEMORY_CONTENT_MAX_CHARS, MEMORY_DEDUP_MERGE_OVERLAP,
+  MEMORY_DEDUP_NOOP_OVERLAP, MEMORY_GM1_JUDGE_MIN_OVERLAP, MEMORY_PENDING_MAX_ITEMS,
+  MEMORY_PENDING_TTL_DAYS, MEMORY_PER_DOMAIN_LIVE_LIMIT,
   resolveWriteReviewState, tokenOverlapRatio,
 } from './memory.ts'
-export type { Memory, MemoryOptions, MemorySearchHit, MemorySearchOptions } from './memory.ts'
+export type {
+  Memory, MemoryOptions, MemorySearchHit, MemorySearchOptions, PendingPruneOptions, PendingPruneResult,
+} from './memory.ts'
 export {
   assemblySessionIdOf, attachMemory, createMemoryIndexSection, defineMemoryTools, dshHost,
   memorySourcesMetaOf, MEMORY_INDEX_SECTION_NAME, MEMORY_INDEX_SECTION_ORDER,

@@ -85,6 +85,9 @@ export function createDeniedMemory(reason = '账号解析失败'): Memory {
     listForReview(): readonly EntityRecord[] {
       return []
     },
+    prunePending(): { expired: number; overflow: number; expiredIds: readonly number[]; overflowIds: readonly number[] } {
+      return { expired: 0, overflow: 0, expiredIds: [], overflowIds: [] }
+    },
     touch(): number {
       return 0
     },

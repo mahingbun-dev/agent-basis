@@ -41,6 +41,15 @@ export interface MemoryAccountView {
     readonly source: string
     readonly originSessionId: string | null
     readonly updatedAt: number
+    /** 作用域(user/domain;审批分诊:user 层画像偏好重点待审)。 */
+    readonly scope: string
+    /** 认知类型(semantic/episodic/procedural)。 */
+    readonly kind: string
+    /** 置信度 0..1(低置信待审重点展示)。 */
+    readonly confidence: number
+    /** 域键(domain 层;无/null 为 user 层)。 */
+    readonly domainKey: string | null
+    readonly createdAt: number
   }[]
   readonly portrait: {
     readonly available: boolean
@@ -151,12 +160,14 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
           })
         }
       }
-      // 待审队列(T9;updated_at 降序 ≤50)
+      // 待审队列(T9;updated_at 降序 ≤200——2026-12-16 提高窗体以支持批量
+      // 审批/全选;队列已由 Memory.prunePending 设上限 50,200 覆盖存量积压)。
       pendingCount = countOr(db, "SELECT COUNT(*) AS c FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL") ?? 0
       for (const row of db.prepare(
-        'SELECT id, subject, key, content, summary, source, origin_session_id, updated_at'
+        'SELECT id, subject, key, content, summary, source, origin_session_id, updated_at,'
+        + ' scope, kind, confidence, domain_key, created_at'
         + " FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL"
-        + ' ORDER BY updated_at DESC, id DESC LIMIT 50',
+        + ' ORDER BY updated_at DESC, id DESC LIMIT 200',
       ).all() as unknown[]) {
         const record = row as {
           id?: unknown
@@ -167,6 +178,11 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
           source?: unknown
           origin_session_id?: unknown
           updated_at?: unknown
+          scope?: unknown
+          kind?: unknown
+          confidence?: unknown
+          domain_key?: unknown
+          created_at?: unknown
         }
         if (typeof record.id === 'number' && typeof record.subject === 'string' && typeof record.key === 'string'
           && typeof record.content === 'string' && typeof record.updated_at === 'number') {
@@ -179,6 +195,11 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
             source: typeof record.source === 'string' ? record.source : 'agent',
             originSessionId: typeof record.origin_session_id === 'string' ? record.origin_session_id : null,
             updatedAt: record.updated_at,
+            scope: typeof record.scope === 'string' ? record.scope : (record.subject === 'user' || record.subject.startsWith('user:') ? 'user' : 'domain'),
+            kind: typeof record.kind === 'string' ? record.kind : 'semantic',
+            confidence: typeof record.confidence === 'number' ? record.confidence : 0.8,
+            domainKey: typeof record.domain_key === 'string' ? record.domain_key : null,
+            createdAt: typeof record.created_at === 'number' ? record.created_at : record.updated_at,
           })
         }
       }

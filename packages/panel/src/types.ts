@@ -34,7 +34,7 @@ export interface MemorySnapshot {
   readonly entities: readonly MemoryEntityView[]
   /** 待审记忆数(review_state='pending' 且 invalid_at IS NULL;T9 审批队列;旧库无此列 = 0)。 */
   readonly pendingCount: number
-  /** 待审记忆列表(审批队列最小视图;updated_at 降序,≤50 条)。 */
+  /** 待审记忆列表(审批队列视图;updated_at 降序,≤200 条;队列上限治理见 @eterna/memory)。 */
   readonly pending: readonly MemoryPendingView[]
   /** 用户画像派生视图(portrait.md 解析;文件缺席 = available:false,面板显示「尚未生成」)。 */
   readonly portrait: MemoryPortraitSnapshot
@@ -123,6 +123,15 @@ export interface MemoryPendingView {
   /** 出处会话(provenance;NULL=旧行/工具未盖章)。 */
   readonly originSessionId: string | null
   readonly updatedAt: number
+  /** 作用域(user/domain;分诊:「影响画像」重点待审)。旧宿主可能缺席,客户端按 subject 兜底。 */
+  readonly scope?: string
+  /** 认知类型(semantic/episodic/procedural)。 */
+  readonly kind?: string
+  /** 置信度 0..1(低于 0.75 为低置信重点待审)。 */
+  readonly confidence?: number
+  /** 域键(domain 层)。 */
+  readonly domainKey?: string | null
+  readonly createdAt?: number
 }
 
 /** 单条有效实体(「记忆」区块渲染用)。 */

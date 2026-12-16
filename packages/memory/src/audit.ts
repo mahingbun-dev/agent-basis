@@ -3,12 +3,14 @@
  * 各写一行 JSONL(`workspace 的 .eterna/memory-audit.jsonl`,与 memory.sqlite3
  * 同目录,tenant-scan 随 dbPath 覆盖;evolve ledger 挂载后切换,键位对齐 19 号原文)。
  *
- * 三类事件(一行一事):
+ * 事件(一行一事):
  * - `proposal`:一次提取落库(add/update/noop/forget/superseded/skipped 计数 +
  *   本次产生的待审行 + 审批卡片摘要)——pending 卡片的事实留痕;
  * - `gate`:一次门控 skip(direct-write / no-user-prose / credential-redline,
  *   19 号 §4-T6 顺序即判定顺序)——skip 是已决策,必须留痕;
- * - `review`:一次审批落定(approved 生效 / rejected 软失效,19 号 §3-T2.7)。
+ * - `review`:一次审批落定(approved 生效 / rejected 软失效,19 号 §3-T2.7);
+ * - `pending-prune`:待审队列兜底清理(TTL 超期 / 超过队列上限自动软失效;
+ *   不计入人工审批采纳率,单独留痕可追溯)。
  * M-M3 T11 增 `dream`:一次重量 Dream 四阶段(Orient/Gather/Consolidate/Prune)
  * 的周报行(19 号 §5-T11「晋升/淘汰/CONFLICT-FLAG/画像变更摘要——M-M3 只落
  * panel 展示」的账本落点;晋升的待审行随行携带)。
@@ -90,6 +92,23 @@ export interface ReviewAuditEntry {
   readonly key: string
 }
 
+/** 待审队列自动清理的单条明细(自动软失效,非人工裁决)。 */
+export interface PendingPruneItem {
+  readonly id: number
+  readonly subject: string
+  readonly key: string
+  readonly scope: string
+  readonly kind: string
+  readonly source: string
+  readonly confidence: number
+}
+
+/** 待审队列自动清理行载荷(TTL 超期 / 超过上限;不混入 review 采纳率)。 */
+export interface PendingPruneAuditEntry {
+  readonly reason: 'ttl' | 'overflow'
+  readonly items: readonly PendingPruneItem[]
+}
+
 /**
  * Dream 行载荷(M-M3 T11,一次重量 Dream 的周报摘要):晋升/偏好/回收/对账/
  * 淘汰计数 + 画像是否再生成 + LLM 调用次数 + 被跳过条目原因 + 本次产生的待审行
@@ -143,11 +162,12 @@ export interface CorrectionAuditEntry {
   readonly keyHint: string
 }
 
-/** 账本一行(六类事件之一;time 为 ISO 时刻,由注入时钟生成)。 */
+/** 账本一行(七类事件之一;time 为 ISO 时刻,由注入时钟生成)。 */
 export type MemoryAuditEvent =
   | ({ readonly kind: 'proposal'; readonly time: string } & ProposalAuditEntry)
   | ({ readonly kind: 'gate'; readonly time: string } & GateAuditEntry)
   | ({ readonly kind: 'review'; readonly time: string } & ReviewAuditEntry)
+  | ({ readonly kind: 'pending-prune'; readonly time: string } & PendingPruneAuditEntry)
   | ({ readonly kind: 'dream'; readonly time: string } & DreamAuditEntry)
   | ({ readonly kind: 'domain-resolve'; readonly time: string } & DomainResolveAuditEntry)
   | ({ readonly kind: 'correction'; readonly time: string } & CorrectionAuditEntry)
@@ -198,6 +218,11 @@ export class MemoryAuditLedger {
   /** 记一次审批落定(审批行)。 */
   recordReview(entry: ReviewAuditEntry): void {
     this.#write({ kind: 'review', time: this.#iso(), ...entry })
+  }
+
+  /** 记一次待审队列自动清理(TTL/超限软失效;不计入人工审批采纳率)。 */
+  recordPendingPrune(entry: PendingPruneAuditEntry): void {
+    this.#write({ kind: 'pending-prune', time: this.#iso(), ...entry })
   }
 
   /** 记一次重量 Dream 四阶段的周报行(M-M3 T11)。 */
