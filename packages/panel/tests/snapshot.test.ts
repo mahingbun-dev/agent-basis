@@ -188,6 +188,12 @@ describe('buildSnapshot', () => {
       summary: '部署待审',
       source: 'consolidation',
       updatedAt: 600,
+      // 分诊字段(2026-12-16):作用域/类型/置信度/域键/创建时刻
+      scope: 'domain',
+      kind: 'semantic',
+      confidence: 0.9,
+      domainKey: 'deploy',
+      createdAt: 600,
     })
     const pendingUser = snapshot.memory.pending[1]
     expect(pendingUser).toMatchObject({
