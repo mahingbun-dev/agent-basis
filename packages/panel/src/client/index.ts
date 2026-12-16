@@ -47,6 +47,9 @@ export const CHIPS_BROADCAST_CHANNEL = 'eterna-chips'
 /** 裁决端点。 */
 export const REVIEW_ACCOUNT_ENDPOINT = 'eternaMemory/review'
 
+/** 批量裁决端点(2026-12-16 多选/全选:ids + decision,逐条回报)。 */
+export const REVIEW_BATCH_ACCOUNT_ENDPOINT = 'eternaMemory/reviewBatch'
+
 /** 登录账号记忆区快照端点(S-6:memory 区按登录账号路由)。 */
 export const MEMORY_ACCOUNT_SNAPSHOT_ENDPOINT = 'eternaMemory/accountSnapshot'
 
@@ -67,6 +70,9 @@ export interface ReviewOutcome {
 
 /** 裁决回调(注入面;成功后自动 refresh 快照,队列即时出队)。 */
 export type ReviewFn = (id: number, decision: 'approved' | 'rejected') => Promise<ReviewOutcome>
+
+/** 批量裁决回调(注入面;一次 RPC 处理所选/全选条目,成功后自动 refresh)。 */
+export type ReviewBatchFn = (ids: readonly number[], decision: 'approved' | 'rejected') => Promise<ReviewOutcome>
 
 /** 纠正留痕回调(T13;fire-and-forget——埋点失败不打断纠正预填主流程)。 */
 export type TrackCorrectionFn = (section: string, keyHint?: string) => void
@@ -206,6 +212,39 @@ export function apply(ctx: PanelClientContext): () => void {
     }
   }
 
+  // 批量裁决(2026-12-16 审批队列多选/全选):走守卫端一次 RPC,服务端逐条
+  // review 并汇报失败明细;无论部分失败都 refresh 一次,让队列状态与库一致。
+  const reviewBatch: ReviewBatchFn = async (ids, decision) => {
+    if (ids.length === 0) return { ok: true }
+    try {
+      const result = await ctx.connection.rpc.call('/api', REVIEW_BATCH_ACCOUNT_ENDPOINT, {
+        args: { ids: [...ids], decision },
+      })
+      if (!result.ok) {
+        return { ok: false, message: result.error?.message ?? result.error?.code ?? 'unknown' }
+      }
+      const value = result.value as {
+        ok?: boolean
+        reviewed?: number
+        changed?: number
+        failures?: readonly { id?: number; message?: string }[]
+      } | null
+      refresh()
+      const failures: readonly { id?: number; message?: string }[] = Array.isArray(value?.failures)
+        ? (value.failures as readonly { id?: number; message?: string }[])
+        : []
+      if (value?.ok === false || failures.length > 0) {
+        const detail = failures.slice(0, 3)
+          .map((item: { id?: number; message?: string }) => `#${String(item.id ?? '?')} ${item.message ?? '失败'}`)
+          .join(';')
+        return { ok: false, message: detail === '' ? '批量处理失败' : `部分条目处理失败:${detail}` }
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   // 画像纠正留痕(T13 指标埋点):fire-and-forget——纠正主流程是预填桥(本地),
   // 埋点失败只在 console 留痕,不弹错不打断;纠正率经审计账本进快照指标区。
   const trackCorrection = (section: string, keyHint?: string): void => {
@@ -241,6 +280,7 @@ export function apply(ctx: PanelClientContext): () => void {
       hooks: { snapshot: source },
       refresh,
       review,
+      reviewBatch,
       trackCorrection,
       loadCheckpoints,
       t,

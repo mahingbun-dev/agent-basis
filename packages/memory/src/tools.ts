@@ -328,7 +328,7 @@ export function defineMemoryTools(
         },
         summary: { type: 'string', description: '一句话摘要(进 systemPrompt 记忆索引;缺省从正文派生)' },
         confidence: { type: 'number', description: '置信度 0-1,默认 0.8' },
-        explicit: { type: 'boolean', description: '用户显式说「记住…/记一下…」时 true(写入即生效);自主判断值得记时省略(部分类型将先待审,批准后才入索引)' },
+        explicit: { type: 'boolean', description: '用户显式说「记住…/记一下…」时 true(写入即生效);自主判断值得记时省略(用户画像层、低置信与压缩摘要等将先待审,批准后才入索引)' },
       },
       output: {
         schema: { type: 'object', additionalProperties: true },

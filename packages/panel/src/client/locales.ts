@@ -109,6 +109,114 @@ export type EternaPanelLocaleKey =
   | 'chips.conflict'
   | 'chips.error'
   | 'chips.loadError'
+  | 'tab.overview'
+  | 'tab.pending'
+  | 'tab.memory'
+  | 'tab.services'
+  | 'tab.guide'
+  | 'tab.observability'
+  | 'common.expand'
+  | 'common.collapse'
+  | 'overview.statPending'
+  | 'overview.statLive'
+  | 'overview.statDomains'
+  | 'overview.statAcceptance'
+  | 'overview.statHistory'
+  | 'overview.statPendingSub'
+  | 'overview.statDomainsSub'
+  | 'overview.statAcceptanceSub'
+  | 'overview.attentionTitle'
+  | 'overview.attentionHint'
+  | 'overview.attentionEmpty'
+  | 'overview.pendingEmpty'
+  | 'overview.goPending'
+  | 'overview.routineNudge'
+  | 'overview.approveRoutine'
+  | 'overview.recentTitle'
+  | 'overview.recentEmpty'
+  | 'overview.viewMemory'
+  | 'overview.serviceSummary'
+  | 'overview.viewServices'
+  | 'overview.governanceRules'
+  | 'overview.knowledgeStats'
+  | 'overview.toolsStats'
+  | 'memory.pendingStrategy'
+  | 'memory.pendingFilterAll'
+  | 'memory.pendingFilterAttention'
+  | 'memory.pendingFilterRoutine'
+  | 'memory.pendingSelectAll'
+  | 'memory.pendingSelectAllCount'
+  | 'memory.pendingSelectedCount'
+  | 'memory.pendingClearSelection'
+  | 'memory.pendingApproveSelected'
+  | 'memory.pendingRejectSelected'
+  | 'memory.pendingRejectConfirm'
+  | 'memory.pendingApproveRoutine'
+  | 'memory.pendingWorking'
+  | 'memory.pendingLoadedNote'
+  | 'memory.pendingLoadedPartial'
+  | 'memory.pendingShowMore'
+  | 'memory.pendingTagProfile'
+  | 'memory.pendingTagLowConfidence'
+  | 'memory.pendingTagRoutine'
+  | 'memory.pendingKindSemantic'
+  | 'memory.pendingKindProcedural'
+  | 'memory.pendingKindEpisodic'
+  | 'memory.pendingSubjectDomain'
+  | 'memory.pendingSubjectUser'
+  | 'memory.pendingEmptyAttention'
+  | 'memory.pendingEmptyRoutine'
+  | 'memory.pendingEmptyAll'
+  | 'memory.pendingGroupAttention'
+  | 'memory.pendingGroupRoutine'
+  | 'memory.pendingGroupAttentionDesc'
+  | 'memory.pendingGroupRoutineDesc'
+  | 'memory.pendingSelectRow'
+  | 'memory.searchPlaceholder'
+  | 'memory.searchEmpty'
+  | 'memory.totalSummary'
+  | 'memory.groupExpandAll'
+  | 'memory.groupCollapse'
+  | 'memory.showMore'
+  | 'memory.sectionProfileDomains'
+  | 'memory.entitiesTitle'
+  | 'memory.entitiesHint'
+  | 'memory.domainShowMore'
+  | 'memory.domainShowLess'
+  | 'services.toolsShowAll'
+  | 'services.toolsShowLess'
+  | 'services.toolsGroupR3'
+  | 'services.toolsGroupR2'
+  | 'services.toolsGroupLow'
+  | 'services.toolsGroupR3Desc'
+  | 'services.toolsGroupR2Desc'
+  | 'services.toolsGroupLowDesc'
+  | 'services.ruleSource'
+  | 'services.mounted'
+  | 'services.notMounted'
+  | 'guide.showAll'
+  | 'guide.showLess'
+  | 'observability.empty'
+  | 'observability.lastAt'
+  | 'compaction.title'
+  | 'compaction.hint'
+  | 'compaction.refresh'
+  | 'compaction.loading'
+  | 'compaction.empty'
+  | 'compaction.forbidden'
+  | 'compaction.error'
+  | 'compaction.timeUnknown'
+  | 'compaction.session'
+  | 'compaction.released'
+  | 'compaction.model'
+  | 'compaction.modelAbsent'
+  | 'compaction.viewSummary'
+  | 'compaction.hideSummary'
+  | 'memory.pendingTagP0'
+  | 'memory.pendingPriorityP0'
+  | 'memory.pendingPriorityP1'
+  | 'memory.pendingPriorityP2'
+  | 'memory.pendingEvidenceLabel'
   | `tools.${string}`
 
 /** 单个工具的本地化条目。 */
@@ -139,7 +247,7 @@ function toolKey(name: string): EternaPanelLocaleKey {
 
 export const zh: Record<EternaPanelLocaleKey, string> = {
   panel: '基座面板',
-  subtitle: '这里汇总基座的全部能力:上方管理工作区记忆(待审、画像、功能域),下方看服务状态、照着示例发一句话就能用',
+  subtitle: '汇总基座的全部能力:待审批记忆、记忆库、能力状态、使用指南与用量观测分区查看',
   services: '能力状态',
   'services.governance': '治理与安全',
   'services.memory': '长期记忆',
@@ -160,7 +268,7 @@ export const zh: Record<EternaPanelLocaleKey, string> = {
   'memory.pendingTitle': '待你审批的记忆',
   'memory.pendingCountLabel': '{count} 条待审',
   'memory.countLabel': '{count} 条',
-  'memory.pendingHint': '这些是 Agent 从会话中学到的内容,批准后才会长期生效并影响后续会话;拒绝则作废(可追溯,不会真的删除记录)',
+  'memory.pendingHint': '这些是 Agent 从会话中学到的内容;批准后长期生效并影响后续会话,跳过则作废(可追溯,不会真的删除记录)。',
   'memory.pendingCompaction': '来自压缩摘要',
   'memory.pendingExpand': '展开详情',
   'memory.pendingCollapse': '收起详情',
@@ -241,11 +349,119 @@ export const zh: Record<EternaPanelLocaleKey, string> = {
   'chips.conflict': '配置已被其他窗口修改,已载入最新版本;请核对后再次保存(再次保存将以当前内容覆盖)。',
   'chips.error': '保存失败',
   'chips.loadError': '加载失败',
+  'tab.overview': '总览',
+  'tab.pending': '待审批',
+  'tab.memory': '记忆库',
+  'tab.services': '能力状态',
+  'tab.guide': '使用指南',
+  'tab.observability': '用量与压缩',
+  'common.expand': '展开',
+  'common.collapse': '收起',
+  'overview.statPending': '待审批',
+  'overview.statLive': '已生效记忆',
+  'overview.statDomains': '功能域',
+  'overview.statAcceptance': '审批采纳率',
+  'overview.statHistory': '含历史 {count} 行',
+  'overview.statPendingSub': '重点 {attention} · 常规 {routine}',
+  'overview.statDomainsSub': '{count} 个域含待审',
+  'overview.statAcceptanceSub': '{approved}/{decided} 次裁决',
+  'overview.attentionTitle': '需要你确认',
+  'overview.attentionHint': '只有影响画像、压缩摘要、冲突等需要判断的记忆会留在这里;高置信且有依据的主题事实会自动暂定生效。',
+  'overview.attentionEmpty': '没有需要你确认的记忆。',
+  'overview.pendingEmpty': '待审批队列已清空。',
+  'overview.goPending': '去处理 {count} 条',
+  'overview.routineNudge': '另有 {count} 条常规待审(高置信主题事实/做法),可一键记住。',
+  'overview.approveRoutine': '常规全部记住',
+  'overview.recentTitle': '最近更新的记忆',
+  'overview.recentEmpty': '还没有已生效的记忆。',
+  'overview.viewMemory': '查看记忆库',
+  'overview.serviceSummary': '能力状态',
+  'overview.viewServices': '查看全部能力',
+  'overview.governanceRules': '拦截规则 {rules} 条 · 审计 {audit} 条',
+  'overview.knowledgeStats': '知识文档 {docs} 篇 · 待确认提案 {proposals}',
+  'overview.toolsStats': '可用工具 {count} 个 · 需审批 {r3} 个',
+  'memory.pendingStrategy': '有依据的高置信主题事实会自动暂定生效;只有影响画像、压缩摘要、低置信或冲突等条目留在待审。队列按优先级与时效管理,过载时自动暂缓。',
+  'memory.pendingTagP0': '高优先 P0',
+  'memory.pendingPriorityP0': 'P0 高优先',
+  'memory.pendingPriorityP1': 'P1 需确认',
+  'memory.pendingPriorityP2': 'P2 常规',
+  'memory.pendingEvidenceLabel': '依据',
+  'memory.pendingFilterAll': '全部',
+  'memory.pendingFilterAttention': '需要确认',
+  'memory.pendingFilterRoutine': '常规',
+  'memory.pendingSelectAll': '全选当前筛选',
+  'memory.pendingSelectAllCount': '全选当前筛选({count})',
+  'memory.pendingSelectedCount': '已选 {count} 条',
+  'memory.pendingClearSelection': '取消选择',
+  'memory.pendingApproveSelected': '记住所选({count})',
+  'memory.pendingRejectSelected': '跳过所选({count})',
+  'memory.pendingRejectConfirm': '确认跳过 {count} 条?',
+  'memory.pendingApproveRoutine': '常规全部记住({count})',
+  'memory.pendingWorking': '正在处理…',
+  'memory.pendingLoadedNote': '显示 {shown} / {total} 条',
+  'memory.pendingLoadedPartial': '已加载 {loaded} / 共 {total} 条',
+  'memory.pendingShowMore': '再显示 {count} 条',
+  'memory.pendingTagProfile': '影响画像',
+  'memory.pendingTagLowConfidence': '低置信 {value}',
+  'memory.pendingTagRoutine': '主题事实',
+  'memory.pendingKindSemantic': '事实',
+  'memory.pendingKindProcedural': '做法',
+  'memory.pendingKindEpisodic': '事件',
+  'memory.pendingSubjectDomain': '域:{key}',
+  'memory.pendingSubjectUser': '你的画像',
+  'memory.pendingEmptyAttention': '没有需要你确认的记忆。',
+  'memory.pendingEmptyRoutine': '没有常规待审条目。',
+  'memory.pendingEmptyAll': '没有待审批的记忆。',
+  'memory.pendingGroupAttention': '需要你确认',
+  'memory.pendingGroupRoutine': '常规待审',
+  'memory.pendingGroupAttentionDesc': '影响你的画像、置信度偏低或来自压缩摘要',
+  'memory.pendingGroupRoutineDesc': '旧策略遗留的高置信主题事实/做法;可全选后批量处理',
+  'memory.pendingSelectRow': '选择 {key}',
+  'memory.searchPlaceholder': '搜索键名或正文…',
+  'memory.searchEmpty': '没有匹配的记忆。',
+  'memory.totalSummary': '共 {total} 条 · 显示 {shown} 条',
+  'memory.groupExpandAll': '展开全部 {count} 条',
+  'memory.groupCollapse': '收起',
+  'memory.showMore': '再显示 {count} 条',
+  'memory.sectionProfileDomains': '画像与功能域',
+  'memory.entitiesTitle': '全部记忆',
+  'memory.entitiesHint': '按分类分组展示;每组先显示前几条,可展开查看全部。',
+  'memory.domainShowMore': '展开全部 {count} 个域',
+  'memory.domainShowLess': '收起域',
+  'services.toolsShowAll': '展开全部 {count} 个工具',
+  'services.toolsShowLess': '收起工具',
+  'services.toolsGroupR3': '需审批(高危)',
+  'services.toolsGroupR2': '需确认',
+  'services.toolsGroupLow': '只读 / 普通',
+  'services.toolsGroupR3Desc': '资金、法务、定标与预算变更',
+  'services.toolsGroupR2Desc': '对外发送类动作',
+  'services.toolsGroupLowDesc': '只读查询与草稿',
+  'services.ruleSource': '规则源',
+  'services.mounted': '已挂载',
+  'services.notMounted': '未挂载',
+  'guide.showAll': '展开全部 {count} 个示例',
+  'guide.showLess': '收起示例',
+  'observability.empty': '暂无会话用量记录',
+  'observability.lastAt': '最近活动',
+  'compaction.title': '上下文压缩',
+  'compaction.hint': '最近压缩的 checkpoint:释放量、摘要模型与 8 段摘要正文;原始记录完整保留在会话日志,可回放查看。',
+  'compaction.refresh': '刷新',
+  'compaction.loading': '读取中…',
+  'compaction.empty': '尚未发生压缩(会话上下文达到触发阈值时自动执行,或用 /compact 手动执行)。',
+  'compaction.forbidden': '上下文压缩记录为管理员专用视图,当前账号无权查看。',
+  'compaction.error': '读取失败:{message}',
+  'compaction.timeUnknown': '时间未知',
+  'compaction.session': '会话 {id}',
+  'compaction.released': '释放 {tokens} tokens',
+  'compaction.model': '摘要模型 {model}',
+  'compaction.modelAbsent': '摘要模型:—',
+  'compaction.viewSummary': '查看摘要',
+  'compaction.hideSummary': '收起摘要',
 }
 
 export const en: Record<EternaPanelLocaleKey, string> = {
   panel: 'EternaAgent Panel',
-  subtitle: 'Everything the base can do — manage workspace memory above (approvals, profile, domains), check services and copy an example below to try it',
+  subtitle: 'Everything the base can do — approvals, memory library, services, guide and usage in focused tabs',
   services: 'Capability status',
   'services.governance': 'Governance & safety',
   'services.memory': 'Long-term memory',
@@ -265,7 +481,7 @@ export const en: Record<EternaPanelLocaleKey, string> = {
   'memory.pendingTitle': 'Memory awaiting your approval',
   'memory.pendingCountLabel': '{count} pending',
   'memory.countLabel': '{count} items',
-  'memory.pendingHint': 'Learned from your sessions — approve to make them permanent; rejecting discards them (traceable, never hard-deleted)',
+  'memory.pendingHint': 'Learned from your sessions — approve to make them permanent; skipping discards them (traceable, never hard-deleted).',
   'memory.pendingCompaction': 'From compaction summary',
   'memory.pendingExpand': 'Show details',
   'memory.pendingCollapse': 'Hide details',
@@ -347,6 +563,114 @@ export const en: Record<EternaPanelLocaleKey, string> = {
   'chips.conflict': 'Changed in another window — latest version loaded; review and save again (saving again overwrites with your edits).',
   'chips.error': 'Save failed',
   'chips.loadError': 'Failed to load',
+  'tab.overview': 'Overview',
+  'tab.pending': 'Approvals',
+  'tab.memory': 'Memory',
+  'tab.services': 'Services',
+  'tab.guide': 'Guide',
+  'tab.observability': 'Usage & compaction',
+  'common.expand': 'Expand',
+  'common.collapse': 'Collapse',
+  'overview.statPending': 'Pending approval',
+  'overview.statLive': 'Active memories',
+  'overview.statDomains': 'Domains',
+  'overview.statAcceptance': 'Acceptance rate',
+  'overview.statHistory': '{count} rows incl. history',
+  'overview.statPendingSub': '{attention} attention · {routine} routine',
+  'overview.statDomainsSub': '{count} domains with pending',
+  'overview.statAcceptanceSub': '{approved}/{decided} decisions',
+  'overview.attentionTitle': 'Needs your confirmation',
+  'overview.attentionHint': 'Only profile-affecting, compaction-derived or conflicting memories wait here; high-confidence domain facts with evidence apply automatically as provisional.',
+  'overview.attentionEmpty': 'Nothing needs your confirmation.',
+  'overview.pendingEmpty': 'The approval queue is empty.',
+  'overview.goPending': 'Review {count}',
+  'overview.routineNudge': '{count} routine pending items (high-confidence domain facts/procedures) remain — approve them in one click.',
+  'overview.approveRoutine': 'Approve all routine',
+  'overview.recentTitle': 'Recently updated memories',
+  'overview.recentEmpty': 'No active memories yet.',
+  'overview.viewMemory': 'Open memory',
+  'overview.serviceSummary': 'Services',
+  'overview.viewServices': 'View all services',
+  'overview.governanceRules': '{rules} guard rules · {audit} audit entries',
+  'overview.knowledgeStats': '{docs} wiki docs · {proposals} pending proposals',
+  'overview.toolsStats': '{count} tools · {r3} need approval',
+  'memory.pendingStrategy': 'High-confidence domain facts with evidence apply automatically as provisional memories; only profile-affecting, compaction-derived, low-confidence or conflicting items stay pending. The queue is prioritized and time-boxed, deferring excess items automatically.',
+  'memory.pendingTagP0': 'High priority P0',
+  'memory.pendingPriorityP0': 'P0 High',
+  'memory.pendingPriorityP1': 'P1 Review',
+  'memory.pendingPriorityP2': 'P2 Routine',
+  'memory.pendingEvidenceLabel': 'Evidence',
+  'memory.pendingFilterAll': 'All',
+  'memory.pendingFilterAttention': 'Attention',
+  'memory.pendingFilterRoutine': 'Routine',
+  'memory.pendingSelectAll': 'Select all in filter',
+  'memory.pendingSelectAllCount': 'Select all in filter ({count})',
+  'memory.pendingSelectedCount': '{count} selected',
+  'memory.pendingClearSelection': 'Clear selection',
+  'memory.pendingApproveSelected': 'Remember selected ({count})',
+  'memory.pendingRejectSelected': 'Skip selected ({count})',
+  'memory.pendingRejectConfirm': 'Skip {count} items?',
+  'memory.pendingApproveRoutine': 'Approve all routine ({count})',
+  'memory.pendingWorking': 'Working…',
+  'memory.pendingLoadedNote': 'Showing {shown} / {total}',
+  'memory.pendingLoadedPartial': 'Loaded {loaded} of {total}',
+  'memory.pendingShowMore': 'Show {count} more',
+  'memory.pendingTagProfile': 'Affects profile',
+  'memory.pendingTagLowConfidence': 'Low confidence {value}',
+  'memory.pendingTagRoutine': 'Domain fact',
+  'memory.pendingKindSemantic': 'fact',
+  'memory.pendingKindProcedural': 'procedure',
+  'memory.pendingKindEpisodic': 'event',
+  'memory.pendingSubjectDomain': 'domain:{key}',
+  'memory.pendingSubjectUser': 'Your profile',
+  'memory.pendingEmptyAttention': 'Nothing needs your confirmation.',
+  'memory.pendingEmptyRoutine': 'No routine pending items.',
+  'memory.pendingEmptyAll': 'No memories awaiting approval.',
+  'memory.pendingGroupAttention': 'Needs your confirmation',
+  'memory.pendingGroupRoutine': 'Routine pending',
+  'memory.pendingGroupAttentionDesc': 'Affects your profile, low confidence, or from a compaction summary',
+  'memory.pendingGroupRoutineDesc': 'High-confidence domain facts/procedures from the old policy — select all to batch-process',
+  'memory.pendingSelectRow': 'Select {key}',
+  'memory.searchPlaceholder': 'Search keys or content…',
+  'memory.searchEmpty': 'No matching memories.',
+  'memory.totalSummary': '{total} total · {shown} shown',
+  'memory.groupExpandAll': 'Expand all {count}',
+  'memory.groupCollapse': 'Collapse',
+  'memory.showMore': 'Show {count} more',
+  'memory.sectionProfileDomains': 'Profile & domains',
+  'memory.entitiesTitle': 'All memories',
+  'memory.entitiesHint': 'Grouped by kind; each group shows the first few items and can expand to all.',
+  'memory.domainShowMore': 'Show all {count} domains',
+  'memory.domainShowLess': 'Collapse domains',
+  'services.toolsShowAll': 'Show all {count} tools',
+  'services.toolsShowLess': 'Collapse tools',
+  'services.toolsGroupR3': 'Needs approval (high risk)',
+  'services.toolsGroupR2': 'Needs confirmation',
+  'services.toolsGroupLow': 'Read-only / normal',
+  'services.toolsGroupR3Desc': 'Money, legal, awards and budget changes',
+  'services.toolsGroupR2Desc': 'Outbound actions',
+  'services.toolsGroupLowDesc': 'Read-only lookups and drafts',
+  'services.ruleSource': 'Rule source',
+  'services.mounted': 'Mounted',
+  'services.notMounted': 'Not mounted',
+  'guide.showAll': 'Show all {count} examples',
+  'guide.showLess': 'Collapse examples',
+  'observability.empty': 'No session usage yet',
+  'observability.lastAt': 'Last activity',
+  'compaction.title': 'Context compaction',
+  'compaction.hint': 'Recent compaction checkpoints: released tokens, summary model and 8-section summary; raw logs remain replayable.',
+  'compaction.refresh': 'Refresh',
+  'compaction.loading': 'Loading…',
+  'compaction.empty': 'No compaction yet (runs when context reaches the threshold, or manually via /compact).',
+  'compaction.forbidden': 'Compaction records are admin-only for this account.',
+  'compaction.error': 'Failed to load: {message}',
+  'compaction.timeUnknown': 'Unknown time',
+  'compaction.session': 'Session {id}',
+  'compaction.released': 'Released {tokens} tokens',
+  'compaction.model': 'Summary model {model}',
+  'compaction.modelAbsent': 'Summary model: —',
+  'compaction.viewSummary': 'View summary',
+  'compaction.hideSummary': 'Hide summary',
 }
 
 /** 英文工具词条(en 界面用;zh 界面用 TOOL_LOCALES)。 */

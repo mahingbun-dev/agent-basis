@@ -133,6 +133,40 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
     expect(panelCalls).toEqual([{ method: 'review', arg: { id: 1, decision: 'approved' } }])
   })
 
+  it('记忆批量裁决守卫 /api/eternaMemory/reviewBatch:按 cookie 账号路由逐条 review;单条异常不拖死整批', async () => {
+    const calls: Array<{ account: string; id: number; decision: string }> = []
+    services['eterna-memory-accounts'] = {
+      accountOfUser: () => 'alice',
+      reviewForAccount: (account: string, id: number, decision: string) => {
+        calls.push({ account, id, decision })
+        if (id === 3) throw new Error('模拟单条失败')
+        return { id, reviewState: decision }
+      },
+    }
+    const outcome = await call('/api/eternaMemory/reviewBatch', 'user', { ids: [1, 2, 2, 3], decision: 'approved' })
+    expect(outcome.ok).toBe(true)
+    expect(outcome.value).toMatchObject({
+      ok: false,
+      reviewed: 3,
+      changed: 2,
+      failures: [{ id: 3, message: '模拟单条失败' }],
+    })
+    expect(calls.map(entry => entry.id)).toEqual([1, 2, 3]) // 重复 id 去重
+    expect(calls.every(entry => entry.account === 'alice' && entry.decision === 'approved')).toBe(true)
+
+    // 载荷校验:空数组 / 坏 id / 坏 decision / 超上限
+    expect((await call('/api/eternaMemory/reviewBatch', 'user', { ids: [], decision: 'approved' })).ok).toBe(false)
+    expect((await call('/api/eternaMemory/reviewBatch', 'user', { ids: [-1], decision: 'approved' })).ok).toBe(false)
+    expect((await call('/api/eternaMemory/reviewBatch', 'user', { ids: [1], decision: 'delete' })).ok).toBe(false)
+    expect((await call('/api/eternaMemory/reviewBatch', 'user', { ids: Array.from({ length: 201 }, (_, i) => i), decision: 'approved' })).ok).toBe(false)
+    // 未登录 → 统一未认证帧;路由面缺席 → 中文失败帧
+    expect((await call('/api/eternaMemory/reviewBatch', undefined, { ids: [1], decision: 'approved' })).error?.code).toBe('tenant/unauthenticated')
+    delete services['eterna-memory-accounts']
+    const missing = await call('/api/eternaMemory/reviewBatch', 'user', { ids: [1], decision: 'approved' })
+    expect(missing.ok).toBe(false)
+    expect(missing.error?.message).toContain('记忆路由面未挂载')
+  })
+
   it('流程启动条配置(2026-11-20,每用户各自一套):读/写 face 按 cookie 身份落到本人用户根', async () => {
     const chipsCalls: Array<{ method: string; face: { account: string; root: string }; input?: unknown }> = []
     // 追加 chips 两守卫通道方法(守卫 reflect 动态查表,改写即生效);root 断言=守卫解析的本人根
