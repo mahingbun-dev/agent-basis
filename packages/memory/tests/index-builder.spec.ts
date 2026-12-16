@@ -25,6 +25,17 @@ function record(overrides: Partial<EntityRecord> & { key: string }): EntityRecor
     source: 'agent',
     lastUsedAt: null,
     useCount: 0,
+    trustStatus: 'verified',
+    trustLevel: 'agent_tool',
+    reviewPriority: null,
+    reasonCode: null,
+    expiresAt: null,
+    validUntil: null,
+    deferredUntil: null,
+    evidenceQuote: null,
+    autoBatchId: null,
+    reviewGroupId: null,
+    lastSurfacedAt: null,
     ...overrides,
   }
 }

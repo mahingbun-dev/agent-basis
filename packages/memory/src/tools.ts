@@ -348,7 +348,16 @@ export function defineMemoryTools(
           const subject = scope === 'domain' && args.kind === 'episodic' && sessionDomain !== undefined
             ? `domain:${sessionDomain}`
             : args.subject
-          const { record, decision, superseded } = resolveToolMemory(memory, resolver, exec, sessionContext).writeEntity({
+          const targetMemory = resolveToolMemory(memory, resolver, exec, sessionContext)
+          if (provenance.sessionId !== null && targetMemory.isIncognito(provenance.sessionId)) {
+            return Promise.resolve({
+              ok: true,
+              skipped: true,
+              reason: 'incognito',
+              hint: '当前会话处于不记模式(incognito),本次未写入',
+            })
+          }
+          const { record, decision, superseded } = targetMemory.writeEntity({
             subject,
             key: args.key,
             content: args.content,
@@ -366,6 +375,8 @@ export function defineMemoryTools(
               decision,
               existingKey: record.key,
               reviewState: record.reviewState,
+              trustStatus: record.trustStatus,
+              trustLevel: record.trustLevel,
               ...(subject !== args.subject && sessionDomain !== undefined && { sessionDomain }),
               hint: '内容与既有记忆几乎一致,本次未写入',
             })
@@ -381,6 +392,13 @@ export function defineMemoryTools(
             confidence: record.confidence,
             validAt: record.validAt,
             reviewState: record.reviewState,
+            trustStatus: record.trustStatus,
+            trustLevel: record.trustLevel,
+            ...(record.reviewPriority !== null && { reviewPriority: record.reviewPriority }),
+            ...(record.expiresAt !== null && { expiresAt: record.expiresAt }),
+            ...(record.deferredUntil !== null && { deferredUntil: record.deferredUntil }),
+            ...(record.reasonCode !== null && { reasonCode: record.reasonCode }),
+            ...(record.evidenceQuote !== null && { evidenceQuote: record.evidenceQuote }),
             supersededCount: superseded.length,
             hint: '撤销用 memory_forget(subject, key):应用逆闭包真删',
           })
@@ -406,9 +424,14 @@ export function defineMemoryTools(
       },
       isConcurrencySafe: () => true,
       execute: (args, exec): Promise<MemoryToolOutput> => {
-        const record = resolveToolMemory(memory, resolver, exec, sessionContext).readEntity(args.subject, args.key)
+        const targetMemory = resolveToolMemory(memory, resolver, exec, sessionContext)
+        const record = targetMemory.readEntity(args.subject, args.key)
         if (record === null) {
           return Promise.resolve({ ok: true, found: false, subject: args.subject, key: args.key })
+        }
+        const provenance = stampProvenance(exec, injectedContextOf(sessionContext))
+        if (targetMemory.isWithheld(record, provenance.sessionId ?? undefined)) {
+          return Promise.resolve({ ok: true, found: false, withheld: true, subject: args.subject, key: args.key })
         }
         return Promise.resolve({
           ok: true,
@@ -424,19 +447,31 @@ export function defineMemoryTools(
             confidence: record.confidence,
             createdAt: record.createdAt,
             updatedAt: record.updatedAt,
+            trustStatus: record.trustStatus,
+            trustLevel: record.trustLevel,
+            reviewPriority: record.reviewPriority,
+            reviewState: record.reviewState,
+            reasonCode: record.reasonCode,
+            expiresAt: record.expiresAt,
+            validUntil: record.validUntil,
+            deferredUntil: record.deferredUntil,
+            evidenceQuote: record.evidenceQuote,
+            lastSurfacedAt: record.lastSurfacedAt,
           },
         })
       },
     }),
     defineTool({
       name: 'memory_search',
-      description: '联合检索记忆:M2 实体记忆(key/摘要/正文/主体)+ M1 工作区 NOTES 文件全文,多词 AND,返回带出处。可用 scope/domain_key 限定检索范围(过滤发生在相似度排序之前)。',
+      description: '联合检索记忆:M2 实体记忆(key/摘要/正文/主体)+ M1 工作区 NOTES 文件全文,多词 AND,返回带出处与信任状态。可用 scope/domain_key/kind 限定检索范围(过滤发生在相似度排序之前),支持 token 预算裁剪。',
       parameters: {
         query: { type: 'string', required: true, description: '检索词,空格分隔多词(AND)' },
         subject: { type: 'string', description: '限定 M2 主体(精确匹配);缺省全主体' },
         scope: { type: 'string', enum: ['user', 'domain'], description: '限定作用域:user=用户画像层,domain=功能域;缺省两层都查' },
         domain_key: { type: 'string', description: '限定域键(kebab-case,如 deploy;与 scope=domain 联用)' },
+        kind: { type: 'string', enum: ['semantic', 'episodic', 'procedural'], description: '限定认知类型:semantic/episodic/procedural;缺省全部' },
         limit: { type: 'number', description: '最多返回条数,默认 20' },
+        max_tokens: { type: 'number', description: '返回结果 token 预算(默认 1500;至少返回最佳一条)' },
       },
       output: {
         schema: { type: 'object', additionalProperties: true },
@@ -447,17 +482,28 @@ export function defineMemoryTools(
       isConcurrencySafe: () => true,
       execute: async (args, exec): Promise<MemoryToolOutput> => {
         try {
+          const provenance = stampProvenance(exec, injectedContextOf(sessionContext))
           const hits = await resolveToolMemory(memory, resolver, exec, sessionContext).search(args.query, {
             ...(args.subject !== undefined && { subject: args.subject }),
             ...(args.scope !== undefined && { scope: args.scope }),
             ...(args.domain_key !== undefined && { domainKey: args.domain_key }),
+            ...(args.kind !== undefined && { kind: args.kind }),
             ...(args.limit !== undefined && { limit: args.limit }),
+            ...(args.max_tokens !== undefined && { maxTokens: args.max_tokens }),
+            ...(provenance.sessionId !== null && { sessionId: provenance.sessionId }),
           })
           return {
             ok: true,
             query: args.query,
             count: hits.length,
-            hits: hits.map(hit => ({ source: hit.source, kind: hit.kind, title: hit.title, summary: hit.summary })),
+            hits: hits.map(hit => ({
+              source: hit.source, kind: hit.kind, title: hit.title, summary: hit.summary,
+              ...(hit.trustStatus !== undefined && { trustStatus: hit.trustStatus }),
+              ...(hit.trustLevel !== undefined && { trustLevel: hit.trustLevel }),
+              ...(hit.evidenceQuote !== undefined && hit.evidenceQuote !== null && { evidenceQuote: hit.evidenceQuote }),
+              ...(hit.expiresAt !== undefined && hit.expiresAt !== null && { expiresAt: hit.expiresAt }),
+              ...(hit.validUntil !== undefined && hit.validUntil !== null && { validUntil: hit.validUntil }),
+            })),
           }
         } catch (error) {
           return failureOf(error)
@@ -529,10 +575,12 @@ export function createMemoryIndexSection(
       const finalOptions = behaviorHeader === undefined ? base : { ...base, behaviorHeader }
       // 多租户路由(23 号 M-T1):装配上下文反查会话 → 账号库(fail-closed:
       // 解析失败 → Denied 索引=仅行为头+提示行,不退回 base memory)
+      const sessionId = assemblySessionIdOf(assembly)
       const m = resolver === undefined
         ? memory
-        : (resolver.forSession(assemblySessionIdOf(assembly) ?? undefined) ?? createDeniedMemory())
-      return m.buildIndex(finalOptions).text
+        : (resolver.forSession(sessionId ?? undefined) ?? createDeniedMemory())
+      const withSession = sessionId !== null ? { ...finalOptions, sessionId } : finalOptions
+      return m.buildIndex(withSession).text
     },
     interpolate: false,
   }
