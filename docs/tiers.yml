@@ -5,9 +5,9 @@
 # verify-eterna-super 断言 active),按「新包落地时登记」入 tier1 参与 TIER001 扫描;
 # 归属值随 D1 改判联动(31 号 §5,如有异议随时改)。
 # tier1 = packages/ 25 + tools/ 3(「tools」是目录分组名不是包,原表误列已除;
-# agent-loop/approval-cli/llm/session/system-prompt 五名在途未落地,按「tier2 允许登记
-# 未落地包」暂列 tier2,各自落地 PR 时按「新包落地时登记」移回 tier1;
-# bundle-core/ 无 package.json 不算包),逐名列出、不用通配——真值源必须显式。
+# 原在途未落地的 agent-loop/approval-cli/llm/session/system-prompt 五名已随 WP0.1
+# 作为 7 个 legacy 包一并删除,不再登记;bundle-core/ 无 package.json 不算包),
+# 逐名列出、不用通配——真值源必须显式。
 # session-eval 登记(2026-11-25):56 号 P0 确定性底座落地(packages/session-eval,
 # insert 行 + dsh.client + 只读服务面),同「新包落地时登记」纪律入 tier1 参与 TIER001 扫描。
 # adviser 登记(2026-11-24):同「新包落地时登记」纪律——54 号(参谋面板)双面包已落地
@@ -63,8 +63,3 @@ tier1:
 tier2:
   - tasks
   - workbench
-  - agent-loop
-  - approval-cli
-  - llm
-  - session
-  - system-prompt

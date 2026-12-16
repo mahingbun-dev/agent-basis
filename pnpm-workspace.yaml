@@ -3,8 +3,6 @@ packages:
   - packages/*
   # 跨行业工具与 CLI(packctl / evals CLI 等)及约定载体包
   - tools/*
-  # 自持内核与 seam 契约(@core/cordis / @core/contracts / @core/runtime),packages/* 以 workspace:* 引用
-  - core/*
 
 allowBuilds:
   '@google/genai': true
@@ -14,56 +12,77 @@ allowBuilds:
   koffi: true
   node-pty: true
 
+# rc.2 上游 dsh-app-boot 的 peer 需 @deepseek-ai/cordis-plugin-group ~1.2.0(配 cordis 4.2);
+# 旧锁文件遗留 1.0.6-alpha.1 与 cordis 4.2 不兼容,显式收敛到 rc.2 vendor 同版线。
+overrides:
+  '@deepseek-ai/cordis-plugin-group': ~1.2.0
+
 # 依赖版本单一事实源:所有包用 "catalog:" 引用,升级只改这里。
-# @deepseek-ai/dsh-* 钉在与 deepseek-harness 相同的 0.2.2-rc.5(seam 类型即取自该版本)。
+# @deepseek-ai/dsh-* 钉在与 deepseek-harness 相同的 0.3.0-rc.2(seam 类型即取自该版本)。
 catalog:
-  '@deepseek-ai/cordis': 4.1.0
-  # @core/cordis(vendor 自 4.1.0)运行时依赖:与上游同版约束
-  '@deepseek-ai/cosmokit': 1.9.0
+  '@deepseek-ai/cordis': 4.2.0
+  # cordis 4.2 配套 loader/include/group 线(上游 rc.2 vendor 同版 1.2.0;peer ~4.2.0)
+  '@deepseek-ai/cordis-plugin-loader': 1.2.0
+  '@deepseek-ai/cordis-plugin-include': 1.2.0
+  '@deepseek-ai/cordis-plugin-group': 1.2.0
+  # cordis 运行时依赖:与上游同版约束
+  '@deepseek-ai/cosmokit': 1.10.0
   '@standard-schema/spec': ^1.1.0
-  '@deepseek-ai/dsh-agent': 0.2.2-rc.5
+  '@deepseek-ai/dsh-agent': 0.3.0-rc.2
   # extra(T13):reviewer preset 产物的行形态与 persona/子代理委派 seam 类型
   # compaction(2026-11-12 fork 的上下文压缩家族)补齐同族钉版:seam 契约包、
   # 值工具与命令 seam 类型;schemastery 与 llm-openai 同线,供配置 schema 使用。
-  '@deepseek-ai/dsh-commands': 0.2.2-rc.5
-  '@deepseek-ai/dsh-compaction': 0.2.2-rc.5
-  '@deepseek-ai/dsh-token-meter': 0.2.2-rc.5
-  '@deepseek-ai/dsh-util-values': 0.2.2-rc.5
-  '@deepseek-ai/schemastery': ~3.19.0
-  '@deepseek-ai/dsh-agent-preset': 0.2.2-rc.5
-  '@deepseek-ai/dsh-llm': 0.2.2-rc.5
-  '@deepseek-ai/dsh-message-feedback': 0.2.2-rc.5
-  '@deepseek-ai/dsh-permission-presets': 0.2.2-rc.5
+  '@deepseek-ai/dsh-commands': 0.3.0-rc.2
+  '@deepseek-ai/dsh-compaction': 0.3.0-rc.2
+  '@deepseek-ai/dsh-token-meter': 0.3.0-rc.2
+  '@deepseek-ai/dsh-util-values': 0.3.0-rc.2
+  '@deepseek-ai/schemastery': 3.20.0
+  '@deepseek-ai/dsh-agent-preset': 0.3.0-rc.2
+  '@deepseek-ai/dsh-llm': 0.3.0-rc.2
+  '@deepseek-ai/dsh-message-feedback': 0.3.0-rc.2
+  '@deepseek-ai/dsh-permission-presets': 0.3.0-rc.2
   # extra(T13):persona 行(reviewer persona 模板)与 subagent 委派(挂 reviewer preset)
-  '@deepseek-ai/dsh-persona': 0.2.2-rc.5
-  '@deepseek-ai/dsh-sandbox': 0.2.2-rc.5
-  '@deepseek-ai/dsh-subagent': 0.2.2-rc.5
-  '@deepseek-ai/dsh-session': 0.2.2-rc.5
-  '@deepseek-ai/dsh-storage': 0.2.2-rc.5
+  '@deepseek-ai/dsh-persona': 0.3.0-rc.2
+  '@deepseek-ai/dsh-sandbox': 0.3.0-rc.2
+  '@deepseek-ai/dsh-subagent': 0.3.0-rc.2
+  '@deepseek-ai/dsh-session': 0.3.0-rc.2
+  '@deepseek-ai/dsh-storage': 0.3.0-rc.2
   # memory:systemPrompt.section 注入 seam 的 PromptSection 类型
-  '@deepseek-ai/dsh-system-prompt': 0.2.2-rc.5
-  '@deepseek-ai/dsh-storage-domain': 0.2.2-rc.5
-  '@deepseek-ai/dsh-tools': 0.2.2-rc.5
-  # tools/evals(T4)以 catalog: 引用;补齐同一 0.2.2-rc.5 钉版家族,否则全仓 install 失败
-  '@deepseek-ai/dsh-user-approval': 0.2.2-rc.5
-  '@deepseek-ai/dsh-user-questions': 0.2.2-rc.5
+  '@deepseek-ai/dsh-system-prompt': 0.3.0-rc.2
+  '@deepseek-ai/dsh-storage-domain': 0.3.0-rc.2
+  '@deepseek-ai/dsh-tools': 0.3.0-rc.2
+  # tools/evals(T4)以 catalog: 引用;补齐同一 0.3.0-rc.2 钉版家族,否则全仓 install 失败
+  '@deepseek-ai/dsh-user-approval': 0.3.0-rc.2
+  '@deepseek-ai/dsh-user-questions': 0.3.0-rc.2
   # panel(T19):Host 半边 EternaPanelGateway 的 Remote/TypertRemoteService 基类
-  '@deepseek-ai/dsh-typert-protocol': 0.2.2-rc.5
+  '@deepseek-ai/dsh-typert-protocol': 0.3.0-rc.2
   # rc.5 新 seam:LlmError 基类/HarnessError、preset 注册、typert 注册、超时、
   # 凭据、MCP 两层(manager/client)、scope 与错误码
-  '@deepseek-ai/dsh-error': 0.2.2-rc.5
-  '@deepseek-ai/dsh-agent-preset-registry': 0.2.2-rc.5
-  '@deepseek-ai/dsh-typert-registry': 0.2.2-rc.5
-  '@deepseek-ai/dsh-timeout': 0.2.2-rc.5
-  '@deepseek-ai/dsh-credentials': 0.2.2-rc.5
-  '@deepseek-ai/dsh-mcp-client': 0.2.2-rc.5
-  '@deepseek-ai/dsh-mcp-manager': 0.2.2-rc.5
-  '@deepseek-ai/dsh-scope': 0.2.2-rc.5
+  '@deepseek-ai/dsh-error': 0.3.0-rc.2
+  '@deepseek-ai/dsh-agent-preset-registry': 0.3.0-rc.2
+  '@deepseek-ai/dsh-typert-registry': 0.3.0-rc.2
+  '@deepseek-ai/dsh-timeout': 0.3.0-rc.2
+  '@deepseek-ai/dsh-credentials': 0.3.0-rc.2
+  '@deepseek-ai/dsh-mcp-client': 0.3.0-rc.2
+  '@deepseek-ai/dsh-mcp-manager': 0.3.0-rc.2
+  '@deepseek-ai/dsh-scope': 0.3.0-rc.2
+  # rc.2 新 seam(Session/SessionStore 拆包、sessionData/投影、SDK 协议、配置编辑、
+  # 工作目录上下文):后续 WP1.9/WP1.11/WP1.12/WP2.7/WP2.9 直接引用前先钉同一目标族
+  '@deepseek-ai/dsh-session-data': 0.3.0-rc.2
+  '@deepseek-ai/dsh-session-store': 0.3.0-rc.2
+  '@deepseek-ai/dsh-session-projection': 0.3.0-rc.2
+  '@deepseek-ai/dsh-sdk-protocol': 0.3.0-rc.2
+  '@deepseek-ai/dsh-config-editor': 0.3.0-rc.2
+  '@deepseek-ai/dsh-working-directory-context': 0.3.0-rc.2
+  # WP1.10(P1-8):pi-ai 1.9 四 provider 校验与 llm-pi-ai 同线
+  '@earendil-works/pi-ai': ^1.9.0
   # panel(T19):浏览器半边 bundle 构建(esbuild)与 React(运行时 react 由 dsh web
   # 壳基线模块表注入,这里仅构建期装载与单测执行使用)
   esbuild: 0.28.2
-  react: 18.3.1
-  '@types/react': 18.3.31
+  react: ^19.3.1
+  react-dom: ^19.3.1
+  '@types/react': ~19.3.2
+  '@types/react-dom': ~19.3.0
   '@stylistic/eslint-plugin': ^5.10.0
   '@types/node': ^24.10.1
   'eslint-plugin-sonarjs': ^4.2.0

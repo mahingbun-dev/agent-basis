@@ -51,7 +51,7 @@ Prerequisites: Node ≥ 22 and pnpm ≥ 10 (`corepack enable`). No model credent
 
 ```bash
 pnpm install
-pnpm run verify        # 20 packages: oxlint + tsc strict + vitest → all green (1073 tests)
+pnpm run verify        # 37 workspace packages (34 packages + 3 tools): oxlint + tsc strict + vitest → all green
 
 # Scaffold a new industry pack, then lint it
 node tools/packctl/bin/packctl.mjs init <industry> --root packs

@@ -3,11 +3,16 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "组合层 glue bundle(市场自包含构建,由 scripts/build-market.mjs 生成,vendor + esbuild 编译):把 @eterna 的 memory/governance 服务装配为真实 EternaAgent 宿主可挂载的插件。源码见 packages/{glue,governance,memory};知识底座由 @eterna/knowledge-admin 单宿主提供。",
+  "description": "组合层 glue bundle(市场自包含构建,由 scripts/build-market.mjs 生成,vendor + esbuild 编译):按 glue 源 import 闭包 vendor @eterna 服务端模块,把 governance/memory/audit/egress/channels/interact/tasks-access 桥接装配为真实 EternaAgent 宿主可挂载的插件。源码见 packages/glue 及其服务端依赖;知识底座由 @eterna/knowledge-admin 单宿主提供。",
   "exports": {
     ".": "./src/index.js",
     "./memory-plugin": "./src/plugins/memory-plugin.js",
     "./governance-plugin": "./src/plugins/governance-plugin.js",
+    "./audit-plugin": "./src/plugins/audit-plugin.js",
+    "./egress-plugin": "./src/plugins/egress-plugin.js",
+    "./channels-plugin": "./src/plugins/channels-plugin.js",
+    "./interact-plugin": "./src/plugins/interact-plugin.js",
+    "./tasks-access-bridge-plugin": "./src/plugins/tasks-access-bridge-plugin.js",
     "./package.json": "./package.json"
   },
   "dependencies": {
@@ -15,8 +20,11 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.1.0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5"
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.2",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.2",
+    "@deepseek-ai/dsh-util-values": ">=0.3.0-rc.2"
   },
   "dsh": {
     "manifestVersion": 1,

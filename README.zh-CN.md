@@ -51,7 +51,7 @@ CLI: packctl(领域包脚手架/体检) · dsh-evals(评测 runner:replay / acp 
 
 ```bash
 pnpm install
-pnpm run verify        # 20 包:oxlint + tsc strict + vitest → 全绿(1073 测试)
+pnpm run verify        # 37 个 workspace 包（34 packages + 3 tools）:oxlint + tsc strict + vitest → 全绿
 
 # 生成一个新行业的领域包骨架,并体检
 node tools/packctl/bin/packctl.mjs init <行业名> --root packs

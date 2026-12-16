@@ -13,7 +13,7 @@
 
 组合栈（从下到上）：
 
-1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.2.2-rc.1）
+1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.3.0-rc.2）
 2. `@deepseek-ai/dsh-headless`（bundle 层：headless-startup/runner、
    禁 credentials/authorization/deepseek-account/hmr、system-prompt persona、
    sandbox-policy CLI 授权）

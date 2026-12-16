@@ -79,7 +79,7 @@ T2 指定 M2 用 `node:sqlite`(Node ≥22 内建,免原生编译)六列表形态
 
 ## 验收门
 
-`pnpm --filter @eterna/memory run verify` = oxlint + `tsc --noEmit`(含 `tests/types.seam-pin.ts` 编译期钉住:ToolDefinition→`ToolRuntime['register']`、PromptSection→`SystemPrompt['section']`、`dshHost(liveCtx)` 依赖两个 Context augmentation、governance `PiiFilter`→`PiiGuard`)+ vitest(439 测试;2026-11-15 T13 指标埋点后实测,`./node_modules/.bin/vitest run` 于本包目录输出——根 `pnpm verify` 时点被并行会话未完成的 @basis/* 新包安装失败挡住,与本包无关)。
+`pnpm --filter @eterna/memory run verify` = oxlint + `tsc --noEmit`(含 `tests/types.seam-pin.ts` 编译期钉住:ToolDefinition→`ToolRuntime['register']`、PromptSection→`SystemPrompt['section']`、`dshHost(liveCtx)` 依赖两个 Context augmentation、governance `PiiFilter`→`PiiGuard`)+ vitest(439 测试;2026-11-15 T13 指标埋点后实测,`./node_modules/.bin/vitest run` 于本包目录输出——根 `pnpm verify` 时点被并行会话未完成的 legacy 新包(已随 WP0.1 删除)安装失败挡住,与本包无关)。
 
 关键用例:跨会话召回(M1+M2,dispose 后新实例)、遗忘后检索不到(read/search/索引全链路)、索引预算 ≤500 token(120 条压力)、PII 注入与降级双路径、undo 精确配逆。
 
