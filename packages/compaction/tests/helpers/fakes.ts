@@ -1,9 +1,10 @@
 /**
  * C1 测试基建:压缩纯逻辑单测的确定性 fake 面。
  *
- * - `makeSession` 系列:直接用真实 `@deepseek-ai/dsh-session` 的 detached
- *   Session(勘察 S'-1 结论:`Session.create(id)` 是公开可测构造面,append
- *   运行时无需注册, KNOWN_SESSION_EVENT_TYPES 只守持久化读路径),不用 stub。
+ * - `makeSession` 系列:用 rc.2 的 `dsh-session-data`(`ArraySessionData`) +
+ *   `dsh-session-store` 的 `Session.fromData(data, { mode: 'create' })` 构造
+ *   detached Session(测试内存 provider 注册 requestHeader/requestContext/
+ *   toolHistory 三个状态定义,与 Store 运行时读法同源),不用 stub。
  * - `createFakeMeter`:包装 `@deepseek-ai/dsh-token-meter/estimate` 纯函数,按
  *   surface 逐节点估价(测试负载全为文本,heuristic 与 route 两价一致)。
  * - `fakeSummarizer`:按脚本逐次出牌(字符串=成功摘要,Error=抛错),实现
@@ -17,8 +18,26 @@
  * @module tests/helpers/fakes
  */
 
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { EpochHeader, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import { checkSessionLog, SessionId } from '@deepseek-ai/dsh-session'
+import type {
+  EpochHeader,
+  Session,
+  SessionEvent,
+  SessionHeader,
+  SessionSeq as SessionSeqType,
+} from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import type {
+  ReadonlySessionData,
+  SessionData,
+  SessionDataCreateOptions,
+  SessionDataReadOptions,
+  SessionDataWriteOptions,
+} from '@deepseek-ai/dsh-session-data'
+import { requestContextStateDefinition, requestHeaderStateDefinition } from '@deepseek-ai/dsh-session-store/src/request-header.ts'
+import { toolHistoryStateDefinition } from '@deepseek-ai/dsh-session-store/src/tool-history.ts'
+import { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
@@ -47,12 +66,52 @@ export function priceText(message: Message): number {
 }
 
 // ---------------------------------------------------------------------------
-// Session 构造(真实 dsh-session detached 实例)
+// Session 构造(rc.2 detached 实例:sessionData + Session.fromData)
 // ---------------------------------------------------------------------------
 
-/** 空白 detached Session。 */
-export function makeSession(id = 'compaction-test'): Session {
-  return Session.create(SessionId(id))
+/** 测试用内存 sessionData provider:每次 create 产出独立的 ArraySessionData。 */
+export class TestSessionDataService extends SessionDataService {
+  protected override createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+    return Promise.resolve().then(() => new ArraySessionData(
+      checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'),
+      this,
+    ))
+  }
+
+  override open(_id: SessionId, _options: SessionDataWriteOptions): Promise<SessionData>
+  override open(_id: SessionId, _options: SessionDataReadOptions): Promise<ReadonlySessionData>
+  override open(_id: SessionId, _options: SessionDataWriteOptions | SessionDataReadOptions): Promise<never> {
+    return Promise.reject(new Error('TestSessionDataService: open is not supported'))
+  }
+}
+
+let detachedService: TestSessionDataService | undefined
+
+/** 共享 detached 数据服务（状态定义各注册一次;cell 按 data view 隔离）。 */
+function detachedSessionData(): TestSessionDataService {
+  if (detachedService === undefined) {
+    const ctx = new Context()
+    detachedService = new TestSessionDataService(ctx)
+    void detachedService.register(requestHeaderStateDefinition)
+    void detachedService.register(requestContextStateDefinition)
+    void detachedService.register(toolHistoryStateDefinition)
+  }
+  return detachedService
+}
+
+/**
+ * detached Session（rc.2 构造面）:空数据或带 seed 的会话经 `Session.fromData`
+ * 构造；带非空 seed 时会话构造器按 rc.2 生命周期规则在日志尾追加
+ * `session/end-seed`。
+ */
+export function makeSession(
+  id = 'compaction-test',
+  seed?: readonly SessionEvent[],
+  header?: SessionHeader,
+): Session {
+  const log = checkSessionLog(SessionId(id), header, seed, undefined, 'snapshot')
+  const data = new ArraySessionData(log, detachedSessionData())
+  return SessionClass.fromData(data, { mode: 'create' })
 }
 
 /** 落一条 request/header(压缩压力与摘要路由的读取源)。 */

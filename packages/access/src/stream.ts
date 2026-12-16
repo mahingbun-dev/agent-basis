@@ -27,6 +27,9 @@ export interface StreamReflect {
  */
 export const WORKBENCH_STREAM_SERVICE_KEY = 'eternaWorkbenchStream'
 
+/** tasks 服务反射键(读取单 realm 栈绑定的部署账号名,用于工作台数据面归属门)。 */
+export const WORKBENCH_TASKS_SERVICE_KEY = 'tasks'
+
 /**
  * live hub 消费面(结构子集;真实实例由 eterna-workbench bundle provide):
  * 时序契约(先 subscribe 后 snapshotFrame/replayFrames,模块注)由调用方遵守。
@@ -49,15 +52,29 @@ export interface StreamBridgeDeps {
   audit(event: AccessAuditEvent): void
 }
 
+interface StreamUser {
+  readonly id: number
+  readonly account: string
+  readonly role: string
+}
+
 /** 会话 → 用户(routes.ts currentUser 同一身份面:cookie→pwv 比对→用户)。 */
-function currentUser(deps: StreamBridgeDeps, req: IncomingMessage): { readonly id: number; readonly account: string } | undefined {
+function currentUser(deps: StreamBridgeDeps, req: IncomingMessage): StreamUser | undefined {
   const claims = deps.session.resolveUser(req.headers.cookie)
   if (claims === undefined) return undefined
   const pwv = deps.store.getPasswordVersion(claims.userId)
   if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined) return undefined
-  return { id: user.id, account: user.account }
+  return { id: user.id, account: user.account, role: user.role }
+}
+
+/** tasks 单 realm 栈绑定的部署账号名(反射缺席/形态不符 → undefined,fail-closed)。 */
+function tasksRealmOf(deps: StreamBridgeDeps): string | undefined {
+  const raw = deps.reflect.get(WORKBENCH_TASKS_SERVICE_KEY, false)
+  if (raw === null || typeof raw !== 'object') return undefined
+  const realm = (raw as { realm?: unknown }).realm
+  return typeof realm === 'string' && realm !== '' ? realm : undefined
 }
 
 /** JSON 错误应答(中文文案,AGENTS.md「UI 面向用户文字一律中文」)。 */
@@ -90,6 +107,17 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       if (user === undefined) {
         errorJson(res, 401, '未登录')
         return
+      }
+      // 工作台数据面归属门(2026-12-16 WP1.5 L15):tasks 当前是单 realm 栈,SSE 快照/
+      // 增量覆盖整个部署 realm(工单/冲突/日志/评测等无按用户字段),不能对其它登录
+      // 账号开放。admin 全量(与 tasks/settings 管理门同口径),或账号名等于 tasks.realm
+      // 的域主;其余 403 fail-closed(逐账号任务分栈/事件过滤交 WP3.1/WP3.4)。
+      if (user.role !== 'admin') {
+        const realm = tasksRealmOf(deps)
+        if (realm === undefined || realm !== user.account) {
+          errorJson(res, 403, '无权访问工作台实时流')
+          return
+        }
       }
       // 反射服务收敛(fail-closed):缺席/形态不符/未就绪一律 503,不给假流
       const raw = deps.reflect.get(WORKBENCH_STREAM_SERVICE_KEY, false)

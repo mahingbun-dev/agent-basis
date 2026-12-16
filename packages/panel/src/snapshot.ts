@@ -141,11 +141,13 @@ interface ToolDefinitionLike {
 }
 
 function readEventTools(ctx: Context): readonly ToolCard[] {
-  const tools = ctx.get('tools') as { definitions?: () => readonly ToolDefinitionLike[] } | undefined
-  if (tools?.definitions === undefined) return []
+  // rc.2 已移除 ToolsService.definitions()，查询面改为 get/getAll(scope?)；无作用域
+  // 视图列出全部已注册定义（目录用途）。缺失/异常一律降级为空表。
+  const tools = ctx.get('tools') as { getAll?: (scope?: unknown) => readonly ToolDefinitionLike[] } | undefined
+  if (tools?.getAll === undefined) return []
   let definitions: readonly ToolDefinitionLike[]
   try {
-    definitions = tools.definitions()
+    definitions = tools.getAll()
   } catch {
     return []
   }

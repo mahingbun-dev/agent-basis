@@ -1,22 +1,27 @@
 /**
  * @eterna/access 装配位:DSH 宿主插件(default export 实例,DSH 硬性规范 1)。
- * inject ['webServer','connection','tools','llm'](前二=frontend-static 同款 lib/index.js:26 实证;
- * 'tools'=companion 分发边界 wrap 的宿主服务——cordis 过滤上下文访问未声明服务是 get trap
- * 抛错,2026-11-13 生产事故根因,声明缺失时运行侧另有 readToolsService 降级兜底;
+ * inject ['webServer','connection','connection.authentication','tools','llm'](前二=frontend-static
+ * 同款 lib/index.js:26 实证;'connection.authentication'=rc.2 下经 Cordis traceable 代理调用
+ * `ctx.connection.admit(request)` 时,内部 `this.authentication.authenticate` 按调用方上下文解析,
+ * 未 inject 即抛 `cannot get property "connection.authentication" without inject`(2026-12-16
+ * 预演实测),故显式声明;'tools'=companion 分发边界 wrap 的宿主服务——cordis 过滤上下文访问未声明
+ * 服务是 get trap 抛错,2026-11-13 生产事故根因,声明缺失时运行侧另有 readToolsService 降级兜底;
  * 'llm'=2026-11-18 思考强度自动模式的档位表来源,同 get-trap 纪律);
- * register 四条路由(/login /logout /account 精确 + /access/api 前缀)+
- * tapIndex 注入账号角标;返回 handle 为 apply 的配逆闭包(路由 disposer + store close)。
- * seam 用结构类型钉住(形态取 @deepseek-ai/dsh-host-webserver 0.2.2-alpha.3
- * index.d.ts:193 register/tapIndex、dsh-client-connection rpc.d.ts:223 authenticatedUrl,
- * 升级门禁按行号复核):不 import 发布类型——其类型面拖入 cordis/typert-protocol/
- * credentials/brand 四个 peer 依赖,只为两三个方法签名,不值得。
+ * register 路由(/login /logout /account 精确 + /access/api 前缀 + /workbench/api/stream
+ * 精确,均显式声明 rc.2 路由 auth 策略)+ tapIndex 注入账号角标;返回 handle 为 apply
+ * 的配逆闭包(路由 disposer + store close)。
+ * seam 用结构类型钉住(形态按 rc.2 实码核对:@deepseek-ai/dsh-host-webserver
+ * WebRoute.auth / WebResourceRoute.auth(缺省 required)、dsh-client-connection
+ * Connection.admit(来源信任 + 官方凭据认证)、webserver/entry-url 事件):不 import
+ * 发布类型——其类型面拖入 cordis/typert-protocol/credentials/brand 等依赖面,
+ * 只为几个方法签名,不值得。
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
 import { companionTokenOf } from './companion.ts'
-import { installCompanionExecutableWrap, readToolsService, routeCompanion } from './companion-inject.ts'
+import { installCompanionHostWrap, readToolsService, routeCompanion } from './companion-inject.ts'
 import { ApprovalBridge, toolApprovalTimeoutMs } from './approval-bridge.ts'
 import { QuestionBridge, userQuestionTimeoutMs } from './question-bridge.ts'
 import { ReleaseCatalog } from './release-notes.ts'
@@ -58,7 +63,7 @@ import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
 import { installHistoryWindowClamp, resolvedPageMessages, type ClampableService } from './history-window.ts'
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
-import { installLoginGate } from './login-gate.ts'
+import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
 import { installTerminalTenant } from './terminal.ts'
@@ -80,22 +85,69 @@ export interface AccessPluginConfig {
   } | undefined
 }
 
-/** 本插件消费的 Web 载体 seam(WebServer.register/tapIndex 的结构子集)。 */
+/** rc.2 路由 auth 策略(与上游 WebAuthPolicy 的静态两档同构;函数选择器本插件不需要)。 */
+export type AccessRouteAuthPolicy = 'anonymous' | 'required'
+
+/** 本插件消费的 Web 载体 seam(WebServer.register/tapIndex 的结构子集;auth 对齐 rc.2)。 */
 export interface AccessWebServer {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
+    /** rc.2 路由 auth:缺省 required;公共面必须显式 anonymous。 */
+    auth?: AccessRouteAuthPolicy
     handler(req: IncomingMessage, res: ServerResponse): void | Promise<void>
   }): () => void
   tapIndex(transform: (html: string) => string): () => void
 }
 
-/** 本插件消费的 Connection seam(authenticatedUrl 桥接 + fetch 路由注册面 + 索引门禁包装面)。 */
+/** 本插件消费的 Connection seam(rc.2 admit 门禁面 + fetch 路由注册面)。 */
 export interface AccessConnection {
-  authenticatedUrl(baseUrl: string): string
   fetch: import('./tenant.ts').TenantFetchRegistry
-  /** 索引页认证(dsh-client-connection authorizeIndex);缺省=上游漂移,跳转门禁降级不装。 */
-  authorizeIndex?: (request: unknown, sink: import('./login-gate.ts').IndexAuthSink) => boolean
+  /**
+   * rc.2 `connection.admit(request)`:来源信任(Host/trustedHosts/Origin)+ 官方凭据
+   * 认证。登录跳转门禁据此区分「未认证 401」与「来源拒绝 403 / 认证不可用 503」;
+   * 缺省=上游漂移,跳转门禁降级不装。
+   */
+  admit?: (request: IncomingMessage) => import('./login-gate.ts').LoginGateAdmission
+}
+
+/** rc.2 Context.on 事件面结构子集(webserver/request 监听注册)。 */
+interface WebserverRequestHost {
+  on(event: string, listener: LoginGateListener): (() => void) | undefined
+}
+
+/** rc.2 `webserver/entry-url` 事件名(emit 收集登录入口 URL)。 */
+export const WEBSERVER_ENTRY_URL_EVENT = 'webserver/entry-url'
+
+/**
+ * 从 `webserver/entry-url` 收集的入口里选出带官方 launch token 的同一入口
+ * (与 rc.2 remote-connection `tokenLoginUrl` 同判据:同 origin+pathname、恰好一个
+ * 非空 `token` 参数)。无匹配回退 baseUrl(不带凭据,绝不自造 token)。
+ * 返回 URL 含凭据,调用方不得写入日志/审计。
+ */
+export function selectBridgeEntryUrl(baseUrl: string, entries: readonly unknown[]): string {
+  let root: URL
+  try {
+    root = new URL(baseUrl)
+  } catch {
+    return baseUrl
+  }
+  for (const candidate of entries) {
+    if (typeof candidate !== 'object' || candidate === null) continue
+    const raw = (candidate as { readonly url?: unknown }).url
+    if (typeof raw !== 'string') continue
+    let url: URL
+    try {
+      url = new URL(raw)
+    } catch {
+      continue
+    }
+    if (url.origin === root.origin && url.pathname === root.pathname
+      && url.searchParams.getAll('token').length === 1 && Boolean(url.searchParams.get('token'))) {
+      return raw
+    }
+  }
+  return baseUrl
 }
 
 /** 最小宿主上下文(结构类型,不依赖 cordis 类型面)。 */
@@ -201,7 +253,7 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
 export function defineAccessPlugin(config: AccessPluginConfig = {}) {
   return {
     name: ACCESS_PLUGIN_NAME,
-    inject: ['webServer', 'connection', 'tools', 'llm'],
+    inject: ['webServer', 'connection', 'connection.authentication', 'tools', 'llm'],
     apply(ctx: AccessContext & Context): () => void {
       const dir = config.dir
         ?? (process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
@@ -293,7 +345,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const pluginLoader = createTenantPluginLoader({
         store,
         sessionOwnerOf: (id: string) => store.sessionOwner(id),
-        // register 面(区别于 companion 的 executable 面):本插件已 inject 'tools',
+        // register 面(区别于 companion 的 setHosts 面):本插件已 inject 'tools',
         // 属性直取不触发 get trap;仍留 undefined 兜底(companion readToolsService 同款宽松)。
         readTools: () => (ctx as unknown as { readonly tools?: TenantPluginToolsFace }).tools,
         // 个人预设注册表(2026-11-30):声明 dsh.presets 的包必需;未就绪时拒载并
@@ -345,7 +397,20 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         loginWindow: new SlidingWindow(5, 60_000),
         globalWindow: new SlidingWindow(30, 60_000),
         audit,
-        bridgeHome: (origin: string) => ctx.connection.authenticatedUrl(origin),
+        // rc.2 无 authenticatedUrl:现场 emit `webserver/entry-url` 收集官方入口
+        // (authentication-token 返回 `/?token=<launchToken>`),再按同 origin+pathname+
+        // 单 token 判据选取;缺失回退原 origin(不含凭据)。token 不落日志/审计。
+        bridgeHome: (origin: string): string => {
+          const entries: unknown[] = []
+          try {
+            ;(ctx as unknown as {
+              emit(thisArg: unknown, event: string, baseUrl: string, entries: unknown[]): void
+            }).emit(ctx.webServer, WEBSERVER_ENTRY_URL_EVENT, origin, entries)
+          } catch {
+            return origin
+          }
+          return selectBridgeEntryUrl(origin, entries)
+        },
         publicOrigin: process.env.ETERNA_PUBLIC_URL !== undefined && process.env.ETERNA_PUBLIC_URL !== '' ? process.env.ETERNA_PUBLIC_URL : undefined,
         dataDir: dir,
         tenantRoot,
@@ -509,15 +574,15 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // recordSession 与映射读取面 userIdByAccount——账本写权限收口在本包(消费方
       // glue 的 tasks-access-bridge 桥只传参,不直碰 users.db)。
       const storeProvide = (ctx as unknown as { provide?: (id: string, value: unknown) => () => void }).provide
-      // ── companion 身份注入（E4 多用户浏览器执行面；2026-11-13 重做注入点）──
+      // ── companion 身份注入（E4 多用户浏览器执行面；2026-12-16 rc.2 适配）──
       // 内核在 createExecution 时对 arguments 做 snapshot+deepFreeze，且合同禁止
       // pre-execute 改写输入（companion-inject.ts 头注详述）——原「瀑布末段原地写
       // arguments._eternaToken」在冻结对象上必炸（2026-11-12 生产事故：
-      // mcp__browser__* 全灭）。现注入点 = dispatch 边界（tools.executable 实例
-      // wrap，展开新对象注入）；本监听只保留两件事：
-      // 1. 惰性安装 wrap（幂等 + 一次性审计，沿 ensureMux 模式。首调发生在
-      //    prepare 瀑布、先于 dispatch，时序成立；ctx.tools 在 apply 时点可能
-      //    尚未就绪，故不设在 apply）；
+      // mcp__browser__* 全灭）。rc.2 注入点 = 执行宿主注册表（ctx.tools.setHosts，
+      // 经 `ctx.tools.get/getAll` 查询 root 并返回 shadow 定义，展开新对象注入）；
+      // apply 时点立即尝试安装（ToolsService.execute 在进入 pipeline 前捕获 root，
+      // 只在 pre-execute 里装会漏掉首批调用），pre-execute 监听仍做惰性补装兜底：
+      // 1. 惰性安装 host registry（幂等 + 一次性审计）；
       // 2. fail-closed deny 判定（已知归属但一台设备都没添加 → deny，保持在人审之前）。
       // 语义不变：未知会话（系统任务等）→ 不注入（主域，同历史行为）。
       // 令牌取「当前选中的执行设备」（companion.ts v2 令牌簿；每台电脑一条，
@@ -528,6 +593,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       }
       let companionWrap: (() => void) | undefined
       let companionAuditDone = false
+      let companionErrorLogged = false
       const ensureCompanionWrap = (): void => {
         if (companionWrap !== undefined) return
         // ctx.tools 读取必须走安全面:cordis 过滤上下文(inject 清单)访问未声明服务是
@@ -535,12 +601,25 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // ——2026-11-13 生产事故:本监听对每个工具调用先炸这一下,全工具面灭。
         // 根治 = inject 清单补 'tools';此助手只兜声明缺失/服务未就绪的退化路径。
         const tools = readToolsService(ctx)
-        if (tools === undefined || typeof tools.executable !== 'function') return
-        companionWrap = installCompanionExecutableWrap(tools, companionDeps)
-        disposers.push(companionWrap)
-        if (!companionAuditDone) {
-          companionAuditDone = true
-          audit({ kind: 'access.companion.install', detail: { executableWrap: true } })
+        if (tools === undefined || typeof tools.setHosts !== 'function') return
+        try {
+          const dispose = installCompanionHostWrap(tools, companionDeps)
+          if (dispose === undefined) return
+          companionWrap = dispose
+          disposers.push(dispose)
+          if (!companionAuditDone) {
+            companionAuditDone = true
+            audit({ kind: 'access.companion.install', detail: { hostWrap: true } })
+          }
+        } catch (error) {
+          // 宿主已有执行宿主注册表/root 冲突等:不阻断工具面,保留 pre-execute deny。
+          if (!companionErrorLogged) {
+            companionErrorLogged = true
+            audit({
+              kind: 'access.companion.install',
+              detail: { hostWrap: false, error: error instanceof Error ? error.message : String(error) },
+            })
+          }
         }
       }
       const offCompanionIdentity = ctx.on('tools/pre-execute', async (exec, next) => {
@@ -556,20 +635,25 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
 
       const handler = createNodeHandler(deps)
       const disposers = [
-        ctx.webServer.register({ kind: 'exact', path: '/login', handler }),
-        ctx.webServer.register({ kind: 'exact', path: '/logout', handler }),
+        // rc.2 路由 auth(附录 A §A.2.1):公共入口显式 anonymous,否则默认 required
+        // 会把登录页/登出/账号跳转/manifest/channels 挡在承载层外。
+        ctx.webServer.register({ kind: 'exact', path: '/login', auth: 'anonymous', handler }),
+        ctx.webServer.register({ kind: 'exact', path: '/logout', auth: 'anonymous', handler }),
         // /account:旧独立页已废(账号自助=设置弹窗账号分区),此处仅接住残留链接
         // 302 回应用(routes.ts)——不注册则 webServer 直接 404 空体=浏览器黑屏。
-        ctx.webServer.register({ kind: 'exact', path: '/account', handler }),
-        ctx.webServer.register({ kind: 'prefix', path: '/access/api', handler }),
+        ctx.webServer.register({ kind: 'exact', path: '/account', auth: 'anonymous', handler }),
+        // /access/api 承载层 required:无官方凭据先 401;过承载层后由各 handler 的
+        // 产品会话守卫判 eterna_session(双态契约,附录 A §A.2.2)。
+        ctx.webServer.register({ kind: 'prefix', path: '/access/api', auth: 'required', handler }),
         // 工作台实时流桥(T15;38 号 O-5/G2-C4,路径唯一事实源 = tenant.ts
         // WORKBENCH_STREAM_ENDPOINT 守卫清单登记行):GET + 登录会话守卫,数据面 =
         // eterna-workbench live hub(tasks DomainEvents,反射键 eternaWorkbenchStream)。
         // 铁律 T2 路由面独占——workbench/tasks 不得自注册,登记面只在 access。
-        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit }) }),
+        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit }) }),
         ctx.webServer.tapIndex(html => injectBadge(html)),
       ]
       disposers.push(offCompanionIdentity)
+      ensureCompanionWrap()
       disposers.push(offApprovalAnswerer)
       disposers.push(offQuestionAnswerer)
       disposers.push(offThinkingAuto)
@@ -589,10 +673,20 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       }
       disposers.push(() => { pluginLoader.dispose() })
       ensureBootScan()
-      // 索引页登录跳转门禁(2026-11-17):未登录/浏览器 cookie 过期访问根路径时,
-      // dsh authorizeIndex 原本回裸 401 文本(index HTML 不发出→tapIndex 角标脚本
-      // 永不运行)。包装为 302 /login;token 兑换 303 与已认证请求原样放行。
-      const loginGateDispose = installLoginGate(ctx.connection)
+      // 索引页登录跳转门禁(rc.2 适配):不再有 connection.authorizeIndex 可包,
+      // 改挂 webserver/request 瀑布 + connection.admit:未认证索引请求(401)改写为
+      // 302 /login;`/?token=` 官方兑换、403/503 与已认证请求原样下放。
+      let loginGateDispose: (() => void) | undefined
+      if (typeof ctx.connection.admit === 'function') {
+        loginGateDispose = installLoginGate({
+          onRequest: listener => (ctx as unknown as WebserverRequestHost).on('webserver/request', listener),
+          admit: (request) => {
+            const current = ctx.connection.admit
+            if (current === undefined) throw new Error('connection.admit unavailable')
+            return current.call(ctx.connection, request)
+          },
+        })
+      }
       if (loginGateDispose !== undefined) disposers.push(loginGateDispose)
       audit({ kind: 'access.login.gate', detail: { installed: loginGateDispose !== undefined } })
       // channels webhook 公共面(39 号 E8;铁律 T2 路由面独占,24a 裁决口径):外部渠道
@@ -628,6 +722,39 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
         if (muxInstall !== undefined) disposers.push(muxInstall.dispose)
+        if (muxInstall !== undefined && typeof muxInstall.authorize === 'function') {
+          // rc.2 路由/WS 升级准入经 webserver/authorize 直接签发官方 Peer,不走
+          // connection.admit;以 prepend 先挂产品桥(内部先调原 admit 做官方来源信任
+          // 与凭据认证,再按产品会话/角色换血或收口)。非管理路径/anonymous 返回
+          // undefined 交上游监听器原样处理。
+          const onAuthorize = (ctx as unknown as {
+            on?: (
+              event: string,
+              listener: (request: unknown, policy?: unknown) => unknown,
+              options?: { prepend?: boolean },
+            ) => (() => void) | undefined
+          }).on
+          if (typeof onAuthorize === 'function') {
+            try {
+              const disposeAuthorize = onAuthorize.call(
+                ctx,
+                'webserver/authorize',
+                (request, policy) => muxInstall?.authorize(request, policy),
+                { prepend: true },
+              )
+              if (typeof disposeAuthorize === 'function') disposers.push(disposeAuthorize)
+            } catch (error) {
+              audit({
+                kind: 'access.mux.install',
+                detail: {
+                  installed: true,
+                  authorizeHook: false,
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              })
+            }
+          }
+        }
         if (!muxAuditDone) {
           muxAuditDone = true
           audit({
@@ -664,12 +791,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         if (typeof remoteAccess?.invalidate !== 'function') return
         remoteAccess.invalidate({ kind: 'eterna-user', userId: change.userId })
       }))
-      // ── B16 chat-import 租户桥(2026-11-20,T30;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6)──
+      // ── B16 chat-import 租户桥(2026-11-20,T30;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6;
+      //    WP1.7 rc.2 对齐)──
       // 上游 POST /api/deepseek-chat-import/archive 只有 owner 检查(unary HTTP 恒 owner
       // Peer = 对本品登录用户等于没有租户校验),且导入直写 sessionPersistence 绕过
       // recordSession。本门挂上游声明过的 connection/request waterfall(prepend:
       // 先于其它监听器),请求级 401/400/403 + 响应体经 pass-through TransformStream
       // 逐行取 outcome.value.sessionIds 幂等记账 + 终态按 workspace 会话清单对账。
+      // rc.2 新增 POST /api/deepseek-chat-import/account(JSON body 取 workspaceId):
+      // deepseek-account 已按 D7 禁用;本门显式拒绝该路径(未登录 401、已登录 403
+      // account-disabled),即使未来启用账号服务也不会裸露无租户门的导入入口。
       // 不改 mux.ts(admit 包装属 W0 车道)、不碰上游源码、不 import 上游类型。
       const chatImportDispose = installChatImportGate({
         store,
@@ -850,12 +981,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const reservedServerNames = (): readonly string[] => {
         try {
           const tools = (ctx as unknown as {
-            readonly tools?: { schemas?: (scope?: unknown) => Array<{ readonly name?: unknown }> }
+            readonly tools?: { getAll?: (scope?: unknown) => readonly { readonly name?: unknown }[] }
           }).tools
           const names = new Set<string>()
-          for (const schema of tools?.schemas?.() ?? []) {
-            if (typeof schema.name !== 'string') continue
-            const match = /^mcp__([A-Za-z0-9_-]+)__/.exec(schema.name)
+          for (const definition of tools?.getAll?.() ?? []) {
+            if (typeof definition.name !== 'string') continue
+            const match = /^mcp__([A-Za-z0-9_-]+)__/.exec(definition.name)
             if (match?.[1] !== undefined) names.add(match[1])
           }
           return [...names]

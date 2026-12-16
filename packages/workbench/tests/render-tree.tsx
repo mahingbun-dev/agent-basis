@@ -46,28 +46,31 @@ function walk(children: ReactNode): Walked {
     }
     if (!isValidElement(child)) return
     const type = child.type
+    // React 19 的 @types/react 里 isValidElement 泛型默认 P=unknown(ReactElement<unknown>),
+    // 直接读 child.props.children 会 TS18046;有效元素的 props 必为对象,此处收敛为结构化视图。
+    const props = child.props as { readonly children?: ReactNode; readonly [key: string]: unknown }
     if (typeof type === 'function') {
       // 组件节点:调用取返回树,节点本身透明(其 props 非DOM属性,不产出锚点)
-      const output = (type as (props: unknown) => ReactNode)(child.props)
+      const output = (type as (props: unknown) => ReactNode)(props)
       const inner = walk(output)
       parts.push(...inner.parts)
       nodes.push(...inner.nodes)
       return
     }
     if ((type as unknown) === FRAGMENT) {
-      const inner = walk(child.props.children)
+      const inner = walk(props.children)
       parts.push(...inner.parts)
       nodes.push(...inner.nodes)
       return
     }
     const tag = typeof type === 'string' ? type : String(type)
     const attrs: Record<string, string> = {}
-    for (const [key, value] of Object.entries(child.props as Record<string, unknown>)) {
+    for (const [key, value] of Object.entries(props)) {
       if (key === 'children') continue
       const attr = attrValue(value)
       if (attr !== undefined) attrs[key] = attr
     }
-    const inner = walk(child.props.children)
+    const inner = walk(props.children)
     const text = [...inner.parts, ...inner.nodes.map(node => node.text)]
       .join(SEP)
       .replace(/\s+/g, ' ')

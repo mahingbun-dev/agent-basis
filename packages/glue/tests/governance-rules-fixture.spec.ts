@@ -32,7 +32,7 @@ const ETerna_WEB_TOOLS: readonly string[] = [
   'skill',
   'create_goal', 'get_goal', 'update_goal',
   'subagent', 'subagent_fork', 'list_subagent_models',
-  'workflow', 'cordis_inspect_list', 'cordis_inspect_query',
+  'workflow', 'cordis_inspect', // ← rc.2 tool-cordis 仅注册单工具 cordis_inspect(WP1.4 对齐旧 cordis_inspect_list/query)
   'list_agents', // ← subagent/tool-subagent-control/src/list-agents.ts(2026-11-10 PH-3 补遗)
   'memory_write', 'memory_read', 'memory_search', 'memory_forget', // ← @eterna/memory MEMORY_TOOL_NAMES(2026-11-13 补遗)
   // ── 2026-11-13 二批(session-7e15e6ab 挂死事故:52 工具全名单对账,未列名=挂死在不可见审批)──
@@ -42,7 +42,7 @@ const ETerna_WEB_TOOLS: readonly string[] = [
   'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', // ← 上游 mcp 资源面
   'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update', // ← 上游 team 协作族
   'send_message', 'spawn_teammate', 'wait_agent', 'interrupt_agent', // ← 上游 team 协作族
-  'create_worktree', // ← 上游 workspace 工作树(working_directory 刻意不列,见规则文件尾注)
+  'create_worktree', // ← 上游 workspace 工作树(rc.2 已移除 working_directory,见规则文件尾注)
   'presence_list', 'presence_declare', 'presence_check', 'presence_send', 'presence_inbox', 'presence_ack', 'presence_reply', // ← @eterna/presence 会话协作七工具(根 ctx 注册;allow-presence 规则与它对账,2026-11-30)
   'board_capture', 'board_list', 'board_update', 'board_move', 'board_schedule', 'board_event_create', 'board_boards', 'board_share', // ← @eterna/board 任务看板八工具(根 ctx 注册;allow-board 规则与它对账,2026-11-30)
   'media_subagent', // ← @deepseek-ai/dsh-tool-subagent 的 media_subagent 行(super worker 按需委派文生图/视频生成;allow-delegation 与它对账,2026-11-30)

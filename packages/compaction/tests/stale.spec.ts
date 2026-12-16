@@ -9,8 +9,7 @@
  * snapshotEvents（上游允许测试调用，行内豁免）。
  */
 import { describe, expect, it } from 'vitest'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { createToolResultMessage, freezeMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, ToolResultMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -21,9 +20,10 @@ import type {} from '@deepseek-ai/dsh-compaction'
 import { StaleToolResultPruner } from '../src/stale/index.ts'
 import { resolveStaleConfig, STALE_PRUNE_MARKER } from '../src/stale/config.ts'
 import type { StalePruneConfig } from '../src/stale/types.ts'
+import { makeSession } from './helpers/fakes.ts'
 
 // ---------------------------------------------------------------------------
-// 确定性 fake 面（自包含，不动 tests/helpers/fakes.ts）
+// 确定性 fake 面（会话构造复用 helpers/fakes.ts 的 rc.2 makeSession）
 // ---------------------------------------------------------------------------
 
 /** 单文本块快捷构造。 */
@@ -201,7 +201,7 @@ interface StaleHarness {
 function makeStaleHarness(config: StalePruneConfig = {}, existing?: Session): StaleHarness {
   const harness = makeFakeCtx()
   const pruner = new StaleToolResultPruner(harness.ctx as Context, config)
-  const session = existing ?? Session.create(SessionId('stale-test'))
+  const session = existing ?? makeSession('stale-test')
   const deliver = (event: SessionEvent, to: Session = session) => {
     for (const listener of harness.listenersOf('session/event')) {
       ;(listener as unknown as (target: Session, delivered: SessionEvent) => void)(to, event)
@@ -413,8 +413,8 @@ describe('tracker 取数纪律（S\'-1）', () => {
         ;(listener as unknown as (target: Session, delivered: SessionEvent) => void)(to, event)
       }
     }
-    const first = Session.create(SessionId('stale-a'))
-    const second = Session.create(SessionId('stale-b'))
+    const first = makeSession('stale-a')
+    const second = makeSession('stale-b')
     const candidate = appendToolResult(first, 1, 0, 'call-1', 'r'.repeat(4000))
     deliver(first, candidate)
     const kept = appendToolResult(first, 2, 0, 'call-2', 'kept')
@@ -433,7 +433,7 @@ describe('tracker 取数纪律（S\'-1）', () => {
     // 测试面全量回放只读（S'-1 结论 ③：foldSurface/snapshotEvents 允许测试调用）。
     // oxlint-disable-next-line typescript/no-deprecated -- 测试面回放只读(S'-1 行内豁免)。
     const seed = source.session.snapshotEvents()
-    const resumed = Session.create(SessionId('stale-resumed'), seed)
+    const resumed = makeSession('stale-resumed', seed)
     const resumedHarness = makeStaleHarness({ keepGroups: 1, minSavingsTokens: 1 }, resumed)
     // 直调 pruneStale 不触发 rescan：tracker 空 → null（rescan 只挂在 pre-step 链）。
     expect(resumedHarness.pruner.pruneStale(resumed, 10)).toBeNull()
@@ -536,7 +536,7 @@ describe('pre-step 触发链', () => {
     const source = makePrunableSession()
     // oxlint-disable-next-line typescript/no-deprecated -- 测试面回放只读(S'-1 行内豁免)。
     const seed = source.session.snapshotEvents()
-    const resumed = Session.create(SessionId('stale-resumed-prestep'), seed)
+    const resumed = makeSession('stale-resumed-prestep', seed)
     const resumedHarness = makeStaleHarness({ keepGroups: 1, minSavingsTokens: 1 }, resumed)
     appendRequestHeader(resumed)
     resumedHarness.harness.setModelInfo({ contextWindow: 10 })

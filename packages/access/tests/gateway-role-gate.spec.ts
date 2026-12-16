@@ -583,7 +583,7 @@ describe('WS-C 待人项可见性三档(M-4 M3 段,G2-C3/G2-C5)', () => {
   /** 经捕获的答者登记一条待人审批(真桥 #pending;返回 JSON 特征字段 id)。 */
   function seedApproval(sessionId: string): string {
     const promise = approvalListener?.(
-      { toolName: 'working_directory', callId: `call-${sessionId}`, reason: '治理策略要求人工确认', agent: { session: { id: sessionId } } },
+      { toolName: 'bash', callId: `call-${sessionId}`, reason: '治理策略要求人工确认', agent: { session: { id: sessionId } } },
       () => 'unavailable',
     ) as Promise<unknown>
     expect(promise).toBeInstanceOf(Promise)

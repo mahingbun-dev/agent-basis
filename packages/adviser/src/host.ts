@@ -333,8 +333,9 @@ export function createHostPorts(ctx: Context): AdviserPorts {
       const childId = asId(activation.childId) === '' ? spec.childId : asId(activation.childId)
       // 工单概览工具(P4 收尾):**只能在这里注册**——预设 scope 是 isolate 的,
       // 预设内的插件读不到宿主根 ctx 的 `tasks`(实机定谳,见 ticket-tools.ts 头注)。
-      // 注册到参谋 agent 自己的 ctx 上,并用 when 谓词按 agent id 钉住,连同一 preset
-      // 的其它会话也看不到。base 形态 tasks 缺席 → registerTicketTool 直接返回空
+      // rc.2 注册到参谋 agent 自己的 scoped ctx 上(无 when 选项;scope 天然只让该
+      // 参谋会话可见),连同一 preset 的其它会话也看不到。base 形态 tasks 缺席 →
+      // registerTicketTool 直接返回空
       // disposer(优雅缺席,不给模型一个必失败的坏工具)。
       //
       // 失败一律降级:工单面只是增强,不该让参谋创建整体失败。

@@ -7,7 +7,7 @@
  *    ——不给模型任意 SQL 面(`query(sql)` 即使有 SELECT 白名单也不暴露)。
  * 2. **优雅缺席**:`tasks` 服务不在(base 形态)时**不注册**工具。这比「注册了但
  *    每次调用必失败」好——模型不会反复重试一个坏工具。
- * 3. **按会话钉住**:注册时带 `when` 谓词,同一 preset 的其它会话看不到。
+ * 3. **按会话钉住**:rc.2 `ctx.tools.register(tool)` 单参注册到参谋 agent 的 scoped ctx,不再传已移除的 `{when}` 选项。
  * 4. **阶段归纳不把卡点报成正常**:blocked/failed/待答/投递失败必须显式标成卡点。
  * 5. **输出是纯 JSON 且字段可控**:不把内部字段泄给模型。
  * 6. **Tier1 不 import Tier2**:源码不得出现 `@eterna/tasks` 的 import。
@@ -108,13 +108,11 @@ describe('注册面', () => {
     expect(fake.registered[0]?.name).toBe(ADVISER_TICKETS_TOOL_NAME)
   })
 
-  it('带 when 谓词按 agent id 钉住(同一 preset 的其它会话看不到)', () => {
+  it('rc.2 单参 register:不传已移除的 {when} 选项(可见性由 agentCtx scope 承担)', () => {
     const fake = fakeTools()
     registerTicketTool(hostCtxWith(fakeTasks({ tickets: [] })), { tools: fake.tools } as never, { id: 'adviser-7' })
-    const options = fake.options[0] as { when?: (activation: { agent: { id: string } }) => boolean } | undefined
-    expect(options?.when).toBeTypeOf('function')
-    expect(options!.when!({ agent: { id: 'adviser-7' } })).toBe(true)
-    expect(options!.when!({ agent: { id: 'adviser-8' } })).toBe(false)
+    expect(fake.registered).toHaveLength(1)
+    expect(fake.options[0]).toBeUndefined()
   })
 
   it('disposer 注销已注册的工具', () => {

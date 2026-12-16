@@ -9,20 +9,36 @@ import { extractClampPaths, installSandboxBoundary, installToolClamp, type Sandb
 import { UserStore } from '../src/store.ts'
 
 describe('T3:extractClampPaths', () => {
-  it('working_directory.cd 绝对路径提取;相对路径不提取(归沙箱边界管)', () => {
-    expect(extractClampPaths('working_directory', { cd: '/var' })).toEqual(['/var'])
-    expect(extractClampPaths('working_directory', { cd: 'relative/dir' })).toEqual([])
-    expect(extractClampPaths('working_directory', {})).toEqual([])
-  })
-  it('bash.workdir 提取;无 workdir 空', () => {
+  it('bash/pwsh.workdir 绝对路径提取;相对路径与缺省不提取(归沙箱边界管)', () => {
     expect(extractClampPaths('bash', { command: 'ls', workdir: '/etc' })).toEqual(['/etc'])
+    expect(extractClampPaths('pwsh', { command: 'ls', workdir: '/etc' })).toEqual(['/etc'])
+    expect(extractClampPaths('bash', { command: 'ls', workdir: 'relative/dir' })).toEqual([])
     expect(extractClampPaths('bash', { command: 'ls' })).toEqual([])
+    expect(extractClampPaths('pwsh', { command: 'ls' })).toEqual([])
   })
-  it('write/edit.file_path 提取;其余工具空', () => {
+  it('terminal_open.cwd 绝对路径提取;相对路径与缺省不提取(rc.2 新增 cwd 入口)', () => {
+    expect(extractClampPaths('terminal_open', { type: 'shell', cwd: '/var' })).toEqual(['/var'])
+    expect(extractClampPaths('terminal_open', { type: 'shell', cwd: 'relative/dir' })).toEqual([])
+    expect(extractClampPaths('terminal_open', { type: 'shell' })).toEqual([])
+  })
+  it('write/edit.file_path 提取;只读与未知工具空', () => {
     expect(extractClampPaths('write', { file_path: '/etc/passwd', content: 'x' })).toEqual(['/etc/passwd'])
     expect(extractClampPaths('edit', { file_path: '/tmp/a', old_string: 'a', new_string: 'b' })).toEqual(['/tmp/a'])
     expect(extractClampPaths('read', { file_path: '/etc/passwd' })).toEqual([])
     expect(extractClampPaths('bash', 'not-object')).toEqual([])
+    expect(extractClampPaths('bash', null)).toEqual([])
+  })
+  it('rc.2 回归:全部可带绝对路径的写入/cwd 工具形态均被钳制(无漏钳)', () => {
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>, string]> = [
+      ['bash', { command: 'x', workdir: '/outside' }, '/outside'],
+      ['pwsh', { command: 'x', workdir: '/outside' }, '/outside'],
+      ['write', { file_path: '/outside/f', content: '' }, '/outside/f'],
+      ['edit', { file_path: '/outside/f', old_string: 'a', new_string: 'b' }, '/outside/f'],
+      ['terminal_open', { type: 'shell', cwd: '/outside' }, '/outside'],
+    ]
+    for (const [tool, args, expected] of cases) {
+      expect(extractClampPaths(tool, args)).toEqual([expected])
+    }
   })
 })
 
@@ -56,7 +72,7 @@ describe('T3:installToolClamp', () => {
     return { on, listeners: listeners as Array<(exec: { name: string; arguments?: unknown; agent?: { session?: { id?: string } } }, next: () => Promise<{ kind: 'allow' }>) => Promise<unknown>> }
   }
 
-  it('越界 working_directory/bash/write → deny(中文文案);根内 → 放行;未归属会话放行', async () => {
+  it('越界 pwsh/bash/terminal_open/write → deny(中文文案);根内 → 放行;未归属会话放行', async () => {
     const { on, listeners } = makeOn()
     const audit = vi.fn()
     installToolClamp(deps, on as never, audit)
@@ -64,18 +80,22 @@ describe('T3:installToolClamp', () => {
     if (listener === undefined) throw new Error('clamp listener missing')
     const next = async () => ({ kind: 'allow' as const })
     const root = join(deps.tenantRoot, 'alice')
-    const deny1 = await listener({ name: 'working_directory', arguments: { cd: '/var' }, agent: { session: { id: aliceSessionId } } }, next)
+    const deny1 = await listener({ name: 'pwsh', arguments: { command: 'ls', workdir: '/var' }, agent: { session: { id: aliceSessionId } } }, next)
     expect(deny1).toMatchObject({ kind: 'deny' })
     expect((deny1 as { reason: string }).reason).toContain('必须在你的目录')
     const deny2 = await listener({ name: 'bash', arguments: { command: 'ls', workdir: '/etc' }, agent: { session: { id: aliceSessionId } } }, next)
     expect(deny2).toMatchObject({ kind: 'deny' })
-    const deny3 = await listener({ name: 'write', arguments: { file_path: '/etc/passwd' }, agent: { session: { id: aliceSessionId } } }, next)
+    const deny3 = await listener({ name: 'terminal_open', arguments: { type: 'shell', cwd: '/var' }, agent: { session: { id: aliceSessionId } } }, next)
     expect(deny3).toMatchObject({ kind: 'deny' })
+    const deny4 = await listener({ name: 'write', arguments: { file_path: '/etc/passwd' }, agent: { session: { id: aliceSessionId } } }, next)
+    expect(deny4).toMatchObject({ kind: 'deny' })
     const ok1 = await listener({ name: 'write', arguments: { file_path: join(root, 'ok.txt') }, agent: { session: { id: aliceSessionId } } }, next)
     expect(ok1).toEqual({ kind: 'allow' })
-    const ok2 = await listener({ name: 'bash', arguments: { command: 'x', workdir: '/somewhere' }, agent: { session: { id: 's-unknown' } } }, next)
+    const ok2 = await listener({ name: 'terminal_open', arguments: { type: 'shell', cwd: root }, agent: { session: { id: aliceSessionId } } }, next)
     expect(ok2).toEqual({ kind: 'allow' })
-    expect(audit).toHaveBeenCalledTimes(3)
+    const ok3 = await listener({ name: 'bash', arguments: { command: 'x', workdir: '/somewhere' }, agent: { session: { id: 's-unknown' } } }, next)
+    expect(ok3).toEqual({ kind: 'allow' })
+    expect(audit).toHaveBeenCalledTimes(4)
   })
 
   it('根内 symlink 指根外 → deny(realpath 实解析)', async () => {

@@ -27,11 +27,11 @@ import type { AccountSessionDirectory } from './session/account-router.ts'
 import { installMultiAccountWebchat, multiAccountActiveTickets, routedOrchestratorTools, toolVisibleOn } from './session/multi-account-wiring.ts'
 import type { OrchestratorToolsHost } from './tools/orchestrator.ts'
 import { toDshTool } from './tools/tool.ts'
+import { createScopedToolRegistry, type ScopedToolRegistry } from './tools/scoped.ts'
 import { Prompts } from './session/prompts.ts'
 import { webchatMasterScope } from './sources/webchat.ts'
 import { ACTIVE_TICKETS_SECTION_NAME } from './session/sections.ts'
 import type { Settings } from './policy/settings.ts'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { DomainEvent } from './core/index.ts'
 
 /** 多账号插件的配置(基础装配选项 + 账号接线;跨账号差异全部经 ports 表达)。 */
@@ -155,16 +155,17 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       // ② 工具面:宿主层单次注册(名字与账号数无关),执行期经 hub 分派。
       let disposeTools: (() => void) | undefined
       try {
-        const tools = (ctx as unknown as { readonly tools?: { register(definition: ToolDefinition,
-          options?: { when?: (activation: { readonly agent: { readonly id: string } }) => boolean }): () => void } }).tools
-        if (tools !== undefined && typeof tools.register === 'function') {
+        const tools = (ctx as unknown as { readonly tools?: { include?: (registry: ScopedToolRegistry) => () => void } }).tools
+        if (tools !== undefined && typeof tools.include === 'function') {
           const routed = routedOrchestratorTools(hub, runtime => hostOfRuntime(runtime, merged))
+          const registry = createScopedToolRegistry()
           const disposers: (() => void)[] = []
           for (const definition of routed) {
             const shareRead = definition.name === 'orchestrator_read'
-            disposers.push(tools.register(toDshTool(definition), { when: toolVisibleOn(hub, { shareRead }) }))
+            disposers.push(registry.add(toDshTool(definition), toolVisibleOn(hub, { shareRead })))
           }
-          disposeTools = (): void => { for (const dispose of disposers.splice(0)) dispose() }
+          disposers.push(tools.include(registry))
+          disposeTools = (): void => { for (const dispose of disposers.splice(0).reverse()) dispose() }
           logger?.info?.(`[tasks] 多账号 orchestrator 工具面已注册(${routed.length},宿主层单次注册)`)
         }
       } catch (error) {

@@ -17,8 +17,12 @@
  * 插件代码拿到的合成对象只有 `tools.register` 与 `http.register` 两个包装面,注册时自动:
  * 1. 工具名命名空间 `user_<account>_<原名>`(共享层复用原作者账号段;非法字符转
  *    `_`;撞名拒载不静默——工具目录是全局层,同名注册宿主直接抛错);
- * 2. 附加 `when` 谓词做归属可见性(个人=仅 owner 会话;共享=恒可见;activation
- *    拿不到会话 id = 不可见,fail-closed;先例 packages/tasks/src/plugin.ts:696-708);
+ * 2. rc.2 无 `register(tool,{when})`/`executable()`:装载器把本插件的定义收进一个
+ *    作用域工具源并经 `tools.include(source)` 注册;`get/getAll(scope)` 按会话归属
+ *    过滤(个人=仅 owner 会话;共享=恒可见;拿不到会话 id = 不可见,fail-closed),
+ *    execute 再按 `exec.agent` fail-closed 复核;未限定 scope 的目录查询保留全部名称
+ *    (宿主 include 冲突检查/allow 名单依赖);definition 按注册缓存保证模型步声明
+ *    与派发命中同一对象;
  * 3. disposer 收进装载器账本,unmount 全量回收——启停/移除即时生效,零重启。
  *
  * 生命周期:mount(读 manifest→校验→动态 import(带 ?t= 破 ESM 缓存)→apply)→
@@ -35,19 +39,24 @@ import type { UserStore } from './store.ts'
 import { resolveClientHalf, type TenantClientHalf } from './tenant-plugin-client.ts'
 import { normalizeToolParameters } from './tool-schema.ts'
 
-/** when 谓词的 activation 形态(上游 ToolActivationContext 的结构子集)。 */
-export type TenantPluginActivation = {
-  readonly agent?: { readonly id?: string; readonly session?: { readonly id?: string } }
+/** 作用域工具定义(rc.2 ToolDefinition 的最小结构面;字段原样透传)。 */
+export type TenantPluginToolDefinition = Record<string, unknown> & {
+  readonly name?: unknown
+  readonly execute?: unknown
 }
-/** 当步可见性谓词(注册选项;返回 false = 本步目录与派发都排除)。 */
-export type TenantPluginWhen = (activation: TenantPluginActivation) => boolean
 
-/** 宿主 tools.register 的结构面(注册/注销;当步可见性谓词)。 */
+/**
+ * rc.2 作用域工具源的结构面:`scope` 即宿主观看 Agent(Agent 对象)或 undefined
+ * (未限定视图=目录/冲突检查,列出全部定义但不绕过 execute 归属守卫)。
+ */
+export interface TenantPluginToolRegistry {
+  get(name: string, scope?: unknown): TenantPluginToolDefinition | undefined
+  getAll(scope?: unknown): readonly TenantPluginToolDefinition[]
+}
+
+/** 宿主 tools 服务在装载器触达面的结构子集:registry include 返回注销函数。 */
 export interface TenantPluginToolsFace {
-  register(
-    definition: Record<string, unknown>,
-    options?: { when?: TenantPluginWhen },
-  ): () => void
+  include(registry: TenantPluginToolRegistry): () => void
 }
 
 /** 数据面请求(宿主已解析身份与归属;插件不得自行解释 user)。 */
@@ -295,7 +304,7 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
       return { ok: false, error: reason }
     }
     const tools = deps.readTools()
-    if (tools === undefined || typeof tools.register !== 'function') {
+    if (tools === undefined || typeof tools.include !== 'function') {
       return reject('宿主 tools 服务未就绪,装载器惰性')
     }
     const contract = readContract(opts.dir, opts.ownerUserId)
@@ -331,6 +340,57 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
       for (const name of names) takenNames.delete(name)
       return reject(reason)
     }
+    // rc.2 作用域注册:`get/getAll(scope)` 按观看 Agent 过滤;个人工具仅 owner 会话,
+    // 共享工具恒可见。scope=undefined 是未限定目录/冲突检查视图,返回全部定义;
+    // 执行守卫始终按 exec.agent 复核(无 agent/非 owner 一律拒绝)。
+    interface MountedTool {
+      readonly name: string
+      readonly definition: TenantPluginToolDefinition
+      readonly visible: (agent: unknown) => boolean
+    }
+    const mountedTools: MountedTool[] = []
+    const visibleFor = (owner: number | undefined): ((agent: unknown) => boolean) => {
+      if (owner === undefined) return () => true
+      return (agent) => {
+        try {
+          const record = (agent ?? {}) as { readonly id?: unknown; readonly session?: { readonly id?: unknown } }
+          const sessionId = record.session?.id ?? record.id
+          return typeof sessionId === 'string' && sessionId !== '' && deps.sessionOwnerOf(sessionId) === owner
+        } catch {
+          return false
+        }
+      }
+    }
+    const scopedRegistry: TenantPluginToolRegistry = {
+      get(name, scope) {
+        const entry = mountedTools.find(candidate => candidate.name === name)
+        if (entry === undefined) return undefined
+        if (scope !== undefined && !entry.visible(scope)) return undefined
+        return entry.definition
+      },
+      getAll(scope) {
+        return scope === undefined
+          ? mountedTools.map(entry => entry.definition)
+          : mountedTools.filter(entry => entry.visible(scope)).map(entry => entry.definition)
+      },
+    }
+    const guardTool = (
+      definition: TenantPluginToolDefinition,
+      visible: (agent: unknown) => boolean,
+    ): TenantPluginToolDefinition => {
+      const originalExecute = definition.execute
+      if (typeof originalExecute !== 'function') return definition
+      const execute = async (args: unknown, exec: unknown): Promise<unknown> => {
+        const agent = exec !== null && typeof exec === 'object'
+          ? (exec as { readonly agent?: unknown }).agent
+          : undefined
+        if (!visible(agent)) throw new Error('工具在当前会话不可用')
+        return await (originalExecute as (this: unknown, args: unknown, exec: unknown) => Promise<unknown>).call(definition, args, exec)
+      }
+      const descriptors = Object.getOwnPropertyDescriptors(definition) as Record<string, PropertyDescriptor>
+      descriptors.execute = { value: execute, enumerable: true, configurable: true, writable: false }
+      return Object.create(Object.getPrototypeOf(definition) as object | null, descriptors) as TenantPluginToolDefinition
+    }
     const register = (definition: Record<string, unknown>): () => void => {
       const original = definition.name
       if (typeof original !== 'string' || !TOOL_NAME_PATTERN.test(original)) {
@@ -340,32 +400,24 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
       if (takenNames.has(mounted)) throw new Error(`工具名撞名:${mounted}(先卸载同名插件或改工具名)`)
       takenNames.add(mounted)
       names.push(mounted)
-      // when 谓词:个人=仅 owner 会话;共享=恒可见。activation 拿不到会话 id 一律
-      // 不可见(fail-closed,系统任务/无主步骤不继承个人工具);谓词异常按不可见。
-      const owner = opts.ownerUserId
-      let when: TenantPluginWhen | undefined
-      if (owner !== undefined) {
-        when = (activation) => {
-          try {
-            const agent = activation.agent
-            const sessionId = agent?.session?.id ?? agent?.id
-            return typeof sessionId === 'string' && deps.sessionOwnerOf(sessionId) === owner
-          } catch {
-            return false
-          }
-        }
-      }
+      const visible = visibleFor(opts.ownerUserId)
       // 参数 schema 归一化(2026-11-19):个人插件作者常写裸 properties 映射,顶层
       // title/description 会被 provider 当 JSON Schema 注解 → 整个会话请求 400
       // (tool-schema.ts 头注;装载面兜底,不再要求插件作者懂 schema 包装)。
-      const dispose = tools.register(
-        { ...definition, name: mounted, parameters: normalizeToolParameters(definition.parameters) },
-        when === undefined ? {} : { when },
-      )
-      disposers.push(() => {
+      const normalized: TenantPluginToolDefinition = {
+        ...definition,
+        name: mounted,
+        parameters: normalizeToolParameters(definition.parameters),
+      }
+      const guarded = guardTool(normalized, visible)
+      const entry: MountedTool = { name: mounted, definition: guarded, visible }
+      mountedTools.push(entry)
+      const dispose = (): void => {
+        const index = mountedTools.indexOf(entry)
+        if (index >= 0) mountedTools.splice(index, 1)
         takenNames.delete(mounted)
-        dispose()
-      })
+      }
+      disposers.push(dispose)
       return dispose
     }
     // 受限 ctx:只有 tools.register 与 http.register 两个包装面——插件拿不到
@@ -413,6 +465,15 @@ export function createTenantPluginLoader(deps: TenantPluginLoaderDeps): {
           void Promise.resolve(disposePreset()).catch(() => { /* 注销尽力而为 */ })
         })
       }
+    }
+    // 所有工具收集完毕后再把本插件的作用域源 include 进宿主 root(含冲突检查;
+    // include 失败整体回滚,不留半装状态)。include 必须早于任何模型步执行:rc.2
+    // 在进入 pipeline 前就捕获 root/host。
+    try {
+      const disposeInclude = tools.include(scopedRegistry)
+      disposers.push(disposeInclude)
+    } catch (error) {
+      return rollback(`宿主工具注册失败:${error instanceof Error ? error.message : String(error)}`)
     }
     const ui = contract.ui === undefined ? undefined : { rev: contract.ui.rev }
     const record: MountRecord = {

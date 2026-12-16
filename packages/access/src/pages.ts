@@ -273,6 +273,11 @@ export const BADGE_SCRIPT = `
   var seatTries=0
   var RELOAD_FLAG='eternaSeatReload'
   function composerInert(){
+    // 2026-12-16 WP1.8 实测:面板页(插件/知识库/基座等)替换主区时 [data-composer-card] 自然不在 DOM。
+    // 旧判定把「用户主动切到面板」误当「首屏未落座」:登录后 7s 内打开的面板会被 recoverSeat 点
+    // 「新建会话」抢回对话(rc.2 真浏览器复现)。活跃面板先认上游 AppFrame 的 [data-global-panel],
+    // 再退到侧栏 PanelRow 的 aria-current="page" + aria-label(移动端抽屉关闭时仍在 DOM;底部「会话」按钮无 aria-label)。
+    if(document.querySelector('[data-global-panel],button[aria-current="page"][aria-label]'))return false
     var card=document.querySelector('[data-composer-card]')
     if(!card)return true
     return !card.querySelector('textarea,[contenteditable="true"]')

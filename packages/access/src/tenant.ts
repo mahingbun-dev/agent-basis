@@ -808,6 +808,43 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     return okFrame(rpcId, face.reviewForAccount(ctx.account, id, decision))
   })
 
+  // 批量裁决守卫(2026-12-16 审批队列多选/全选):同一账号路由原语逐条消费,
+  // 身份仍只来自 cookie → ctx.account;单条异常不拖死整批,结果逐条回报。
+  // 上限 200 与账号视图待审窗口一致(客户端的「全选」覆盖当前筛选全部条目)。
+  register('/api/eternaMemory/reviewBatch', (rpcId, args, ctx) => {
+    const face = accountsFaceOf()
+    if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))
+    const decision = firstString(args, 'decision')
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return failureFrame(rpcId, new Error("decision 只允许 'approved' | 'rejected'"))
+    }
+    const rawIds = (args as { ids?: unknown } | undefined)?.ids
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return failureFrame(rpcId, new Error('ids 必填(非空 id 数组)'))
+    }
+    if (rawIds.length > 200) {
+      return failureFrame(rpcId, new Error('ids 一次最多 200 条'))
+    }
+    const ids: number[] = []
+    for (const value of rawIds) {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        return failureFrame(rpcId, new Error('ids 只允许非负安全整数'))
+      }
+      if (!ids.includes(value)) ids.push(value)
+    }
+    let changed = 0
+    const failures: { id: number; message: string }[] = []
+    for (const id of ids) {
+      try {
+        const record = face.reviewForAccount(ctx.account, id, decision)
+        if (record !== null && record !== undefined) changed += 1
+      } catch (error) {
+        failures.push({ id, message: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    return okFrame(rpcId, { ok: failures.length === 0, reviewed: ids.length, changed, failures })
+  })
+
   register('/api/eternaMemory/trackCorrection', (rpcId, args, ctx) => {
     const face = accountsFaceOf()
     if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))

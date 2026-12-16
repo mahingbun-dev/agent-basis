@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
-import { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import { CommandId } from '@deepseek-ai/dsh-commands'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'

@@ -11,7 +11,7 @@
  *   abort→cancelled。
  */
 import { Context, type Plugin } from '@deepseek-ai/cordis'
-import { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import { CommandId } from '@deepseek-ai/dsh-commands'
 import { builtinCommandName, resolveCommand } from '@deepseek-ai/dsh-commands/builtin'
 import CommandRuntime, { type CommandDescriptor } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'

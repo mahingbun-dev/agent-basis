@@ -144,7 +144,7 @@ function toDshTool<S extends z.ZodType>(definition: ToolSpec<S>): ToolDefinition
 
 const slugSchema = z.string().regex(SLUG_PATTERN, 'slug 必须是小写字母数字与 -，≤32 字符')
 
-/** 构造六个工具定义(由 plugin.ts 注册;when 谓词在注册面)。 */
+/** 构造六个工具定义(由 plugin.ts 通过作用域工具源 include;可见性过滤在注册面)。 */
 export function createDomainExpertTools(deps: ToolDeps): readonly ToolDefinition[] {
   const init = toDshTool({
     name: TOOL_NAMES.init,

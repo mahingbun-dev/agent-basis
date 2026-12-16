@@ -105,7 +105,7 @@ function fakeContext(): { get(name: string): unknown } {
     get(name: string): unknown {
       if (name === 'tools') {
         return {
-          definitions: () => [
+          getAll: () => [
             { name: 'bash', description: 'shell' },
             { name: 'budget_calc', description: '预算计算\n第二行' },
             { name: 'pay_deposit', description: '起草付款申请' },
@@ -188,6 +188,12 @@ describe('buildSnapshot', () => {
       summary: '部署待审',
       source: 'consolidation',
       updatedAt: 600,
+      // 分诊字段(2026-12-16):作用域/类型/置信度/域键/创建时刻
+      scope: 'domain',
+      kind: 'semantic',
+      confidence: 0.9,
+      domainKey: 'deploy',
+      createdAt: 600,
     })
     const pendingUser = snapshot.memory.pending[1]
     expect(pendingUser).toMatchObject({
@@ -273,6 +279,22 @@ describe('buildSnapshot', () => {
     expect(pay?.r3).toBe(true)
     expect(pay?.risk).toBe('R3')
     expect(snapshot.tools.find(tool => tool.name === 'budget_calc')?.r3).toBe(false)
+  })
+
+  it('rc.2 tools 只有 getAll/get(无 definitions)时仍读取;旧 definitions-only 静默降级为空', () => {
+    const rc2Context = {
+      get: (name: string) => name === 'tools'
+        ? { getAll: () => [{ name: 'pay_deposit', description: '起草付款申请' }] }
+        : undefined,
+    }
+    expect(buildSnapshot(rc2Context as never, workspace, join(dshHome, 'sessions')).tools.map(tool => tool.name))
+      .toEqual(['pay_deposit'])
+    const legacyContext = {
+      get: (name: string) => name === 'tools'
+        ? { definitions: () => [{ name: 'pay_deposit', description: '起草付款申请' }] }
+        : undefined,
+    }
+    expect(buildSnapshot(legacyContext as never, workspace, join(dshHome, 'sessions')).tools).toEqual([])
   })
 
   it('无会话日志时可观测区块给占位说明', () => {

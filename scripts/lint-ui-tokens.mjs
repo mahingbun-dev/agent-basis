@@ -26,21 +26,15 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  */
 const EXEMPT_DIRS = new Set([
   // 后端/CLI 包,无浏览器半边(纯 Host 侧逻辑,不产出 UI)。
-  'packages/agent-loop',
-  'packages/approval-cli',
   'packages/audit',
   'packages/cache-guard',
   'packages/evolve',
   'packages/governance',
   'packages/knowledge',
-  'packages/llm',
   'packages/llm-openai',
   'packages/observe',
-  'packages/session',
-  'packages/system-prompt',
   'packages/tasks',
   'packages/toolkit',
-  'packages/tools',
   // 独立 relay 页(浏览器中继的本地状态页):自带完整令牌块(浅/深两套),
   // 不注入 DSH 壳,故其字面色值属合法令牌定义(同 extension-companion 的 options.html)。
   'packages/browser-relay',

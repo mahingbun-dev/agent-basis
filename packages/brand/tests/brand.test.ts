@@ -6,12 +6,13 @@
  * - client bundle 工件形态 + vm 冒烟(伪 window 装载断言 apply/inject,
  *   并实际驱动 apply:伪 document 断言 title 改写与 favicon 注入)。
  */
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import plugin, {
-  ASSEMBLE_EVENT, rebrandAssembly, rebrandIndexHtml, rebrandManifest, rebrandText,
+  ASSEMBLE_EVENT, defineBrandPlugin, rebrandAssembly, rebrandIndexHtml, rebrandManifest, rebrandText,
 } from '../src/index.ts'
 import { rebrandUiText } from '../src/client/text-rules.ts'
 
@@ -180,7 +181,7 @@ describe('title 改写语义(经 bundle vm 驱动伪 DOM 验证)', () => {
         return { textContent: '' }
       },
       body: {
-        innerText: 'DSH 本地构建\n0.2.2-rc.5',
+        innerText: 'DSH 本地构建\n0.0.0-mock',
       },
       createTreeWalker(): { nextNode(): null } {
         return { nextNode: () => null }
@@ -248,5 +249,105 @@ describe('title 改写语义(经 bundle vm 驱动伪 DOM 验证)', () => {
     expect(bundle).toContain('探索未至之境')
     expect(bundle).toContain('sidebar.brand.mark')
     dispose()
+  })
+})
+
+
+describe('manifest 路由注册(rc.2 路由级 auth 契约)', () => {
+  interface Route {
+    kind: 'exact'
+    path: string
+    auth?: 'anonymous' | 'required'
+    resource: (request: Request, peer?: unknown) => Promise<Response>
+  }
+
+  function setup() {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-brand-'))
+    const manifestPath = join(dir, 'manifest.webmanifest')
+    writeFileSync(manifestPath, JSON.stringify({
+      name: 'DeepSeek Harness',
+      short_name: 'DSH',
+      start_url: './',
+      icons: [{ src: 'icon-192.png' }],
+    }))
+    const routes: Route[] = []
+    const taps: Array<(html: string) => string> = []
+    const webServer = {
+      register(route: Route): () => void {
+        routes.push(route)
+        return () => {
+          const index = routes.indexOf(route)
+          if (index >= 0) routes.splice(index, 1)
+        }
+      },
+      tapIndex(transform: (html: string) => string): () => void {
+        taps.push(transform)
+        return () => {
+          const index = taps.indexOf(transform)
+          if (index >= 0) taps.splice(index, 1)
+        }
+      },
+    }
+    const dispose = defineBrandPlugin({ manifestPath }).apply({
+      inject: (deps: readonly string[], callback: (inner: never) => void) => {
+        expect(deps).toEqual(['webServer'])
+        callback({
+          inject: () => undefined,
+          on: () => () => undefined,
+          get: (key: string) => (key === 'webServer' ? webServer : undefined),
+        } as never)
+      },
+      on: () => () => undefined,
+    })
+    return { dir, manifestPath, routes, taps, dispose }
+  }
+
+  it('注册 exact /manifest.webmanifest + auth=anonymous,tapIndex 同装;disposer 全回收', () => {
+    const { dir, routes, taps, dispose } = setup()
+    try {
+      expect(routes).toHaveLength(1)
+      expect(routes[0]).toMatchObject({ kind: 'exact', path: '/manifest.webmanifest', auth: 'anonymous' })
+      expect(taps).toHaveLength(1)
+      expect(taps[0]?.('<title>DeepSeek Harness</title>')).toContain('<title>EternaAgent</title>')
+      dispose()
+      expect(routes).toHaveLength(0)
+      expect(taps).toHaveLength(0)
+    } finally {
+      dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('resource 四态:GET 200 品牌化 no-cache / HEAD 200 无体 / POST 405 Allow / 缺文件 404', async () => {
+    const { dir, manifestPath, routes, dispose } = setup()
+    try {
+      const resource = routes[0]?.resource
+      expect(typeof resource).toBe('function')
+      const get = await resource?.(new Request('http://app.local/manifest.webmanifest'), { id: 'peer' })
+      expect(get?.status).toBe(200)
+      expect(get?.headers.get('content-type')).toBe('application/manifest+json')
+      expect(get?.headers.get('cache-control')).toBe('no-cache')
+      const parsed = JSON.parse(await get?.text() ?? '{}') as Record<string, unknown>
+      expect(parsed['name']).toBe('EternaAgent')
+      expect(parsed['short_name']).toBe('EternaAgent')
+
+      const head = await resource?.(new Request('http://app.local/manifest.webmanifest', { method: 'HEAD' }))
+      expect(head?.status).toBe(200)
+      expect(head?.headers.get('content-type')).toBe('application/manifest+json')
+      expect(head?.body).toBeNull()
+
+      for (const method of ['POST', 'PUT', 'DELETE']) {
+        const denied = await resource?.(new Request('http://app.local/manifest.webmanifest', { method }))
+        expect(denied?.status).toBe(405)
+        expect(denied?.headers.get('allow')).toBe('GET, HEAD')
+      }
+
+      rmSync(manifestPath)
+      const missing = await resource?.(new Request('http://app.local/manifest.webmanifest'))
+      expect(missing?.status).toBe(404)
+    } finally {
+      dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

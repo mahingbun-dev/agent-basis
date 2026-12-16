@@ -12,8 +12,11 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { resolveTargetDshVersion } from '../../../scripts/dsh-target-version.mjs'
 
 const REPO = resolve(new URL('../../..', import.meta.url).pathname)
+// 目标 dsh 版本跟随根 devDeps/catalog(WP1.13);ETERNA_DSH_VERSION 可覆盖。
+const TARGET_DSH_VERSION = resolveTargetDshVersion(REPO)
 const PKG = join(REPO, 'packages/browser-relay')
 const HOME = join(REPO, '.eterna-gate-home')
 const PROFILE = join(HOME, 'profiles/eterna-web')
@@ -109,7 +112,7 @@ appendFileSync(join(PROFILE, 'cordis.patch.yml'), `
 const pnpmDir = join(REPO, 'node_modules/.pnpm')
 // pkgName 形如 '@deepseek-ai+dsh-agent-preset@' → 目标 @deepseek-ai/<包名>（目录名取 + 后 @ 前段）
 const firstPnpm = (prefix) => {
-  const hit = readdirSync(pnpmDir).filter((d) => d.startsWith(prefix))
+  const hit = readdirSync(pnpmDir).filter((d) => d === prefix || d.startsWith(`${prefix}_`))
   if (hit.length === 0) throw new Error(`pnpm 内找不到 ${prefix}`)
   const dirName = prefix.slice('@deepseek-ai+'.length).replace(/@.*$/, '')
   return join(pnpmDir, hit[0], 'node_modules/@deepseek-ai', dirName)
@@ -118,8 +121,8 @@ for (const pkg of ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm
   symlinkSync(join(REPO, `packages/${pkg}`), join(PROFILE, 'node_modules/@eterna', pkg), 'dir')
 }
 symlinkSync(join(REPO, 'packages/brand'), join(PROFILE, 'node_modules/@eterna/creation-skills'), 'dir')
-const presetTarget = firstPnpm('@deepseek-ai+dsh-agent-preset@0.2.2-rc.5')
-const mcpTarget = firstPnpm('@deepseek-ai+dsh-mcp-client@0.2.2-rc.5')
+const presetTarget = firstPnpm(`@deepseek-ai+dsh-agent-preset@${TARGET_DSH_VERSION}`)
+const mcpTarget = firstPnpm(`@deepseek-ai+dsh-mcp-client@${TARGET_DSH_VERSION}`)
 if (!existsSync(presetTarget) || !existsSync(mcpTarget)) throw new Error(`symlink 目标不存在：${String(presetTarget)} / ${String(mcpTarget)}`)
 symlinkSync(presetTarget, join(PROFILE, 'node_modules/@deepseek-ai/dsh-agent-preset'), 'dir')
 symlinkSync(mcpTarget, join(PROFILE, 'node_modules/@deepseek-ai/dsh-mcp-client'), 'dir')

@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { SessionService } from '../src/session.ts'
-import { createStreamBridgeHandler, WORKBENCH_STREAM_SERVICE_KEY, type PluginStreamHub } from '../src/stream.ts'
+import { createStreamBridgeHandler, WORKBENCH_STREAM_SERVICE_KEY, WORKBENCH_TASKS_SERVICE_KEY, type PluginStreamHub } from '../src/stream.ts'
 import { WORKBENCH_STREAM_ENDPOINT } from '../src/tenant.ts'
 import { UserStore } from '../src/store.ts'
 
@@ -55,6 +55,7 @@ describe('工作台实时流桥(access 登记面)', () => {
   let session: SessionService
   let auditEvents: AccessAuditEvent[]
   let cookie: string
+  let adminCookie: string
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-access-stream-'))
@@ -64,16 +65,23 @@ describe('工作台实时流桥(access 登记面)', () => {
     const user = store.createUserWithSuffix({ account: 'wb-user', password: 'Test-only-pass-9', role: 'user' }).user
     const token = session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
     cookie = session.setCookieHeader(token).split(';')[0] ?? ''
+    const admin = store.createUserWithSuffix({ account: 'wb-admin', password: 'Test-only-pass-9', role: 'admin' }).user
+    const adminToken = session.issue({ userId: admin.id, passwordVersion: admin.passwordVersion })
+    adminCookie = session.setCookieHeader(adminToken).split(';')[0] ?? ''
   })
   afterEach(() => {
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const deps = (hub: PluginStreamHub | undefined) => ({
+  const deps = (hub: PluginStreamHub | undefined, realm: string | undefined = 'wb-user') => ({
     store,
     session,
-    reflect: { get: (name: string) => name === WORKBENCH_STREAM_SERVICE_KEY ? hub : undefined },
+    reflect: {
+      get: (name: string) => name === WORKBENCH_STREAM_SERVICE_KEY
+        ? hub
+        : name === WORKBENCH_TASKS_SERVICE_KEY && realm !== undefined ? { realm } : undefined,
+    },
     audit: (event: AccessAuditEvent) => { auditEvents.push(event) },
   })
 
@@ -81,8 +89,8 @@ describe('工作台实时流桥(access 登记面)', () => {
    * 起一个只挂本桥的最小 HTTP 服务,返回首个响应块(SSE 流不读尽——连接保持打开,
    * 读到首块即断开以触发服务端退订清理)。
    */
-  const serve = async (hub: PluginStreamHub | undefined, requestHeaders: Record<string, string> = {}, method = 'GET'): Promise<{ status: number; headers: Record<string, string>; body: string; close(): Promise<void> }> => {
-    const server = createServer((req, res) => { createStreamBridgeHandler(deps(hub))(req, res) })
+  const serve = async (hub: PluginStreamHub | undefined, requestHeaders: Record<string, string> = {}, method = 'GET', realm: string | null = 'wb-user'): Promise<{ status: number; headers: Record<string, string>; body: string; close(): Promise<void> }> => {
+    const server = createServer((req, res) => { createStreamBridgeHandler(deps(hub, realm ?? undefined))(req, res) })
     await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
     const { port } = server.address() as AddressInfo
     const controller = new AbortController()
@@ -184,6 +192,43 @@ describe('工作台实时流桥(access 登记面)', () => {
     expect(hub.unsubCount()).toBe(1)
     void reader
     await new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => { resolve() }) })
+  })
+
+  it('归属门:非域主账号跨账号订阅 403 fail-closed;realm 缺席拒;admin 全量放行', async () => {
+    const hub = fakeHub()
+    const other = store.createUserWithSuffix({ account: 'wb-other', password: 'Test-only-pass-9', role: 'user' }).user
+    const otherToken = session.issue({ userId: other.id, passwordVersion: other.passwordVersion })
+    const otherCookie = session.setCookieHeader(otherToken).split(';')[0] ?? ''
+
+    // 账号 B(非域主)不能订阅部署 realm 的工作台流,且不触发任何 hub 订阅
+    const denied = await serve(hub, { cookie: otherCookie })
+    try {
+      expect(denied.status).toBe(403)
+      expect(denied.headers['cache-control']).toContain('no-store')
+      expect(denied.body).toContain('无权访问工作台实时流')
+      expect(hub.subscribed.length).toBe(0)
+    } finally {
+      await denied.close()
+    }
+
+    // 非 admin 且 tasks realm 反射缺席 → fail-closed 403(不猜归属)
+    const noRealm = await serve(hub, { cookie: otherCookie }, 'GET', null)
+    try {
+      expect(noRealm.status).toBe(403)
+      expect(hub.subscribed.length).toBe(0)
+    } finally {
+      await noRealm.close()
+    }
+
+    // admin 全量放行(即使 realm 与账号名不同)
+    const admin = await serve(hub, { cookie: adminCookie }, 'GET', 'some-other-realm')
+    try {
+      expect(admin.status).toBe(200)
+      expect(admin.headers['content-type']).toContain('text/event-stream')
+      expect(admin.body.startsWith(SNAPSHOT_FRAME)).toBe(true)
+    } finally {
+      await admin.close()
+    }
   })
 
   it('端点路径单一事实源:桥常量与守卫清单登记行一致(G2-C4)', () => {

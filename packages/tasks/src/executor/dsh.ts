@@ -688,7 +688,7 @@ export class DshExecutor {
    */
   installWorkerTools(agent: Agent, ticketId: string): void {
     if (this.workerToolsAgents.has(agent)) return
-    const ctx = (agent as { readonly ctx?: { readonly tools?: { register(definition: unknown, options?: unknown): () => void } } }).ctx
+    const ctx = (agent as { readonly ctx?: { readonly tools?: { register(definition: unknown): () => void } } }).ctx
     const tools = ctx?.tools
     if (tools === undefined || typeof tools.register !== 'function') return
     const workerHost: WorkerToolsHost = {
@@ -709,7 +709,7 @@ export class DshExecutor {
       },
     }
     for (const definition of workerToolsFor(workerHost, () => ticketId)) {
-      this.disposers.push(tools.register(toDshTool(definition), {}))
+      this.disposers.push(tools.register(toDshTool(definition)))
     }
     this.workerToolsAgents.add(agent)
   }

@@ -18,8 +18,9 @@ export const WORKER_PRESET_ID = 'eterna-tasks-worker'
 
 /**
  * reviewer(复核工单 Session)preset 的 config.id(60 号 WP7;cordis.patch.yml
- * eterna-tasks-reviewer-preset 行)。硬只读:无 shell 组、tool-fs 关 write/edit、
- * 结论只能经 orchestrator_review_submit 由宿主落盘(60 §11.2)。
+ * eterna-tasks-reviewer-preset 行)。硬只读:无 shell 组、tool-fs 关 write/edit/
+ * applyPatch(WP1.3:rc.2 applyPatch 默认跟随 edit=true)、结论只能经
+ * orchestrator_review_submit 由宿主落盘(60 §11.2)。
  */
 export const REVIEWER_WORKER_PRESET_ID = 'eterna-tasks-reviewer'
 

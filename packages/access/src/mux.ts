@@ -290,6 +290,24 @@ export const GLOBAL_STREAM_ACTIONS: readonly string[] = [
   'mcpManager/watch',
   'speech/follow',
   'forgePanel/changeRequestStates',
+  // rc.2 新增全局流面(WP1.13):资源 kind 由 mux-drift 按网关 callResources 口径
+  // 推导并锁表;无会话资源绑定的方法在 multi-tenant mux 下按 global 判定。
+  'connectorAccounts/watch',
+  'connectors/watchServers',
+  'deviceHub/presence',
+  'forgePanel/extensions',
+  'forgePanel/providerHosts',
+  'forgePanel/reviewChangeRequest',
+  'forgePanel/reviewCount',
+  'forgePanel/reviewLists',
+  'frameForwarding/events',
+  'officePreview/events',
+  'officePreview/retain',
+  'pluginEvents/follow',
+  'readAloud/follow',
+  'readAloud/sample',
+  'sessionAutoResume/watch',
+  'sessionStatus/follow',
 ]
 
 /** 宿主级一元(非流)读面动作:浏览器 peer 换血为 eterna-user 后,客户端 whenAccess
@@ -347,6 +365,14 @@ export const ADMIN_ONLY_UNARY_ACTIONS: readonly string[] = [
  *  非 admin 全局绑定 = GLOBAL_STREAM_ACTIONS − 本清单。*/
 export const ADMIN_ONLY_STREAM_ACTIONS: readonly string[] = [
   'mcpManager/watch',
+  // rc.2 新增宿主级敏感流(WP1.13):不绑定会话/工作区资源却承载宿主全局状态或
+  // 宿主用户配置——与系统层 MCP 同口径仅 admin 可见,非 admin 不下发:
+  // - sessionAutoResume/watch:启动恢复候选含所有会话 sessionId/标题;
+  // - connectors/watchServers:读取宿主 CLI 配置与 MCP server 行(含命令/参数);
+  // - connectorAccounts/watch:宿主注册的连接器账号目录(账号行当前按 WP1.4 禁用)。
+  'sessionAutoResume/watch',
+  'connectors/watchServers',
+  'connectorAccounts/watch',
 ]
 
 /** 宿主级失效信号事件(策略 global 绑定;2026-11-18「设置页新增模型供应商保存后
@@ -478,6 +504,12 @@ export const SESSION_STREAM_ACTIONS: readonly string[] = [
   'toolResults/watch',
   'forgePanel/follow',
   'userQuestions/attachWait',
+  // rc.2 新增会话级流(WP1.13):sessionId / lookup session / 必需 sessionId 参数。
+  'appCast/events',
+  'cuaAccess/sessionApps',
+  'forgePanel/changesLens',
+  'officePreview/open',
+  'readAloud/synthesize',
 ]
 
 /** 工作区级流动作(策略 workspace 绑定;供 follow 逐项可见性过滤)。 */
@@ -595,6 +627,11 @@ export function bindingsFor(deps: MuxPolicyDeps, userId: number): readonly Tenan
   return bindings
 }
 
+/** rc.2 `webserver/authorize` 的同步准入决策结构子集(不 import 上游类型面)。 */
+export type MuxAuthorizeDecision =
+  | { readonly kind: 'allow'; readonly peer?: unknown }
+  | { readonly kind: 'deny'; readonly status: 401 | 403 | 503 }
+
 export interface MuxIsolationInstall {
   /** 卸载:还原 admit/解除 per-user Peer/撤销策略。 */
   readonly dispose: () => void
@@ -605,6 +642,15 @@ export interface MuxIsolationInstall {
   readonly muxActive: boolean
   /** 策略面补注册(幂等;服务晚挂载时由调用方重试)。返回是否已生效。 */
   readonly retryPolicy: () => boolean
+  /**
+   * rc.2 `webserver/authorize` 桥(2026-12-16):rc.2 路由/WS 升级准入经
+   * `webserver/authorize` → `connection.authentication.authenticate` 直接签发官方
+   * owner Peer,不再调用 `connection.admit`,故本包装另挂此同步钩子(plugin.ts 以
+   * prepend 监听)。仅接管产品管理的 required 路径:先经原 `connection.admit`
+   * 做官方来源信任 + 凭据认证(不绕过承载层),再按产品会话/角色保持与 admit 包装
+   * 相同的换血/收口语义;非管理路径或 anonymous 返回 undefined 交上游监听器。
+   */
+  readonly authorize: (request: unknown, policy: unknown) => MuxAuthorizeDecision | undefined
 }
 
 /**
@@ -730,10 +776,72 @@ export function installMuxIsolation(
   }
   ;(connection as { admit: unknown }).admit = wrapped
 
+  // 3. rc.2 路由/WS 升级准入桥(webserver/authorize):原 admit 仍保留直调语义,
+  //    路由准入另走本钩子。官方来源/凭据认证永远先过原 admit(不绕过承载层),
+  //    且只接管 required 的产品管理路径;其余返回 undefined 交上游监听器原样处理。
+  const officialAdmission = (request: unknown): MuxAuthorizeDecision => {
+    const rawUrl = (request as { url?: unknown }).url
+    let facts: Record<string, unknown>
+    if (rawUrl instanceof URL) facts = { ...(request as Record<string, unknown>), url: rawUrl.href }
+    else if (typeof rawUrl === 'string') facts = { ...(request as Record<string, unknown>), url: rawUrl }
+    else facts = { ...(request as Record<string, unknown>) }
+    let base: unknown
+    try { base = originalAdmit(facts) } catch { return { kind: 'deny', status: 503 } }
+    if (base === null || typeof base !== 'object') return { kind: 'deny', status: 503 }
+    const rejection = (base as { rejection?: unknown }).rejection
+    if (rejection === 401 || rejection === 403 || rejection === 503) return { kind: 'deny', status: rejection }
+    const peer = (base as { peer?: unknown }).peer
+    if (peer === undefined) return { kind: 'deny', status: 503 }
+    return { kind: 'allow', peer }
+  }
+  const authorize = (request: unknown, policy: unknown): MuxAuthorizeDecision | undefined => {
+    if (policy !== 'required') return undefined
+    const rawUrl = (request as { url?: unknown }).url
+    const path = rawUrl instanceof URL
+      ? rawUrl.pathname
+      : typeof rawUrl === 'string' ? requestPathname(rawUrl) : ''
+    if (path === '') return undefined
+    const managed = path === MUX_PATH || isMarketPath(path) || isMcpManagerPath(path)
+      || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path)
+    if (!managed) return undefined
+    const base = officialAdmission(request)
+    if (base.kind === 'deny') return base
+    if (isMarketPath(path)) {
+      // 市场面:无产品会话 401(持官方 cookie 也拒);admin 全量;非 admin 只读白名单;
+      // 放行时仍用官方认证 Peer(owner),与旧 admit 门后的 unary 身份语义一致。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin' && !marketMemberAllowed(path)) return { kind: 'deny', status: 403 }
+      return base
+    }
+    if (isMcpManagerPath(path)) {
+      if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { kind: 'deny', status: 403 }
+      if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
+      return { kind: 'allow', peer: peerOf(userId) }
+    }
+    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path)) {
+      if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
+      return { kind: 'allow', peer: peerOf(userId) }
+    }
+    // mux(/api/remote.mux):官方认证已过;产品 cookie 合法且策略就绪 → per-user Peer,
+    // 否则维持官方 owner Peer(与旧 admit 的 cookie 缺失兜底一致,且不给越权换血)。
+    if (!muxActive || typeof createPeerFn !== 'function') return base
+    const userId = eternaUserOf(deps, request)
+    if (userId === undefined) return base
+    return { kind: 'allow', peer: peerOf(userId) }
+  }
+
   return {
     wrapped: true,
     get muxActive() { return muxActive },
     retryPolicy,
+    authorize,
     dispose: () => {
       ;(connection as { admit: unknown }).admit = admitFn
       for (const peer of peers.values()) { try { void peer.dispose() } catch { /* 常驻 Peer 尽力而为 */ } }

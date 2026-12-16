@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 /**
- * profile 默认 bundle 迁移（50 §5.5 / WP2-3，rc.5）。
+ * profile 默认 bundle 迁移（50 §5.5 / WP2-3，rc.5；WP1.7 rc.2 对齐）。
  *
  * 背景：rc.5 的默认 bundle 集从 base+web-app 扩为六项（base + web-app +
- * deepseek-chat-import + session-search + plugin-market + terminal）。存量卷上
- * profile/package.json 的 dsh.profile.bundles 由 transplant-profile.mjs 的
- * manifest 模式整体保留（用户选择跨升级持久）——新默认不会自动出现。
- * 本脚本按「只追加旧清单没有的默认项」补齐。
+ * deepseek-chat-import + session-search + plugin-market + terminal）。rc.2 将
+ * deepseek-chat-import 退役为普通插件（官方 RETIRED_BUNDLES，web-app 仍挂载该行），
+ * 产品默认集（docker/profile/package.json）现为五项：base + web-app +
+ * session-search + plugin-market + terminal。存量卷上 profile/package.json 的
+ * dsh.profile.bundles 由 transplant-profile.mjs 的 manifest 模式整体保留（用户
+ * 选择跨升级持久）——新默认不会自动出现。本脚本按「只追加旧清单没有的默认项」补齐。
+ * 退役 bundle 的删除不归本脚本：entrypoint 随后调用 profile-upgrade-check.mjs
+ * --boot --apply-removals 留痕/备份并剔除，app-boot dropRetiredBundles 读取
+ * profile 时亦会兜底移除 RETIRED_BUNDLES。
  *
  * marker（`.eterna-default-bundles.json`，与 profile package.json 同目录）：
  * 记录本迁移「已知的默认集」。语义：

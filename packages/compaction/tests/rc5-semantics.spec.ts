@@ -19,6 +19,8 @@
  * `packages/core/session/tests/append.spec.ts`、
  * `packages/compaction/compaction-basic/tests/manual-compaction.spec.ts`、
  * `packages/compaction/compaction-basic/src/summarizer.ts:197-209`。
+ * WP1.9(rc.2):会话构造改为内存 sessionData + SessionStore 显式生命周期
+ * (`ctx.sessionData.create` → `sessions.prepare` → `flush` → `enter` → `announce`)。
  */
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -35,14 +37,9 @@ import {
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, FinishReason, GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
-import {
-  buildForkSeed,
-  Session,
-  SessionId,
-  SessionSeq,
-  SessionStore,
-} from '@deepseek-ai/dsh-session'
+import { buildForkSeed, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session as SessionType } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
 import { PRUNE_MARKER, ToolResultPruner } from '../src/pruner/index.ts'
@@ -61,12 +58,32 @@ import {
   makeFakeEngineContext,
   makeSession,
   MINIMAL_VALID_SUMMARY,
+  TestSessionDataService,
   text,
 } from './helpers/fakes.ts'
 import type { FakeSummarizerFace } from './helpers/fakes.ts'
 import type { BasicCompactionEngine } from '../src/basic/index.ts'
 
 const SIGNAL = new AbortController().signal
+
+/**
+ * rc.2 发布语义会话:挂载内存 sessionData + SessionStore,按显式生命周期
+ * `prepare → flush → enter → announce` 公告,测试结束 detach/close。
+ */
+async function publishedSession(ctx: Context, id: string): Promise<SessionType> {
+  await ctx.plugin(TestSessionDataService)
+  await ctx.plugin(SessionStore)
+  const data = await ctx.sessionData.create(SessionId(id))
+  const session = ctx.sessions.prepare(data, { mode: 'create' })
+  await data.flush()
+  const detach = ctx.sessions.enter(session)
+  ctx.sessions.announce(session)
+  onTestFinished(async () => {
+    detach()
+    await data.close()
+  })
+  return session
+}
 
 /** fake summarizer 的脚本面(compactNow 用例注入)。 */
 function makeManualHarness(): {
@@ -151,8 +168,7 @@ describe('rc.5 批量 append 发布语义(seq/surface)', () => {
   it('发布期 session.seq/surface 已含整批,currentBatchPublication 逐成员;compaction surface 断言通过', async () => {
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    await ctx.plugin(SessionStore)
-    const session = ctx.sessions.create(SessionId('rc5-batch-append'))
+    const session = await publishedSession(ctx, 'rc5-batch-append')
 
     const observed: Array<{
       type: string
@@ -216,8 +232,7 @@ describe('rc.5 批量 append 发布语义(seq/surface)', () => {
   it('同一批内的 shadow-price 替换:发布期 surface/replaceGeneration 已是终态', async () => {
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    await ctx.plugin(SessionStore)
-    const session = ctx.sessions.create(SessionId('rc5-batch-replace'))
+    const session = await publishedSession(ctx, 'rc5-batch-replace')
 
     session.append('turn/start', { turn: 1 })
     const assistantSeq = appendAssistantToolCall(session, 1, 1, 'call-1', 'read')
@@ -345,7 +360,7 @@ describe('fork 种子与压缩 bracket(rc.5 行为对照)', () => {
     })
     // seed 重建的构造器在日志尾追加 session/end-seed(rc.5 生命周期边界)。
     // oxlint-disable-next-line typescript/no-deprecated -- 测试面回放只读(S'-1 行内豁免,同 fakes.ts)。
-    const reloaded = Session.create(SessionId('rc5-stale-reload'), original.snapshotEvents())
+    const reloaded = makeSession('rc5-stale-reload', original.snapshotEvents())
     const result: CompactionResult | null = await engine.compactNow(makeIdleAgent(reloaded), SIGNAL)
     expect(result).not.toBeNull()
     expect(face.calls).toHaveLength(1)
@@ -367,7 +382,7 @@ describe('fork 种子与压缩 bracket(rc.5 行为对照)', () => {
     expect(seed.filter(event => event.type === 'compaction/end')).toEqual([])
     expect(seed.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'forked' } } })
 
-    const child = Session.create(SessionId('rc5-fork-child'), seed)
+    const child = makeSession('rc5-fork-child', seed)
     const result = await engine.compactNow(makeIdleAgent(child), SIGNAL)
     expect(result).not.toBeNull()
     expect(face.calls).toHaveLength(1)

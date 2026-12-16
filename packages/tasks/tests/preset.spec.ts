@@ -158,10 +158,11 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
     }
     walk(plugins)
     expect(found, `orchestrator 内的执行类包:${found.join(', ') || '无'}`).toEqual([])
-    // fs 读面保留但写面关闭(读工单产物经 orchestrator_read,写盘一份不留)。
+    // fs 读面保留但写面关闭(读工单产物经 orchestrator_read,写盘一份不留);
+    // rc.2 applyPatch 默认跟随 edit=true,须显式关闭 applyPatch 工具面。
     const fs = plugins.find(plugin => plugin.id === 'tool-fs') as { config?: Record<string, unknown> } | undefined
     expect(fs, 'tool-fs 读面保留').toBeDefined()
-    expect(fs!.config).toEqual({ write: false, edit: false })
+    expect(fs!.config).toEqual({ write: false, edit: false, applyPatch: false })
   })
 
   it('worker 仍保留 shell 组与 tool-jobs(执行权在 worker,收口只针对主会话)', () => {

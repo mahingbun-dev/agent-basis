@@ -19,9 +19,10 @@
  *    （3 步窗口第 3 次连续触发跳闸）——`[c12-metrics]` console 输出汇总进
  *    `evals/reports/2026-11-14-c12-e2e-baseline.md`。
  *
- * 构造面（勘察 S'-1）：真实 `@deepseek-ai/dsh-session` detached Session；
- * `Session.create` 可携带 `SessionHeader.cwd`（绝对路径校验，dsh-session lib
- * validateSessionHeader）→ C11 附件 workspace 边界真实生效。deprecated 事件读法
+ * 构造面（WP1.9 rc.2 迁移）：真实 detached Session 经 `dsh-session-data` 的
+ * `ArraySessionData` + `dsh-session-store` 的 `Session.fromData` 构造；header 可携带
+ * `SessionHeader.cwd`（绝对路径校验，dsh-session checkSessionLog）→ C11 附件
+ * workspace 边界真实生效。deprecated 事件读法
  * 仅测试面回放一处 snapshotEvents（上游允许测试调用，行内豁免，stale.spec.ts:434
  * 先例）。cache-guard 为测试面相对路径结构导入（白名单限制不改 package.json，
  * 无运行时依赖——偏离说明见交付报告）。负载填充为纯字母/短词，不含 cache-guard
@@ -34,8 +35,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { analyzeTransition, commonChars, joinedText } from '../../cache-guard/src/prefix.ts'
 import type { PromptAssembly } from '../../cache-guard/src/types.ts'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 // Type-only: the `compaction/*` SessionEventMap merges (start/summary/end event assertions).
 import type {} from '@deepseek-ai/dsh-compaction'
 import {
@@ -67,6 +68,7 @@ import {
   makeFakeAgent,
   makeFakeEngineContext,
   makePressureSession,
+  makeSession,
   MINIMAL_VALID_SUMMARY,
   registerAutomaticCompaction,
   text as textBlock,
@@ -224,7 +226,7 @@ function firstSummarizeCall(face: FakeSummarizerFace): SummarizationInput {
 
 /** 带可选 cwd 的 detached Session(cwd 走 dsh-session 的绝对路径校验)。 */
 function makeSessionWithCwd(id: string, cwd?: string): Session {
-  if (cwd === undefined) return Session.create(SessionId(id))
+  if (cwd === undefined) return makeSession(id)
   const header: SessionHeader = {
     version: SESSION_FORMAT_VERSION,
     id: SessionId(id),
@@ -232,7 +234,7 @@ function makeSessionWithCwd(id: string, cwd?: string): Session {
     isSeeded: false,
     cwd,
   }
-  return Session.create(SessionId(id), undefined, header)
+  return makeSession(id, undefined, header)
 }
 
 function putSystemMessage(session: Session, turn: number, body: string): void {
@@ -418,7 +420,7 @@ function buildStaleSession(
   options: StaleSessionOptions,
 ): StaleScenario {
   const stale = new StaleToolResultPruner(ctx, { keepGroups: 2, minSavingsTokens: 100, thresholdRatio: 0.5 })
-  const session = Session.create(SessionId('c12-stale'))
+  const session = makeSession('c12-stale')
   const sink = instrumentSession(session, harness)
   const oldResults: SessionEvent<'tool/result'>[] = []
   appendTurnStart(session, 1)
@@ -843,7 +845,7 @@ describe('C12 基线采集', () => {
       const meter = createFakeMeter()
       const { harness, ctx } = makeE2eContext(meter)
       const stale = new StaleToolResultPruner(ctx, { keepGroups: 1, minSavingsTokens: 1, thresholdRatio: 0.5 })
-      const session = Session.create(SessionId('c12-sweep'))
+      const session = makeSession('c12-sweep')
       instrumentSession(session, harness)
       appendTurnStart(session, 1)
       const oldResults = [

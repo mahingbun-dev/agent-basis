@@ -64,7 +64,7 @@ import { MasterAssessor, type TriggerContext } from './session/assessor.ts'
 import { Prompts } from './session/prompts.ts'
 import { orchestratorTools, type OrchestratorToolsHost } from './tools/orchestrator.ts'
 import { toDshTool } from './tools/tool.ts'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { agentIdOf, createScopedToolRegistry, type ScopedToolRegistry } from './tools/scoped.ts'
 import { ticketOfSession, workerSessionId } from './executor/dsh.ts'
 import { MASTER_SESSION_TITLE, masterSessionId, Sessions, type SessionHostPorts, type SessionRole, type SessionsHost } from './session/sessions.ts'
 import { ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID } from './session/presets.ts'
@@ -1356,11 +1356,11 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // webchat 入口不接线、scope 对 webchat 恒 filtered、工具面退回「非 worker 会话」基线
         // (fail-closed,不猜主会话)。
         const masterId = runtime.masterId
-        // ★A20 注册面(35 号表⑤-7「注册即 ctx.tools.register(def),disposer 必须进 ctx.effect」;
-        // B4 先例 packages/memory/src/tools.ts:282):orchestrator 14 工具面注册进宿主 ctx.tools
-        // (dsh-tools 服务,机会读取——裸 cordis ctx/测试宿主缺席即跳过,不炸装配)。角色分面
-        // (24 §8.3-4;34 §4-D tools 行)经注册 when 谓词钉住:worker session(id 约定
-        // worker-<ticketId>,executor/dsh.ts ticketOfSession)的步骤里主会话面不可见。
+        // ★A20 注册面(rc.2 适配,2026-12-16):`ctx.tools.register(tool)` 已无 `{when}`
+        // 选项;角色分面改由作用域工具源 + `ctx.tools.include` 承载——`get/getAll(scope)`
+        // 按观看 Agent 过滤,execute 再按 `exec.agent` fail-closed 复核(24 §8.3-4;
+        // 34 §4-D tools 行)。worker session(id 约定 worker-<ticketId>,executor/dsh.ts
+        // ticketOfSession)的步骤里主会话面不可见。disposer 全部进 ctx.effect。
         // worker 工具面(tools/worker.ts)由 executor 每 agent 安装(DshExecutor.installWorkerTools,
         // 2026-11-23 线上修复:launch/delivery 必经点经 agent.ctx 作用域注册;此前「随 executor
         // 建 worker session 时装入」只存在于注释,workerTools 全仓无消费方,worker 会话自始
@@ -1368,9 +1368,9 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // worker cwd 是工单子目录(R4),全局/realm 层注册对它不可见——隔离容器 E2E 实测
         // master 51 工具含全部 orchestrator_* 而 worker 43 个零 orchestrator_*)。
         try {
-          const tools = (ctx as unknown as { readonly tools?: { register(definition: ToolDefinition,
-            options?: { when?: (activation: { readonly agent: { readonly id: string } }) => boolean }): () => void } }).tools
-          if (tools !== undefined && typeof tools.register === 'function') {
+          const tools = (ctx as unknown as { readonly tools?: { include?: (registry: ScopedToolRegistry) => () => void } }).tools
+          const include = tools?.include
+          if (tools !== undefined && typeof include === 'function') {
             const host: OrchestratorToolsHost = {
               engine: runtime.engine,
               store: runtime.store,
@@ -1389,23 +1389,28 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
               requestPass: (): void => { runtime.pass() },
               policyChanged: (from, to, effects): void => { runtime.engine.policyChanged(from, to, effects) },
             }
+            const registry = createScopedToolRegistry()
+            const visible = (isSharedRead: boolean) => (agent: unknown): boolean => {
+              const id = agentIdOf(agent)
+              if (id === undefined) return false
+              if (isSharedRead) {
+                return ticketOfSession(id) !== undefined || masterId === undefined || id === masterId
+              }
+              return masterId !== undefined
+                ? id === masterId
+                : ticketOfSession(id) === undefined
+            }
             ctx.effect(function* (): Generator<() => void, void, void> {
               for (const definition of orchestratorTools(host)) {
                 // ★orchestrator_read 双模共享(2026-11-23 worker 工具面接线):worker 面同名词
-                // (全局层同名词注册即抛错"already registered"),故 read 单独注册——when 对
+                // (全局层同名词注册即抛错"already registered"),故 read 单独登记——谓词对
                 // 主会话与 worker session 双向放行,execute 按执行主体现分窄(worker 只读其
                 // 工单子树,orchestrator.ts 的 read 闭包)/全表;其余 13 个工具面只在主会话
                 // 可见(主会话 id 缺席时退回既有基线「非 worker 会话」,分面不破)。
                 const isSharedRead = definition.name === 'orchestrator_read'
-                yield tools.register(toDshTool(definition), {
-                  when: isSharedRead
-                    ? ({ agent }) => ticketOfSession(agent.id) !== undefined
-                      || masterId === undefined || agent.id === masterId
-                    : ({ agent }) => masterId !== undefined
-                      ? agent.id === masterId
-                      : ticketOfSession(agent.id) === undefined,
-                })
+                yield registry.add(toDshTool(definition), visible(isSharedRead))
               }
+              yield include.call(tools, registry)
             }, 'tasks orchestrator tools')
             logger?.info?.('[tasks] orchestrator 工具面已注册(14,read 双模共享)')
             // worker 工具面不在此全局注册:worker session 的 cwd 是工单子目录(R4),其工具

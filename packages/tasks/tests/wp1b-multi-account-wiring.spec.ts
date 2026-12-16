@@ -166,19 +166,31 @@ describe('toolVisibleOn:角色分面(MA-04)', () => {
 
   it('各账号主会话可见;worker 会话只见共享 read;陌生会话一律不可见', () => {
     const router = toolVisibleOn(hub, { shareRead: false })
-    expect(router({ agent: { id: masterSessionId('alice') } })).toBe(true)
-    expect(router({ agent: { id: masterSessionId('bob') } })).toBe(true)
-    expect(router({ agent: { id: 'worker-alice\u0000t-1' } })).toBe(false)
-    expect(router({ agent: { id: 'subagent-1' } })).toBe(false)
+    expect(router({ id: masterSessionId('alice') })).toBe(true)
+    expect(router({ id: masterSessionId('bob') })).toBe(true)
+    expect(router({ id: 'worker-alice\u0000t-1' })).toBe(false)
+    expect(router({ id: 'subagent-1' })).toBe(false)
     const shared = toolVisibleOn(hub, { shareRead: true })
-    expect(shared({ agent: { id: 'worker-alice\u0000t-1' } })).toBe(true)
-    expect(shared({ agent: { id: 'subagent-1' } })).toBe(false)
+    expect(shared({ id: 'worker-alice\u0000t-1' })).toBe(true)
+    expect(shared({ id: 'subagent-1' })).toBe(false)
   })
 
   it('★多账号下不再有「无 masterId 就放宽」的基线:陌生会话不得看到路由工具', () => {
     // 单账号时代 masterId 缺席会把「非 worker 会话」全放行;多账号下那等于把 A 的主会话
-    // 工具面暴露给任意会话。本判定按 hub.isMasterSession fail-closed。
-    expect(toolVisibleOn(hub, { shareRead: false })({ agent: { id: 'orchestrator-carol' } })).toBe(false)
+    // 工具面暴露到任意会话。本判定按 hub.isMasterSession fail-closed。
+    expect(toolVisibleOn(hub, { shareRead: false })({ id: 'orchestrator-carol' })).toBe(false)
+  })
+
+  it('缺 agent/无会话 id fail-closed;session.id 兼容取径', () => {
+    const router = toolVisibleOn(hub, { shareRead: false })
+    expect(router(undefined)).toBe(false)
+    expect(router(null)).toBe(false)
+    expect(router({})).toBe(false)
+    expect(router({ id: '' })).toBe(false)
+    expect(router({ session: { id: masterSessionId('alice') } })).toBe(true)
+    const shared = toolVisibleOn(hub, { shareRead: true })
+    expect(shared(undefined)).toBe(false)
+    expect(shared({ id: '' })).toBe(false)
   })
 })
 

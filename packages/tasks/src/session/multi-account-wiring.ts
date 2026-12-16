@@ -22,6 +22,7 @@ import type { Tool } from '../tools/tool.ts'
 import { ticketOfSession } from '../executor/dsh.ts'
 import type { ActiveTicketsSection } from './sections.ts'
 import { AccountRouteToolError, routedTool, sessionIdOfAgent } from './account-router.ts'
+import { agentIdOf } from '../tools/scoped.ts'
 import type { TasksHub } from './tasks-hub.ts'
 import type { AccountRuntimePort } from './tasks-hub.ts'
 import { WEBSCHAT_SOURCE, normalizeWebchatTrigger } from '../sources/webchat.ts'
@@ -84,10 +85,12 @@ export function routedOrchestratorTools<Runtime extends MultiAccountRuntimePort>
  *   退回非 worker 会话」的宽松基线:那会让陌生会话看到全部路由工具)。
  */
 export function toolVisibleOn<Runtime extends AccountRuntimePort>(hub: TasksHub<Runtime>,
-  kind: { readonly shareRead: boolean }): (activation: { readonly agent: { readonly id: string } }) => boolean {
-  return ({ agent }) => {
-    if (kind.shareRead && ticketOfSession(agent.id) !== undefined) return true
-    return hub.isMasterSession(agent.id)
+  kind: { readonly shareRead: boolean }): (agent: unknown) => boolean {
+  return (agent) => {
+    const id = agentIdOf(agent)
+    if (id === undefined) return false
+    if (kind.shareRead && ticketOfSession(id) !== undefined) return true
+    return hub.isMasterSession(id)
   }
 }
 

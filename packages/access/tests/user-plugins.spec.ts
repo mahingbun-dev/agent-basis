@@ -137,10 +137,10 @@ describe('T6:装载器接入后的端点即时语义', () => {
     mkdirSync(join(root, 'alice', 'plugins', 'stray'), { recursive: true })
     registered = []
     const toolsFace: TenantPluginToolsFace = {
-      register(definition) {
-        const row = { name: String(definition.name), disposed: false }
-        registered.push(row)
-        return () => { row.disposed = true }
+      include(registry) {
+        const rows = registry.getAll().map(definition => ({ name: String(definition.name), disposed: false }))
+        registered.push(...rows)
+        return () => { for (const row of rows) row.disposed = true }
       },
     }
     const realLoader = createTenantPluginLoader({

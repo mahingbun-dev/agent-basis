@@ -14,17 +14,27 @@
  * 3. fail-closed 兜底:网关缺席 503(明示,不静默 404 冒充未配置渠道)、管线异常
  *    500 JSON(与 channels 包 start() 自起 server 的 createServer 回调同款)。
  * 本插件卸载时路由随 disposer 摘除。
+ *
+ * rc.2 路由 auth 契约:本登记显式 `auth: 'anonymous'`(缺省 required 会先要求
+ * 官方浏览器凭据,外部 webhook 必然 401)。anonymous 仍会经过 rc.2 connection
+ * 的 `isTrustedRequest` 来源栅栏(Host 必须 loopback/监听 bind 地址/声明的
+ * trustedHosts,且拒绝 cross-site / Origin:null);外部渠道回调域名需由部署
+ * 配置 `trustedHosts`(client-connection 配置),否则在到达 HMAC 校验前即 403。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 /** channels 入站 webhook 前缀(与 glue channels-plugin CHANNELS_WEBHOOK_PATH_PREFIX 缺省值同源)。 */
 export const CHANNELS_WEBHOOK_PATH_PREFIX = '/channels/api'
 
+/** rc.2 路由 auth(静态两档;本面固定 anonymous,由 channels 网关自带 fail-closed 鉴权)。 */
+export type ChannelsWebhookAuthPolicy = 'anonymous' | 'required'
+
 /** webServer seam 的结构子集(register;与 plugin.ts AccessWebServer 同源)。 */
 export interface ChannelsWebhookWebServer {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
+    auth?: ChannelsWebhookAuthPolicy
     handler(req: IncomingMessage, res: ServerResponse): void | Promise<void>
   }): () => void
 }
@@ -50,6 +60,8 @@ export function registerChannelsWebhook(
   return webServer.register({
     kind: 'prefix',
     path: CHANNELS_WEBHOOK_PATH_PREFIX,
+    // 服务器到服务器公共面:无浏览器凭据,必须在 rc.2 显式 anonymous。
+    auth: 'anonymous',
     handler: (req, res) => {
       const world = reflect.get('channels', false) as
         | { readonly gateway?: ChannelsGatewayFace | undefined }

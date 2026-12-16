@@ -120,25 +120,41 @@ describe('startActivation 形态双写(alpha 装箱 + rc 平铺)', () => {
  * 本机已安装的 `@deepseek-ai/dsh-subagent` 副本。
  *
  * 两个来源都要看,因为它们**可能形态不同**:
- * - 仓库 `node_modules/.pnpm`(npm 发布线:catalog 钉的 alpha.2 + 传递依赖的 rc.1);
+ * - 仓库 `node_modules/.pnpm`(npm 发布线);
  * - `deepseek-harness` 的本地开发构建(`~/.dsh/profiles/node_modules` 链过去的那份,
  *   实机 boot 用的就是它)。
+ *
+ * 路径一律基于 repoRoot/import.meta.url 相对解析,不写死本机绝对路径;相邻
+ * `deepseek-harness` 检出不存在时安全跳过,仓内 npm 发布线副本仍覆盖形态探针。
  *
  * 2026-11-24 实测:同样标 `0.2.2-rc.1`,npm 发布线读 `spec.request.parent`,
  * 而 harness 开发构建与生产 rc.5 镜像读 `spec.parent`。这就是必须双写的原因。
  */
 function installedCopies(): string[] {
-  const roots = [
-    join(repoRoot, 'node_modules', '.pnpm'),
-    join('/Users/sunny/code/deepseek-harness/apps/cli/node_modules/@deepseek-ai/dsh-base/node_modules/@deepseek-ai/dsh-subagent/lib'),
-  ]
-  const fromPnpm = existsSync(roots[0] as string)
-    ? readdirSync(roots[0] as string)
+  const pnpmRoot = join(repoRoot, 'node_modules', '.pnpm')
+  const fromPnpm = existsSync(pnpmRoot)
+    ? readdirSync(pnpmRoot)
       .filter(entry => entry.startsWith('@deepseek-ai+dsh-subagent@'))
-      .map(entry => join(roots[0] as string, entry, 'node_modules', '@deepseek-ai', 'dsh-subagent', 'lib', 'index.js'))
+      .map(entry => join(pnpmRoot, entry, 'node_modules', '@deepseek-ai', 'dsh-subagent', 'lib', 'index.js'))
     : []
-  const direct = roots[1] === undefined ? [] : [join(roots[1], 'index.js')]
-  return [...fromPnpm, ...direct].filter(path => existsSync(path))
+  // 可选:相邻只读上游检出(相对仓库根解析;缺失时安全跳过,不伪造覆盖)。
+  const localHarnessCopy = join(
+    repoRoot,
+    '..',
+    'deepseek-harness',
+    'apps',
+    'cli',
+    'node_modules',
+    '@deepseek-ai',
+    'dsh-base',
+    'node_modules',
+    '@deepseek-ai',
+    'dsh-subagent',
+    'lib',
+    'index.js',
+  )
+  const fromLocalHarness = existsSync(localHarnessCopy) ? [localHarnessCopy] : []
+  return [...fromPnpm, ...fromLocalHarness].filter(path => existsSync(path))
 }
 
 /** 一份上游实现的字段形态。 */

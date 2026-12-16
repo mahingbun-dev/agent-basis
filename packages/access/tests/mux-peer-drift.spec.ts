@@ -58,7 +58,7 @@ describe('T2 换血:admit 包装', () => {
 
   function fakeConnection() {
     const created: Array<{ principal: unknown }> = []
-    const original = vi.fn(() => ({ peer: 'owner-peer' }))
+    const original = vi.fn((_request: unknown): Admission => ({ peer: 'owner-peer' }))
     const connection = {
       created,
       original,
@@ -308,5 +308,108 @@ describe('T2 换血:admit 包装', () => {
       .toEqual({ kind: 'eterna-user', userId: aliceId })
     install?.dispose()
     expect(disposePolicy).toHaveBeenCalledTimes(1)
+  })
+
+  describe('rc.2 webserver/authorize 桥', () => {
+    const authorizeReq = (path: string, cookie?: string, transport: 'http' | 'upgrade' = path === MUX_PATH ? 'upgrade' : 'http') => ({
+      headers: typeof cookie === 'string' ? { cookie } : {},
+      method: transport === 'upgrade' ? 'GET' : 'POST',
+      url: new URL(`http://app.local${path}`),
+      transport,
+    })
+
+    it('非管理路径/anonymous 返回 undefined 且不触碰原 admit;管理路径先经原 admit 且传 href', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      expect(install).toBeDefined()
+      expect(install?.authorize(authorizeReq('/api/session/list', aliceCookie), 'required')).toBeUndefined()
+      expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'anonymous')).toBeUndefined()
+      expect(connection.original).not.toHaveBeenCalled()
+
+      expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')).toMatchObject({ kind: 'allow' })
+      expect(connection.original).toHaveBeenCalledTimes(1)
+      const facts = connection.original.mock.calls[0]?.[0] as { url?: unknown; transport?: unknown }
+      expect(facts.url).toBe(`http://app.local${MUX_PATH}`)
+      expect(facts.transport).toBe('upgrade')
+      install?.dispose()
+    })
+
+    it('官方来源/凭据拒绝先于产品门:原 admit 401/403/503 原样映射为 deny,不建 per-user Peer', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      for (const status of [401, 403, 503] as const) {
+        connection.original.mockReturnValueOnce({ rejection: status })
+        expect(install?.authorize(authorizeReq(MUX_PATH, adminCookie), 'required'), String(status)).toEqual({ kind: 'deny', status })
+        connection.original.mockReturnValueOnce({ rejection: status })
+        expect(install?.authorize(authorizeReq('/api/pluginManager/installBundle', adminCookie), 'required'), String(status)).toEqual({ kind: 'deny', status })
+      }
+      connection.original.mockReturnValueOnce({ rejection: 401 })
+      expect(install?.authorize(authorizeReq('/api/terminal/environment', aliceCookie), 'required')).toEqual({ kind: 'deny', status: 401 })
+      expect(connection.created).toHaveLength(0)
+      install?.dispose()
+    })
+
+    it('mux:官方认证 + 合法产品 cookie → per-user Peer;无/非法产品 cookie 维持官方 owner Peer', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      const swapped = install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')
+      expect(swapped).toMatchObject({ kind: 'allow' })
+      expect((swapped as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+      const noCookie = install?.authorize(authorizeReq(MUX_PATH), 'required')
+      expect(noCookie).toEqual({ kind: 'allow', peer: 'owner-peer' })
+      const badCookie = install?.authorize(authorizeReq(MUX_PATH, 'eterna_session=garbage'), 'required')
+      expect(badCookie).toEqual({ kind: 'allow', peer: 'owner-peer' })
+      expect(connection.created).toHaveLength(1)
+      install?.dispose()
+    })
+
+    it('mux:策略面未就绪时维持官方 owner Peer(不越权换血);官方认证仍必过', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, () => undefined)
+      expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      connection.original.mockReturnValueOnce({ rejection: 401 })
+      expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')).toEqual({ kind: 'deny', status: 401 })
+      expect(connection.created).toHaveLength(0)
+      install?.dispose()
+    })
+
+    it('市场面:官方认证后无产品会话 401;非 admin 读放行(owner Peer)/写 403;admin 写放行', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      expect(install?.authorize(authorizeReq('/api/pluginManager/listBundles'), 'required')).toEqual({ kind: 'deny', status: 401 })
+      expect(install?.authorize(authorizeReq('/api/pluginManager/installBundle', aliceCookie), 'required')).toEqual({ kind: 'deny', status: 403 })
+      expect(install?.authorize(authorizeReq('/api/pluginManager/listBundles', aliceCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      expect(install?.authorize(authorizeReq('/api/pluginManager/installBundle', adminCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      install?.dispose()
+    })
+
+    it('terminal/workspaceFiles/mcpManager:官方认证后换血或 admin 门仍生效', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      for (const path of ['/api/terminal/environment', '/api/workspaceFiles/list']) {
+        const result = install?.authorize(authorizeReq(path, aliceCookie), 'required')
+        expect(result, path).toMatchObject({ kind: 'allow' })
+        expect((result as { peer: { principal: unknown } }).peer.principal, path).toEqual({ kind: 'eterna-user', userId: aliceId })
+        expect(install?.authorize(authorizeReq(path), 'required'), path).toEqual({ kind: 'deny', status: 401 })
+      }
+      expect(install?.authorize(authorizeReq('/api/mcpManager/probe', aliceCookie), 'required')).toEqual({ kind: 'deny', status: 403 })
+      const adminMcp = install?.authorize(authorizeReq('/api/mcpManager/probe', adminCookie), 'required')
+      expect(adminMcp).toMatchObject({ kind: 'allow' })
+      expect((adminMcp as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: adminId })
+      expect(install?.authorize(authorizeReq('/api/mcpManager/probe'), 'required')).toEqual({ kind: 'deny', status: 401 })
+      install?.dispose()
+    })
+
+    it('策略面未就绪:terminal/workspaceFiles/mcpManager fail-closed 503(不退回 owner)', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, () => undefined)
+      for (const path of ['/api/terminal/environment', '/api/workspaceFiles/list', '/api/mcpManager/probe']) {
+        expect(install?.authorize(authorizeReq(path, adminCookie), 'required'), path).toEqual({ kind: 'deny', status: 503 })
+      }
+      install?.dispose()
+    })
   })
 })

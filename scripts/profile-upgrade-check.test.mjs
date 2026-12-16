@@ -1,7 +1,8 @@
 /**
- * profile-upgrade-check.mjs 单测（B1 / 54 §4.4 T12）：
- *   干净档、下架 bundle 留痕+非零、--apply-removals、缺失 bundle、坏 manifest/patch、
- *   dsh.bundle 形状、平台跳过、留痕幂等、CLI 退出码（gate≠0 / boot=0）、日志不落敏感值。
+ * profile-upgrade-check.mjs 单测（B1 / 54 §4.4 T12；WP1.7 rc.2 RETIRED 对齐）：
+ *   干净档、下架 bundle 留痕+非零（rc.2 四项含 chat-import）、--apply-removals、
+ *   缺失 bundle、坏 manifest/patch、dsh.bundle 形状、平台跳过、留痕幂等、
+ *   CLI 退出码（gate≠0 / boot=0）、日志不落敏感值。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,11 +12,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkProfile, probeBundle, RETIRED_BUNDLES } from './profile-upgrade-check.mjs'
+import { resolveTargetDshVersion } from './dsh-target-version.mjs'
 
 const POSIX = process.platform !== 'win32'
 const mode = path => statSync(path).mode & 0o777
 
 const SCRIPT = fileURLToPath(new URL('./profile-upgrade-check.mjs', import.meta.url))
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+// 夹具 dsh 版本跟随根 devDeps/catalog(WP1.13),不写死旧目标。
+const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot)
 const RETIRED = [...RETIRED_BUNDLES][0]
 const OTHER_PLATFORM = process.platform === 'win32' ? 'linux' : 'win32'
 
@@ -32,7 +37,7 @@ function bundlePackage(dir, name, { patch = './cordis.patch.yml', platforms } = 
 /** 假 dsh 安装树：install/node_modules/@deepseek-ai/dsh + dsh-base。 */
 function fakeInstall(dir) {
   const root = join(dir, 'install')
-  writeJson(join(root, 'node_modules/@deepseek-ai/dsh/package.json'), { name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' })
+  writeJson(join(root, 'node_modules/@deepseek-ai/dsh/package.json'), { name: '@deepseek-ai/dsh', version: TARGET_DSH_VERSION })
   bundlePackage(join(root, 'node_modules/@deepseek-ai/dsh-base'), '@deepseek-ai/dsh-base')
   return join(root, 'node_modules/@deepseek-ai/dsh/package.json')
 }
@@ -64,6 +69,41 @@ test('干净档：manifest/bundle/patch 全可解析，gate 通过且零留痕',
   ])
   assert.equal(result.traceWritten, false)
   assert.equal(existsSync(w.tracePath), false)
+})
+
+test('RETIRED_BUNDLES 对齐 rc.2 官方四项（experimental-schedule-bundle / agent-team-profile / personalized-recommendations / deepseek-chat-import）', () => {
+  assert.deepEqual([...RETIRED_BUNDLES].sort(), [
+    '@deepseek-ai/dsh-deepseek-chat-import',
+    '@deepseek-ai/dsh-experimental-agent-team-profile',
+    '@deepseek-ai/dsh-experimental-schedule-bundle',
+    '@deepseek-ai/dsh-personalized-recommendations',
+  ])
+})
+
+test('rc.2 四项下架 bundle（含 chat-import）均判 retired 而非 invalid；--apply-removals 备份清理后 gate 通过', () => {
+  const retired = [...RETIRED_BUNDLES]
+  const w = workspace({ bundles: ['@deepseek-ai/dsh-base', ...retired, '@eterna/demo'] })
+  // rc.2 中 chat-import 包仍作为 web-app 插件保留，但已无 dsh.bundle；旧 profile 若把它列成 bundle 必须按 retired 处理。
+  writeJson(join(w.dir, 'install/node_modules/@deepseek-ai/dsh-deepseek-chat-import/package.json'), {
+    name: '@deepseek-ai/dsh-deepseek-chat-import',
+    version: '0.3.0-rc.2',
+  })
+  const gate = runCli([w.profileDir, '--install-anchor', w.anchor])
+  assert.equal(gate.status, 1)
+  const trace = JSON.parse(readFileSync(w.tracePath, 'utf8'))
+  assert.deepEqual(trace.bad.map(item => item.bundle), retired)
+  assert.deepEqual(trace.bad.map(item => item.status), retired.map(() => 'retired'))
+  assert.doesNotMatch(gate.stderr, /\[invalid\]/u)
+
+  const applied = runCheck(w, { applyRemovals: true })
+  assert.equal(applied.ok, true)
+  assert.deepEqual(applied.removed, retired)
+  assert.deepEqual(JSON.parse(readFileSync(join(w.profileDir, 'package.json'), 'utf8')).dsh.profile.bundles, ['@deepseek-ai/dsh-base', '@eterna/demo'])
+  assert.equal(readdirSync(w.profileDir).some(name => /package\.json\.bak-/.test(name)), true)
+  assert.match(readFileSync(join(w.profileDir, '.upgrade-removed-bundles.json'), 'utf8'), /@deepseek-ai\/dsh-deepseek-chat-import/u)
+
+  const after = runCli([w.profileDir, '--install-anchor', w.anchor])
+  assert.equal(after.status, 0)
 })
 
 test('下架 bundle：gate 留痕并返回非 0；--apply-removals 备份并移除，二次零写', () => {

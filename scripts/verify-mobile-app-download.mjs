@@ -34,9 +34,11 @@ if (BASE === undefined) {
   process.exit(2)
 }
 const ACCOUNT = arg('account', 'admin')
-const PASSWORD = arg('password')
-if (PASSWORD === undefined) {
-  console.error('需要 --password=')
+// 凭据不进 argv：优先 --password-env=变量名 从环境读取；--password= 仅保留旧用法兼容。
+const PASSWORD_ENV = arg('password-env')
+const PASSWORD = PASSWORD_ENV === undefined ? arg('password') : process.env[PASSWORD_ENV]
+if (PASSWORD === undefined || PASSWORD === '') {
+  console.error('需要 --password-env=变量名（或 --password=，不推荐：凭据会进 argv）')
   process.exit(2)
 }
 
@@ -49,7 +51,40 @@ const expect = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail === undefined ? '' : ` — ${detail}`}`)
 }
 
-/** 极简 cookie jar：登录拿 dsh 会话 cookie。 */
+/** 地址脱敏：登录桥 URL 携带短时 launch token，绝不写日志。 */
+function safeUrl(raw) {
+  try {
+    const u = new URL(raw, BASE)
+    return u.searchParams.has('token') ? `${u.origin}${u.pathname}?<redacted>` : `${u.origin}${u.pathname}${u.search}`
+  } catch {
+    return '<bad-url>'
+  }
+}
+
+/** 极简 cookie jar：按名保存，支持产品 cookie 与 rc.2 官方桥接 cookie 并存。 */
+class CookieJar {
+  constructor() { this.store = new Map() }
+  update(setCookies) {
+    for (const line of setCookies ?? []) {
+      const pair = line.split(';')[0]
+      const eq = pair.indexOf('=')
+      if (eq > 0) this.store.set(pair.slice(0, eq), pair.slice(eq + 1))
+    }
+  }
+  hasPrefix(prefix) {
+    return [...this.store.keys()].some(name => name.startsWith(prefix))
+  }
+  header() {
+    return [...this.store.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
+  }
+}
+
+/**
+ * rc.2 登录桥（A.4-4 G4）：
+ *   1. POST /login（表单）→ 302 + 产品 eterna_session，Location 指向官方 launch-token URL；
+ *   2. GET 该 ?token= 地址（manual）→ 303 ./ + 官方 dsh-auth-* cookie；
+ *   3. 两个 cookie 合并送受保护面；全程不绕过官方认证、不打印 token/cookie 值。
+ */
 async function login() {
   const body = new URLSearchParams({ account: ACCOUNT, password: PASSWORD })
   const response = await fetch(`${BASE}/login`, {
@@ -58,11 +93,32 @@ async function login() {
     body,
     redirect: 'manual',
   })
-  const cookies = (response.headers.getSetCookie?.() ?? []).map(c => c.split(';')[0]).filter(c => c !== '')
-  return { status: response.status, cookies, location: response.headers.get('location') }
+  const jar = new CookieJar()
+  jar.update(response.headers.getSetCookie?.())
+  const location = response.headers.get('location')
+  const productCookie = jar.hasPrefix('eterna_session')
+  let bridgeStatus = null
+  let bridgeLocation = null
+  let officialCookie = false
+  if (response.status === 302 && location !== null) {
+    const bridgeUrl = new URL(location, BASE)
+    const bridge = await fetch(bridgeUrl, { redirect: 'manual' })
+    bridgeStatus = bridge.status
+    const next = bridge.headers.get('location')
+    bridgeLocation = next === null ? null : safeUrl(next)
+    jar.update(bridge.headers.getSetCookie?.())
+    officialCookie = jar.hasPrefix('dsh-auth-')
+  }
+  return {
+    status: response.status,
+    location: location === null ? null : safeUrl(location),
+    productCookie,
+    bridgeStatus,
+    bridgeLocation,
+    officialCookie,
+    jar,
+  }
 }
-
-const cookieHeader = (cookies) => cookies.join('; ')
 
 async function main() {
   // 1/2 未登录
@@ -72,11 +128,15 @@ async function main() {
   const anonDl = await fetch(`${BASE}/access/api/mobile-app/download/${encodeURIComponent(manifest.android.file)}`)
   expect('未登录 download 被拒', anonDl.status === 401, `HTTP ${anonDl.status}`)
 
-  // 登录
+  // 登录（产品 cookie + 官方桥接 cookie）
   const session = await login()
-  expect('登录成功', session.cookies.length > 0, `HTTP ${session.status}, cookies=${session.cookies.length}`)
-  if (session.cookies.length === 0) { finish(); return }
-  const cookie = cookieHeader(session.cookies)
+  expect('登录成功（产品 cookie）', session.productCookie, `HTTP ${session.status}, location=${session.location}`)
+  expect('登录桥兑换 launch token', session.bridgeStatus === 303, `HTTP ${session.bridgeStatus}, location=${session.bridgeLocation}`)
+  expect('官方桥接 cookie 已获得', session.officialCookie, session.officialCookie ? 'dsh-auth-* 存在' : '缺少 dsh-auth-*')
+  if (!session.productCookie || !session.officialCookie) { finish(); return }
+  const cookie = session.jar.header()
+  const homeRes = await fetch(`${BASE}/`, { headers: { cookie }, redirect: 'manual' })
+  expect('双 cookie 可进首页', homeRes.status === 200, `HTTP ${homeRes.status}`)
 
   // 3 view
   const viewRes = await fetch(`${BASE}/access/api/mobile-app/view`, { headers: { cookie } })

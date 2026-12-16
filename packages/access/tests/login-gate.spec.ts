@@ -1,107 +1,188 @@
 /**
- * 索引页登录跳转门禁:401 拒绝 → 302 /login;token 兑换 303 与已认证放行原样;
- * dispose 还原;上游缺席/不可写降级不装。shim 语义照上游 frontend-static:
- * writeHead/end 多次写以后写为准。
+ * rc.2 索引页登录门禁:webserver/request 中间件 + connection.admit。
+ * 覆盖匿名索引→302 /login(no-store)、已认证/403/503/异常放行、`/?token=` 交官方兑换、
+ * 非索引/非 GET-HEAD 不介入、dispose 摘监听、宿主结构缺失降级。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { installLoginGate, LOGIN_GATE_LOCATION, type IndexAuthSink } from '../src/login-gate.ts'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  installLoginGate, LOGIN_GATE_LOCATION,
+  type LoginGateAdmission, type LoginGateListener,
+} from '../src/login-gate.ts'
 
-interface Write {
-  readonly kind: 'head' | 'end'
-  readonly status?: number
-  readonly headers?: unknown
-  readonly body?: string | undefined
+interface MockRes {
+  destroyed: boolean
+  headersSent: boolean
+  writeHead: ReturnType<typeof vi.fn>
+  end: ReturnType<typeof vi.fn>
 }
 
-function recordingSink(): { sink: IndexAuthSink; writes: Write[] } {
-  const writes: Write[] = []
+function makeRes(): MockRes {
+  return { destroyed: false, headersSent: false, writeHead: vi.fn(), end: vi.fn() }
+}
+
+function makeReq(overrides: Record<string, unknown> = {}): IncomingMessage {
   return {
-    writes,
-    sink: {
-      writeHead(status, headers) { writes.push({ kind: 'head', status, headers }) },
-      end(body) { writes.push({ kind: 'end', body }) },
-    },
-  }
+    method: 'GET',
+    url: '/',
+    headers: {},
+    socket: { destroyed: false },
+    ...overrides,
+  } as unknown as IncomingMessage
 }
 
-/** 上游形态:authorizeIndex 依赖调用方 this(动态绑定语义照类方法)。 */
-class FakeConnection {
-  readonly calls: unknown[] = []
-  constructor(private readonly refuse: 'authorized' | 'token' | 'unauthorized') {}
-  authorizeIndex = function (this: FakeConnection, request: unknown, sink: IndexAuthSink): boolean {
-    this.calls.push(request)
-    if (this.refuse === 'authorized') return true
-    if (this.refuse === 'token') {
-      sink.writeHead(303, { location: './', 'cache-control': 'no-store' })
-      sink.end()
-      return false
+class FakeHost {
+  readonly listeners: LoginGateListener[] = []
+  readonly admit = vi.fn<(request: IncomingMessage) => LoginGateAdmission>(() => ({ peer: { id: 'official' } }))
+  disposed = 0
+
+  onRequest(listener: LoginGateListener): () => void {
+    this.listeners.push(listener)
+    return () => {
+      const index = this.listeners.indexOf(listener)
+      if (index >= 0) this.listeners.splice(index, 1)
+      this.disposed += 1
     }
-    sink.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
-    sink.end('dsh web authentication required')
-    return false
+  }
+
+  /** 模拟 webserver 瀑布:监听拿到 next(默认只记录是否下放)。 */
+  async dispatch(req: IncomingMessage, res: MockRes): Promise<{ nextCalls: number }> {
+    let nextCalls = 0
+    const next = async (): Promise<void> => { nextCalls += 1 }
+    const listener = this.listeners[0]
+    if (listener !== undefined) await listener(req, res as unknown as ServerResponse, next)
+    else await next()
+    return { nextCalls }
   }
 }
 
-describe('installLoginGate', () => {
-  it('已认证:原样放行,零改写', () => {
-    const connection = new FakeConnection('authorized')
-    installLoginGate(connection)
-    const { sink, writes } = recordingSink()
-    expect(connection.authorizeIndex('/req', sink)).toBe(true)
-    expect(writes).toEqual([])
+describe('installLoginGate(rc.2 webserver/request)', () => {
+  it('匿名索引请求(401):302 /login + no-store,不调用 next', async () => {
+    const host = new FakeHost()
+    host.admit.mockReturnValue({ rejection: 401 })
+    const dispose = installLoginGate(host)
+    expect(dispose).toBeTypeOf('function')
+
+    for (const url of ['/', '/index.html', '/?foo=1', '/index.html?x=1']) {
+      for (const method of ['GET', 'HEAD']) {
+        const res = makeRes()
+        const result = await host.dispatch(makeReq({ url, method }), res)
+        expect(result.nextCalls).toBe(0)
+        expect(res.writeHead).toHaveBeenCalledWith(302, {
+          location: LOGIN_GATE_LOCATION,
+          'cache-control': 'no-store',
+        })
+        expect(res.end).toHaveBeenCalledTimes(1)
+      }
+    }
+    expect(host.admit).toHaveBeenCalledTimes(8)
   })
 
-  it('token 兑换 303:原样保留,不改写为 /login', () => {
-    const connection = new FakeConnection('token')
-    installLoginGate(connection)
-    const { sink, writes } = recordingSink()
-    expect(connection.authorizeIndex('/req', sink)).toBe(false)
-    expect(writes).toHaveLength(2)
-    expect(writes[0]).toMatchObject({ kind: 'head', status: 303, headers: { location: './' } })
-    expect(writes.some(entry => entry.status === 302)).toBe(false)
+  it('已认证(peer):放行 next,零改写', async () => {
+    const host = new FakeHost()
+    const res = makeRes()
+    const result = await host.dispatch(makeReq(), res)
+    expect(result.nextCalls).toBe(1)
+    expect(res.writeHead).not.toHaveBeenCalled()
+    expect(res.end).not.toHaveBeenCalled()
   })
 
-  it('401 拒绝:终态改写为 302 /login(shim 后写覆盖先写),仍返回 false', () => {
-    const connection = new FakeConnection('unauthorized')
-    installLoginGate(connection)
-    const { sink, writes } = recordingSink()
-    expect(connection.authorizeIndex({ headers: {} }, sink)).toBe(false)
-    const heads = writes.filter(entry => entry.kind === 'head')
-    expect(heads[0]).toMatchObject({ status: 401 })
-    expect(heads.at(-1)).toMatchObject({
-      status: 302,
-      headers: { location: LOGIN_GATE_LOCATION, 'cache-control': 'no-store' },
-    })
-    expect(writes.at(-1)).toMatchObject({ kind: 'end' })
+  it('`/?token=` 交官方 token 兑换监听:不调用 admit、不拦截', async () => {
+    const host = new FakeHost()
+    const res = makeRes()
+    const result = await host.dispatch(makeReq({ url: '/?token=launch-token' }), res)
+    expect(result.nextCalls).toBe(1)
+    expect(host.admit).not.toHaveBeenCalled()
+    expect(res.writeHead).not.toHaveBeenCalled()
   })
 
-  it('包装保留 this 绑定(上游类方法读取自身状态)', () => {
-    const connection = new FakeConnection('authorized')
-    installLoginGate(connection)
-    connection.authorizeIndex('/req', recordingSink().sink)
-    connection.authorizeIndex('/req2', recordingSink().sink)
-    expect(connection.calls).toEqual(['/req', '/req2'])
+  it('`/index.html?token=` 不是官方兑换入口:仍走门禁(401 → /login)', async () => {
+    const host = new FakeHost()
+    host.admit.mockReturnValue({ rejection: 401 })
+    installLoginGate(host)
+    const res = makeRes()
+    const result = await host.dispatch(makeReq({ url: '/index.html?token=launch-token' }), res)
+    expect(result.nextCalls).toBe(0)
+    expect(host.admit).toHaveBeenCalledTimes(1)
+    expect(res.writeHead).toHaveBeenCalledWith(302, expect.objectContaining({ location: LOGIN_GATE_LOCATION }))
   })
 
-  it('dispose 还原原方法(行为回退裸 401);重复 dispose 安全', () => {
-    const connection = new FakeConnection('unauthorized')
-    const dispose = installLoginGate(connection)
+  it('403/503 与 admit 异常:保留上游语义,不伪装成登录跳转', async () => {
+    for (const admission of [{ rejection: 403 }, { rejection: 503 }] as LoginGateAdmission[]) {
+      const host = new FakeHost()
+      host.admit.mockReturnValue(admission)
+      installLoginGate(host)
+      const res = makeRes()
+      const result = await host.dispatch(makeReq(), res)
+      expect(result.nextCalls).toBe(1)
+      expect(res.writeHead).not.toHaveBeenCalled()
+    }
+    const throwing = new FakeHost()
+    throwing.admit.mockImplementation(() => { throw new Error('admit exploded') })
+    installLoginGate(throwing)
+    const res = makeRes()
+    const result = await throwing.dispatch(makeReq(), res)
+    expect(result.nextCalls).toBe(1)
+    expect(res.writeHead).not.toHaveBeenCalled()
+  })
+
+  it('非索引路径/非 GET-HEAD/非法 URL:不调用 admit,直接 next', async () => {
+    const host = new FakeHost()
+    host.admit.mockReturnValue({ rejection: 401 })
+    installLoginGate(host)
+    for (const req of [
+      makeReq({ url: '/assets/app.js' }),
+      makeReq({ url: '/manifest.webmanifest' }),
+      makeReq({ url: '/login' }),
+      makeReq({ url: '/access/api/me' }),
+      makeReq({ method: 'POST', url: '/' }),
+      makeReq({ url: 'http://[bad' }),
+    ]) {
+      const res = makeRes()
+      const result = await host.dispatch(req, res)
+      expect(result.nextCalls).toBe(1)
+      expect(res.writeHead).not.toHaveBeenCalled()
+    }
+    expect(host.admit).not.toHaveBeenCalled()
+  })
+
+  it('连接已断/响应已开始:不写响应也不再 next', async () => {
+    const host = new FakeHost()
+    host.admit.mockReturnValue({ rejection: 401 })
+    installLoginGate(host)
+    for (const [req, res] of [
+      [makeReq({ socket: { destroyed: true } }), makeRes()],
+      [makeReq(), { ...makeRes(), headersSent: true }],
+      [makeReq(), { ...makeRes(), destroyed: true }],
+    ] as [IncomingMessage, MockRes][]) {
+      const result = await host.dispatch(req, res)
+      expect(result.nextCalls).toBe(0)
+      expect(res.writeHead).not.toHaveBeenCalled()
+    }
+    expect(host.admit).not.toHaveBeenCalled()
+  })
+
+  it('dispose 摘除监听(行为回退为直接 next);重复 dispose 安全', async () => {
+    const host = new FakeHost()
+    host.admit.mockReturnValue({ rejection: 401 })
+    const dispose = installLoginGate(host)
     dispose?.()
     dispose?.()
-    const { sink, writes } = recordingSink()
-    connection.authorizeIndex('/after-dispose', sink)
-    expect(connection.calls).toEqual(['/after-dispose'])
-    expect(writes.filter(entry => entry.kind === 'head').map(entry => entry.status)).toEqual([401])
-    expect(writes.at(-1)).toMatchObject({ kind: 'end', body: 'dsh web authentication required' })
+    expect(host.listeners).toHaveLength(0)
+    expect(host.disposed).toBe(1)
+    const res = makeRes()
+    const result = await host.dispatch(makeReq(), res)
+    expect(result.nextCalls).toBe(1)
+    expect(res.writeHead).not.toHaveBeenCalled()
   })
 
-  it('上游无 authorizeIndex(版本漂移):不装、不抛', () => {
+  it('宿主结构缺失(版本漂移):不装、不抛', () => {
     expect(installLoginGate(undefined)).toBeUndefined()
-    expect(installLoginGate({})).toBeUndefined()
-  })
-
-  it('上游对象不可写:降级不装,保留既有行为', () => {
-    const frozen = Object.freeze({ authorizeIndex: vi.fn(() => false) })
-    expect(installLoginGate(frozen as never)).toBeUndefined()
+    expect(installLoginGate({} as never)).toBeUndefined()
+    expect(installLoginGate({ onRequest: () => undefined, admit: () => ({ peer: {} }) })).toBeUndefined()
+    expect(installLoginGate({
+      onRequest: () => { throw new Error('events unavailable') },
+      admit: () => ({ peer: {} }),
+    })).toBeUndefined()
   })
 })

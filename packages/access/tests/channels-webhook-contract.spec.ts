@@ -25,6 +25,7 @@ import { CHANNELS_WEBHOOK_PATH_PREFIX, registerChannelsWebhook } from '../src/ch
 interface RegisteredRoute {
   readonly kind: 'exact' | 'prefix'
   readonly path: string
+  readonly auth?: 'anonymous' | 'required'
   readonly handler: (req: unknown, res: unknown) => void | Promise<void>
 }
 
@@ -66,8 +67,9 @@ describe('channels webhook 公共面收口(T24/B12):两条端点族并一条 acc
     const handle = vi.fn().mockResolvedValue(undefined)
     registerChannelsWebhook(webServer, { get: () => ({ gateway: { handle } }) })
 
-    // 收口 = 两条端点族由同一登记接住,而不是各登记一次
+    // 收口 = 两条端点族由同一登记接住,而不是各登记一次;rc.2 显式 anonymous
     expect(webServer.routes).toHaveLength(1)
+    expect(webServer.routes[0]).toMatchObject({ auth: 'anonymous' })
 
     const paths = [
       '/channels/api/webhook/feishu',

@@ -7,13 +7,14 @@
  *   2. profiles/<name>/cordis.patch.yml —— YAML 可解析，顶层是补丁数组（文件缺失只告警：
  *      dsh 把用户层 patch 视为可选）；
  *   3. 每个 bundle 名能否解析到可装载的包。解析顺序与 dsh app-boot 一致：
- *      「dsh 安装锚点 → profile 锚点」，见 deepseek-harness
- *      packages/boot/app-boot/src/profile.ts:525-541（resolveBundleDir）。解析到包后
- *      再验 dsh.bundle 声明与声明的 patch 文件存在（同 profile.ts:54-71）。
+ *      「dsh 安装锚点 → profile 锚点」，见 deepseek-harness rc.2
+ *      packages/boot/app-boot/src/profile.ts:754-766（resolveBundleDir）。解析到包后
+ *      再验 dsh.bundle 声明与声明的 patch 文件存在（同 profile.ts:56-71）。
  *
  * 留痕（47 §B1 第 4 条「移植后校验可解析，坏项打印告警并写入
  * profiles/<name>/.upgrade-removed-bundles.json」）：
- *   - 坏项 = 上游已下架（RETIRED_BUNDLES，镜像 dsh-official-bundles/src/bundles.ts:37-42）、
+ *   - 坏项 = 上游已下架（RETIRED_BUNDLES，镜像 rc.2
+ *     packages/util/official-bundles/src/bundles.ts:43-54，4 项）、
  *     解析不到、package.json 不可读、未声明 dsh.bundle / patch 文件缺失；
  *   - 留痕文件 0600，内容语义不变时不重写（checkedAt 不参与比较）；
  *   - --apply-removals 只把「上游已下架」的项从 package.json 移除（写前备份
@@ -23,7 +24,7 @@
  * 退出码（54 §4.4 T12「坏 bundle 留痕并返回非 0，boot 不炸」）：
  *   gate（缺省）: 0 = 干净；1 = 有坏项或解析失败（升级门禁拒绝）；2 = 用法错误
  *   boot（--boot）: 恒 0（用法错误除外）——entrypoint 用。「boot 不炸」= 预检自身
- *     绝不阻塞启动；坏项由 dsh 跳过（profile.ts:543-551 的 skippedBundles 语义）。
+ *     绝不阻塞启动；坏项由 dsh 跳过（profile.ts:805-810 的 skippedBundles 语义）。
  *
  * 红线：只读包名/结构。YAML 报错只留首行 + 行列，不打印 code frame——patch 的
  * env 值/令牌占位不进日志或留痕文件。
@@ -46,10 +47,12 @@ const TAG = '[profile-upgrade-check]'
 const TRACE_FILENAME = '.upgrade-removed-bundles.json'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-/** 上游已下架的 bundle（镜像 dsh-official-bundles/src/bundles.ts:37-42）。 */
+/** 上游已下架的 bundle（镜像 rc.2 packages/util/official-bundles/src/bundles.ts:43-54，4 项）。 */
 export const RETIRED_BUNDLES = new Set([
   '@deepseek-ai/dsh-experimental-schedule-bundle',
   '@deepseek-ai/dsh-experimental-agent-team-profile',
+  '@deepseek-ai/dsh-personalized-recommendations',
+  '@deepseek-ai/dsh-deepseek-chat-import',
 ])
 
 const BAD_STATUSES = new Set(['retired', 'missing', 'unreadable', 'invalid'])

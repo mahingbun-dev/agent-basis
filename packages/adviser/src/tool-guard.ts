@@ -5,12 +5,12 @@
  * 参谋的只读纪律本来只靠 `eterna-adviser` preset 的**工具面缺失**保证——预设里
  * 不挂 tool-bash / tool-fs 的写开关 / tool-subagent,于是参谋看不到它们。
  *
- * 但上游 `ToolsService.view(scope)` 的可见集是 **全局层 ∪ 作用域链各层**
- * (`packages/core/tools/src/index.ts:220-236`):
+ * 但上游 `ToolsService` 的可见集是 **全局层 ∪ 作用域链各层**
+ * (`packages/core/tools/src/index.ts:305-321`，rc.2 `visible(scope)`):
  *
  * ```ts
- * const inherited = new Map(this.layers.global.tools.entries())   // ← 全局层先入
- * for (const layer of layers) { … inherited.set(name, registration) }  // ← 作用域层只做「覆盖/追加」
+ * const inherited = this.layers.global.candidates(scope)   // ← 全局层先入
+ * for (const layer of layers) { … inherited.set(name, candidate) }  // ← 作用域层只做「覆盖/追加」
  * ```
  *
  * 预设挂载只往**作用域层加**工具,挡不住**根 ctx 上注册的全局工具**。而真实部署
@@ -39,12 +39,17 @@
  * ## 为什么是「动态 deny = 全部全局名 − 只读白名单」
  * 写死禁用清单会漏:`@eterna/access` 的热挂插件、将来的新 glue 工具都可能加进来。
  * 反过来,取当前全局工具全集减去只读白名单,**任何新增全局工具默认被挡**
- * (fail-closed)。白名单当前只有 `working_directory`(纯只读定位信息)。
+ * (fail-closed)。白名单当前只含 glue 全局注册的 knowledge 只读三件（rc.2 已移除
+ * `working_directory` 工具；当前目录由 `working-directory-context` 以必需运行时
+ * 上下文提供，不占工具名）。
  *
- * `ctx.tools.definitions()` **不带 scope 参数时返回全局视图**
- * (`ToolsService.definitions → view(undefined)`,`inherited` 只含 `layers.global`),
- * 所以在预设 scope 里调用它拿到的正是全局工具名,不含预设自己的工具——这正是
- * deny 名单该有的内容。
+ * rc.2 适配:`ToolsService.definitions()` 已移除,查询面改为 `get/getAll(scope?)`。
+ * `ctx.tools.getAll()` **不带 scope 参数时返回全局视图**
+ * (`packages/core/tools/src/index.ts:387-389` → `selectRoot(undefined)` →
+ * `registrations.getAll(undefined)` → `visible(undefined)`；`visible` 见 `:305-321`,
+ * 无作用域层时 `inherited` 只含 `layers.global`),所以在预设 scope 里调用它拿到的
+ * 正是全局工具名,不含预设自己的工具——这正是 deny 名单该有的内容。**必须不传 scope**:
+ * 传预设 scope 会把预设自身工具也算进来,deny 会误伤参谋的只读文件/会话工具。
  *
  * ## 为什么订阅 `tools/change` 且必须异步
  * 全局工具可能在预设挂载**之后**才注册(装载顺序由服务可用性驱动——`host.ts` 头注
@@ -61,14 +66,16 @@
 /**
  * 参谋允许使用的**全局**工具名(只读)。
  *
- * 分两类:
+ * 仅 `knowledge_search` / `knowledge_read` / `knowledge_status` —— glue 的 knowledge
+ * 插件在根 ctx 全局注册的**只读**三件。白名单放行它们即可让参谋拿到知识库检索
+ * 能力,而且**自动继承 glue 的租户分库路由**(admin→全局库、普通账号→
+ * `workspaces/<account>`):转发/镜像会绕开那条路由,放行不会。
  *
- * 1. `working_directory` —— 上游 `@deepseek-ai/dsh-working-directory` 注册的只读
- *    定位工具(告诉模型「当前在哪个目录」),不对文件系统产生副作用;
- * 2. `knowledge_search` / `knowledge_read` / `knowledge_status` —— glue 的 knowledge
- *    插件在根 ctx 全局注册的**只读**三件。白名单放行它们即可让参谋拿到知识库检索
- *    能力,而且**自动继承 glue 的租户分库路由**(admin→全局库、普通账号→
- *    `workspaces/<account>`):转发/镜像会绕开那条路由,放行不会。
+ * rc.2 迁移说明:`working_directory` 工具已随上游 0.3.0-rc.2 移除,当前目录改由
+ * `@deepseek-ai/dsh-working-directory-context` 通过必需运行时上下文
+ * `Current working directory: "<path>".` 提供(不经工具注册表),故不再需要、也不得
+ * 在工具白名单里保留旧名。若旧 profile 仍注册同名全局工具,它不在白名单内,会被动态
+ * deny 拦下(见 `tool-guard.test.ts` 回归)。
  *
  * ⚠ `knowledge_propose` 是写操作(提案落库),**永不**入白名单——它由 glue 与只读
  * 三件一起注册,是本清单必须逐名列举而不能用 `knowledge_*` 通配的原因。
@@ -77,7 +84,6 @@
  * 持久状态的全局工具,一律不进白名单——参谋的定位是只读顾问。
  */
 export const ADVISER_ALLOWED_GLOBAL_TOOLS: readonly string[] = [
-  'working_directory',
   'knowledge_search',
   'knowledge_read',
   'knowledge_status',
@@ -85,7 +91,8 @@ export const ADVISER_ALLOWED_GLOBAL_TOOLS: readonly string[] = [
 
 /** 宿主 tools 服务的最小消费面(结构面,不 import 上游类型包)。 */
 interface ToolsFace {
-  definitions(): readonly { readonly name?: unknown }[]
+  /** rc.2 全局工具查询（无 scope 参数 = 不作用域视图，仅全局层）。 */
+  getAll(): readonly { readonly name?: unknown }[]
   restrict(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void
 }
 
@@ -122,7 +129,7 @@ export function createToolGuard(ctx: GuardContext): ToolGuard {
   /** 当前**全局**工具名(不带 scope = global view,与调用者 scope 无关)。 */
   const globalNames = (tools: ToolsFace): readonly string[] => {
     try {
-      return tools.definitions().flatMap(definition =>
+      return tools.getAll().flatMap(definition =>
         typeof definition.name === 'string' ? [definition.name] : [])
     } catch {
       // tools 服务被卸下 / 视图计算失败:本轮跳过,下次 tools/change 再试。

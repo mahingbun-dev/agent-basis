@@ -51,9 +51,19 @@ interface TextEntryLike {
   text?: unknown
 }
 
-/** 本插件消费的 Web 载体 seam(webServer.register/tapIndex 的结构子集)。 */
+/** rc.2 路由 auth 策略(静态两档;manifest 为公共 PWA 资源,必须显式 anonymous)。 */
+export type BrandWebAuthPolicy = 'anonymous' | 'required'
+
+/** 本插件消费的 Web 载体 seam(webServer.register/tapIndex 的结构子集;按 rc.2 扩展 auth/peer)。 */
 export interface BrandWebServerFace {
-  register(route: { kind: 'exact'; path: string; resource: (request: Request) => Promise<Response> }): () => void
+  register(route: {
+    kind: 'exact'
+    path: string
+    /** 对齐 rc.2 WebResourceRoute.auth;缺省按 rc.2 语义为 required,故 manifest 显式 anonymous。 */
+    auth?: BrandWebAuthPolicy
+    /** rc.2 WebResource 的可选 Peer 参数;用 unknown 保持结构 seam,不 import 上游类型。 */
+    resource: (request: Request, peer?: unknown) => Promise<Response>
+  }): () => void
   tapIndex(transform: (html: string) => string): () => void
 }
 
@@ -190,6 +200,8 @@ export function defineBrandPlugin(config: BrandPluginConfig = {}) {
           disposers.push(webServer.register({
             kind: 'exact',
             path: '/manifest.webmanifest',
+            // rc.2 默认 required;PWA manifest 必须匿名可取(附录 A §A.2.1 W6)。
+            auth: 'anonymous',
             resource: createManifestResource(manifestFile),
           }))
         }

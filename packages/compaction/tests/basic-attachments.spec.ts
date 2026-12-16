@@ -21,8 +21,8 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
-import { SESSION_FORMAT_VERSION, Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionEventType, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionEventType, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import {
   ATTACHMENT_TOOL_NAMES,
   buildCompactionAttachments,
@@ -42,6 +42,7 @@ import {
   makeEngine,
   makeFakeAgent,
   makeFakeEngineContext,
+  makeSession,
   MINIMAL_VALID_SUMMARY,
 } from './helpers/fakes.ts'
 
@@ -160,7 +161,7 @@ function ensureWorkspace(): void {
 
 /** 带 cwd 的 detached Session(header.cwd 是引擎接线的工作区根来源)。 */
 function makeSessionWithCwd(cwd: string, id = 'compaction-attachments'): Session {
-  return Session.create(SessionId(id), undefined, {
+  return makeSession(id, undefined, {
     version: SESSION_FORMAT_VERSION,
     id: SessionId(id),
     createdAt: 0,

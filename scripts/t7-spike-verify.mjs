@@ -35,8 +35,11 @@ import {
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
+import { resolveTargetDshVersion } from './dsh-target-version.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 隔离 profile 的 dsh 依赖版本跟随根 devDeps 事实源(WP1.13);ETERNA_DSH_VERSION 可覆盖。
+const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot)
 const home = resolve(repoRoot, '.eterna-home-t7')
 const profile = resolve(home, 'profiles', 't7-studio')
 const logsDir = resolve(home, 'logs')
@@ -141,9 +144,9 @@ function ensureProfile() {
     private: true,
     dependencies: {
       '@eterna/llm-openai': `file:${resolve(repoRoot, 'packages/llm-openai')}`,
-      '@deepseek-ai/dsh': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-base': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-web-app': '0.2.2-rc.5',
+      '@deepseek-ai/dsh': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-base': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-web-app': TARGET_DSH_VERSION,
     },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
     pnpm: { onlyBuiltDependencies: ['esbuild', '@deepseek-ai/dsh-subprocess-local', 'koffi', 'node-pty'] },

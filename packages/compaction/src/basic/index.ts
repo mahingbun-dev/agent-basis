@@ -15,7 +15,7 @@ import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands'
 // Type-only: makes the optional sibling service available to `ctx.get()`.
 // 2026-11-12 fork: 指向本包内的精简后端(它携带 `ctx.toolResultPruner` 的 cordis 声明合并),
 // 不再依赖已被本 fork 取代的上游 @deepseek-ai/dsh-compaction-tool-result-pruner。

@@ -200,38 +200,32 @@ function ticketToolDefinition(getContext: () => Context | undefined): Record<str
  * 给一个参谋会话注册工单工具。
  *
  * **必须由宿主半边调用**:预设 scope 是 isolate 的,那里读不到宿主根 ctx 的 `tasks`
- * (见本文件头注的实机实证)。注册到**参谋 agent 的 ctx** 上,工具因此只出现在该
- * 参谋的工具面,不进主会话、也不进其它参谋。
+ * (见本文件头注的实机实证)。rc.2 的 `ctx.tools.register(tool)` 只接受定义并按调用
+ * 上下文 scope 归属,不再有 `{when}` 可见性选项:注册到**参谋 agent 的 scoped ctx**
+ * (`agentCtx`) 即天然只出现在该参谋的工具面,不进主会话、也不进其它参谋。
  *
  * @param hostCtx - 宿主半边上下文(能 `reflect.get('tasks')`)。
  * @param agentCtx - 参谋 agent 的 scoped ctx(`ctx.tools.register` 落在该 scope)。
- * @param agent - 参谋 agent(生命周期终点;它销毁时工具随之消失)。
+ * @param _agent - 参谋 agent(兼容既有调用签名;可见性由 `agentCtx` scope 承担)。
  * @returns disposer;tasks 缺席时返回空的(优雅缺席,不注册坏工具)。
  */
 export function registerTicketTool(
   hostCtx: Context,
   agentCtx: Context,
-  agent: { readonly id?: unknown; readonly ctx?: Context },
+  _agent?: { readonly id?: unknown; readonly ctx?: Context },
 ): () => void {
   // tasks 服务缺席(base 形态)→ 不注册。这比「注册了但每次调用必失败」好:
   // 模型不会反复重试一个坏工具。
   if (readTasksSnapshot(hostCtx) === undefined) return () => {}
 
   const tools = (agentCtx as unknown as {
-    readonly tools?: { register(definition: unknown, options?: unknown): () => void }
+    readonly tools?: { register(definition: unknown): () => void }
   }).tools
   if (tools === undefined || typeof tools.register !== 'function') return () => {}
 
-  // 工单只在**参谋**里可见:用 when 谓词按 agent id 钉住,连同一 preset 的其它
-  // 会话也不会看到(预设可能被别处复用)。
-  const targetId = (agent as { readonly id?: unknown }).id
   let dispose: (() => void) | undefined
   try {
-    dispose = tools.register(ticketToolDefinition(() => (typeof targetId === 'string' ? hostCtx : undefined)), {
-      ...typeof targetId === 'string'
-        ? { when: (activation: { readonly agent: { readonly id: string } }) => activation.agent.id === targetId }
-        : {},
-    })
+    dispose = tools.register(ticketToolDefinition(() => hostCtx))
   } catch {
     // output 形状不被接受 / 同名已注册:跳过,不影响其余工具面。
     dispose = undefined

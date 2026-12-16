@@ -9,9 +9,9 @@
 #
 # 装载形态：DSH profile `$DSH_HOME/profiles/eterna-web`，其 package.json 声明
 # dsh.profile.bundles = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app",
-# "@deepseek-ai/dsh-deepseek-chat-import", "@deepseek-ai/dsh-experimental-session-search",
+# "@deepseek-ai/dsh-experimental-session-search",
 # "@deepseek-ai/dsh-experimental-plugin-market-bundle",
-# "@deepseek-ai/dsh-experimental-terminal-bundle"]（rc.5 默认集，50 §3.2/47 §2.13），
+# "@deepseek-ai/dsh-experimental-terminal-bundle"]（rc.2 bundle 集；deepseek-chat-import 已退役、WP1.7 已从 docker/profile/package.json 移除，旧 profile 由 profile-upgrade-check --apply-removals 剔除 / app-boot dropRetiredBundles 兜底；50 §3.2/47 §2.13），
 # 本文件作为该 profile 的 cordis.patch.yml（用户层，最后写赢）。裁切=按 id 覆写
 # 既有行并置 disabled: true（补丁语义：裸 id 行只覆写既有行且整份替换 config，
 # 覆写 config 的行重述全部键；新增行必须用 "- insert:"——见
@@ -20,9 +20,9 @@
 # 见各自段注。
 #
 # 权威依据：plans/2026-11-06-dsh企业agent路线定案.md §11（§11.7 图纸复核、
-# §11.8 二次裁定为准）。行 id 核对自 deepseek-harness 两个 bundle patch 的
-# 装品版本（@deepseek-ai/dsh-base 0.2.2-rc.5、@deepseek-ai/dsh-web-app 0.2.2-rc.5，
-# 即实际 boot 的补丁文本；行漂移见 docs/design/47 §2.2）。
+# §11.8 二次裁定为准）。行 id / preset 核对自 deepseek-harness 0.3.0-rc.2 的
+# bundle patch 与 web-app/presets/*（@deepseek-ai/dsh-base、@deepseek-ai/dsh-web-app；
+# WP1.3 逐行重放；WP1.6 旧行迁移清零（tool-office→tool-document、tool-executor-ptc→tool-registry-ptc、ui-settings-plugins 删除，门禁 scripts/check-profile-sync.mjs）；行漂移见 docs/design/47 §2.2）。
 #
 # 两条已知偏差（对 §11.2/§11.8 的字面清单）：
 # 1. `credentials` 行保留不裁：client-connection（web 传输层，必需行
@@ -33,11 +33,12 @@
 #    无模型密钥写入路径（账号/凭据解析行均已裁）。
 # 2. agent 平面行在预设（preset）内装载，仅裁宿主行不够：shipped
 #    standard 预设的 delegation 组原样启用 workflow-ptc/tool-workflow，
-#    ptc 预设启用 tool-executor-ptc（真 boot 的 pluginInventory 已实测）。
+#    ptc 预设启用 tool-registry-ptc（真 boot 的 pluginInventory 已实测）。
 #    故本层按官方机制重述 preset-standard 的整份 config（Web 编辑器同款：
 #    "Edits saved from the Web editor override this row's config.plugins by id
-#    from the profile patch"），并整体禁用 preset-ptc；preset-cordis（创造模式）
-#    于 2026-11-09 用户裁定回加（重要：Agent 可编写插件/创建模式），整份重述见下。
+#    from the profile patch"），并整体禁用 preset-ptc、显式禁用 rc.2 新增的 preset-chat/
+#    preset-minimal（D7 同口径）；preset-cordis（创造模式，rc.2 order 5）于 2026-11-09
+#    用户裁定回加（重要：Agent 可编写插件/创建模式），整份重述见下。
 #
 # 回加方式：删除对应行的覆写块（或把 disabled 改回），见
 # docs/eterna-web-profile.md「如何回加」。
@@ -86,11 +87,126 @@
 - id: workspace-dependencies
   disabled: true
 
+# ── §5.4 默认行与多租户收口（WP1.4；D7/D9/D10/D13 拍板，2026-12-16）────────────
+# rc.2 自动带入的默认行逐行决策并显式覆写（断言在 scripts/check-profile-sync.mjs
+# policyChecks；决策表见 docs/design/64 §8「WP1.4 执行记录」）：
+# 禁用（多账号/隔离红线）：
+#   - remote-connection / device-hub / ui-device-info：官方 owner 配对/远程连接与
+#     设备私有标识入口，与 EternaAccess 多账号冲突（第二登录入口/设备识别面）；
+#   - cli-account / mcp-account：官方 CLI 账号与 connector OAuth 账号服务；
+#   - schedule / ui-schedule：官方全局任务存储无 creator/tenant（产品 tasks 定时桥保留，
+#     桥接隔离见 WP2.9）；
+#   - session-reference：listCandidates 遍历全 Host 会话无租户过滤（多账号禁用；
+#     同账号作用域方案见 WP2.9/WP3.4）；
+#   - tool-session-control：rc.2 默认 disabled，显式钉死；裸 session_send_message
+#     无租户/角色限制（presence 保留授权层，不启用裸工具）；
+#   - action-cards + client-ui-action-cards + creation/plugin recommendations 服务端与
+#     客户端行：rc.2 默认挂载会写 action-cards/decision 新事件并影响回滚（联动 WP1.12）；
+#   - ui-cua / cua-runtime：D10 仅路线评估；web-app cua.patch 自动挂载，darwin/win32 上
+#     ui-cua 默认启用，显式禁用（整组禁用，cuaEnabled 依赖随之收起）；
+#   - liveshare / timeline 不在默认 bundles；若被引入须先隔离，不默认开放。
+# 保留/隔离（显式 disabled:false，防上游重排后静默漂移）：
+#   - authentication-token：仅登录桥（launch-token cookie / 路由 auth 由 WP1.5 核验），
+#     不叠加第二登录入口；
+#   - deepseek-auth：仅 DeepSeek API 请求凭据解析（web-search-deepseek /
+#     web-deepseek-api 硬注入）；官方 deepseek-account / llm-deepseek* /
+#     ui-settings-account 已禁，账号候选恒缺席，无 UI/登录入口；
+#   - working-directory-context：保留（替代已移除的 working_directory，联动 WP1.11）；
+#   - deepseek-chat-import：保留归档导入行（access/chat-import.ts 租户门覆盖 archive）；
+#     deepseek-account 已禁 ⇒ limits().account=false；rc.2 /account 路由由同一租户门
+#     显式关闭（未登录 401、已登录 403 account-disabled；即使未来启用账号服务也不放行，
+#     启用前须先补 body.workspaceId 归属校验，WP1.7）；
+#   - mcp-manager：保留官方 manager，系统层 servers 基线空且 admin-only 隔离（access），
+#     个人层走 access/mcp-personal。
+# 钉死默认值：
+#   - session-query-sqlite / optional-session-query-sqlite（session-search bundle 覆盖
+#     openAt: first-search）：显式 openAt:never，不启用 FTS（D13；开启须按账号隔离，
+#     阶段 3 WP3.2 验证）；
+#   - agent-team：rc.2 schema defaultEnabled 默认 false 已确认，显式钉死；
+#     tool-agent-team/ui-agent-team 仅在会话 Team 模式开启后生效（WP3.4 强验）。
+- id: remote-connection
+  disabled: true
+
+- id: device-hub
+  disabled: true
+
+- id: ui-device-info
+  disabled: true
+
+- id: cli-account
+  disabled: true
+
+- id: mcp-account
+  disabled: true
+
+- id: schedule
+  disabled: true
+
+- id: ui-schedule
+  disabled: true
+
+- id: action-cards
+  disabled: true
+
+- id: client-ui-action-cards
+  disabled: true
+
+- id: creation-recommendations
+  disabled: true
+
+- id: client-ui-creation-recommendations
+  disabled: true
+
+- id: plugin-recommendations
+  disabled: true
+
+- id: client-ui-plugin-recommendations
+  disabled: true
+
+- id: session-reference
+  disabled: true
+
+- id: tool-session-control
+  disabled: true
+
+- id: ui-cua
+  disabled: true
+
+- id: cua-runtime
+  disabled: true
+
+- id: authentication-token
+  disabled: false
+
+- id: deepseek-auth
+  disabled: false
+
+- id: working-directory-context
+  disabled: false
+
+- id: deepseek-chat-import
+  disabled: false
+
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+- id: optional-session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+- id: agent-team
+  config:
+    maxTasks: 256
+    defaultEnabled: false
+
 # ── ptc/workflow 家族·宿主行（2026-11-09 修订：创造模式（preset-cordis）回加后，
 # workflow-ptc 硬依赖 ptcRuntime 服务（static inject 含 ptcRuntime，且强制
 # TypeScript 运行时）——ptc-runtime/workflow-ptc/tool-workflow 三行宿主回加；
 # 默认标准会话仍经 preset-standard 内 disabled 不可见，仅创造模式启用。
-# tool-executor-ptc 维持裁切（仅 ptc 会话使用，创造模式不声明）。
+# tool-registry-ptc 维持裁切（rc.2 行名；仅 ptc 会话使用，创造模式不声明）。
 # ptc-runtime 包名 @deepseek-ai/dsh-ptc-runtime-node=Node TS 运行时。──────────
 - id: ptc-runtime
   disabled: false
@@ -101,7 +217,7 @@
 - id: tool-workflow
   disabled: false
 
-- id: tool-executor-ptc
+- id: tool-registry-ptc
   disabled: true
 
 - id: fs-observation-policy
@@ -117,17 +233,15 @@
 #    客户端行成对裁,上传能力与设置开关一并消失——契合「数据不出内网」红线）─────
 - id: session-log-deepseek
   disabled: true
+  config:
+    enabled: false
 
 - id: ui-settings-session-log
   disabled: true
 
 # ── 插件管理统一入口（2026-11-11 用户裁定）：设置弹窗「内置插件」分区移除────
-#    插件管理全部收口侧栏「插件」页（已安装/恒灵插件/我的插件页签；内置插件
-#    的配置面=插件页「内置插件配置」区，同能面不损失）。ui-settings-plugins
-#    仅承载设置分区壳（settings.section 'plugins' + settings.plugins.tab 洞），
-#    禁用不影响 ui-plugin-manager（插件页）与 pluginInventory remote。
-- id: ui-settings-plugins
-  disabled: true
+#    rc.2 web-app 已无该设置分区壳行——旧覆写行删除（死 id 只 warn 跳过，假绿）；
+#    插件管理仍收口侧栏「插件」页与 ui-plugin-manager（插件页）/pluginInventory。
 
 # ── 场景裁切（§11.3/§11.8 确认维持）─────────────────────────────────────────
 # office-to-pdf 行 rc.5 已删除（web-app 行漂移：office-kit / skill-office /
@@ -161,13 +275,14 @@
 # 写回本行，非 admin 在 settings/describe 过滤该命名空间（packages/access WP4-1）。
 # 个人层服务器表不经过该全局表（access 自建 per-user 表 + scope 挂载，H14）。
 - id: mcp-manager
+  disabled: false
   config:
     servers: {}
 
-# ── 终端（rc.5 terminal bundle；B20）────────────────────────────────────────
+# ── 终端（rc.2 terminal bundle；B20）────────────────────────────────────────
 # terminal 行集由 @deepseek-ai/dsh-experimental-terminal-bundle 引入（insert 组
 # optional-persistent-terminals 内：optional-terminal-registry /
-# optional-terminal-panel / optional-tool-terminal），不在本模板重复 insert。
+# optional-terminal-panel / optional-tool-terminal），不在本模板重复 insert；rc.2 exec-host* 实验行不在默认 bundle，产品不挂载。
 # 容器内固定 bash、关闭「读取用户自建终端」面（多租户共享容器，用户终端不跨
 # 账号暴露）。覆写按 id 递归命中 bundle 组内行（vendor/include applyPatches
 # 的 entryMap 递归 buildMap；2026-11-20 实读）。
@@ -178,20 +293,30 @@
     readUserTerminals: false
 
 # ── 预设层（agent 平面；见文件头「已知偏差 2」）─────────────────────────────
-# ptc 预设：存在意义即 ptc/workflow 会话（tool-executor-ptc 等），整体禁用。
+# ptc 预设：存在意义即 ptc/workflow 会话（tool-registry-ptc 等），整体禁用。
 - id: preset-ptc
   disabled: true
 
+# rc.2 新增 preset-chat（官方品牌 persona「该助手为DeepSeek…」）与 preset-minimal
+# （persistent-shell，无产品红线/双档审批约束）：不进用户可选列表，显式禁用
+# （D7「与 WP1.3 同口径」；WP1.4 沿用同一决策）。
+- id: preset-chat
+  disabled: true
+
+- id: preset-minimal
+  disabled: true
+
 # cordis 预设（创造模式）：2026-11-09 用户裁定回加（很重要）——Agent 可编写
-# 插件、组合工具与提示词创建模式，workflow 创建能力为其本体。整份 config 重述
-# 装品 presets/cordis.patch.yml（rc.5 行集），变化五处：tool-plugin-manager/
-# tool-plugin-market → disabled: true（企业红线：三方准入不开放）；tool-ask-user
-# → timed 模式（2026-11-17 提问桥止血，commit 6e28b92）；compaction 组内补
-# stale-tool-result-pruner 行（2026-11-18 对齐开发档，22 号 §4-C6 挂载）；
-# persona 补 rc.5 第三行 “You help the user customize DeepSeek Harness itself.”
-# （放红线块之后，品牌身份行在前）；delegation 组 tool-subagent-control 补
-# interrupt:false（rc.5 默认，整份重述必须显式保留）；present 后补 tool-office
-# （rc.5 新增行，B15）。
+# 插件、组合工具与提示词创建模式，workflow 创建能力为其本体。整份 config 按
+# rc.2 presets/cordis.patch.yml 逐行重放（order: 5），产品定制如下：
+#   - persona 以 6 条全局红线夹在模型身份行与品牌身份句（“You help the user
+#     customize DeepSeek Harness itself.”）之间；
+#   - tool-fs 补 applyPatch:false（rc.2 默认跟随 edit=true；产品统一禁 apply_patch）；
+#   - compaction 组补 stale-tool-result-pruner / command-clear 品牌化行；
+#   - tool-ask-user → timed 模式（2026-11-17 提问桥止血，commit 6e28b92）；
+#   - skill-filesystem customSkillDirs 改指 @eterna/creation-skills；
+#   - tool-skill 保留 rc.2 默认 excludedSkills 配置；
+#   - tool-plugin-manager / tool-plugin-market → disabled: true（企业红线）。
 # ⚠️ 硬依赖：skill-filesystem 的 customSkillDirs 表达式以 createRequire(baseUrl)
 # 解析 @eterna/creation-skills（=packages/brand，profile node_modules 需 symlink；
 # 品牌化技能 fork 见 packages/brand/skills/），否则 boot 即 MODULE_NOT_FOUND。
@@ -199,7 +324,7 @@
 - id: preset-cordis
   config:
     id: cordis
-    order: 4
+    order: 5
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -237,6 +362,7 @@
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
         config:
+          # rc.2 applyPatch 默认跟随 edit=true；产品统一禁用 apply_patch 工具面（WP1.3）。
           applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
@@ -270,7 +396,7 @@
 
                 Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
-                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
       - id: compaction
         name: cordis:group
         group: true
@@ -367,13 +493,10 @@
             - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@eterna/creation-skills/package.json')), 'skills')
       - id: tool-skill
         name: '@deepseek-ai/dsh-tool-skill'
+        config:
+          excludedSkills: [official-plugins, personalized-pages]
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      # rc.5 新增 office 工具行（B15）：Office 读写工具走 office-kit 宿主行
-      # （web-app 提供 outputDirectory=DSH_HOME/office-kit/outputs）。整份重述
-      # preset 不补此行即静默丢 rc.5 默认（H5）。
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: true
@@ -382,14 +505,15 @@
         disabled: true
 
 # standard 预设（默认预设）：整份 config 重述（补丁语义：config 整份替换），
-# 与装品 presets/standard.patch.yml（rc.5）逐行一致，仅以下变化：
+# 按 rc.2 presets/standard.patch.yml 逐行重放，产品定制如下：
+#   - persona 保留 6 条全局红线（模型身份行与 rc.2 一致）；
+#   - tool-fs 补 applyPatch:false（rc.2 默认跟随 edit=true；产品统一禁 apply_patch）；
 #   - delegation 组内 workflow-ptc / tool-workflow → disabled: true（§11.2/§11.8）；
 #   - tool-plugin-manager → disabled: true（§11.8「本就 disabled」维持裁定）；
 #   - tool-ask-user → timed 模式（2026-11-17 提问桥止血，commit 6e28b92）；
-#   - compaction 组内补 stale-tool-result-pruner 行（2026-11-18 对齐开发档：
-#     22 号 §4-C6 挂载，98b799d 落开发档时未重放容器模板，G1-2 断言面实测缺席）；
-#   - rc.5 默认补齐：tool-subagent-control interrupt:false、tool-office 行、
-#     skill-filesystem customSkillDirs（改指 @eterna/creation-skills，H5）。
+#   - compaction 组补 stale-tool-result-pruner / command-clear 品牌化行；
+#   - skill-filesystem customSkillDirs 改指 @eterna/creation-skills（H5）；
+#   - rc.2 新增行补齐：tool-cordis、tool-document（替代 rc.5 旧文档工具行）。
 - id: preset-standard
   config:
     id: standard
@@ -429,7 +553,7 @@
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
         config:
-          # Set false to drop the apply_patch tool beside edit.
+          # rc.2 applyPatch 默认跟随 edit=true；产品统一禁用 apply_patch 工具面（WP1.3）。
           applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
@@ -467,13 +591,13 @@
 
                 Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
 
-                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed only to keep the request shape stable. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
 
                 Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
 
                 Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
-                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
       - id: compaction
         name: cordis:group
         group: true
@@ -559,13 +683,14 @@
         config:
           fetch: true
           searchTimeoutMs: 60000
+      - id: tool-cordis
+        name: '@deepseek-ai/dsh-tool-cordis'
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      # rc.5 新增 office 工具行（B15）：Office 读写工具走 office-kit 宿主行
-      # （web-app 提供 outputDirectory=DSH_HOME/office-kit/outputs）。整份重述
-      # preset 不补此行即静默丢 rc.5 默认（H5）。
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
+      # rc.2 standard 新增文档工具行（替代 rc.5 旧文档工具行）：走 web-app 的
+      # office-kit 宿主行；整份重述不补即静默丢 rc.2 默认。
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: true
@@ -982,6 +1107,16 @@
 #   ③ requiresReasoningContentOnAssistantMessages:true——多轮带 tools 回传
 #      reasoning_content（官方硬性要求，不回传 400）
 # 联网：provider 原生 web_search 一期不启用（默认关，现有 tool-web 兜底，见 P2-T1.6）。
+# WP1.10（2026-12-16，rc.2 Config 严格校验 + pi-ai 1.10 实测；详见计划 §8）：
+#   - `reasoningEfforts.off: null` = 声明 off 档、pi-ai 发协议默认关闭指令：
+#     Anthropic Messages → thinking:{type:"disabled"}；deepseek 格式 → 同款
+#     disabled；省略 off 键（map.off=null）= 不支持 off，两协议未选档时不发任何
+#     thinking 字段（走上游默认，不保证一定思考）。旧注释把二者说反，已按实测修正。
+#   - openai 格式（MIMO 直连）未选档不发任何思考字段，上游仍会产出 thinking；
+#     off 仅作档位声明，不保证关闭推理。
+#   - zai 格式（GLM 直连）无论是否声明 off，未选档都发 thinking:{type:"disabled"}；
+#     GLM-5.3 系强制思考会回 400 code 1210，故 GLM 路由设 reasoning: high 且不声明
+#     off，并显式开 supportsReasoningEffort/thinkingFormat: zai。
 - id: llm-pi-ai
   config:
     providers:
@@ -1070,17 +1205,26 @@
         apiKeyEnv: BIGMODEL_API_KEY
         api: openai-completions
         baseURL: https://open.bigmodel.cn/api/paas/v4
-        # compat 模型级口径见上方 A1 注释(2026-11-12 三家统一)。
+        # WP1.10（2026-12-16，rc.2/pi-ai 1.10 实测）：glm-5.3/5.3-flash 强制思考，
+        # 未选档发 thinking:{type:"disabled"} 会 400 code 1210（"该模型始终思考，
+        # 不支持关闭思考；请使用 low、high 或 max"）；因此不声明 off、路由默认
+        # reasoning: high，并按内置 zai 目录显式开 supportsReasoningEffort +
+        # thinkingFormat: zai（选中档位发 thinking enabled + reasoning_effort）。
+        # 档位对齐内置 zai 目录与官方报错：low/high/max（无 medium）。
+        # compat 仍落【模型级】遵守上方 A1 注释(route 级 compat 触发聚合检查)。
+        reasoning: high
         models:
           - id: glm-5.3
             name: GLM 5.3
             contextWindow: 300000
             compat:
               supportsDeveloperRole: false
+              supportsReasoningEffort: true
+              thinkingFormat: zai
             reasoningEfforts:
               low: low
-              medium: medium
               high: high
+              max: max
           - id: glm-5.3-flash
             name: GLM 5.3 Flash
             contextWindow: 300000
@@ -1089,19 +1233,22 @@
               - image
             compat:
               supportsDeveloperRole: false
+              supportsReasoningEffort: true
+              thinkingFormat: zai
             reasoningEfforts:
-              off: null
               low: low
-              medium: medium
               high: high
+              max: max
 
       # ── OpenDesign（Go 套餐直连，2026-11-12 收编；2026-11-30 按网关实测全量重建）──
       # anthropic-messages 协议：baseURL 不带 /v1（pi-ai 追加 v1/messages，
       # llm-doctor API_ENDPOINT_PATHS 标定；上游实测 GET /v1/messages=405 存在）。
       # 目录真值 = 网关 `GET /v1/models`（Bearer 鉴权；x-api-key 在该端点 401，
-      # 但 /v1/messages 两种都收）：62 个模型 = 50 对话 + 12 图片/视频。本表只收
-      # 对话模型——宿主 llm-pi-ai 无 image model 消费方（generateImages 零引用），
-      # 图片/视频走 @eterna/imagegen 插件的独立工具面，不进模型选择器。
+      # 但 /v1/messages 两种都收）：2026-12-16 WP1.10 复测 67 个模型（2026-11-30
+      # 初建时为 62）；本表 50 个对话模型（含 1 个网关已下架项，另网关新增 6 个
+      # 对话类/12 个图片视频未纳入本表）。宿主 llm-pi-ai 无 image model 消费方
+      # （generateImages 零引用），图片/视频走 @eterna/imagegen 插件的独立工具面，
+      # 不进模型选择器。
       #
       # contextWindow 用目录 metadata.context_budget（非 context_limit）：与 ZCode
       # 侧 opendesign-go 现有 33 个模型 33/33 逐一相等，且贴合网关自己的 input
@@ -1113,23 +1260,27 @@
       # input 按目录 input_modalities 取 text/image（pi-ai 模态枚举只有这两个；
       # file/video/audio 上游虽宣称，pi-ai 无对应枚举，不在此声明）。
       #
-      # reasoningEfforts（2026-11-30 全量实测重标定，逐模型 3 档 × 2 种派发各打一次）：
-      # 一、off: null 必须全量声明。抓包实证 pi-ai anthropic-messages streamSimple：
-      #     写 off: null  → 未选档时不发 thinking 字段（上游默认行为，安全）；
-      #     省略 off 键  → 未选档时发 thinking:{type:"disabled"}，实测 17 个模型
-      #     （claude-fable-5.1/5.2、sonnet-5.5、gemini-3.7/3.8-flash、gemini-4-argon/
-      #     carbon/neon、gpt-6-astra、gpt-6.1-sol、grok-4.5/4.6/4.7、minimax-m3.1-flash、
-      #     muse-ember/spark/wonder）对它回 400 upstream_error。省略 off 键会直接
-      #     打挂这些模型的默认请求，不是「少一个档位」那么轻。
-      # 二、low 档对 4 个模型暂不开放：pi-ai 低档默认预算 2048，实测
-      #     claude-sonnet-5.5、glm-5.3-flashx、kimi-k2.7-code、qwen3.7-max 在
-      #     budget_tokens=2048 回 400、4096 起才 200；本路由已抬高
-      #     thinkingBudgets.low=4096 兜底，但为兼容上游直连预算差异，此 4 个模型仅暴露
-      #     off / medium / high 三档（省略 low）。
-      # 三、budget_tokens 与档位的实测对应（网关按预算转译上游）：
-      #     low=4096 / medium=8192 / high=16384。claude-sonnet-5.5 只认自适应
-      #     thinking（预算式恒 400），但它的 off: null 让未选档请求保持安全，
-      #     选档后由网关自行转译，故仍按三档声明。
+      # reasoningEfforts（2026-12-16 WP1.10 按 rc.2/pi-ai 1.10 全量重测：50 模型 ×
+      # as-is(off:null) / omit-off 两种无档位派发各一次；旧 2026-11-30 注释把 off
+      # 语义写反，已按实测修订）：
+      # 一、anthropic-messages 协议下 pi-ai 1.10 的 off 语义：
+      #     声明 off: null → 未选档/选 off 发 thinking:{type:"disabled"}；
+      #     省略 off 键   → 未选档不发任何 thinking 字段（走上游默认，通常思考）。
+      #     实测 12 个模型对 disabled 回 400 upstream_error，省略 off 后全部 200：
+      #     gemini-4-argon/neon、gpt-6.1-sol、gpt-6.2-astra/sol、grok-4.5/4.6/4.7、
+      #     minimax-m3.1-flash、muse-ember-1.0/muse-spark-1.3/muse-wonder；因此这些
+      #     模型不声明 off（不可关闭思考）。其余模型两种派发均 200，保留 off: null
+      #     以保留显式关闭档位（部分模型上游仍可能产出 thinking，如 claude-fable-5.2、
+      #     gemini-4-carbon、gpt-6-astra）。
+      # 二、4 个模型在网关目录中但实测两种写法均 404（保留配置待上游确认）：
+      #     glm-5.3-flashx（404 model_not_found，且已不在当前 /v1/models 清单）；
+      #     hy4-preview、gemini-3.7-flash、gemini-3.8-flash（在清单，404 upstream_error）。
+      # 三、low 档对 4 个模型暂不开放（沿用 2026-11-30 记录，本轮只重测无档位派发）：
+      #     pi-ai 低档默认预算 2048，claude-sonnet-5.5、glm-5.3-flashx、kimi-k2.7-code、
+      #     qwen3.7-max 在 budget_tokens=2048 回 400、4096 起才 200；本路由已抬高
+      #     thinkingBudgets.low=4096 兜底，此 4 个模型暴露 off / medium / high（省略 low）。
+      # 四、budget_tokens 与档位的对应（沿用 2026-11-30 记录，网关按预算转译上游）：
+      #     low=4096 / medium=8192 / high=16384。
       #
       # 曾误判澄清：claude-fable-5.1/5.2、claude-sonnet-5、gpt-6.2-astra/sol 在
       # 简单提示词下不产 thinking 块，一度被当成「不支持思考」；换成难题 +
@@ -1341,7 +1492,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1377,7 +1527,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1495,7 +1644,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1519,7 +1667,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1531,7 +1678,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1543,7 +1689,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1555,7 +1700,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1567,7 +1711,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1672,7 +1815,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1684,7 +1826,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1696,7 +1837,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1708,7 +1848,6 @@
               - text
               - image
             reasoningEfforts:
-              off: null
               low: low
               medium: medium
               high: high
@@ -1744,10 +1883,6 @@
   name: "@deepseek-ai/dsh-client-ui-settings-general"
   config:
     welcomeNoticeVersion: 2026-09-28.1
-- id: session-log-deepseek
-  name: "@deepseek-ai/dsh-session-log-deepseek"
-  config:
-    enabled: false
 # 默认预设（2026-11-18 回整）：原并写 selectedDefault: cordis（2026-11-09 随创造
 # 模式回加写入），而 registry defaultId=selectedDefault??default（装品
 # dsh-agent-preset-registry lib/index.js:471-472），standard 遂非 isDefault——

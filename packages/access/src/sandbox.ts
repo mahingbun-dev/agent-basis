@@ -1,16 +1,27 @@
 /**
  * P1-T3(2026-11-11):沙箱写边界钉死=账号目录 + 工具参数逃逸钳制。
  *
- * 背景(隔离计划 §6.3):上游沙箱可写边界=session cwd(dsh-sandbox-policy lib/index.js:170),
- * 而 working_directory 可把 cwd 挪到任意目录(只 stat 无校验)→ 边界跟着漂移;danger-full-access
- * 预设 + ui-permission 未裁 → 用户自助切档后写全宿主(多用户共享一个 OS 用户=跨租户互写)。
+ * 背景(隔离计划 §6.3):上游沙箱可写边界=session cwd,若 cwd 可挪到任意目录 → 边界跟着
+ * 漂移;danger-full-access 预设 + ui-permission 未裁 → 用户自助切档后写全宿主(多租户共享
+ * 一个 OS 用户=跨租户互写)。
+ *
+ * rc.2 适配(WP1.11):上游已移除 `working_directory` 模型工具(`@deepseek-ai/dsh-working-directory`
+ * 现在只存目录、不再注册工具);当前目录由 `working-directory-context` 以必需运行时上下文
+ * `Current working directory: ...` 提供给模型;会话目录只能经 Host 操作变更(rc.2 升级指南
+ * 列举 enter_worktree/exit_worktree、forge、SDK、recovery),产品 profile 未挂载
+ * tool-worktree 与 forge 入口,模型面没有改目录工具。
+ * 因此 pre-execute 钳制清单按 rc.2 实际工具形态改写:去掉已不存在的 `working_directory(cd)`,
+ * 保底覆盖 `bash`/`pwsh` 的 `workdir`、`write`/`edit` 的 `file_path`、以及产品已挂载的
+ * `terminal_open` 的 `cwd`。产品所有 profile/preset 显式 `tool-fs.applyPatch:false`(禁
+ * `apply_patch`),`str_replace_editor`/`tool-worktree`/`tool-exec-host` 未挂载;若将来放行
+ * `apply_patch`,必须同步评估其内嵌路径参数或依赖下面第 1 层 workspaceRoot 钳制兜底。
  *
  * 三层防线:
  * 1. resolve wrap:ctx.sandboxPolicy.resolve 的 workspaceRoot 若越出会话归属账号根 →
  *    钳回账号根(sandboxPolicy 经 reflect 可得,惰性安装同 mux)。
  * 2. 权限档裁剪:profile patch 覆写 `permission` 行只留 read-only/workspace-write +
  *    `ui-permission` 行 disabled(docker/profile/cordis.patch.yml.template,本文件不承载)。
- * 3. pre-execute 钳制:working_directory(cd)/bash(workdir)/write/edit(file_path) 的
+ * 3. pre-execute 钳制:bash/pwsh(workdir)/write/edit(file_path)/terminal_open(cwd) 的
  *    绝对路径参数必须 withinRoot(会话归属账号根),realpath 后比对(沿 T1 withinRoot)。
  */
 import { userRootFor } from './tenant.ts'
@@ -43,17 +54,18 @@ export function extractClampPaths(tool: string, args: unknown): string[] {
   const abs = (v: unknown): string | undefined =>
     typeof v === 'string' && v.startsWith('/') ? v : undefined
   switch (tool) {
-    case 'working_directory': {
-      const p = abs(a.cd)
-      return p === undefined ? [] : [p]
-    }
-    case 'bash': {
+    case 'bash':
+    case 'pwsh': {
       const p = abs(a.workdir)
       return p === undefined ? [] : [p]
     }
     case 'write':
     case 'edit': {
       const p = abs(a.file_path)
+      return p === undefined ? [] : [p]
+    }
+    case 'terminal_open': {
+      const p = abs(a.cwd)
       return p === undefined ? [] : [p]
     }
     default:

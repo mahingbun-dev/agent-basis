@@ -26,30 +26,42 @@ function tenantRootOf(realms: readonly string[]): { root: string; accounts: Acco
   return { root, accounts, cleanup: () => { rmSync(root, { recursive: true, force: true }) } }
 }
 
-/** 最小 cordis ctx 桩:provide/tools.register/on/systemPrompt 记录调用。 */
+/** 最小 cordis ctx 桩:provide/tools.include/on/systemPrompt 记录调用。 */
+type ScopedTool = {
+  name: string
+  execute: (args: unknown, exec: unknown) => Promise<unknown>
+}
+type ScopedSource = {
+  get(name: string, scope?: unknown): ScopedTool | undefined
+  getAll(scope?: unknown): readonly ScopedTool[]
+}
 function fakeContext(): {
   ctx: never
   provided: { id: string; value: unknown }[]
-  registered: { name: string; when?: (activation: { agent: { id: string } }) => boolean }[]
+  registered: { name: string }[]
+  sources: { source: ScopedSource; disposed: boolean }[]
   sections: unknown[]
   disposers: (() => void)[]
 } {
   const provided: { id: string; value: unknown }[] = []
-  const registered: { name: string; when?: (activation: { agent: { id: string } }) => boolean }[] = []
+  const registered: { name: string }[] = []
+  const sources: { source: ScopedSource; disposed: boolean }[] = []
   const sections: unknown[] = []
   const disposers: (() => void)[] = []
   const ctx = {
     provide: (id: string, value: unknown) => { provided.push({ id, value }); return (): void => { provided.pop() } },
     tools: {
-      register: (definition: { name: string }, options?: { when?: (activation: { agent: { id: string } }) => boolean }) => {
-        registered.push({ name: definition.name, ...(options?.when === undefined ? {} : { when: options.when }) })
-        return (): void => { registered.splice(registered.findIndex(entry => entry.name === definition.name), 1) }
+      include: (source: ScopedSource): (() => void) => {
+        const row = { source, disposed: false }
+        sources.push(row)
+        for (const definition of source.getAll()) registered.push({ name: definition.name })
+        return (): void => { row.disposed = true }
       },
     },
     on: (_event: string, _listener: unknown) => { const dispose = (): void => {}; disposers.push(dispose); return dispose },
     systemPrompt: { section: (section: unknown) => { sections.push(section); return (): void => { sections.pop() } } },
   }
-  return { ctx: ctx as never, provided, registered, sections, disposers }
+  return { ctx: ctx as never, provided, registered, sources, sections, disposers }
 }
 
 describe('defineMultiAccountTasksPlugin:单账号回落', () => {
@@ -74,7 +86,7 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
   it('ctx.tasks.realm 恒 * ;工具面只注册一次且数量与账号数无关', async () => {
     const { accounts, cleanup } = tenantRootOf(['alice', 'bob'])
     try {
-      const { ctx, provided, registered } = fakeContext()
+      const { ctx, provided, registered, sources } = fakeContext()
       const plugin = defineMultiAccountTasksPlugin({
         realm: 'ignored',
         multiAccount: {
@@ -93,13 +105,28 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
       // 14 个工具名字,与 2 个账号无关(单次注册)。
       expect(registered).toHaveLength(14)
       expect(registered.filter(entry => entry.name === 'orchestrator_route')).toHaveLength(1)
-      // 分面谓词按 hub.isMasterSession:陌生会话不可见。
-      const route = registered.find(entry => entry.name === 'orchestrator_route')
-      expect(route?.when?.({ agent: { id: masterSessionId('alice') } })).toBe(true)
-      expect(route?.when?.({ agent: { id: 'subagent-1' } })).toBe(false)
-      const read = registered.find(entry => entry.name === 'orchestrator_read')
-      expect(read?.when?.({ agent: { id: 'worker-alice\u0000t-1' } })).toBe(true)
+      expect(sources).toHaveLength(1)
+      const source = sources[0]!.source
+      // 分面按 hub.isMasterSession:各账号主会话可见,陌生/worker(非 read)不可见。
+      const route = source.get('orchestrator_route', { id: masterSessionId('alice') })
+      expect(route).toBeDefined()
+      expect(source.get('orchestrator_route', { id: masterSessionId('bob') })).toBeDefined()
+      expect(source.get('orchestrator_route', { id: 'subagent-1' })).toBeUndefined()
+      expect(source.get('orchestrator_route', { id: 'worker-alice\u0000t-1' })).toBeUndefined()
+      expect(source.getAll({ id: masterSessionId('alice') })).toHaveLength(14)
+      expect(source.getAll({ id: 'subagent-1' })).toEqual([])
+      const read = source.get('orchestrator_read', { id: 'worker-alice\u0000t-1' })
+      expect(read).toBeDefined()
+      expect(source.get('orchestrator_read', { id: masterSessionId('alice') })).toBeDefined()
+      expect(source.get('orchestrator_read', { id: 'subagent-1' })).toBeUndefined()
+      // execute 失败关闭:即使绕过作用域拿到定义,陌生会话也不执行
+      await expect(read!.execute({ resource: 'ticket/t-1/files' }, { agent: { id: 'subagent-1' } }))
+        .rejects.toThrow('当前会话不可用')
+      await expect(read!.execute({ resource: 'ticket/t-1/files' }, {}))
+        .rejects.toThrow('当前会话不可用')
       dispose()
+      expect(sources[0]!.disposed).toBe(true)
+      expect(source.getAll()).toEqual([])
     } finally { cleanup() }
   })
 

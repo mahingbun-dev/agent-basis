@@ -364,18 +364,22 @@ export function mountPersonalMcp(ctx: Context, deps: PersonalMcpRuntimeDeps): Pe
 }
 
 /**
- * 生产 probe 适配器:dsh-mcp-client probeServer(不注册工具、不占用 serverName)。
+ * 生产 probe 适配器:dsh-mcp-client McpClientHost.probe(不注册工具、不占用 serverName)。
+ * rc.2 不再从根导出 probeServer;官方入口是 McpClientHost(Service)的 `.probe()`。
+ * 在 isolate('mcpClientHost') 的子作用域里创建独立 host,避免覆盖宿主/其它插件的
+ * mcpClientHost 服务(与 rc.2 browser-use-runtime 同款模式)。
  * 结果收敛为 {ok,toolCount,toolNames?,truncated?,error?};错误文本由路由层脱敏后回给调用方。
  */
 export function createMcpClientProbe(
   ctx: Context,
   options: { readonly timeoutMs?: number } = {},
 ): (config: McpResolvedTransport, signal: AbortSignal) => Promise<McpProbeOutcome> {
+  const host = new mcpClientModule.McpClientHost(ctx.isolate('mcpClientHost'))
   return async (resolved, signal) => {
     const input = personalMcpClientInput(resolved, {
       cwd: resolved.transport === 'stdio' ? resolved.cwd : undefined,
     })
-    const result = await mcpClientModule.probeServer(ctx, mcpClientModule.Config(input as never), {
+    const result = await host.probe(mcpClientModule.Config(input as never), {
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       signal,
     })
