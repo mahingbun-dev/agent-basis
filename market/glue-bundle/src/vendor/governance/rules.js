@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { GovernanceConfigError, isRecord } from "./errors.js";
 import { matchAnyGlob } from "./glob.js";
@@ -69,6 +70,10 @@ class RuleEngine {
     return rule.argsContains.some((needle) => serializedArgs.includes(needle));
   }
 }
+const RULES_REVISION = "governance-rules-v1";
+function rulesVersion(engine) {
+  return createHash("sha256").update(JSON.stringify([RULES_REVISION, stableStringify(engine.policy)])).digest("hex").slice(0, 32);
+}
 function serializeArgs(args) {
   return typeof args === "string" ? args : stableStringify(args);
 }
@@ -82,10 +87,10 @@ function validateDocument(raw, sourceLabel) {
   let def = "ask";
   if (raw["default"] !== void 0) {
     const value = raw["default"];
-    if (value === "ask" || value === "deny") {
+    if (value === "allow" || value === "ask" || value === "deny") {
       def = value;
     } else {
-      issues.push(`default \u53EA\u5141\u8BB8 'ask' | 'deny'(fail-closed),\u5F97\u5230:${JSON.stringify(value)}`);
+      issues.push(`default \u53EA\u5141\u8BB8 'allow' | 'ask' | 'deny',\u5F97\u5230:${JSON.stringify(value)}`);
     }
   }
   if (raw["rules"] === void 0) {
@@ -149,6 +154,8 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 export {
+  RULES_REVISION,
   RuleEngine,
+  rulesVersion,
   serializeArgs
 };

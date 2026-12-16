@@ -7,7 +7,7 @@ import { FileAuditSink, MemoryAuditSink } from "./sink.js";
 import { BudgetGuard as BudgetGuard2 } from "./budget.js";
 import { EgressLite as EgressLite2, DEFAULT_OUTBOUND_TOOL_GLOBS } from "./egress.js";
 import { PiiBlockedError, PiiFilter, defaultPiiPatterns } from "./pii.js";
-import { RuleEngine as RuleEngine2, serializeArgs } from "./rules.js";
+import { RULES_REVISION, RuleEngine as RuleEngine2, rulesVersion, serializeArgs } from "./rules.js";
 import { GovernanceConfigError, isRecord } from "./errors.js";
 import { globToRegExp, matchAnyGlob, matchGlob } from "./glob.js";
 import { stableStringify } from "./types.js";
@@ -49,6 +49,7 @@ export {
   MemoryAuditSink,
   PiiBlockedError,
   PiiFilter,
+  RULES_REVISION,
   RuleEngine2 as RuleEngine,
   createGovernance,
   createGovernanceFromYaml,
@@ -57,6 +58,7 @@ export {
   isRecord,
   matchAnyGlob,
   matchGlob,
+  rulesVersion,
   serializeArgs,
   stableStringify
 };
