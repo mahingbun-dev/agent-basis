@@ -27,7 +27,11 @@ import type { PiiGuard } from './pii.ts'
 import { MEMORY_BEHAVIOR_HEADER } from './index-builder.ts'
 import type {
   EntityRecord, EntityWriteInput, EntityWriteResult,
+  MemoryControlInput, MemoryControlInstruction,
 } from './entity-store.ts'
+import type {
+  MemoryAdmissionDecision, PendingReviewDigest, PendingReviewGroup,
+} from './governance.ts'
 import type { CorrectionAuditEntry, DomainResolveAuditEntry } from './audit.ts'
 import type { MemoryIndexOptions, MemoryIndexResult } from './index-builder.ts'
 import type { NoteWriteResult } from './notes.ts'
@@ -84,6 +88,37 @@ export function createDeniedMemory(reason = '账号解析失败'): Memory {
     },
     listForReview(): readonly EntityRecord[] {
       return []
+    },
+    pendingReviewGroups(): readonly PendingReviewGroup[] {
+      return []
+    },
+    pendingReviewDigest(): PendingReviewDigest {
+      return { total: 0, byPriority: { P0: 0, P1: 0, P2: 0 }, oldestUpdatedAt: null, oldestAgeDays: 0, groups: [] }
+    },
+    expireDue(): { readonly archivedPending: number; readonly expiredProvisional: number } {
+      return { archivedPending: 0, expiredProvisional: 0 }
+    },
+    releaseDeferred(): number {
+      return 0
+    },
+    recordControl(_input: MemoryControlInput): MemoryControlInstruction {
+      throw denied
+    },
+    listControls(): readonly MemoryControlInstruction[] {
+      return []
+    },
+    isIncognito(): boolean {
+      return false
+    },
+    isWithheld(): boolean {
+      return false
+    },
+    previewAdmission(_input: EntityWriteInput): MemoryAdmissionDecision {
+      return {
+        route: 'L2', persist: false, trustStatus: 'candidate', reviewState: 'pending',
+        trustLevel: 'agent_tool', priority: null, reasonCode: 'account_denied',
+        reason: '账号解析失败，不落库',
+      }
     },
     touch(): number {
       return 0
