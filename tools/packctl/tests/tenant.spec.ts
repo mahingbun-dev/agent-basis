@@ -58,13 +58,20 @@ describe('packctl tenant-scan 铁律', () => {
     expect(tenantScan(dir)).toHaveLength(0)
   })
 
-  it('T2 公共面豁免:仅 brand + /manifest.webmanifest + exact 精确放行', () => {
+  it('T2 公共面豁免:brand + 已登记路径(/manifest.webmanifest、/eterna-brand/icon.svg)+ exact 精确放行', () => {
     // 跨行书写(真实形态):register 与 path 分处两行,靠调用块聚合识别
     makeRepo(dir, 'brand', 'index.ts', [
       'disposers.push(webServer.register({',
       "  kind: 'exact',",
       "  path: '/manifest.webmanifest',",
       '  resource: createManifestResource(file),',
+      '}))',
+    ].join('\n'))
+    makeRepo(dir, 'brand', 'favicon.ts', [
+      'disposers.push(webServer.register({',
+      "  kind: 'exact',",
+      "  path: '/eterna-brand/icon.svg',",
+      '  resource: request => Promise.resolve(faviconResponse(request)),',
       '}))',
     ].join('\n'))
     expect(tenantScan(dir)).toHaveLength(0)

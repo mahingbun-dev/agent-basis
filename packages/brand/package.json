@@ -1,6 +1,6 @@
 {
   "name": "@eterna/brand",
-  "description": "品牌层(恒灵·EternaAgent,域 eternity-electricity.cn)。Host 面:webServer.tapIndex 改写 index.html 的 <title>/apple 短名与文案; /manifest.webmanifest 同路径匿名路由接替(改写 name/short_name); system-prompt/assemble 瀑布改写模型身份句与运行时上下文; creation-skills 品牌技能 fork(packages/brand/skills)。客户端面(WP2.4): 占用官方槽位 sidebar.brand.mark/sidebar.brand.name 与 conversation.hero.frame/conversation.hero.brand.mark(与 ui-brand-official 同契约,产品 profile 维持 official 行 disabled); hero 样式按 D14 自注入 <style>; 仅保留 document.title 写入守卫(官方 ui-layout 将 DSH_CLIENT_TITLE 构建期固化为字面量,slot 无标题席位), 已移除 DOM 文本/鲸鱼观察器、favicon 换装与 locale 覆写。零上游改动,升级安全。装载:@eterna/panel 同款双面配方(insert 行 + dsh.client 声明)。",
+  "description": "品牌层(恒灵·EternaAgent,域 eternity-electricity.cn)。Host 面:webServer.tapIndex 改写 index.html 的 <title>/apple 短名/favicon 链接与文案; /manifest.webmanifest 与 /eterna-brand/icon.svg 同路径匿名路由接替(品牌 manifest/恒灵 favicon); system-prompt/assemble 瀑布改写模型身份句与运行时上下文; creation-skills 品牌技能 fork(packages/brand/skills)。客户端面(WP2.4): 占用官方槽位 sidebar.brand.mark/sidebar.brand.name 与 conversation.hero.frame/conversation.hero.brand.mark(与 ui-brand-official 同契约,产品 profile 维持 official 行 disabled); hero 样式按 D14 自注入 <style>; 仅保留 document.title 写入守卫(官方 ui-layout 将 DSH_CLIENT_TITLE 构建期固化为字面量,slot 无标题席位), 已移除 DOM 文本/鲸鱼观察器、favicon 换装与 locale 覆写。零上游改动,升级安全。装载:@eterna/panel 同款双面配方(insert 行 + dsh.client 声明)。",
   "version": "0.0.1",
   "private": true,
   "type": "module",

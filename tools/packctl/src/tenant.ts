@@ -65,6 +65,12 @@ const PUBLIC_SURFACE_ROUTES: readonly { readonly pkg: string; readonly path: str
     // 非 index 文件无任何 transform 钩子),故只能以同路径 exact 路由接替做
     // 品牌化改写。内容为站点名/图标引用,不含任何用户或租户数据。
   },
+  {
+    pkg: 'brand',
+    path: '/eterna-brand/icon.svg',
+    // 品牌 favicon:index.html 服务端首屏直出引用(标签恢复不等客户端 JS);
+    // 静态资源对任何访问者字节等价,无租户数据、只读 GET/HEAD、不涉鉴权。
+  },
 ]
 
 
