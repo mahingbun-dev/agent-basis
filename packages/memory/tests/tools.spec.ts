@@ -587,7 +587,7 @@ describe('M-M1 T2:review_state 写入口判定(非模型参数,统一在 writeEn
     expect((await memory.search('待审', { includeNotes: false })).filter(hit => hit.kind === 'entity')).toHaveLength(1)
   })
 
-  it('domain+episodic → approved(静默档);高置信 domain+semantic 自动生效;低置信仍待审', async () => {
+  it('domain+episodic → approved(静默档);domain+semantic → pending', async () => {
     await tool('memory_write').execute(
       { subject: 'domain:deploy', key: 'epi', content: '本次会话完成蓝绿发布演练', kind: 'episodic' }, fakeExec,
     )
@@ -595,11 +595,7 @@ describe('M-M1 T2:review_state 写入口判定(非模型参数,统一在 writeEn
     await tool('memory_write').execute(
       { subject: 'domain:deploy', key: 'sem', content: '部署窗口固定在周四凌晨两点', kind: 'semantic' }, fakeExec,
     )
-    expect(memory.readEntity('domain:deploy', 'sem')?.reviewState).toBe('approved')
-    await tool('memory_write').execute(
-      { subject: 'domain:ops', key: 'low-conf', content: '据说周三可能做一次演练', kind: 'semantic', confidence: 0.4 }, fakeExec,
-    )
-    expect(memory.readEntity('domain:ops', 'low-conf')?.reviewState).toBe('pending')
+    expect(memory.readEntity('domain:deploy', 'sem')?.reviewState).toBe('pending')
   })
 
   it('source=compaction 强制 pending(即使携带 reviewState=approved 也不生效)', () => {

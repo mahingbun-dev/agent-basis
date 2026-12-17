@@ -104,17 +104,13 @@ describe('resolveWriteReviewState 写入策略档位映射(19 号 §3-T2.5 + T12
     expect(resolveWriteReviewState(compaction, 'explicit-only')).toBe('pending')
   })
 
-  it('自动+审批档(缺省/undefined):高置信主题事实自动生效;画像/低置信/摘要待审', () => {
+  it('自动+审批档(缺省/undefined):现行分级规则不变', () => {
     expect(resolveWriteReviewState(userSemantic, 'auto-review')).toBe('pending')
     expect(resolveWriteReviewState(domainEpisodic, 'auto-review')).toBe('approved')
-    // 缺省 confidence=0.8 ≥ 0.75:主题事实/做法自动生效,不再堆积审批队列
-    expect(resolveWriteReviewState(domainSemantic, 'auto-review')).toBe('approved')
-    expect(resolveWriteReviewState({ ...domainSemantic, confidence: 0.75 }, 'auto-review')).toBe('approved')
-    expect(resolveWriteReviewState({ ...domainSemantic, confidence: 0.5 }, 'auto-review')).toBe('pending')
-    expect(resolveWriteReviewState({ ...domainSemantic, kind: 'procedural', confidence: 0.4 }, 'auto-review')).toBe('pending')
+    expect(resolveWriteReviewState(domainSemantic, 'auto-review')).toBe('pending')
     expect(resolveWriteReviewState(explicit, 'auto-review')).toBe('approved')
     expect(resolveWriteReviewState(compaction, 'auto-review')).toBe('pending')
-    // 缺席档位 = 缺省档(auto-review)
+    // 缺席档位 = 现行规则(既有调用面零改动)
     expect(resolveWriteReviewState(userSemantic)).toBe('pending')
     expect(resolveWriteReviewState(domainEpisodic)).toBe('approved')
   })

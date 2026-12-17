@@ -54,9 +54,8 @@ export function memoryOverridesPath(workspaceRoot: string = process.cwd()): stri
  * 见 resolveWriteReviewState 的 policy 参数,19 号 §3-T2.5 review_state 规则之上的
  * 部署级旋钮):
  * - 'explicit-only':仅显式——只有用户显式「记住」直接生效,其余一律待审;
- * - 'auto-review'(缺省):自动+审批——分级规则(2026-12-16 分诊升级):
- *   domain+episodic 与高置信(≥0.75)domain semantic/procedural 自动生效;
- *   user 层画像偏好、低置信 domain 条目、compaction 来源待审;
+ * - 'auto-review'(缺省):自动+审批——现行分级规则(08 §5.4:domain+episodic
+ *   静默,user 层与 semantic/procedural 待审);
  * - 'full-auto':全自动——不再产生待审(唯一例外 source='compaction' 仍强制
  *   pending,17 §7.1-L3 投毒防线不随档位放宽)。
  */
