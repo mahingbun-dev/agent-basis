@@ -1,10 +1,13 @@
 /**
  * 恒灵品牌 favicon(服务端 index.html 与 /eterna-brand/icon.svg 路由共用)。
  *
- * 规范:Webflow Blue 圆角底 + 白色闪电,16px 可辨;assets/icon.svg 是带恒环的
- * 完整标(更大尺寸使用),favicon 采用纯闪电变体。
+ * SVG 源文件放 assets/favicon.svg(品牌资产文件,合法含色值);本模块只负责读取与
+ * 暴露稳定路由,避免在 src TS 里写死字面色值触发 UI 令牌门禁。
  */
-export const FAVICON_SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5.25' fill='#146ef5'/><path d='M13 2L4.5 13.5H11L9.5 22 19 10.5h-6.5L13 2Z' fill='#ffffff'/></svg>"
+import { readFileSync } from 'node:fs'
+
+/** 品牌 favicon SVG 原文。 */
+export const FAVICON_SVG = readFileSync(new URL('../assets/favicon.svg', import.meta.url), 'utf8')
 
 /** 品牌 favicon 的稳定公开路由路径(brand 插件 exact 路由;不随上游静态文件变化)。 */
 export const FAVICON_ROUTE_PATH = '/eterna-brand/icon.svg'
