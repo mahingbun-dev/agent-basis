@@ -1,7 +1,7 @@
 {
   "version": "0.3.0-rc.2",
   "releasedAt": "2026-12-17",
-  "announce": false,
+  "announce": true,
   "theme": "内核升级，体验延续",
   "summary": "底层运行内核升级到新版本，会话、记忆、插件与工具调用保持连贯；历史会话、个人设置与记忆会自动继承，无需手动迁移。",
   "highlights": [
