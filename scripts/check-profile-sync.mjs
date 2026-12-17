@@ -696,6 +696,35 @@ function expectInertSessionQuery(text, rel, id, failures) {
   if (hasLine(block, /^\s+disabled:\s*true\s*$/)) failures.push(`${rel}: ${id} 不得整行禁用（保留精确读取，仅 openAt: never 关 FTS）`)
 }
 
+/** WP3.2/D13（2026-12-17）：web/super 根查询服务启用按需 FTS + access 账号作用域包装；
+ *  session-search bundle 的隔离组副本（第二 provider + 重复工具行）必须整行禁用，
+ *  五只读工具改由根 eterna-session-query insert 行挂载。 */
+function expectScopedSessionQuery(text, rel, failures) {
+  const blocks = topRowBlocks(text, 'session-query-sqlite')
+  if (blocks.length !== 1) {
+    failures.push(`${rel}: session-query-sqlite 顶层行数=${blocks.length}（WP3.2/D13 应显式配置 1 行 openAt: first-search）`)
+  } else {
+    const block = blocks[0]
+    if (!hasLine(block, /^\s+openAt:\s*first-search\s*$/)) failures.push(`${rel}: session-query-sqlite 须显式 openAt: first-search（D13 已启用账号隔离包装）`)
+    if (!hasLine(block, /^\s+path:\s*['"]?:memory:['"]?\s*$/)) failures.push(`${rel}: session-query-sqlite 须显式 path: ':memory:'`)
+    if (hasLine(block, /^\s+disabled:\s*true\s*$/)) failures.push(`${rel}: session-query-sqlite 不得整行禁用（根服务承载精确读取与 FTS）`)
+  }
+  for (const id of ['optional-session-query-sqlite', 'optional-tool-session-query']) {
+    expectDisabledTopRow(text, rel, id, failures, 'WP3.2/D13 隔离组副本会绕开账号作用域包装')
+  }
+  const mounts = allRowBlocks(text, 'eterna-session-query')
+  if (mounts.length !== 1) {
+    failures.push(`${rel}: eterna-session-query 挂载行数=${mounts.length}（WP3.2/D13 应恰 1 行 insert）`)
+    return
+  }
+  const entry = mounts[0]
+  if (entry.indent === 0) failures.push(`${rel}: eterna-session-query 须为 insert 挂载行（非顶层覆写）`)
+  if (!hasLine(entry.block, /^\s+name:\s*['"]@deepseek-ai\/dsh-tool-session-query['"]\s*$/)) {
+    failures.push(`${rel}: eterna-session-query 挂载行缺成对 name: '@deepseek-ai/dsh-tool-session-query'`)
+  }
+  if (hasLine(entry.block, /^\s+disabled:\s*true\s*$/)) failures.push(`${rel}: eterna-session-query 挂载行不得禁用`)
+}
+
 function expectAgentTeamDefaultOff(text, rel, id, failures) {
   const blocks = topRowBlocks(text, id)
   if (blocks.length !== 1) {
@@ -735,20 +764,30 @@ function collectWp32ConfigFiles(root) {
   return results.sort()
 }
 
-/** WP3.2：所有产品 profile/模板/包补丁不得启用 SQLite 会话持久化；FTS 仅 openAt: never（D13）。 */
+/** WP3.2：所有产品 profile/模板/包补丁不得启用 SQLite 会话持久化；FTS 仅 embed/ACP 保持
+ *  openAt: never，web/super 根会话检索仅允许 openAt: first-search（D13 账号作用域包装）。 */
 function checkWp32SessionStorageBoundary(root, failures) {
   for (const rel of collectWp32ConfigFiles(root)) {
     const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/)
+    let topId
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim()
       if (trimmed === '' || trimmed.startsWith('#')) continue
       const active = lines[i].replace(/\s+#.*$/u, '')
+      const topRow = /^- id:\s*(\S+)\s*$/u.exec(active)
+      if (topRow !== null) topId = topRow[1]
+      else if (/^- /.test(active)) topId = undefined
       if (WP32_PERSISTENCE_RE.test(active)) {
         failures.push(`${rel}:${i + 1}: 不得启用 SQLite 会话持久化（产品默认 JSONL，WP3.2/D13）`)
       }
       const openAt = /^\s+openAt:\s*(.*?)\s*$/u.exec(active)
       if (openAt !== null && openAt[1] !== 'never') {
-        failures.push(`${rel}:${i + 1}: openAt 仅允许 never（D13 默认关闭 FTS；当前=${openAt[1]}）`)
+        const scopedFirstSearch = WEB_SUPER_POLICY_FILES.includes(rel)
+          && topId === 'session-query-sqlite'
+          && openAt[1] === 'first-search'
+        if (!scopedFirstSearch) {
+          failures.push(`${rel}:${i + 1}: openAt 仅允许 never（web/super 根 session-query-sqlite 可 first-search；当前=${openAt[1]}）`)
+        }
       }
     }
   }
@@ -868,11 +907,9 @@ function policyChecks(root) {
       if (!hasLine(block, /^\s+disabled:\s*false\s*$/)) failures.push(`${rel}: mcp-manager 须显式 disabled: false`)
       if (!hasLine(block, /^\s+servers:\s*\{\}\s*$/)) failures.push(`${rel}: mcp-manager 须显式 config.servers: {}`)
     }
-    // session-query-sqlite（base/web-app）与 optional-session-query-sqlite（session-search
-    // bundle 覆盖为 openAt: first-search）：均显式 openAt: never（D13 默认关闭 FTS）。
-    for (const id of ['session-query-sqlite', 'optional-session-query-sqlite']) {
-      expectInertSessionQuery(text, rel, id, failures)
-    }
+    // WP3.2/D13：根 session-query-sqlite 启用 first-search（由 access 账号作用域包装兜底），
+    // session-search bundle 的隔离组副本整行禁用，工具行改由根 eterna-session-query 挂载。
+    expectScopedSessionQuery(text, rel, failures)
     // agent-team：rc.2 schema defaultEnabled 默认 false 已确认，显式钉死。
     expectAgentTeamDefaultOff(text, rel, 'agent-team', failures)
     // D10 实验能力：liveshare / timeline 不得被引入默认 profile 行。
@@ -2017,7 +2054,7 @@ function main() {
   const policyFailures = policyChecks(args.root)
   console.log('\n=== 策略断言（WP1.3 产品定制重放 + WP1.4 默认行与多租户收口 + WP1.6 旧行迁移/包快照 + WP1.7 bundle 退役 + WP1.10 LLM off/compat 语义 + WP2.1 compaction 官方组合 + WP2.4 品牌槽位 + WP2.5 mobile 官方化 + WP2.8 D10 IM 边界 + WP2.9 D9 schedule/presence/prompt-studio 写回边界 + WP2.11 D8 cache-guard 冻结/升级门禁排除 + WP3.2 D13 会话存储默认 JSONL/FTS 关闭边界 + WP3.4 跨会话官方能力禁用/缺席边界）===')
   if (policyFailures.length === 0) {
-    console.log('  PASS：tool-fs 全部显式 applyPatch:false；WP1.6 七份配置旧行/旧包名清零且 tool-document 行块 id+包名逐块成对、dsh-doc packages.md 为 rc.2 快照；WP1.7 docker/profile/package.json 为 rc.2 五项默认 bundle 集（chat-import 已移除）；preset 策略与 session-log 收敛；§5.4 高风险默认行显式禁用/隔离/断言、session-query-sqlite openAt:never、agent-team 默认关；WP1.10 四 provider schema 形状/off 语义/GLM 强制思考/opendesign 实测矩阵/ACP mimo/embed MIMO_API_KEY 全部符合；WP2.1 compaction 官方组合行名与 embed 沿用 base 官方行全部符合；WP2.4 ui-brand-official 四工件显式禁用 + eterna-brand 挂载行在位；WP2.5 ui-responsive 四工件未禁用 + eterna-mobile 挂载行在位；WP2.8 D10 官方实验 IM 行/bundle 零引入默认 profile；WP2.9/D9 schedule/ui-schedule/session-reference/tool-session-control 四工件顶层显式禁用、无裸 session_send_message、presence/prompt-studio/tasks 挂载与 flag 合法（含 legacy|official-prefix、legacy|config-editor、scheduleSource 默认 off）；WP2.11/D8 cache-guard 保留源码并标注 frozen（D8/2026-12-16/upgradeGate excluded，lockfile importer 与 tier1 保留）、零 profile/组合/清单依赖/源码运行时引用（仅 compaction e2e 测试面相对路径结构导入）、root verify 全量不回归且 verify:upgrade-gate 与 CI upgrade-gate job 排除 @eterna/cache-guard；WP3.2/D13 全部产品 profile/模板/包补丁不启用 session-persistence-sqlite、openAt 仅 never，docker/profile 默认 bundle/依赖零 SQLite 会话持久化；WP3.4 全部 7 份产品 profile/模板/包补丁跨会话行（session-reference/tool-session-control）顶层 disabled:true 或（embed/ACP）缺席，非 web/super 文件无裸 session_send_message、无 scope=same-account 假隔离。')
+    console.log('  PASS：tool-fs 全部显式 applyPatch:false；WP1.6 七份配置旧行/旧包名清零且 tool-document 行块 id+包名逐块成对、dsh-doc packages.md 为 rc.2 快照；WP1.7 docker/profile/package.json 为 rc.2 五项默认 bundle 集（chat-import 已移除）；preset 策略与 session-log 收敛；§5.4 高风险默认行显式禁用/隔离/断言、web/super 根 session-query-sqlite 仅 first-search（账号作用域包装）而 embed/ACP openAt:never、agent-team 默认关；WP1.10 四 provider schema 形状/off 语义/GLM 强制思考/opendesign 实测矩阵/ACP mimo/embed MIMO_API_KEY 全部符合；WP2.1 compaction 官方组合行名与 embed 沿用 base 官方行全部符合；WP2.4 ui-brand-official 四工件显式禁用 + eterna-brand 挂载行在位；WP2.5 ui-responsive 四工件未禁用 + eterna-mobile 挂载行在位；WP2.8 D10 官方实验 IM 行/bundle 零引入默认 profile；WP2.9/D9 schedule/ui-schedule/session-reference/tool-session-control 四工件顶层显式禁用、无裸 session_send_message、presence/prompt-studio/tasks 挂载与 flag 合法（含 legacy|official-prefix、legacy|config-editor、scheduleSource 默认 off）；WP2.11/D8 cache-guard 保留源码并标注 frozen（D8/2026-12-16/upgradeGate excluded，lockfile importer 与 tier1 保留）、零 profile/组合/清单依赖/源码运行时引用（仅 compaction e2e 测试面相对路径结构导入）、root verify 全量不回归且 verify:upgrade-gate 与 CI upgrade-gate job 排除 @eterna/cache-guard；WP3.2/D13 全部产品 profile/模板/包补丁不启用 session-persistence-sqlite；web/super 根 session-query-sqlite 仅 openAt: first-search（access 账号作用域包装隔离）且隔离组副本 optional-session-query-sqlite/optional-tool-session-query 禁用 + eterna-session-query 根工具行在位，embed/ACP 仍 openAt: never；docker/profile 默认 bundle/依赖零 SQLite 会话持久化；WP3.4 全部 7 份产品 profile/模板/包补丁跨会话行（session-reference/tool-session-control）顶层 disabled:true 或（embed/ACP）缺席，非 web/super 文件无裸 session_send_message、无 scope=same-account 假隔离。')
   } else {
     console.log(`  FAIL（${policyFailures.length} 项）`)
     for (const failure of policyFailures) console.log(`  - ${failure}`)

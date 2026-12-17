@@ -35,6 +35,7 @@ import { ApprovalFlow, ensureApprovalSchema } from './approvals.ts'
 import type { AccessAuditEvent, AuditReflect } from './audit.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore } from './store.ts'
+import { runWithSessionSearchUser } from './session-search-scope.ts'
 
 /** 守卫消费的 connection.fetch 注册面(结构子集,register 返回 async disposer)。 */
 export interface TenantFetchRegistry {
@@ -561,6 +562,24 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
             return deniedFrame(rpcId, hint)
           }
         }
+      }
+      // WP3.2/D13:会话搜索在账号作用域内调用(包装层强制注入归属 id 过滤);响应
+      // 再按归属账本裁剪兜底(包装缺席/上游漂移时也不会漏出他人会话)。
+      if (name === 'search') {
+        const value = await runWithSessionSearchUser(
+          ctx.userId,
+          () => callService(sc, name, request0 ?? args, signal),
+        )
+        const allowed = new Set(deps.store.sessionIdsAccessibleBy(ctx.userId))
+        const shape = value as { items?: unknown } | undefined
+        if (Array.isArray(shape?.items)) {
+          const items = shape.items.filter((item) => {
+            const sessionId = (item as { sessionId?: unknown } | null)?.sessionId
+            return typeof sessionId === 'string' && allowed.has(sessionId)
+          })
+          return okFrame(rpcId, { ...(value as Record<string, unknown>), items })
+        }
+        return okFrame(rpcId, value)
       }
       const value = await callService(sc, name, request0 ?? args, signal)
       return okFrame(rpcId, value)

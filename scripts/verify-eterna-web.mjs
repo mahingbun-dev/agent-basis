@@ -71,10 +71,10 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
 // 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
 // 2026-11-30 多模态生成 +3 行(eterna-imagegen 挂载行 + preset-image-gen + preset-video-gen)。
-const EXPECTED_HOST_ENTRIES = 268
-const EXPECTED_TEMPLATE_BLOCKS = 67
+const EXPECTED_HOST_ENTRIES = 269
+const EXPECTED_TEMPLATE_BLOCKS = 68
 const EXPECTED_TEMPLATE_INSERTS = 3
-const EXPECTED_TEMPLATE_OVERRIDES = 64
+const EXPECTED_TEMPLATE_OVERRIDES = 65
 /** group:true 的行不进 inventory（如 web-app/cua.patch.yml 的 cua-runtime），无法按 entryId 断言。 */
 const GROUP_OVERRIDE_ROWS = new Set(['cua-runtime'])
 /** T36 固定产品客户端包（super 全挂、web 少 workbench：按本形态实际挂载取子集）。 */
@@ -134,6 +134,8 @@ const HOST_KEPT_ROWS = [
   'ptc-runtime', 'workflow-ptc', 'tool-workflow',
   // skill / title / query
   'skill', 'session-title', 'session-title-llm', 'session-query-sqlite',
+  // WP3.2/D13 根会话检索工具行（session-search bundle 隔离组副本已禁用；五只读工具）
+  'eterna-session-query',
   // Web 网关与传输
   'typert', 'typert-loader', 'typert-gateway', 'remote-access', 'timer',
   'webserver', 'web-runtime', 'web-startup', 'connection', 'modules', 'plugin-inventory',
@@ -251,6 +253,18 @@ if (mcpClientCandidates.length === 0) {
 }
 const mcpClientDir = join(pnpmDir, mcpClientCandidates[0], 'node_modules', '@deepseek-ai', 'dsh-mcp-client')
 symlinkSync(mcpClientDir, join(profileNodeModules, 'dsh-mcp-client'), 'dir')
+// WP3.2/D13 会话检索工具（eterna-session-query 行 name 引用）：与 dsh-mcp-client 同口径，
+// 从 pnpm store 解析同版包并 symlink 进 profile node_modules；缺链时该行静默不激活。
+const sessionQueryToolPrefix = `@deepseek-ai+dsh-tool-session-query@${TARGET_DSH_VERSION}`
+const sessionQueryToolCandidates = existsSync(pnpmDir)
+  ? readdirSync(pnpmDir).filter((dir) => dir === sessionQueryToolPrefix || dir.startsWith(`${sessionQueryToolPrefix}_`))
+  : []
+if (sessionQueryToolCandidates.length === 0) {
+  console.error(`verify-eterna-web: @deepseek-ai/dsh-tool-session-query@${TARGET_DSH_VERSION} 未安装——eterna-session-query 条目无法解析`)
+  process.exit(1)
+}
+const sessionQueryToolDir = join(pnpmDir, sessionQueryToolCandidates[0], 'node_modules', '@deepseek-ai', 'dsh-tool-session-query')
+symlinkSync(sessionQueryToolDir, join(profileNodeModules, 'dsh-tool-session-query'), 'dir')
 // 提示词工作室（T1.2 生产挂载）：insert 行 name 解析 '@eterna/prompt-studio' 经
 // profile node_modules（Loader + client-modules 两个消费方都只按 node_modules 解析，
 // 不读 profile 依赖表——t7-smoke.mjs ensurePluginInstalled 同款 symlink 终态；

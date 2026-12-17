@@ -179,6 +179,8 @@ RUN set -eu; \
     test -f "$DSH_PKG/node_modules/@deepseek-ai/dsh-mcp-client/package.json" || { echo "[build] FATAL dsh-mcp-client 不在 $DSH_PKG/node_modules/@deepseek-ai/"; exit 1; }; \
     test -d "$DSH_PKG/node_modules/@deepseek-ai/dsh-acp-app" || { echo "[build] FATAL dsh-acp-app 缺失(ACP profile 不可 boot)"; exit 1; }; \
     node -e 'const root = process.argv[1]; const kernel = require(root + "/package.json").version; const mcp = require(root + "/node_modules/@deepseek-ai/dsh-mcp-client/package.json").version; if (kernel !== mcp) { console.error("[build] FATAL mcp-client " + mcp + " != dsh " + kernel); process.exit(1); } console.log("[build] mcp-client " + mcp + " == dsh " + kernel)' "$DSH_PKG"; \
+    test -f "$DSH_PKG/node_modules/@deepseek-ai/dsh-tool-session-query/package.json" || { echo "[build] FATAL dsh-tool-session-query 不在 $DSH_PKG/node_modules/@deepseek-ai/"; exit 1; }; \
+    node -e 'const root = process.argv[1]; const kernel = require(root + "/package.json").version; const sq = require(root + "/node_modules/@deepseek-ai/dsh-tool-session-query/package.json").version; if (kernel !== sq) { console.error("[build] FATAL tool-session-query " + sq + " != dsh " + kernel); process.exit(1); } console.log("[build] tool-session-query " + sq + " == dsh " + kernel)' "$DSH_PKG"; \
     command -v flock >/dev/null || { echo "[build] FATAL flock 缺失(entrypoint 渲染锁)"; exit 1; }; \
     PYTHONDONTWRITEBYTECODE=1 python3 -c 'import docx, openpyxl, pptx; print("[build] python-docx/openpyxl/python-pptx OK")'; \
     fc-list | grep -qi 'Noto Sans CJK' || { echo "[build] FATAL Noto Sans CJK 字体缺失"; exit 1; }; \
