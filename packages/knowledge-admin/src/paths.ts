@@ -25,6 +25,8 @@ export const GLOBAL_ACCOUNT = '*'
 /** 分库内的 wiki 目录名与索引相对路径(glue knowledge-plugin 同款字面量)。 */
 export const ACCOUNT_WIKI_DIRNAME = 'knowledge.wiki'
 export const ACCOUNT_DB_RELPATH = join('.eterna', 'knowledge.sqlite3')
+/** 文档库(原始文档)只读库相对账号根目录的位置:个人插件 knowledge-reader 的 data 目录。 */
+export const RAW_DOCS_DB_RELPATH = join('plugins', 'knowledge-reader', 'data', 'knowledge.db')
 
 /** 路径解析配置(全部可由宿主配置覆盖;与 glue KnowledgeRoutingConfig 形态同款)。 */
 export interface KnowledgeAdminPathsConfig {
@@ -111,6 +113,19 @@ export function accountIsOpen(config: KnowledgeAdminPathsConfig, account: string
   if (resolved === undefined) return false
   if (resolved.global) return true
   return existsSync(resolved.home)
+}
+
+/**
+ * 文档库(原始文档)只读库路径:严格落在 `<tenantRoot>/<account>/` 之下。
+ *
+ * - 账号名必须过白名单(防路径穿越);
+ * - 全局库哨兵 `*` 没有原始文档库(原始文档按账号物理隔离)→ undefined,
+ *   调用方按"请选择具体账号"处理,绝不回退到任何其他账号的库。
+ */
+export function resolveRawDocsDbPath(config: KnowledgeAdminPathsConfig, account: string): string | undefined {
+  if (account === GLOBAL_ACCOUNT) return undefined
+  if (!isValidAccountName(account)) return undefined
+  return join(resolveTenantRoot(config), account, RAW_DOCS_DB_RELPATH)
 }
 
 /**

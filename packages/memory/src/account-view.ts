@@ -50,6 +50,16 @@ export interface MemoryAccountView {
     /** 域键(domain 层;无/null 为 user 层)。 */
     readonly domainKey: string | null
     readonly createdAt: number
+    /** 待审优先级(PRD 路线 A:P0 安全/冲突/摘要,P1 画像,P2 域事实;旧宿主/null=未分级)。 */
+    readonly reviewPriority: 'P0' | 'P1' | 'P2' | null
+    /** 信任状态(candidate/provisional/...;旧宿主/null)。 */
+    readonly trustStatus: string | null
+    /** 路由/待审原因码(旧宿主/null)。 */
+    readonly reasonCode: string | null
+    /** 待审过期时刻(epoch ms;旧宿主/null)。 */
+    readonly expiresAt: number | null
+    /** 证据引文(逐字摘录;旧宿主/null)。 */
+    readonly evidenceQuote: string | null
   }[]
   readonly portrait: {
     readonly available: boolean
@@ -160,15 +170,29 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
           })
         }
       }
-      // 待审队列(T9;updated_at 降序 ≤200——2026-12-16 提高窗体以支持批量
-      // 审批/全选;队列已由 Memory.prunePending 设上限 50,200 覆盖存量积压)。
-      pendingCount = countOr(db, "SELECT COUNT(*) AS c FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL") ?? 0
-      for (const row of db.prepare(
-        'SELECT id, subject, key, content, summary, source, origin_session_id, updated_at,'
+      // 待审队列(≤200,支持多选/全选批量审批)。与 PRD 路线 A 治理同口径:
+      // 只列活跃待审(排除已过期/已归档/暂缓未到期/已过 TTL),按优先级 P0→P2
+      // 再 updated_at 降序;旧库无治理列时回落基础查询(兼容旧 schema)。
+      const columns = tableColumnsOf(db, 'memory_entity')
+      const hasGovernance = hasPendingGovernanceColumns(columns)
+      const pendingFilter = activePendingWhere(hasGovernance, Date.now())
+      pendingCount = countOrParams(
+        db,
+        `SELECT COUNT(*) AS c FROM memory_entity WHERE ${pendingFilter.sql}`,
+        pendingFilter.params,
+      ) ?? 0
+      const baseSelect = 'id, subject, key, content, summary, source, origin_session_id, updated_at,'
         + ' scope, kind, confidence, domain_key, created_at'
-        + " FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL"
-        + ' ORDER BY updated_at DESC, id DESC LIMIT 200',
-      ).all() as unknown[]) {
+      const governanceSelect = hasGovernance
+        ? ', review_priority, trust_status, reason_code, expires_at, evidence_quote'
+        : ''
+      const pendingOrder = hasGovernance
+        ? " ORDER BY CASE review_priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END,"
+          + ' updated_at DESC, id DESC LIMIT 200'
+        : ' ORDER BY updated_at DESC, id DESC LIMIT 200'
+      for (const row of db.prepare(
+        `SELECT ${baseSelect}${governanceSelect} FROM memory_entity WHERE ${pendingFilter.sql}${pendingOrder}`,
+      ).all(...pendingFilter.params) as unknown[]) {
         const record = row as {
           id?: unknown
           subject?: unknown
@@ -183,9 +207,18 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
           confidence?: unknown
           domain_key?: unknown
           created_at?: unknown
+          review_priority?: unknown
+          trust_status?: unknown
+          reason_code?: unknown
+          expires_at?: unknown
+          evidence_quote?: unknown
         }
         if (typeof record.id === 'number' && typeof record.subject === 'string' && typeof record.key === 'string'
           && typeof record.content === 'string' && typeof record.updated_at === 'number') {
+          const priority: 'P0' | 'P1' | 'P2' | null =
+            record.review_priority === 'P0' || record.review_priority === 'P1' || record.review_priority === 'P2'
+              ? record.review_priority
+              : null
           pending.push({
             id: record.id,
             subject: record.subject,
@@ -200,6 +233,11 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
             confidence: typeof record.confidence === 'number' ? record.confidence : 0.8,
             domainKey: typeof record.domain_key === 'string' ? record.domain_key : null,
             createdAt: typeof record.created_at === 'number' ? record.created_at : record.updated_at,
+            reviewPriority: priority,
+            trustStatus: typeof record.trust_status === 'string' ? record.trust_status : null,
+            reasonCode: typeof record.reason_code === 'string' ? record.reason_code : null,
+            expiresAt: typeof record.expires_at === 'number' ? record.expires_at : null,
+            evidenceQuote: typeof record.evidence_quote === 'string' ? record.evidence_quote : null,
           })
         }
       }
@@ -227,11 +265,50 @@ export function buildMemoryAccountView(dbPath: string): MemoryAccountView {
 }
 
 function countOr(db: DatabaseSync, sql: string): number | undefined {
+  return countOrParams(db, sql, [])
+}
+
+function countOrParams(db: DatabaseSync, sql: string, params: ReadonlyArray<number | string>): number | undefined {
   try {
-    const row = db.prepare(sql).get() as { c?: unknown } | undefined
+    const row = db.prepare(sql).get(...params) as { c?: unknown } | undefined
     return typeof row?.c === 'number' ? row.c : undefined
   } catch {
     return undefined
+  }
+}
+
+/** 表的列名集合(旧库兼容探测;表不存在返回空集)。 */
+function tableColumnsOf(db: DatabaseSync, table: string): Set<string> {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown[]
+    const names = new Set<string>()
+    for (const row of rows) {
+      const record = row as { name?: unknown }
+      if (typeof record.name === 'string') names.add(record.name)
+    }
+    return names
+  } catch {
+    return new Set()
+  }
+}
+
+const PENDING_GOVERNANCE_COLUMNS = [
+  'trust_status', 'deferred_until', 'review_priority', 'expires_at', 'evidence_quote', 'reason_code',
+] as const
+
+function hasPendingGovernanceColumns(columns: ReadonlySet<string>): boolean {
+  return PENDING_GOVERNANCE_COLUMNS.every(name => columns.has(name))
+}
+
+/** 活跃待审过滤(与 PRD 路线 A 的 countActivePending/expireDue 同口径)。 */
+function activePendingWhere(hasGovernance: boolean, nowMs: number): { sql: string; params: number[] } {
+  if (!hasGovernance) return { sql: "review_state = 'pending' AND invalid_at IS NULL", params: [] }
+  return {
+    sql: "review_state = 'pending' AND invalid_at IS NULL"
+      + " AND trust_status NOT IN ('expired', 'archived')"
+      + ' AND (deferred_until IS NULL OR deferred_until <= ?)'
+      + ' AND (expires_at IS NULL OR expires_at > ?)',
+    params: [nowMs, nowMs],
   }
 }
 
@@ -268,11 +345,12 @@ function readDomainBrowse(db: DatabaseSync): MemoryAccountView['domains'] {
   }
   const pendingByDomain = new Map<string, number>()
   try {
+    const filter = activePendingWhere(hasPendingGovernanceColumns(tableColumnsOf(db, 'memory_entity')), Date.now())
     for (const row of db.prepare(
       'SELECT domain_key, COUNT(*) AS c FROM memory_entity'
-      + " WHERE review_state = 'pending' AND invalid_at IS NULL AND domain_key IS NOT NULL"
+      + ` WHERE ${filter.sql} AND domain_key IS NOT NULL`
       + ' GROUP BY domain_key',
-    ).all() as unknown[]) {
+    ).all(...filter.params) as unknown[]) {
       const record = row as { domain_key?: unknown; c?: unknown }
       if (typeof record.domain_key === 'string' && typeof record.c === 'number') {
         pendingByDomain.set(record.domain_key, record.c)

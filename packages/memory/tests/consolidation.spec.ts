@@ -974,6 +974,9 @@ describe('T6 整固 job 骨架', () => {
           kind: 'semantic', scope: 'user', domainKey: null, reviewState: 'approved',
           originSessionId: null, originTurnRef: null, source: 'agent',
           lastUsedAt: null, useCount: 0,
+          trustStatus: 'verified', trustLevel: 'agent_tool', reviewPriority: null, reasonCode: null,
+          expiresAt: null, validUntil: null, deferredUntil: null, evidenceQuote: null,
+          autoBatchId: null, reviewGroupId: null, lastSurfacedAt: null,
           ...overrides,
         }
       }
@@ -1775,6 +1778,9 @@ describe('T6 整固 job 骨架', () => {
           validAt: 0, invalidAt: null, confidence: 0.8, createdAt: 0, updatedAt: 0,
           kind: 'semantic', scope: 'user', domainKey: null, reviewState: 'approved',
           originSessionId: null, originTurnRef: null, source: 'explicit', lastUsedAt: null, useCount: 0,
+          trustStatus: 'verified', trustLevel: 'user_explicit', reviewPriority: null, reasonCode: null,
+          expiresAt: null, validUntil: null, deferredUntil: null, evidenceQuote: null,
+          autoBatchId: null, reviewGroupId: null, lastSurfacedAt: null,
         }
         await expect(judge('周报改用英文', existing)).resolves.toBe('contradiction')
         expect(fake.prepared).toEqual([{ provider: 'deepseek-official', model: 'deepseek-flash', maxTokens: DEFAULT_JUDGMENT_MAX_TOKENS }])
@@ -1797,6 +1803,9 @@ describe('T6 整固 job 骨架', () => {
           validAt: 0, invalidAt: null, confidence: 0.8, createdAt: 0, updatedAt: 0,
           kind: 'semantic', scope: 'user', domainKey: null, reviewState: 'approved',
           originSessionId: null, originTurnRef: null, source: 'explicit', lastUsedAt: null, useCount: 0,
+          trustStatus: 'verified', trustLevel: 'user_explicit', reviewPriority: null, reasonCode: null,
+          expiresAt: null, validUntil: null, deferredUntil: null, evidenceQuote: null,
+          autoBatchId: null, reviewGroupId: null, lastSurfacedAt: null,
         })).rejects.toThrow(/不可解析/)
       })
     })

@@ -212,6 +212,11 @@ export type EternaPanelLocaleKey =
   | 'compaction.modelAbsent'
   | 'compaction.viewSummary'
   | 'compaction.hideSummary'
+  | 'memory.pendingTagP0'
+  | 'memory.pendingPriorityP0'
+  | 'memory.pendingPriorityP1'
+  | 'memory.pendingPriorityP2'
+  | 'memory.pendingEvidenceLabel'
   | `tools.${string}`
 
 /** 单个工具的本地化条目。 */
@@ -361,7 +366,7 @@ export const zh: Record<EternaPanelLocaleKey, string> = {
   'overview.statDomainsSub': '{count} 个域含待审',
   'overview.statAcceptanceSub': '{approved}/{decided} 次裁决',
   'overview.attentionTitle': '需要你确认',
-  'overview.attentionHint': '只有影响你的画像、置信度偏低或来自压缩摘要的记忆需要你判断;高置信主题事实会自动生效。',
+  'overview.attentionHint': '只有影响画像、压缩摘要、冲突等需要判断的记忆会留在这里;高置信且有依据的主题事实会自动暂定生效。',
   'overview.attentionEmpty': '没有需要你确认的记忆。',
   'overview.pendingEmpty': '待审批队列已清空。',
   'overview.goPending': '去处理 {count} 条',
@@ -375,7 +380,12 @@ export const zh: Record<EternaPanelLocaleKey, string> = {
   'overview.governanceRules': '拦截规则 {rules} 条 · 审计 {audit} 条',
   'overview.knowledgeStats': '知识文档 {docs} 篇 · 待确认提案 {proposals}',
   'overview.toolsStats': '可用工具 {count} 个 · 需审批 {r3} 个',
-  'memory.pendingStrategy': '只有影响画像、低置信或来自压缩摘要的记忆需要你确认;高置信主题事实/做法自动生效,超期或超限的待审条目会自动归档。',
+  'memory.pendingStrategy': '有依据的高置信主题事实会自动暂定生效;只有影响画像、压缩摘要、低置信或冲突等条目留在待审。队列按优先级与时效管理,过载时自动暂缓。',
+  'memory.pendingTagP0': '高优先 P0',
+  'memory.pendingPriorityP0': 'P0 高优先',
+  'memory.pendingPriorityP1': 'P1 需确认',
+  'memory.pendingPriorityP2': 'P2 常规',
+  'memory.pendingEvidenceLabel': '依据',
   'memory.pendingFilterAll': '全部',
   'memory.pendingFilterAttention': '需要确认',
   'memory.pendingFilterRoutine': '常规',
@@ -570,7 +580,7 @@ export const en: Record<EternaPanelLocaleKey, string> = {
   'overview.statDomainsSub': '{count} domains with pending',
   'overview.statAcceptanceSub': '{approved}/{decided} decisions',
   'overview.attentionTitle': 'Needs your confirmation',
-  'overview.attentionHint': 'Only memories affecting your profile, low confidence ones, or compaction-derived ones need a decision; high-confidence domain facts apply automatically.',
+  'overview.attentionHint': 'Only profile-affecting, compaction-derived or conflicting memories wait here; high-confidence domain facts with evidence apply automatically as provisional.',
   'overview.attentionEmpty': 'Nothing needs your confirmation.',
   'overview.pendingEmpty': 'The approval queue is empty.',
   'overview.goPending': 'Review {count}',
@@ -584,7 +594,12 @@ export const en: Record<EternaPanelLocaleKey, string> = {
   'overview.governanceRules': '{rules} guard rules · {audit} audit entries',
   'overview.knowledgeStats': '{docs} wiki docs · {proposals} pending proposals',
   'overview.toolsStats': '{count} tools · {r3} need approval',
-  'memory.pendingStrategy': 'Only profile-affecting, low-confidence, or compaction-derived memories need your decision; high-confidence domain facts/procedures apply automatically, and stale or excess pending items are archived automatically.',
+  'memory.pendingStrategy': 'High-confidence domain facts with evidence apply automatically as provisional memories; only profile-affecting, compaction-derived, low-confidence or conflicting items stay pending. The queue is prioritized and time-boxed, deferring excess items automatically.',
+  'memory.pendingTagP0': 'High priority P0',
+  'memory.pendingPriorityP0': 'P0 High',
+  'memory.pendingPriorityP1': 'P1 Review',
+  'memory.pendingPriorityP2': 'P2 Routine',
+  'memory.pendingEvidenceLabel': 'Evidence',
   'memory.pendingFilterAll': 'All',
   'memory.pendingFilterAttention': 'Attention',
   'memory.pendingFilterRoutine': 'Routine',

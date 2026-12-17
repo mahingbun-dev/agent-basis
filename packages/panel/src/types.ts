@@ -132,6 +132,16 @@ export interface MemoryPendingView {
   /** 域键(domain 层)。 */
   readonly domainKey?: string | null
   readonly createdAt?: number
+  /** 待审优先级(P0 安全/冲突/摘要、P1 画像、P2 域事实;旧宿主缺席=未分级)。 */
+  readonly reviewPriority?: 'P0' | 'P1' | 'P2' | null
+  /** 信任状态(candidate/provisional/...;旧宿主缺席)。 */
+  readonly trustStatus?: string | null
+  /** 路由/待审原因码(旧宿主缺席)。 */
+  readonly reasonCode?: string | null
+  /** 待审过期时刻(epoch ms;旧宿主缺席)。 */
+  readonly expiresAt?: number | null
+  /** 证据引文(逐字摘录;旧宿主缺席)。 */
+  readonly evidenceQuote?: string | null
 }
 
 /** 单条有效实体(「记忆」区块渲染用)。 */

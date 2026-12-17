@@ -31,12 +31,22 @@ import { MemoryAuditLedger, defaultMemoryAuditPath } from './audit.ts'
 import { buildMemoryMetrics, computeIndexZoneTokens } from './metrics.ts'
 import { NotesStore } from './notes.ts'
 import { BuiltinPiiGuard } from './pii.ts'
+import {
+  MEMORY_DEFERRED_MS, MEMORY_PENDING_MAX_ACTIVE, MEMORY_PENDING_MAX_PER_SCOPE,
+  buildPendingReviewDigest, groupPendingReviews, routeMemoryAdmission,
+} from './governance.ts'
+import type {
+  MemoryAdmissionDecision, MemoryTrustLevel, MemoryTrustStatus,
+  PendingReviewDigest, PendingReviewGroup,
+} from './governance.ts'
+import { estimateTokens } from './tokens.ts'
 import type { MemoryWritePolicy } from './config-bridge.ts'
 import type { CorrectionAuditEntry, DomainResolveAuditEntry } from './audit.ts'
 import type { MemoryMetricsReport } from './metrics.ts'
 import type {
   EntityRecord, EntityReviewDecision, EntityReviewState,
   EntitySearchOptions, EntityScope, EntityWriteDecision, EntityWriteInput, EntityWriteResult,
+  MemoryControlInput, MemoryControlInstruction,
 } from './entity-store.ts'
 import type { MemoryIndexOptions, MemoryIndexResult } from './index-builder.ts'
 import type { NoteWriteResult } from './notes.ts'
@@ -81,39 +91,16 @@ export const MEMORY_PER_DOMAIN_LIVE_LIMIT = 200
 export const MEMORY_GM1_JUDGE_MIN_OVERLAP = 0.3
 
 /**
- * 自动+审批档(缺省)下,domain 层 semantic/procedural 自动生效的置信度阈值。
- * 主题事实/做法(高可信)由写入口直接生效,不再堆积到审批队列;只有
- * user 层偏好(画像)、低置信条目、压缩摘要来源才进待审——把人的注意力
- * 留给真正需要判断的记忆(2026-12-16 审批队列治理)。
- */
-export const MEMORY_AUTO_APPROVE_CONFIDENCE = 0.75
-
-/**
- * 待审队列兜底上限:超过后自动软失效最低优先级/最旧的待审行。
- * 优先级(低→高):高置信主题事实/做法 < 低置信 < user 层画像 < 压缩摘要来源。
- * 目的:防止待审队列无限增长,保证用户打开面板时看到的是可处理的工作量。
- */
-export const MEMORY_PENDING_MAX_ITEMS = 50
-
-/** 待审条目最长停留天数:超过未处理自动软失效(可追溯,不算人工拒绝)。 */
-export const MEMORY_PENDING_TTL_DAYS = 14
-
-const DAY_MS = 24 * 60 * 60 * 1000
-
-/**
  * review_state 写入口判定(19 号 §3-T2.5,分级卡控;T12-① 增部署级写入策略档位):
  * - policy='explicit-only'(仅显式)→ 非 explicit 来源一律 pending(最大审批面);
  * - policy='full-auto'(全自动)→ 除 compaction 外不再产生 pending(17 §7.1-L3
  *   摘要来源投毒防线不随档位放宽,仍强制 pending);
- * - policy='auto-review'/缺席(自动+审批,缺省规则,2026-12-16 分诊升级):
+ * - policy='auto-review'/缺席(自动+审批,现行规则):
  *   - source='compaction' → 强制 pending(摘要来源不直接生效);
  *   - 显式 reviewState(内部调用面;模型工具无此参数)→ 照传;
  *   - source='explicit'(用户显式「记住」)→ approved;
- *   - domain+episodic → approved(08 §5.4 静默档);
- *   - domain+semantic/procedural 且 confidence ≥ MEMORY_AUTO_APPROVE_CONFIDENCE
- *     → approved(高可信主题事实/做法自动生效,不再淹没审批队列);
- *   - 其余(user 层画像偏好、domain 低置信 semantic/procedural)→ pending
- *     (把人的注意力留给需要判断的记忆)。
+ *   - 其余(agent/consolidation):domain+episodic → approved(08 §5.4 静默档),
+ *     user 层或 semantic/procedural → pending(08 §5.4 审批档)。
  * 档位语义与档位全集见 config-bridge.ts(设置分区「记忆」的热改键)。
  */
 export function resolveWriteReviewState(input: EntityWriteInput, policy?: MemoryWritePolicy): EntityReviewState {
@@ -124,13 +111,7 @@ export function resolveWriteReviewState(input: EntityWriteInput, policy?: Memory
   if (input.source === 'explicit') return 'approved'
   const scope = input.scope ?? 'domain'
   const kind = input.kind ?? 'semantic'
-  if (scope === 'domain') {
-    if (kind === 'episodic') return 'approved'
-    // entity-store 缺省 confidence=0.8;这里沿用同口径判定,避免缺省信心的
-    // 主题事实意外落到待审队列。
-    if ((input.confidence ?? 0.8) >= MEMORY_AUTO_APPROVE_CONFIDENCE) return 'approved'
-  }
-  return 'pending'
+  return scope === 'domain' && kind === 'episodic' ? 'approved' : 'pending'
 }
 
 /**
@@ -194,29 +175,24 @@ export interface MemorySearchHit {
   readonly kind: 'entity' | 'note'
   /** entity → `subject/key`;note → `file#Lline`。 */
   readonly title: string
-  /** 一句话摘要(entity 摘要字段 / note 命中行摘录)。 */
+  /** 一句话摘要(entity 摘要字段 / note 命中行摘录;暂定条目带 `[暂定]` 前缀)。 */
   readonly summary: string
+  /** 实体命中附带的治理/证据信息(note 无)。 */
+  readonly trustStatus?: MemoryTrustStatus
+  readonly trustLevel?: MemoryTrustLevel
+  readonly evidenceQuote?: string | null
+  readonly expiresAt?: number | null
+  readonly validUntil?: number | null
 }
 
 /** 联合检索选项(subject 限定 M2;limit 作用于合并结果)。 */
 export interface MemorySearchOptions extends EntitySearchOptions {
   /** 是否同时检索 M1 notes 文件(默认 true)。 */
   readonly includeNotes?: boolean
-}
-
-/** 待审队列 TTL/容量清理选项(缺省取模块常量;测试可注入)。 */
-export interface PendingPruneOptions {
-  readonly maxItems?: number
-  readonly ttlMs?: number
-  readonly now?: number
-}
-
-/** 待审队列清理结果(自动软失效行数;不计入人工审批采纳率)。 */
-export interface PendingPruneResult {
-  readonly expired: number
-  readonly overflow: number
-  readonly expiredIds: readonly number[]
-  readonly overflowIds: readonly number[]
+  /** 发起检索的会话(用于 withhold/scope_block 控制指令过滤；缺省不过滤)。 */
+  readonly sessionId?: string
+  /** 检索结果预算(默认 1500 token，只计命中摘要/标题，至少返回最佳一条)。 */
+  readonly maxTokens?: number
 }
 
 /** Memory 服务接口(M1 NotesStore + M2 EntityMemoryStore 的门面)。 */
@@ -247,11 +223,24 @@ export interface Memory {
   review(id: number, decision: EntityReviewDecision): EntityRecord | null
   /** 评审队列读取(管理面专用,不经模型工具;19 号 §3-T2.6)。 */
   listForReview(state: EntityReviewState, limit?: number): readonly EntityRecord[]
-  /**
-   * 待审队列治理(2026-12-16):超 TTL 自动软失效 + 超上限按低优先级/最旧
-   * 顺序软失效。返回本次清理的 id 清单并写 `pending-prune` 审计行。
-   */
-  prunePending(options?: PendingPruneOptions): PendingPruneResult
+  /** 活跃待审配额与优先级的合并分组视图(PRD 3.5)。 */
+  pendingReviewGroups(): readonly PendingReviewGroup[]
+  /** 待审摘要投递(总数/优先级/最老年龄/分组)。 */
+  pendingReviewDigest(): PendingReviewDigest
+  /** 过期清理(待审 TTL 归档 / provisional 到期过期)。 */
+  expireDue(nowMs?: number): { readonly archivedPending: number; readonly expiredProvisional: number }
+  /** 配额释放(deferred 项移回活跃队列；返回释放数)。 */
+  releaseDeferred(nowMs?: number, maxActive?: number): number
+  /** 记录用户控制指令(incognito/withhold/scope_block)。 */
+  recordControl(input: MemoryControlInput): MemoryControlInstruction
+  /** 读取有效控制指令(按会话过滤)。 */
+  listControls(options?: { readonly sessionId?: string; readonly now?: number }): readonly MemoryControlInstruction[]
+  /** 会话是否处于不记模式(incognito)。 */
+  isIncognito(sessionId: string | undefined, nowMs?: number): boolean
+  /** 记录是否被当前会话 withhold/scope_block 屏蔽。 */
+  isWithheld(record: Pick<EntityRecord, 'subject' | 'key' | 'scope' | 'domainKey' | 'content' | 'summary'>, sessionId: string | undefined, nowMs?: number): boolean
+  /** 按写入入参预判准入路由(不落库；提取/工具/测试复用)。 */
+  previewAdmission(input: EntityWriteInput): MemoryAdmissionDecision
   /** 命中强化:live 行 use_count+1、last_used_at=now(18 §4.2);返回实际强化行数。 */
   touch(ids: readonly number[]): number
   /** Gm1 软失效入口:live 行打 invalid_at(不动 review_state);非 live 返回 null。 */
@@ -306,10 +295,6 @@ export interface MemoryOptions {
   readonly contentMaxChars?: number
   /** Gm0 单域 live 上限(缺省 MEMORY_PER_DOMAIN_LIVE_LIMIT=200;19 §10-#1 配置键)。 */
   readonly perDomainLimit?: number
-  /** 待审队列上限(缺省 MEMORY_PENDING_MAX_ITEMS=50;超限自动软失效最低优先级)。 */
-  readonly pendingMaxItems?: number
-  /** 待审 TTL 毫秒(缺省 MEMORY_PENDING_TTL_DAYS=14 天;超期自动软失效)。 */
-  readonly pendingTtlMs?: number
 }
 
 /** 组装 Memory 服务实例(纯对象门面,无隐藏全局)。 */
@@ -323,61 +308,9 @@ export function createMemory(options: MemoryOptions): Memory {
   const limits = {
     contentMaxChars: options.contentMaxChars ?? MEMORY_CONTENT_MAX_CHARS,
     perDomainLimit: options.perDomainLimit ?? MEMORY_PER_DOMAIN_LIVE_LIMIT,
-    pendingMaxItems: options.pendingMaxItems ?? MEMORY_PENDING_MAX_ITEMS,
-    pendingTtlMs: options.pendingTtlMs ?? MEMORY_PENDING_TTL_DAYS * DAY_MS,
   }
   const audit = options.audit ?? new MemoryAuditLedger({ path: defaultMemoryAuditPath(options.dbPath) })
   let disposed = false
-
-  const prunePending = (pruneOptions: PendingPruneOptions = {}): PendingPruneResult => {
-    if (disposed) return { expired: 0, overflow: 0, expiredIds: [], overflowIds: [] }
-    const nowMs = pruneOptions.now ?? now()
-    const ttlMs = pruneOptions.ttlMs ?? limits.pendingTtlMs
-    const maxItems = pruneOptions.maxItems ?? limits.pendingMaxItems
-    const pending = entities.listForReview('pending', 1_000_000).filter(record => record.invalidAt === null)
-    if (pending.length === 0) return { expired: 0, overflow: 0, expiredIds: [], overflowIds: [] }
-    const toAudit = (record: EntityRecord) => ({
-      id: record.id,
-      subject: record.subject,
-      key: record.key,
-      scope: record.scope,
-      kind: record.kind,
-      source: record.source,
-      confidence: record.confidence,
-    })
-    const expiredRecords = ttlMs > 0 && nowMs > 0
-      ? pending.filter(record => nowMs - record.updatedAt > ttlMs)
-      : []
-    for (const record of expiredRecords) entities.review(record.id, 'rejected')
-    if (expiredRecords.length > 0) {
-      audit.recordPendingPrune({ reason: 'ttl', items: expiredRecords.map(toAudit) })
-    }
-    const expiredSet = new Set(expiredRecords.map(record => record.id))
-    const remaining = pending.filter(record => !expiredSet.has(record.id))
-    let overflowRecords: EntityRecord[] = []
-    if (maxItems >= 0 && remaining.length > maxItems) {
-      // 最低优先级先清理:高置信主题事实/做法(旧策略遗留)→ low-confidence →
-      // user 画像 → 压缩摘要(安全底线,最后才动);同级按最旧优先。
-      const rank = (record: EntityRecord): number => {
-        if (record.source === 'compaction') return 3
-        if (record.scope === 'user') return 2
-        if (record.confidence < MEMORY_AUTO_APPROVE_CONFIDENCE) return 1
-        return 0
-      }
-      overflowRecords = [...remaining]
-        .sort((a, b) => rank(a) - rank(b) || a.updatedAt - b.updatedAt || a.id - b.id)
-        .slice(0, remaining.length - maxItems)
-      for (const record of overflowRecords) entities.review(record.id, 'rejected')
-      audit.recordPendingPrune({ reason: 'overflow', items: overflowRecords.map(toAudit) })
-    }
-    return {
-      expired: expiredRecords.length,
-      overflow: overflowRecords.length,
-      expiredIds: expiredRecords.map(record => record.id),
-      overflowIds: overflowRecords.map(record => record.id),
-    }
-  }
-
   return {
     id: MEMORY_SERVICE_ID,
     notes,
@@ -388,6 +321,11 @@ export function createMemory(options: MemoryOptions): Memory {
         { subject: input.subject, key: input.key, content: input.content, ...(input.summary !== undefined && { summary: input.summary }) },
         `entity:${input.subject}/${input.key}`,
       )
+      const nowMs = now()
+      if (input.originSessionId !== undefined && entities.isIncognito(input.originSessionId, nowMs)) {
+        throw new RangeError('[memory] 当前会话处于不记模式(incognito)，本次写入被跳过')
+      }
+      entities.expireDue(nowMs)
       // Gm0 结构闸(M-M2 T8,19 号 §4-T8):单条正文 ≤2000 字,超长拒绝
       //(entity-store 65536 是物理容量;业务上限在此收紧,三通道同闸)。
       const contentLength = input.content.trim().length
@@ -395,12 +333,37 @@ export function createMemory(options: MemoryOptions): Memory {
         throw new RangeError(`[memory] 单条记忆正文超长(${contentLength} > ${limits.contentMaxChars} 字):请拆分为多条一个事实的记忆,或先整固既有条目`)
       }
       // 写入策略档位(T12-①):每次写入现取(glue 文件桥热应用;缺席=现行规则)。
-      const result = decideAndWrite(entities, input, writePolicyOf?.(), limits)
-      // 待审队列兜底治理(2026-12-16):每次写入后顺手做 TTL/上限清理,
-      // 保证队列不会无限堆积——即使本次写入自动生效(不新增待审),也能
-      // 把旧策略遗留或超期的待审积压自动归档(只软失效,记 pending-prune 审计)。
-      prunePending()
-      return result
+      const policy = writePolicyOf?.()
+      const admission = routeMemoryAdmission(input, {
+        now: nowMs,
+        ...(policy !== undefined && { policy }),
+        ...(input.transcript !== undefined && { transcript: input.transcript }),
+        ...(input.evidenceSupported !== undefined && { evidenceSupported: input.evidenceSupported }),
+        ...(input.evidenceQuote !== undefined && input.evidenceQuote !== null && { evidenceQuote: input.evidenceQuote }),
+      })
+      if (!admission.persist) {
+        throw new RangeError(`[memory] 准入暂存(L3 tentative，不落库):${admission.reason}`)
+      }
+      let deferredUntil: number | null = null
+      if (admission.reviewState === 'pending') {
+        const subjectKey = input.subject
+        const activeGlobal = entities.countActivePending()
+        const activeScope = entities.countActivePending({ subject: subjectKey })
+        if (activeGlobal >= MEMORY_PENDING_MAX_ACTIVE || activeScope >= MEMORY_PENDING_MAX_PER_SCOPE) {
+          deferredUntil = nowMs + MEMORY_DEFERRED_MS
+        }
+      }
+      const governedInput: EntityWriteInput = {
+        ...input,
+        trustStatus: admission.trustStatus,
+        trustLevel: admission.trustLevel,
+        reviewPriority: admission.priority,
+        reasonCode: admission.reasonCode,
+        expiresAt: admission.expiresAt ?? null,
+        deferredUntil,
+        evidenceQuote: admission.evidenceQuote ?? input.evidenceQuote ?? null,
+      }
+      return decideAndWrite(entities, governedInput, admission.reviewState, limits)
     },
     async writeNote(file: string, content: string): Promise<NoteWriteResult> {
       return notes.write(file, content)
@@ -412,38 +375,91 @@ export function createMemory(options: MemoryOptions): Memory {
       return entities.read(subject, key)
     },
     async search(query: string, searchOptions: MemorySearchOptions = {}): Promise<readonly MemorySearchHit[]> {
+      const nowMs = now()
+      entities.expireDue(nowMs)
       const limit = searchOptions.limit ?? 20
+      const maxTokens = searchOptions.maxTokens ?? 1500
       const entityHits = entities.search(query, {
         ...(searchOptions.subject !== undefined && { subject: searchOptions.subject }),
         ...(searchOptions.scope !== undefined && { scope: searchOptions.scope }),
         ...(searchOptions.domainKey !== undefined && { domainKey: searchOptions.domainKey }),
+        ...(searchOptions.kind !== undefined && { kind: searchOptions.kind }),
         limit,
-      }).map(hit => ({
-        source: `entity:${hit.record.subject}/${hit.record.key}#${hit.record.id}`,
-        kind: 'entity' as const,
-        title: `${hit.record.subject}/${hit.record.key}`,
-        summary: withStalenessMark(hit.record.summary ?? excerpt(hit.record.content), hit.record.updatedAt, now()),
-      }))
-      if (entityHits.length >= limit) return entityHits.slice(0, limit)
-      if (searchOptions.includeNotes === false) return entityHits
-      const noteHits = (await notes.search(query, { limit: limit - entityHits.length })).map(hit => ({
+      }).filter(hit => !entities.isWithheld(hit.record, searchOptions.sessionId, nowMs))
+      const mapped = entityHits.map((hit) => {
+        const base = hit.record.summary ?? excerpt(hit.record.content)
+        const updated = withStalenessMark(base, hit.record.updatedAt, nowMs)
+        const summary = hit.record.trustStatus === 'provisional' ? `[暂定] ${updated}` : updated
+        return {
+          source: `entity:${hit.record.subject}/${hit.record.key}#${hit.record.id}`,
+          kind: 'entity' as const,
+          title: `${hit.record.subject}/${hit.record.key}`,
+          summary,
+          trustStatus: hit.record.trustStatus,
+          trustLevel: hit.record.trustLevel,
+          evidenceQuote: hit.record.evidenceQuote,
+          expiresAt: hit.record.expiresAt,
+          validUntil: hit.record.validUntil,
+        }
+      })
+      if (mapped.length >= limit) return mapped.slice(0, limit)
+      if (searchOptions.includeNotes === false) return applyTokenBudget(mapped, maxTokens)
+      const noteHits = (await notes.search(query, { limit: limit - mapped.length })).map(hit => ({
         source: `notes:${hit.source}`,
         kind: 'note' as const,
         title: hit.source,
         summary: hit.excerpt,
       }))
-      return [...entityHits, ...noteHits]
+      return applyTokenBudget([...mapped, ...noteHits], maxTokens)
     },
     forget(subject: string, key: string): { forgotten: number; records: readonly EntityRecord[] } {
       return entities.forget(subject, key)
     },
     review(id: number, decision: EntityReviewDecision): EntityRecord | null {
-      return entities.review(id, decision)
+      const result = entities.review(id, decision)
+      if (result !== null) entities.releaseDeferred(now(), MEMORY_PENDING_MAX_ACTIVE)
+      return result
     },
     listForReview(state: EntityReviewState, limit?: number): readonly EntityRecord[] {
+      entities.expireDue(now())
       return entities.listForReview(state, limit)
     },
-    prunePending,
+    pendingReviewGroups(): readonly PendingReviewGroup[] {
+      entities.expireDue(now())
+      return groupPendingReviews(entities.listForReview('pending', 200))
+    },
+    pendingReviewDigest(): PendingReviewDigest {
+      entities.expireDue(now())
+      return buildPendingReviewDigest(entities.listForReview('pending', 200), { now: now() })
+    },
+    expireDue(nowMs?: number): { readonly archivedPending: number; readonly expiredProvisional: number } {
+      return entities.expireDue(nowMs ?? now())
+    },
+    releaseDeferred(nowMs?: number, maxActive?: number): number {
+      return entities.releaseDeferred(nowMs ?? now(), maxActive ?? MEMORY_PENDING_MAX_ACTIVE)
+    },
+    recordControl(input: MemoryControlInput): MemoryControlInstruction {
+      return entities.recordControl(input)
+    },
+    listControls(options?: { readonly sessionId?: string; readonly now?: number }): readonly MemoryControlInstruction[] {
+      return entities.listControls(options)
+    },
+    isIncognito(sessionId: string | undefined, nowMs?: number): boolean {
+      return entities.isIncognito(sessionId, nowMs ?? now())
+    },
+    isWithheld(record: Pick<EntityRecord, 'subject' | 'key' | 'scope' | 'domainKey' | 'content' | 'summary'>, sessionId: string | undefined, nowMs?: number): boolean {
+      return entities.isWithheld(record, sessionId, nowMs ?? now())
+    },
+    previewAdmission(input: EntityWriteInput): MemoryAdmissionDecision {
+      const policy = writePolicyOf?.()
+      return routeMemoryAdmission(input, {
+        now: now(),
+        ...(policy !== undefined && { policy }),
+        ...(input.transcript !== undefined && { transcript: input.transcript }),
+        ...(input.evidenceSupported !== undefined && { evidenceSupported: input.evidenceSupported }),
+        ...(input.evidenceQuote !== undefined && input.evidenceQuote !== null && { evidenceQuote: input.evidenceQuote }),
+      })
+    },
     touch(ids: readonly number[]): number {
       return entities.touch(ids)
     },
@@ -451,7 +467,10 @@ export function createMemory(options: MemoryOptions): Memory {
       return entities.supersede(id)
     },
     buildIndex(indexOptions: MemoryIndexOptions = {}): MemoryIndexResult {
-      return buildEntityIndex(entities.listLive(), indexOptions)
+      const nowMs = now()
+      entities.expireDue(nowMs)
+      const records = entities.listLive().filter(record => !entities.isWithheld(record, indexOptions.sessionId, nowMs))
+      return buildEntityIndex(records, indexOptions)
     },
     recordDomainResolve(entry: DomainResolveAuditEntry): void {
       audit.recordDomainResolve(entry)
@@ -460,7 +479,8 @@ export function createMemory(options: MemoryOptions): Memory {
       audit.recordCorrection(entry)
     },
     metrics(): MemoryMetricsReport {
-      const portraitEntries = entities.listLive('user').filter(record => record.kind === 'semantic').length
+      const portraitEntries = entities.listLive('user')
+        .filter(record => record.kind === 'semantic' && record.trustStatus !== 'provisional').length
       const indexZones = computeIndexZoneTokens(options.dbPath)
       return buildMemoryMetrics(audit.readAll(), { portraitEntries, ...(indexZones !== null ? { indexZones } : {}) })
     },
@@ -471,6 +491,33 @@ export function createMemory(options: MemoryOptions): Memory {
     },
   }
 }
+
+function applyTokenBudget<T extends MemorySearchHit>(hits: readonly T[], maxTokens: number): readonly T[] {
+  if (hits.length === 0) return hits
+  const out: T[] = []
+  let used = 0
+  for (const hit of hits) {
+    const cost = estimateTokens(`${hit.title}\n${hit.summary}`)
+    if (out.length > 0 && used + cost > maxTokens) break
+    out.push(hit)
+    used += cost
+  }
+  return out
+}
+
+export {
+  MEMORY_PENDING_TTL_MS, MEMORY_PENDING_P0_TTL_MS, MEMORY_PROVISIONAL_TTL_MS,
+  MEMORY_AUTO_PROVISIONAL_MIN_CONFIDENCE, MEMORY_EVIDENCE_MIN_SUPPORT,
+  MEMORY_PENDING_MAX_ACTIVE, MEMORY_PENDING_MAX_PER_SCOPE, MEMORY_DEFERRED_MS,
+  checkEvidenceSupport, routeMemoryAdmission, trustLevelOfSource, reviewPriorityOf,
+  trustStatusOfRecord, groupPendingReviews, buildPendingReviewDigest,
+} from './governance.ts'
+export type {
+  MemoryTrustStatus, MemoryTrustLevel, MemoryReviewPriority, MemoryAdmissionRoute,
+  MemoryAdmissionDecision, MemoryAdmissionContext, MemoryEvidenceCheck,
+  PendingReviewGroup, PendingReviewDigest,
+} from './governance.ts'
+export type { MemoryControlKind, MemoryControlInstruction, MemoryControlInput } from './entity-store.ts'
 
 function excerpt(content: string): string {
   const chars = Array.from(content.trim())
@@ -499,10 +546,9 @@ function withStalenessMark(text: string, updatedAt: number, nowMs: number): stri
 function decideAndWrite(
   entities: EntityMemoryStore,
   input: EntityWriteInput,
-  writePolicy: MemoryWritePolicy | undefined,
+  reviewState: EntityReviewState,
   limits: { readonly contentMaxChars: number; readonly perDomainLimit: number },
 ): EntityWriteResult {
-  const reviewState = resolveWriteReviewState(input, writePolicy)
   const sameKey = entities.read(input.subject, input.key)
   if (sameKey !== null && tokenOverlapRatio(sameKey.content, input.content) >= MEMORY_DEDUP_NOOP_OVERLAP) {
     return noopResult(sameKey)
@@ -538,6 +584,16 @@ function decideAndWrite(
         ...(input.source !== undefined && { source: input.source }),
         ...(input.originSessionId !== undefined && { originSessionId: input.originSessionId }),
         ...(input.originTurnRef !== undefined && { originTurnRef: input.originTurnRef }),
+        ...(input.trustStatus !== undefined && { trustStatus: input.trustStatus }),
+        ...(input.trustLevel !== undefined && { trustLevel: input.trustLevel }),
+        ...(input.reviewPriority !== undefined && { reviewPriority: input.reviewPriority }),
+        ...(input.reasonCode !== undefined && { reasonCode: input.reasonCode }),
+        ...(input.expiresAt !== undefined && { expiresAt: input.expiresAt }),
+        ...(input.validUntil !== undefined && { validUntil: input.validUntil }),
+        ...(input.deferredUntil !== undefined && { deferredUntil: input.deferredUntil }),
+        ...(input.evidenceQuote !== undefined && { evidenceQuote: input.evidenceQuote }),
+        ...(input.autoBatchId !== undefined && { autoBatchId: input.autoBatchId }),
+        ...(input.reviewGroupId !== undefined && { reviewGroupId: input.reviewGroupId }),
       })
       return withDecision('update', merged)
     }

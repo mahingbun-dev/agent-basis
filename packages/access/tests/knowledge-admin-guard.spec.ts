@@ -1,5 +1,5 @@
 /**
- * 知识库管理守卫(@eterna/knowledge-admin,2026-11-18;2026-11-19 融合后 18 端点):
+ * 知识库管理守卫(@eterna/knowledge-admin,2026-11-18;2026-11-19 融合后 18 端点 + 文档库 2 端点 = 20):
  * 沿 tenant-guard-matrix 基座(真实 UserStore+SessionService+reflect 记录替身),
  * 断言真实 registerTenantGuards 注册出的路由(不是片段复刻):
  *  A. 未登录 → tenant/unauthenticated(cookie 认证来源正确);
@@ -22,6 +22,7 @@ import type { AccessAuditEvent } from '../src/audit.ts'
 const KNOWLEDGE_ADMIN_METHODS = [
   'listAccounts', 'overview', 'listDocs', 'readDoc', 'listProposals',
   'search', 'ask', 'listMembers', 'listAudit', 'testSource',
+  'listRawDocs', 'searchRawDocs',
   'saveDoc', 'deprecateDoc', 'undoDeprecate', 'reviewProposal', 'discardProposal',
   'importMarkdown', 'importRepo', 'setMember',
 ] as const
@@ -31,7 +32,7 @@ interface RecordedCall {
   readonly params: unknown[]
 }
 
-describe('knowledgeAdmin 守卫:18 端点 × 身份/跨账号/审计/白名单', () => {
+describe('knowledgeAdmin 守卫:20 端点 × 身份/跨账号/审计/白名单', () => {
   let dir: string
   let store: UserStore
   let session: SessionService

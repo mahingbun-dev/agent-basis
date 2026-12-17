@@ -17,7 +17,14 @@ export const PENDING_ATTENTION_CONFIDENCE = 0.75
 export type PendingPriority = 'attention' | 'routine'
 
 /** 待审条目标签信号(用于徽标文案与测试)。 */
-export type PendingSignal = 'compaction' | 'profile' | 'low-confidence' | 'routine'
+export type PendingSignal = 'compaction' | 'priority-p0' | 'profile' | 'low-confidence' | 'routine'
+
+/** 上游治理给出的待审优先级(P0/P1/P2;旧宿主或未分级返回 null)。 */
+export function pendingPriorityOf(item: MemoryPendingView): 'P0' | 'P1' | 'P2' | null {
+  return item.reviewPriority === 'P0' || item.reviewPriority === 'P1' || item.reviewPriority === 'P2'
+    ? item.reviewPriority
+    : null
+}
 
 /** 条目作用域(旧宿主缺 scope 字段时按 subject 前缀兜底)。 */
 export function pendingScopeOf(item: MemoryPendingView): string {
@@ -30,10 +37,14 @@ export function pendingConfidenceOf(item: MemoryPendingView): number {
   return typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? item.confidence : 0.8
 }
 
-/** 主信号:压缩摘要 > 画像 > 低置信 > 常规。 */
+/** 主信号:压缩摘要 > P0 > 画像/P1 > P2 常规 > 低置信(旧宿主兜底) > 常规。 */
 export function pendingSignalOf(item: MemoryPendingView): PendingSignal {
   if (item.source === 'compaction') return 'compaction'
-  if (pendingScopeOf(item) === 'user') return 'profile'
+  const priority = pendingPriorityOf(item)
+  if (priority === 'P0') return 'priority-p0'
+  if (priority === 'P1' || pendingScopeOf(item) === 'user') return 'profile'
+  if (priority === 'P2') return 'routine'
+  // 旧宿主无 reviewPriority:用置信度兜底区分重点/常规
   if (pendingConfidenceOf(item) < PENDING_ATTENTION_CONFIDENCE) return 'low-confidence'
   return 'routine'
 }

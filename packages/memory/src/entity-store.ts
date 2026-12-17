@@ -31,6 +31,8 @@
  */
 import { DatabaseSync } from 'node:sqlite'
 import type { SQLOutputValue } from 'node:sqlite'
+import { MEMORY_PENDING_MAX_PER_SCOPE, trustLevelOfSource } from './governance.ts'
+import type { MemoryReviewPriority, MemoryTrustLevel, MemoryTrustStatus } from './governance.ts'
 
 /** 认知类型(18 §0:episodic 会话记录 / semantic 事实 / procedural 怎么做)。 */
 export type EntityKind = 'episodic' | 'semantic' | 'procedural'
@@ -39,13 +41,44 @@ export type EntityKind = 'episodic' | 'semantic' | 'procedural'
 export type EntityScope = 'user' | 'domain' | 'legacy-org'
 
 /** 评审状态(pending 待审 / approved 生效 / rejected 软失效;检索与索引只取 approved)。 */
-export type EntityReviewState = 'pending' | 'approved' | 'rejected'
+export type EntityReviewState = 'pending' | 'approved' | 'rejected' | 'expired'
 
 /** review() 的落定动作(rejected = 打 invalid_at 软失效,不物理删)。 */
 export type EntityReviewDecision = 'approved' | 'rejected'
 
 /** 写入来源(18 §2:explicit 用户显式 / agent 会话自主 / consolidation 整固 / compaction 摘要)。 */
 export type EntitySource = 'explicit' | 'agent' | 'consolidation' | 'compaction'
+
+/** 用户控制指令类型(PRD 3.1)：incognito 不记、withhold 暂不使用、scope_block 阻止某作用域。 */
+export type MemoryControlKind = 'incognito' | 'withhold' | 'scope_block'
+
+/** 控制指令写入入参。 */
+export interface MemoryControlInput {
+  readonly kind: MemoryControlKind
+  /** 作用域：'*' / 'user' / 'domain' / 'domain:<域键>'。 */
+  readonly scope?: string
+  readonly subject?: string
+  readonly key?: string
+  /** 关键词匹配(用户口述对象，命中记忆正文/摘要/键/主体)。 */
+  readonly keyword?: string
+  /** 会话级生效(sessionId 缺省=全局)。 */
+  readonly sessionId?: string
+  /** 过期时刻(epoch ms;缺省=长期有效)。 */
+  readonly expiresAt?: number
+}
+
+/** 控制指令行投影。 */
+export interface MemoryControlInstruction {
+  readonly id: number
+  readonly kind: MemoryControlKind
+  readonly scope: string | null
+  readonly subject: string | null
+  readonly key: string | null
+  readonly keyword: string | null
+  readonly sessionId: string | null
+  readonly expiresAt: number | null
+  readonly createdAt: number
+}
 
 /**
  * 四操作决策(19 号 §3-T2.4,writeEntity 写入口判定):add 新增 /
@@ -86,6 +119,28 @@ export interface EntityRecord {
   readonly lastUsedAt: number | null
   /** 命中次数(touch 累计;MemoryBank 越用越牢)。 */
   readonly useCount: number
+  /** 信任状态(PRD 3.3)：运行时权威状态。 */
+  readonly trustStatus: MemoryTrustStatus
+  /** 来源信任等级(PRD 3.2)：模型不可改写。 */
+  readonly trustLevel: MemoryTrustLevel
+  /** 待审优先级(P0/P1/P2)。 */
+  readonly reviewPriority: MemoryReviewPriority | null
+  /** 路由/待审原因码。 */
+  readonly reasonCode: string | null
+  /** 待审/暂定过期时刻(epoch ms)。 */
+  readonly expiresAt: number | null
+  /** 时间敏感事实有效期截止(epoch ms)。 */
+  readonly validUntil: number | null
+  /** 待审配额暂缓到此时刻(epoch ms)。 */
+  readonly deferredUntil: number | null
+  /** 证据引文(逐字摘录，来源可验证)。 */
+  readonly evidenceQuote: string | null
+  /** 自动整理批次 id。 */
+  readonly autoBatchId: string | null
+  /** 待审合并组 id。 */
+  readonly reviewGroupId: string | null
+  /** 最近一次在摘要/队列呈现时刻。 */
+  readonly lastSurfacedAt: number | null
 }
 
 /** M2 写入入参。 */
@@ -131,6 +186,22 @@ export interface EntityWriteInput {
    * 模型手写(reviewState/provenance 同款纪律)。
    */
   readonly skipCrossKeyDedup?: boolean
+  /** 信任状态/等级/优先级/原因/有效期等治理字段(由 Memory 写入口判定盖章，模型工具不透传)。 */
+  readonly trustStatus?: MemoryTrustStatus
+  readonly trustLevel?: MemoryTrustLevel
+  readonly reviewPriority?: MemoryReviewPriority | null
+  readonly reasonCode?: string | null
+  readonly expiresAt?: number | null
+  readonly validUntil?: number | null
+  readonly deferredUntil?: number | null
+  readonly evidenceQuote?: string | null
+  readonly autoBatchId?: string | null
+  readonly reviewGroupId?: string | null
+  readonly lastSurfacedAt?: number | null
+  /** 证据核验结果(不落库；Memory 写入口治理用)。 */
+  readonly evidenceSupported?: boolean
+  /** 来源会话快照/原文(内部后台提案证据核验用，模型工具不透传)。 */
+  readonly transcript?: string
 }
 
 /** M2 写入结果:携带应用逆闭包(Cordis effect 配逆)。 */
@@ -167,6 +238,8 @@ export interface EntitySearchOptions {
   readonly scope?: EntityScope
   /** 限定域键(kebab-case;与 scope='domain' 联用,过滤先于排序)。 */
   readonly domainKey?: string
+  /** 限定认知类型(PRD 3.6 检索过滤)。 */
+  readonly kind?: EntityKind
   /** 最多返回条数(默认 20)。 */
   readonly limit?: number
 }
@@ -184,7 +257,11 @@ const FIELD_LIMITS = {
 
 const ENTITY_KINDS: readonly EntityKind[] = ['episodic', 'semantic', 'procedural']
 const ENTITY_SCOPES: readonly EntityScope[] = ['user', 'domain', 'legacy-org']
-const ENTITY_REVIEW_STATES: readonly EntityReviewState[] = ['pending', 'approved', 'rejected']
+const ENTITY_REVIEW_STATES: readonly EntityReviewState[] = ['pending', 'approved', 'rejected', 'expired']
+const ENTITY_TRUST_STATUSES: readonly MemoryTrustStatus[] = ['candidate', 'provisional', 'verified', 'rejected', 'disputed', 'superseded', 'expired', 'archived']
+const ENTITY_TRUST_LEVELS: readonly MemoryTrustLevel[] = ['user_explicit', 'agent_tool', 'background', 'compact_summary', 'external', 'legacy']
+const ENTITY_PRIORITIES: readonly MemoryReviewPriority[] = ['P0', 'P1', 'P2']
+const ENTITY_CONTROL_KINDS: readonly MemoryControlKind[] = ['incognito', 'withhold', 'scope_block']
 const ENTITY_SOURCES: readonly EntitySource[] = ['explicit', 'agent', 'consolidation', 'compaction']
 
 /** 域键编码:kebab-case(小写字母数字与连字符,首尾非连字符),≤64(与 domain_registry 对齐)。 */
@@ -207,6 +284,17 @@ const MIGRATION_COLUMNS: readonly { readonly name: string; readonly ddl: string 
   { name: 'source', ddl: "ALTER TABLE memory_entity ADD COLUMN source TEXT NOT NULL DEFAULT 'agent'" },
   { name: 'last_used_at', ddl: 'ALTER TABLE memory_entity ADD COLUMN last_used_at INTEGER' },
   { name: 'use_count', ddl: 'ALTER TABLE memory_entity ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0' },
+  { name: 'trust_status', ddl: "ALTER TABLE memory_entity ADD COLUMN trust_status TEXT NOT NULL DEFAULT 'verified'" },
+  { name: 'trust_level', ddl: "ALTER TABLE memory_entity ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'legacy'" },
+  { name: 'review_priority', ddl: 'ALTER TABLE memory_entity ADD COLUMN review_priority TEXT' },
+  { name: 'reason_code', ddl: 'ALTER TABLE memory_entity ADD COLUMN reason_code TEXT' },
+  { name: 'expires_at', ddl: 'ALTER TABLE memory_entity ADD COLUMN expires_at INTEGER' },
+  { name: 'valid_until', ddl: 'ALTER TABLE memory_entity ADD COLUMN valid_until INTEGER' },
+  { name: 'deferred_until', ddl: 'ALTER TABLE memory_entity ADD COLUMN deferred_until INTEGER' },
+  { name: 'evidence_quote', ddl: 'ALTER TABLE memory_entity ADD COLUMN evidence_quote TEXT' },
+  { name: 'auto_batch_id', ddl: 'ALTER TABLE memory_entity ADD COLUMN auto_batch_id TEXT' },
+  { name: 'review_group_id', ddl: 'ALTER TABLE memory_entity ADD COLUMN review_group_id TEXT' },
+  { name: 'last_surfaced_at', ddl: 'ALTER TABLE memory_entity ADD COLUMN last_surfaced_at INTEGER' },
 ]
 
 /**
@@ -243,10 +331,34 @@ export class EntityMemoryStore {
         origin_turn_ref TEXT,
         source TEXT NOT NULL DEFAULT 'agent',
         last_used_at INTEGER,
-        use_count INTEGER NOT NULL DEFAULT 0
+        use_count INTEGER NOT NULL DEFAULT 0,
+        trust_status TEXT NOT NULL DEFAULT 'verified',
+        trust_level TEXT NOT NULL DEFAULT 'legacy',
+        review_priority TEXT,
+        reason_code TEXT,
+        expires_at INTEGER,
+        valid_until INTEGER,
+        deferred_until INTEGER,
+        evidence_quote TEXT,
+        auto_batch_id TEXT,
+        review_group_id TEXT,
+        last_surfaced_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS memory_entity_subject_key
         ON memory_entity(subject, key, valid_at);
+      CREATE TABLE IF NOT EXISTS memory_control_instruction (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        scope TEXT,
+        subject TEXT,
+        key TEXT,
+        keyword TEXT,
+        session_id TEXT,
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_control_kind
+        ON memory_control_instruction(kind, session_id, expires_at);
     `)
     this.#migrate()
   }
@@ -270,6 +382,20 @@ export class EntityMemoryStore {
         ON memory_entity(scope, domain_key, invalid_at);
       CREATE INDEX IF NOT EXISTS memory_entity_review
         ON memory_entity(review_state, invalid_at);
+      CREATE INDEX IF NOT EXISTS memory_entity_trust
+        ON memory_entity(trust_status, invalid_at);
+      CREATE INDEX IF NOT EXISTS memory_entity_pending_queue
+        ON memory_entity(review_state, review_priority, updated_at);
+    `)
+    // 旧行信任状态映射(只对仍为默认 verified 的非 approved 行生效，幂等)
+    this.#db.exec(`
+      UPDATE memory_entity SET trust_status = CASE review_state
+          WHEN 'pending' THEN 'candidate' WHEN 'rejected' THEN 'rejected' ELSE trust_status END
+        WHERE trust_status = 'verified' AND review_state != 'approved';
+      UPDATE memory_entity SET trust_level = CASE source
+          WHEN 'explicit' THEN 'user_explicit' WHEN 'consolidation' THEN 'background'
+          WHEN 'compaction' THEN 'compact_summary' ELSE 'agent_tool' END
+        WHERE trust_level = 'legacy';
     `)
     const versionRow = this.#db.prepare('PRAGMA user_version').get()
     if (versionRow !== undefined && toNumber(versionRow['user_version']) >= SUBJECT_PREFIX_MIGRATION_VERSION) return
@@ -309,6 +435,24 @@ export class EntityMemoryStore {
       : validateText('originTurnRef', input.originTurnRef, FIELD_LIMITS.originTurnRef)
     const now = this.#now()
     const validAt = input.validAt ?? now
+    const defaultTrustStatus: MemoryTrustStatus = reviewState === 'approved'
+      ? 'verified'
+      : reviewState === 'pending' ? 'candidate' : 'rejected'
+    const trustStatus = assertOneOf('trustStatus', input.trustStatus, defaultTrustStatus, ENTITY_TRUST_STATUSES)
+    const trustLevel = assertOneOf('trustLevel', input.trustLevel, trustLevelOfSource(source), ENTITY_TRUST_LEVELS)
+    const reviewPriority = input.reviewPriority === undefined || input.reviewPriority === null
+      ? null
+      : assertOneOf('reviewPriority', input.reviewPriority, 'P2', ENTITY_PRIORITIES)
+    const reasonCode = input.reasonCode === undefined || input.reasonCode === null ? null : validateText('reasonCode', input.reasonCode, 128)
+    const expiresAt = validateOptionalTimestamp('expiresAt', input.expiresAt)
+    const validUntil = validateOptionalTimestamp('validUntil', input.validUntil)
+    const deferredUntil = validateOptionalTimestamp('deferredUntil', input.deferredUntil)
+    const evidenceQuote = input.evidenceQuote === undefined || input.evidenceQuote === null
+      ? null
+      : (input.evidenceQuote.trim().length === 0 ? null : validateText('evidenceQuote', input.evidenceQuote, FIELD_LIMITS.content))
+    const autoBatchId = input.autoBatchId === undefined || input.autoBatchId === null ? null : validateText('autoBatchId', input.autoBatchId, 128)
+    const reviewGroupId = input.reviewGroupId === undefined || input.reviewGroupId === null ? null : validateText('reviewGroupId', input.reviewGroupId, 128)
+    const lastSurfacedAt = validateOptionalTimestamp('lastSurfacedAt', input.lastSurfacedAt)
 
     let record: EntityRecord | undefined
     let superseded: EntityRecord[] | undefined
@@ -320,12 +464,16 @@ export class EntityMemoryStore {
         INSERT INTO memory_entity (
           subject, key, content, summary, valid_at, invalid_at, confidence,
           kind, scope, domain_key, review_state, origin_session_id, origin_turn_ref, source,
-          last_used_at, use_count, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+          last_used_at, use_count, created_at, updated_at,
+          trust_status, trust_level, review_priority, reason_code, expires_at, valid_until,
+          deferred_until, evidence_quote, auto_batch_id, review_group_id, last_surfaced_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         subject, key, content, summary, validAt, confidence,
         kind, scope, domainKey, reviewState, originSessionId, originTurnRef, source,
         now, now,
+        trustStatus, trustLevel, reviewPriority, reasonCode, expiresAt, validUntil,
+        deferredUntil, evidenceQuote, autoBatchId, reviewGroupId, lastSurfacedAt,
       )
       record = {
         id: Number(result.lastInsertRowid),
@@ -347,6 +495,17 @@ export class EntityMemoryStore {
         source,
         lastUsedAt: null,
         useCount: 0,
+        trustStatus,
+        trustLevel,
+        reviewPriority,
+        reasonCode,
+        expiresAt,
+        validUntil,
+        deferredUntil,
+        evidenceQuote,
+        autoBatchId,
+        reviewGroupId,
+        lastSurfacedAt,
       }
     })
     // 事务体必已赋值(否则上方抛错短路);守卫仅为类型收窄,不掩盖逻辑缺口
@@ -402,12 +561,14 @@ export class EntityMemoryStore {
     const terms = query.trim().toLowerCase().split(/\s+/u).filter(term => term.length > 0)
     if (terms.length === 0) return []
     const limit = options.limit ?? 20
+    const now = this.#now()
     const conditions: string[] = []
     const params: string[] = []
     for (const [field, value] of [
       ['subject', options.subject],
       ['scope', options.scope],
       ['domain_key', options.domainKey],
+      ['kind', options.kind],
     ] as const) {
       if (value !== undefined) {
         conditions.push(`${field} = ?`)
@@ -415,17 +576,17 @@ export class EntityMemoryStore {
       }
     }
     const where = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : ''
-    const rows = this.#db.prepare(
-      `${LIVE_FILTER_SQL}${where} ORDER BY confidence DESC, updated_at DESC`,
-    ).all(...params)
-    const hits: EntitySearchHit[] = []
+    const rows = this.#db.prepare(`${LIVE_FILTER_SQL}${where}`).all(...params)
+    const scored: Array<{ readonly record: EntityRecord; readonly matchedIn: readonly string[]; readonly score: number }> = []
     for (const row of rows) {
-      if (hits.length >= limit) break
       const record = toRecord(row)
-      const matchedIn = matchFields(record, terms)
-      if (matchedIn !== null) hits.push({ record, matchedIn })
+      if (!isRecordLive(record, now)) continue
+      const match = matchFieldsAndScore(record, terms)
+      if (match === null) continue
+      scored.push({ record, matchedIn: match.matchedIn, score: match.score })
     }
-    return hits
+    scored.sort((a, b) => b.score - a.score || b.record.id - a.record.id)
+    return scored.slice(0, limit).map(hit => ({ record: hit.record, matchedIn: hit.matchedIn }))
   }
 
   /** 全部可注入 live 行(索引用);可按主体过滤;排序 confidence DESC → updated_at DESC。过滤口径同 search。 */
@@ -436,7 +597,8 @@ export class EntityMemoryStore {
       : this.#db.prepare(
         `${LIVE_FILTER_SQL} AND subject = ? ORDER BY confidence DESC, updated_at DESC`,
       ).all(subject)
-    return rows.map(toRecord)
+    const now = this.#now()
+    return rows.map(toRecord).filter(record => isRecordLive(record, now))
   }
 
   /**
@@ -490,9 +652,160 @@ export class EntityMemoryStore {
    */
   listForReview(state: EntityReviewState, limit = 100): readonly EntityRecord[] {
     this.#assertOpen()
+    const now = this.#now()
     return this.#db.prepare(
-      'SELECT * FROM memory_entity WHERE review_state = ? ORDER BY updated_at DESC, id DESC LIMIT ?',
-    ).all(state, limit).map(toRecord)
+      'SELECT * FROM memory_entity WHERE review_state = ?'
+      + " AND trust_status NOT IN ('expired', 'archived')"
+      + ' AND (deferred_until IS NULL OR deferred_until <= ?)'
+      + " ORDER BY CASE review_priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END,"
+      + ' updated_at DESC, id DESC LIMIT ?',
+    ).all(state, now, limit).map(toRecord)
+  }
+
+  /** 活跃待审数(配额判定；不含已过期/已归档/暂缓未到期行)。 */
+  countActivePending(filter: { readonly subject?: string; readonly scope?: EntityScope; readonly domainKey?: string } = {}): number {
+    this.#assertOpen()
+    const now = this.#now()
+    const conditions: string[] = [
+      "review_state = 'pending'",
+      'invalid_at IS NULL',
+      "trust_status NOT IN ('expired', 'archived')",
+      '(deferred_until IS NULL OR deferred_until <= ?)',
+    ]
+    const params: Array<string | number> = [now]
+    if (filter.subject !== undefined) { conditions.push('subject = ?'); params.push(filter.subject) }
+    if (filter.scope !== undefined) { conditions.push('scope = ?'); params.push(filter.scope) }
+    if (filter.domainKey !== undefined) { conditions.push('domain_key = ?'); params.push(filter.domainKey) }
+    const row = this.#db.prepare(
+      `SELECT COUNT(*) AS n FROM memory_entity WHERE ${conditions.join(' AND ')}`,
+    ).get(...params)
+    return toNumber(row?.['n'])
+  }
+
+  /** 配额释放：活跃待审低于上限时，按最旧优先把 deferred 项移回活跃队列。 */
+  releaseDeferred(now: number = this.#now(), maxActive: number = 50): number {
+    this.#assertOpen()
+    let released = 0
+    this.#transaction(() => {
+      let active = this.countActivePending()
+      const deferred = this.#db.prepare(
+        "SELECT id, subject FROM memory_entity WHERE review_state = 'pending' AND invalid_at IS NULL"
+        + " AND trust_status NOT IN ('expired', 'archived') AND deferred_until IS NOT NULL AND deferred_until > ?"
+        + ' ORDER BY updated_at ASC, id ASC',
+      ).all(now)
+      const clear = this.#db.prepare('UPDATE memory_entity SET deferred_until = NULL WHERE id = ?')
+      const activeBySubject = new Map<string, number>()
+      for (const row of deferred) {
+        if (active >= maxActive) break
+        const subject = toStringValue(row['subject'])
+        let subjectActive = activeBySubject.get(subject)
+        if (subjectActive === undefined) {
+          subjectActive = this.countActivePending({ subject })
+          activeBySubject.set(subject, subjectActive)
+        }
+        if (subjectActive >= MEMORY_PENDING_MAX_PER_SCOPE) continue
+        clear.run(toNumber(row['id']))
+        active += 1
+        activeBySubject.set(subject, subjectActive + 1)
+        released += 1
+      }
+    })
+    return released
+  }
+
+  /** 过期清理(PRD 3.5)：待审 TTL 到期 → 归档；暂定到期 → 过期移出检索/索引。幂等。 */
+  expireDue(now: number = this.#now()): { readonly archivedPending: number; readonly expiredProvisional: number } {
+    this.#assertOpen()
+    let archivedPending = 0
+    let expiredProvisional = 0
+    this.#transaction(() => {
+      const resPending = this.#db.prepare(
+        "UPDATE memory_entity SET review_state = 'expired', trust_status = 'archived', deferred_until = NULL"
+        + " WHERE invalid_at IS NULL AND review_state = 'pending'"
+        + " AND trust_status NOT IN ('expired', 'archived')"
+        + ' AND expires_at IS NOT NULL AND expires_at <= ?',
+      ).run(now)
+      archivedPending = Number(resPending.changes)
+      const resProvisional = this.#db.prepare(
+        "UPDATE memory_entity SET review_state = 'expired', trust_status = 'expired',"
+        + ' invalid_at = COALESCE(invalid_at, ?)'
+        + " WHERE review_state = 'approved' AND trust_status = 'provisional'"
+        + ' AND expires_at IS NOT NULL AND expires_at <= ?',
+      ).run(now, now)
+      expiredProvisional = Number(resProvisional.changes)
+    })
+    return { archivedPending, expiredProvisional }
+  }
+
+  /** 记一条用户控制指令(incognito/withhold/scope_block)。 */
+  recordControl(input: MemoryControlInput): MemoryControlInstruction {
+    this.#assertOpen()
+    const kind = assertOneOf('kind', input.kind, 'withhold', ENTITY_CONTROL_KINDS)
+    const scope = input.scope === undefined ? null : validateText('scope', input.scope, 128)
+    const subject = input.subject === undefined ? null : validateText('subject', input.subject, FIELD_LIMITS.subject)
+    const key = input.key === undefined ? null : validateText('key', input.key, FIELD_LIMITS.key)
+    const keyword = input.keyword === undefined ? null : validateText('keyword', input.keyword, 128)
+    const sessionId = input.sessionId === undefined ? null : validateText('sessionId', input.sessionId, 256)
+    const expiresAt = validateOptionalTimestamp('expiresAt', input.expiresAt)
+    const now = this.#now()
+    const result = this.#db.prepare(
+      'INSERT INTO memory_control_instruction (kind, scope, subject, key, keyword, session_id, expires_at, created_at)'
+      + ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(kind, scope, subject, key, keyword, sessionId, expiresAt, now)
+    return {
+      id: Number(result.lastInsertRowid),
+      kind, scope, subject, key, keyword, sessionId, expiresAt, createdAt: now,
+    }
+  }
+
+  /** 有效控制指令清单(按会话过滤；过期自动忽略)。 */
+  listControls(options: { readonly sessionId?: string; readonly now?: number } = {}): readonly MemoryControlInstruction[] {
+    this.#assertOpen()
+    const now = options.now ?? this.#now()
+    const rows = options.sessionId === undefined
+      ? this.#db.prepare(
+        'SELECT * FROM memory_control_instruction WHERE expires_at IS NULL OR expires_at > ? ORDER BY id ASC',
+      ).all(now)
+      : this.#db.prepare(
+        'SELECT * FROM memory_control_instruction WHERE (session_id IS NULL OR session_id = ?)'
+        + ' AND (expires_at IS NULL OR expires_at > ?) ORDER BY id ASC',
+      ).all(options.sessionId, now)
+    return rows.map(row => ({
+      id: toNumber(row['id']),
+      kind: toEnum('kind', row['kind'], ENTITY_CONTROL_KINDS),
+      scope: row['scope'] === null ? null : toStringValue(row['scope']),
+      subject: row['subject'] === null ? null : toStringValue(row['subject']),
+      key: row['key'] === null ? null : toStringValue(row['key']),
+      keyword: row['keyword'] === null ? null : toStringValue(row['keyword']),
+      sessionId: row['session_id'] === null ? null : toStringValue(row['session_id']),
+      expiresAt: row['expires_at'] === null ? null : toNumber(row['expires_at']),
+      createdAt: toNumber(row['created_at']),
+    }))
+  }
+
+  /** 该记忆是否被当前会话 withhold/scope_block 屏蔽。 */
+  isWithheld(record: Pick<EntityRecord, 'subject' | 'key' | 'scope' | 'domainKey' | 'content' | 'summary'>, sessionId: string | undefined, now: number = this.#now()): boolean {
+    const controls = this.listControls({ ...(sessionId !== undefined ? { sessionId } : {}), now })
+    const haystack = `${record.subject}\n${record.key}\n${record.summary ?? ''}\n${record.content}`.toLowerCase()
+    for (const control of controls) {
+      if (control.kind !== 'withhold' && control.kind !== 'scope_block') continue
+      if (control.keyword !== null && haystack.includes(control.keyword.toLowerCase())) return true
+      if (control.subject !== null && control.subject === record.subject) {
+        if (control.key === null || control.key === record.key) return true
+      }
+      if (control.scope !== null) {
+        if (control.scope === '*') return true
+        if (control.scope === record.scope) return true
+        if (record.domainKey !== null && control.scope === `domain:${record.domainKey}`) return true
+      }
+    }
+    return false
+  }
+
+  /** 当前会话是否处于 incognito(不记新内容)。 */
+  isIncognito(sessionId: string | undefined, now: number = this.#now()): boolean {
+    if (sessionId === undefined) return false
+    return this.listControls({ sessionId, now }).some(control => control.kind === 'incognito')
   }
 
   /**
@@ -506,7 +819,7 @@ export class EntityMemoryStore {
     this.#transaction(() => {
       const existing = this.#db.prepare('SELECT * FROM memory_entity WHERE id = ?').get(id)
       if (existing === undefined || toRecord(existing).invalidAt !== null) return
-      this.#db.prepare('UPDATE memory_entity SET invalid_at = ? WHERE id = ?').run(this.#now(), id)
+      this.#db.prepare("UPDATE memory_entity SET invalid_at = ?, trust_status = 'superseded' WHERE id = ?").run(this.#now(), id)
       const after = this.#db.prepare('SELECT * FROM memory_entity WHERE id = ?').get(id)
       if (after !== undefined) updated = toRecord(after)
     })
@@ -525,6 +838,7 @@ export class EntityMemoryStore {
       records = this.readAll(subject, key)
       const result = this.#db.prepare('DELETE FROM memory_entity WHERE subject = ? AND key = ?').run(subject, key)
       changes = Number(result.changes)
+      this.#db.prepare('DELETE FROM memory_control_instruction WHERE subject = ? AND key = ?').run(subject, key)
     })
     return { forgotten: changes, records }
   }
@@ -552,10 +866,15 @@ export class EntityMemoryStore {
       const existing = this.#db.prepare('SELECT * FROM memory_entity WHERE id = ?').get(id)
       if (existing === undefined) return
       if (decision === 'rejected') {
-        this.#db.prepare("UPDATE memory_entity SET review_state = 'rejected', invalid_at = COALESCE(invalid_at, ?) WHERE id = ?")
-          .run(this.#now(), id)
+        this.#db.prepare(
+          "UPDATE memory_entity SET review_state = 'rejected', trust_status = 'rejected',"
+          + ' invalid_at = COALESCE(invalid_at, ?), expires_at = NULL, deferred_until = NULL WHERE id = ?',
+        ).run(this.#now(), id)
       } else {
-        this.#db.prepare("UPDATE memory_entity SET review_state = 'approved' WHERE id = ?").run(id)
+        this.#db.prepare(
+          "UPDATE memory_entity SET review_state = 'approved', trust_status = 'verified',"
+          + ' expires_at = NULL, deferred_until = NULL WHERE id = ?',
+        ).run(id)
       }
       const after = this.#db.prepare('SELECT * FROM memory_entity WHERE id = ?').get(id)
       if (after !== undefined) updated = toRecord(after)
@@ -617,27 +936,43 @@ export class EntityMemoryStore {
  * 多词 AND 匹配:每个词项必须至少出现在一个字段;返回命中字段并集,
  * 任一词项无命中则返回 null(整条不命中)。
  */
-function matchFields(record: EntityRecord, terms: readonly string[]): readonly string[] | null {
-  const fields: readonly (readonly [string, string])[] = [
-    ['key', record.key],
-    ['content', record.content],
-    ['summary', record.summary ?? ''],
-    ['subject', record.subject],
+function matchFieldsAndScore(
+  record: EntityRecord,
+  terms: readonly string[],
+): { readonly matchedIn: readonly string[]; readonly score: number } | null {
+  const fields: ReadonlyArray<readonly [string, string, number]> = [
+    ['key', record.key.toLowerCase(), 3],
+    ['content', record.content.toLowerCase(), 1.5],
+    ['summary', (record.summary ?? '').toLowerCase(), 2],
+    ['subject', record.subject.toLowerCase(), 1],
   ]
-  const lowers = fields.map(([, value]) => value.toLowerCase())
+  let relevance = 0
   for (const term of terms) {
-    if (!lowers.some(lower => lower.includes(term))) return null
+    let best = 0
+    for (const [, value, weight] of fields) {
+      if (!value.includes(term)) continue
+      if (weight > best) best = weight
+    }
+    if (best === 0) return null
+    relevance += best
   }
-  const pairs: Array<[string, string]> = fields.map(([name], index) => [name, lowers[index] ?? ''])
   const matched: string[] = []
-  for (const [name, lower] of pairs) {
-    if (terms.some(term => lower.includes(term))) matched.push(name)
+  for (const [name, value] of fields) {
+    if (terms.some(term => value.includes(term))) matched.push(name)
   }
-  return matched
+  const score = relevance * (0.5 + record.confidence) + 0.001 * Math.min(record.useCount, 10)
+  return { matchedIn: matched, score }
+}
+
+function isRecordLive(record: EntityRecord, now: number): boolean {
+  if (record.validUntil !== null && record.validUntil <= now) return false
+  return record.trustStatus !== 'expired' && record.trustStatus !== 'archived'
+    && record.trustStatus !== 'disputed' && record.trustStatus !== 'superseded' && record.trustStatus !== 'rejected'
 }
 
 /** 检索/索引默认过滤口径(18 §3.2:live + approved + 非 legacy-org)。 */
-const LIVE_FILTER_SQL = 'SELECT * FROM memory_entity WHERE invalid_at IS NULL AND review_state = \'approved\' AND scope != \'legacy-org\''
+const LIVE_FILTER_SQL = "SELECT * FROM memory_entity WHERE invalid_at IS NULL AND review_state = 'approved' AND scope != 'legacy-org'"
+  + " AND trust_status NOT IN ('expired', 'archived', 'disputed', 'superseded', 'rejected')"
 
 /**
  * 存量 subject 前缀推断(19 号 §3-T1 四分支):user:*→scope=user(subject 不动);
@@ -691,6 +1026,17 @@ function toRecord(row: Record<string, SQLOutputValue>): EntityRecord {
     source: toEnum('source', row['source'], ENTITY_SOURCES),
     lastUsedAt: row['last_used_at'] === null ? null : toNumber(row['last_used_at']),
     useCount: toNumber(row['use_count']),
+    trustStatus: toEnum('trust_status', row['trust_status'], ENTITY_TRUST_STATUSES),
+    trustLevel: toEnum('trust_level', row['trust_level'], ENTITY_TRUST_LEVELS),
+    reviewPriority: row['review_priority'] === null ? null : toEnum('review_priority', row['review_priority'], ENTITY_PRIORITIES),
+    reasonCode: row['reason_code'] === null ? null : toStringValue(row['reason_code']),
+    expiresAt: row['expires_at'] === null ? null : toNumber(row['expires_at']),
+    validUntil: row['valid_until'] === null ? null : toNumber(row['valid_until']),
+    deferredUntil: row['deferred_until'] === null ? null : toNumber(row['deferred_until']),
+    evidenceQuote: row['evidence_quote'] === null ? null : toStringValue(row['evidence_quote']),
+    autoBatchId: row['auto_batch_id'] === null ? null : toStringValue(row['auto_batch_id']),
+    reviewGroupId: row['review_group_id'] === null ? null : toStringValue(row['review_group_id']),
+    lastSurfacedAt: row['last_surfaced_at'] === null ? null : toNumber(row['last_surfaced_at']),
   }
 }
 
@@ -710,6 +1056,15 @@ function toEnum<T extends string>(field: string, value: SQLOutputValue | undefin
   const text = toStringValue(value)
   if ((allowed as readonly string[]).includes(text)) return text as T
   throw new TypeError(`[memory] sqlite 列 ${field} 出现未知枚举值:${text}`)
+}
+
+function validateOptionalTimestamp(field: string, value: number | null | undefined): number | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`[memory] ${field} 必须是有限数字:${String(value)}`)
+  }
+  if (value < 0) throw new RangeError(`[memory] ${field} 不能为负:${value}`)
+  return value
 }
 
 function validateText(field: string, value: string, max: number): string {

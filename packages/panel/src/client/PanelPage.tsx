@@ -20,7 +20,7 @@ import { toolLocale } from './locales.ts'
 import { correctionPrefillText, setCorrectionPrefill } from './correction-bridge.ts'
 import type { ReviewBatchFn, ReviewFn, TrackCorrectionFn } from './index.ts'
 import {
-  filterPending, pendingConfidenceOf, pendingScopeOf, pendingSignalOf,
+  filterPending, pendingConfidenceOf, pendingPriorityOf, pendingScopeOf, pendingSignalOf,
   pruneSelection, selectAllOf, selectionState, splitPending, toggleSelected,
   type PendingFilter,
 } from './pending-triage.ts'
@@ -236,6 +236,7 @@ function MemoryPendingRow({ item, selected, onToggle, review, t }: {
   const [error, setError] = useState<string | null>(null)
   const fromCompaction = item.source === 'compaction'
   const signal = pendingSignalOf(item)
+  const priority = pendingPriorityOf(item)
   const confidence = pendingConfidenceOf(item)
   const long = item.content.length > 160 || item.content.includes('\n')
   const [expanded, setExpanded] = useState(false)
@@ -257,11 +258,14 @@ function MemoryPendingRow({ item, selected, onToggle, review, t }: {
   }
   const signalLabel = signal === 'compaction'
     ? t('memory.pendingCompaction')
-    : signal === 'profile'
-      ? t('memory.pendingTagProfile')
-      : signal === 'low-confidence'
-        ? t('memory.pendingTagLowConfidence').replace('{value}', confidence.toFixed(2))
-        : t('memory.pendingTagRoutine')
+    : signal === 'priority-p0'
+      ? t('memory.pendingTagP0')
+      : signal === 'profile'
+        ? t('memory.pendingTagProfile')
+        : signal === 'low-confidence'
+          ? t('memory.pendingTagLowConfidence').replace('{value}', confidence.toFixed(2))
+          : t('memory.pendingTagRoutine')
+  const evidence = typeof item.evidenceQuote === 'string' && item.evidenceQuote.trim() !== '' ? item.evidenceQuote : null
   return (
     <div
       data-eterna-panel="mem-pending-row"
@@ -284,6 +288,11 @@ function MemoryPendingRow({ item, selected, onToggle, review, t }: {
       <div className="ep-pending-main">
         <div data-eterna-panel="mem-pending-top" className="ep-row-head">
           <span data-eterna-panel="mem-entity-key" className="ep-key">{item.key}</span>
+          {priority !== null && (
+            <span data-eterna-panel="mem-pending-priority" data-priority={priority} className="ep-tag ep-tag-priority">
+              {t(`memory.pendingPriority${priority}`)}
+            </span>
+          )}
           <span data-eterna-panel="mem-pending-tag" data-signal={signal} className="ep-tag">{signalLabel}</span>
           <span data-eterna-panel="mem-pending-kind" className="ep-tag ep-tag-soft">{pendingKindLabel(item.kind, t)}</span>
         </div>
@@ -300,6 +309,12 @@ function MemoryPendingRow({ item, selected, onToggle, review, t }: {
             data-eterna-panel-clamped={isClamped ? 'true' : undefined}
             className="ep-content"
           >{item.content}</div>
+        )}
+        {evidence !== null && (
+          <div data-eterna-panel="mem-pending-evidence" className="ep-evidence">
+            <span className="ep-evidence-label">{t('memory.pendingEvidenceLabel')}</span>
+            <span className="ep-evidence-quote">{evidence}</span>
+          </div>
         )}
         <div className="ep-row-foot">
           {toggleVisible && (

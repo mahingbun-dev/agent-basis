@@ -293,6 +293,24 @@ async function login(page, origin) {
   await page.waitForTimeout(1200)
 }
 
+function applySeedFile(seedFile) {
+  // 工作区文件预置(截图需要「打开一份真实文档」):把文件写进隔离实例的
+  // <home>/workspaces/<user>/<path>。内容按 base64 传入(plan 是 JSON,二进制
+  // 得走 base64),目标限制在 home 内且不许 `..`——不碰生产工作区。
+  const relative = seedFile.path
+  if (typeof relative !== 'string' || relative === '' || relative.includes('..')) {
+    throw new Error(`seedFile.path 非法: ${String(relative)}`)
+  }
+  // root='home' 落隔离实例根目录(部署根库:设置统计面在无 principal 的 RPC 通道
+  // 回落 cwd/.eterna/memory.sqlite3);缺省按历史口径落本人工作区。
+  const target = seedFile.root === 'home'
+    ? join(home, relative)
+    : join(home, 'workspaces', SHOTS_USER, relative)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, Buffer.from(seedFile.base64 ?? '', 'base64'))
+  console.log(`[seedFile] ${target.replace(home, '<home>')}`)
+}
+
 async function runStep(page, step, origin) {
   if (step.goto !== undefined) {
     const target = step.goto.startsWith('http') ? step.goto : `${origin}${step.goto}`
@@ -374,17 +392,7 @@ async function runStep(page, step, origin) {
     return
   }
   if (step.seedFile !== undefined) {
-    // 工作区文件预置(截图需要「打开一份真实文档」):把文件写进隔离实例的
-    // <home>/workspaces/<user>/<path>。内容按 base64 传入(plan 是 JSON,二进制
-    // 得走 base64),目标限制在 home 内且不许 `..`——不碰生产工作区。
-    const relative = step.seedFile.path
-    if (typeof relative !== 'string' || relative === '' || relative.includes('..')) {
-      throw new Error(`seedFile.path 非法: ${String(relative)}`)
-    }
-    const target = join(home, 'workspaces', SHOTS_USER, relative)
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, Buffer.from(step.seedFile.base64 ?? '', 'base64'))
-    console.log(`[seedFile] ${target.replace(home, '<home>')}`)
+    applySeedFile(step.seedFile)
     return
   }
   if (step.blockUrls !== undefined) {
@@ -473,6 +481,9 @@ async function main() {
   mkdirSync(outDir, { recursive: true })
   log(`version=${version} form=${form} out=${outDir.replace(repoRoot, '.')}`)
   materializeProfile()
+  // 启动前预置:必须在宿主打开账号库之前落盘(内存/知识库等插件登录后即持有连接,
+  // 场景步骤里再覆盖会与已打开的 WAL 连接打架,读到的仍是空库)。
+  for (const seedFile of plan.seedFiles ?? []) applySeedFile(seedFile)
 
   const host = startHost()
   let browser

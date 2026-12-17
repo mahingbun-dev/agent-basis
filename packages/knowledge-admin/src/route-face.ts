@@ -23,8 +23,10 @@ import type {
   AskArgs, AskValue, DeprecateDocArgs, DeprecateDocValue, DiscardProposalArgs, DiscardProposalValue,
   ImportMarkdownArgs, ImportMarkdownValue, ImportRepoArgs, ImportRepoValue, ListAccountsArgs, ListAccountsValue,
   ListAuditArgs, ListAuditValue, ListDocsArgs, ListDocsValue, ListMembersArgs, ListMembersValue,
-  ListProposalsArgs, ListProposalsValue, OverviewArgs, OverviewValue, ReadDocArgs, ReadDocValue,
-  ReviewProposalArgs, ReviewProposalValue, SaveDocArgs, SaveDocValue, SearchArgs, SearchValue,
+  ListProposalsArgs, ListProposalsValue, ListRawDocsArgs, ListRawDocsValue, OverviewArgs, OverviewValue,
+  ReadDocArgs, ReadDocValue,
+  ReviewProposalArgs, ReviewProposalValue, SaveDocArgs, SaveDocValue, SearchArgs, SearchRawDocsArgs,
+  SearchRawDocsValue, SearchValue,
   SetMemberArgs, SetMemberValue, TestSourceArgs, TestSourceValue, UndoDeprecateArgs, UndoDeprecateValue,
 } from './types.ts'
 import type { KnowledgeAdminService } from './service.ts'
@@ -161,6 +163,14 @@ export class KnowledgeAdminRouteFace implements RouteFace {
     return await this.#service.testSource(caller, args)
   }
 
+  async listRawDocs(caller: KnowledgeAdminCaller, args: ListRawDocsArgs = {}): Promise<KnowledgeResult<ListRawDocsValue>> {
+    return await this.#service.listRawDocs(caller, args)
+  }
+
+  async searchRawDocs(caller: KnowledgeAdminCaller, args: SearchRawDocsArgs): Promise<KnowledgeResult<SearchRawDocsValue>> {
+    return await this.#service.searchRawDocs(caller, args)
+  }
+
   /** 方法 → 服务方法的显式转发(不用动态取属性,避免把私有面暴露成路由)。 */
   async #dispatch(
     method: KnowledgeAdminMethod,
@@ -186,6 +196,8 @@ export class KnowledgeAdminRouteFace implements RouteFace {
       case 'setMember': return await this.#service.setMember(caller, asArgs<SetMemberArgs>(args))
       case 'listAudit': return await this.#service.listAudit(caller, asArgs<ListAuditArgs>(args))
       case 'testSource': return await this.#service.testSource(caller, asArgs<TestSourceArgs>(args))
+      case 'listRawDocs': return await this.#service.listRawDocs(caller, asArgs<ListRawDocsArgs>(args))
+      case 'searchRawDocs': return await this.#service.searchRawDocs(caller, asArgs<SearchRawDocsArgs>(args))
     }
   }
 }

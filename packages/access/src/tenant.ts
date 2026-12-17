@@ -1049,7 +1049,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     return okFrame(rpcId, outcome)
   })
 
-  // ── 知识库管理端点(@eterna/knowledge-admin,2026-11-18):17 方法守卫面 ──
+  // ── 知识库管理端点(@eterna/knowledge-admin,2026-11-18):20 方法守卫面 ──
   // 知识库管理是全员可用面(普通账号读写**本人**分库),不能整面 admin-only;守卫只做
   // ①cookie 身份(store.getUserById→{account,admin,userId})②显式跨账号兜底(非 admin 且
   // 目标账号≠本人 → denied+审计,零直调服务面;主防线仍是服务面 sanitizeTarget)
@@ -1069,6 +1069,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   const KNOWLEDGE_ADMIN_READ_METHODS = [
     'listAccounts', 'overview', 'listDocs', 'readDoc', 'listProposals',
     'search', 'ask', 'listMembers', 'listAudit', 'testSource',
+    'listRawDocs', 'searchRawDocs',
   ] as const
 
   /**

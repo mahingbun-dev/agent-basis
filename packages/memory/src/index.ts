@@ -77,6 +77,21 @@
  * seam 编译期钉住(防 DSH pre-stable 漂移)见 tests/types.seam-pin.ts。
  */
 export { BuiltinPiiGuard, BUILTIN_PII_PATTERNS, isPiiBlockedError, PiiBlockedError } from './pii.ts'
+export { parseControlInstruction, describeControlInstruction } from './control.ts'
+export {
+  MEMORY_PENDING_TTL_MS, MEMORY_PENDING_P0_TTL_MS, MEMORY_PROVISIONAL_TTL_MS,
+  MEMORY_AUTO_PROVISIONAL_MIN_CONFIDENCE, MEMORY_EVIDENCE_MIN_SUPPORT,
+  MEMORY_PENDING_MAX_ACTIVE, MEMORY_PENDING_MAX_PER_SCOPE, MEMORY_DEFERRED_MS,
+  checkEvidenceSupport, routeMemoryAdmission, trustLevelOfSource, reviewPriorityOf,
+  trustStatusOfRecord, groupPendingReviews, buildPendingReviewDigest,
+} from './governance.ts'
+export type {
+  MemoryTrustStatus, MemoryTrustLevel, MemoryReviewPriority, MemoryAdmissionRoute,
+  MemoryAdmissionDecision, MemoryAdmissionContext, MemoryEvidenceCheck,
+  PendingReviewGroup, PendingReviewDigest,
+} from './governance.ts'
+export type { MemoryControlKind, MemoryControlInstruction, MemoryControlInput } from './entity-store.ts'
+
 export type { PiiFinding, PiiGuard } from './pii.ts'
 export { NotesStore, tokenize } from './notes.ts'
 export type { NoteHit, NoteSearchOptions, NoteWriteResult } from './notes.ts'

@@ -44,6 +44,8 @@ export interface MemoryIndexOptions {
   readonly stalenessDays?: number
   /** 时钟注入(测试确定性用;默认 Date.now)。 */
   readonly now?: () => number
+  /** 当前会话 id(用于 withhold/scope_block 过滤；Memory.buildIndex 消费)。 */
+  readonly sessionId?: string
 }
 
 /** 索引构建结果(测试与审计直接消费计数)。 */
@@ -142,6 +144,8 @@ export interface MemoryIndexRecord {
   /** 作用域字面量('user' | 'domain';比较用,不收窄)。 */
   readonly scope: string
   readonly domainKey: string | null
+  /** 信任状态(projection 可缺省；provisional 在索引行显式标记)。 */
+  readonly trustStatus?: string
 }
 
 /**
@@ -335,7 +339,8 @@ function renderIndex(lines: readonly string[], omitted: number): string {
 }
 
 function indexLine(record: MemoryIndexRecord, maxSummaryChars: number, nowMs: number, stalenessDays: number): string {
-  const summary = summarize(record, maxSummaryChars)
+  const baseSummary = summarize(record, maxSummaryChars)
+  const summary = record.trustStatus === 'provisional' ? `[暂定] ${baseSummary}` : baseSummary
   const confidence = record.confidence.toFixed(2)
   const stale = stalenessSuffix(record.updatedAt, nowMs, stalenessDays)
   return `- [${record.subject}] ${record.key} — ${summary} (conf ${confidence})${stale === '' ? '' : ` ${stale}`}`

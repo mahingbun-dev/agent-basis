@@ -24,6 +24,8 @@ window.__ModuleLoader__.load({
 
     /** 侧栏入口 id 与 main keyed 槽 key(必须一致:壳按此切换)。 */
     var PANEL_KEY = 'eterna-knowledge-admin';
+    /** 文档库侧栏入口 id 与 main keyed 槽 key(同一插件内的第二个入口)。 */
+    var DOC_LIBRARY_PANEL_KEY = 'eterna-doc-library';
     /** 语言命名空间。 */
     var NS = 'eternaKnowledgeAdmin';
     /**
@@ -103,6 +105,68 @@ window.__ModuleLoader__.load({
       undoDeprecate: '撤销废弃',
       undoDone: '已撤销废弃,文档恢复可见',
       count: '条',
+      docLibTitle: '文档库',
+      docLibSubtitle: '按登录账号隔离的原始文档库:浏览导入的文档原文、关键词检索，并把指令直接发进当前对话',
+      docLibSummary: '当前库内 {documents} 份文档 · {blocks} 块 · {anchors} 处标注',
+      docLibSearchTitle: '关键词检索',
+      docLibSearchPlaceholder: '输入关键词，查原文与页码',
+      docLibSearchAction: '检索',
+      docLibSearchClear: '清除',
+      docLibSearchHint: '只检索当前账号自己的原始文档库，不会跨账号',
+      docLibSearchEmpty: '没有命中的原文',
+      docLibSearchSummary: '命中 {documents} 份文档、{occurrences} 处原文',
+      docLibLocPage: '第 {page} 页',
+      docLibLocLine: '第 {line} 行',
+      docLibLocBlock: '第 {ord} 块',
+      docLibGuideTitle: '使用引导',
+      docLibStep1Title: '导入文档',
+      docLibStep1Text: '导入这份文档：<给出文件路径>',
+      docLibStep2Title: '检索原文',
+      docLibStep2Text: '在文档库里查「关键词」，给出页码和原文',
+      docLibStep3Title: '沉淀知识',
+      docLibStep3Text: '把第 <文档编号> 份文档第 <页码> 页的内容整理成知识条目',
+      docLibStep4Title: '出题自测',
+      docLibStep4Text: '针对第 <文档编号> 份文档出 3 道题',
+      docLibDocsTitle: '文档列表',
+      docLibDocsCount: '{count} 份',
+      docLibDocPages: '{count} 页',
+      docLibDocBlocks: '{count} 块',
+      docLibDocChars: '{count} 字',
+      docLibDocAnchors: '{count} 处标注',
+      docLibDocUse: '用这份',
+      docLibDocOutline: '看结构',
+      docLibDocDelete: '删掉',
+      docLibDocDeleteHint: '只复制指令，不直接删除',
+      docLibUseInstruction: '用第 {id} 份文档《{title}》',
+      docLibOutlineInstruction: '看第 {id} 份文档《{title}》的结构大纲',
+      docLibDeleteInstruction: '从文档库里删掉第 {id} 份文档《{title}》',
+      docLibActionsTitle: '常用动作',
+      docLibActionImport: '导入文档',
+      docLibActionImportText: '导入这份文档：<给出文件路径>',
+      docLibActionExtract: '提炼要点',
+      docLibActionExtractText: '把第 <文档编号> 份文档的结论骨架提炼出来，按页分组',
+      docLibActionDistill: '沉淀知识',
+      docLibActionDistillText: '把第 <文档编号> 份文档第 <页码> 页的内容整理成知识条目',
+      docLibActionQuiz: '出题',
+      docLibActionQuizText: '针对第 <文档编号> 份文档出 3 道题',
+      docLibActionChart: '抓图表数据',
+      docLibActionChartText: '抓图表数据：第 <文档编号> 份文档第 <页码> 页，看图把数据读出来',
+      docLibRun: '执行',
+      docLibRunning: '执行中…',
+      docLibCopy: '复制',
+      docLibCopied: '已复制',
+      docLibCopyFailed: '复制失败，请手动选中文字',
+      docLibSent: '已发送到当前对话，模型正在执行',
+      docLibRunFallback: '当前版本未启用一键执行，指令已复制，粘到对话里即可',
+      docLibRunFailed: '执行失败：{message}',
+      docLibRunNoSession: '先打开一个对话，再点「执行」',
+      docLibLoading: '正在读取文档库…',
+      docLibMissing: '该账号尚未安装 knowledge-reader 或还没有导入原始文档。',
+      docLibMissingPath: '查找路径：{path}',
+      docLibSelectAccount: '原始文档按账号隔离：管理员请先用右上角切换器选择具体账号查看。',
+      docLibEmpty: '该账号的文档库还是空的。',
+      docLibAuthAnonymous: '需要登录后使用文档库：宿主守卫未解析出登录身份',
+      docLibAccountNote: '数据来自当前账号自己的 knowledge-reader 文档库，按账号物理隔离。',
     };
 
     var EN = {
@@ -173,6 +237,68 @@ window.__ModuleLoader__.load({
       undoDeprecate: 'Undo deprecation',
       undoDone: 'Deprecation undone; document visible again',
       count: 'items',
+      docLibTitle: 'Document library',
+      docLibSubtitle: 'Account-isolated raw document library: browse imported source documents, search them, and send instructions into the current conversation',
+      docLibSummary: '{documents} documents · {blocks} blocks · {anchors} annotations in this library',
+      docLibSearchTitle: 'Keyword search',
+      docLibSearchPlaceholder: 'Enter a keyword to find text and page numbers',
+      docLibSearchAction: 'Search',
+      docLibSearchClear: 'Clear',
+      docLibSearchHint: 'Searches only this account raw document library; never crosses accounts',
+      docLibSearchEmpty: 'No matching source text',
+      docLibSearchSummary: '{documents} documents, {occurrences} matching passages',
+      docLibLocPage: 'Page {page}',
+      docLibLocLine: 'Line {line}',
+      docLibLocBlock: 'Block {ord}',
+      docLibGuideTitle: 'Getting started',
+      docLibStep1Title: 'Import a document',
+      docLibStep1Text: '导入这份文档：<给出文件路径>',
+      docLibStep2Title: 'Search the source text',
+      docLibStep2Text: '在文档库里查「关键词」，给出页码和原文',
+      docLibStep3Title: 'Distill knowledge',
+      docLibStep3Text: '把第 <文档编号> 份文档第 <页码> 页的内容整理成知识条目',
+      docLibStep4Title: 'Quiz yourself',
+      docLibStep4Text: '针对第 <文档编号> 份文档出 3 道题',
+      docLibDocsTitle: 'Documents',
+      docLibDocsCount: '{count}',
+      docLibDocPages: '{count} pages',
+      docLibDocBlocks: '{count} blocks',
+      docLibDocChars: '{count} chars',
+      docLibDocAnchors: '{count} annotations',
+      docLibDocUse: 'Use this one',
+      docLibDocOutline: 'Show structure',
+      docLibDocDelete: 'Delete',
+      docLibDocDeleteHint: 'Copies an instruction only; nothing is deleted here',
+      docLibUseInstruction: '用第 {id} 份文档《{title}》',
+      docLibOutlineInstruction: '看第 {id} 份文档《{title}》的结构大纲',
+      docLibDeleteInstruction: '从文档库里删掉第 {id} 份文档《{title}》',
+      docLibActionsTitle: 'Common actions',
+      docLibActionImport: 'Import document',
+      docLibActionImportText: '导入这份文档：<给出文件路径>',
+      docLibActionExtract: 'Extract key points',
+      docLibActionExtractText: '把第 <文档编号> 份文档的结论骨架提炼出来，按页分组',
+      docLibActionDistill: 'Distill knowledge',
+      docLibActionDistillText: '把第 <文档编号> 份文档第 <页码> 页的内容整理成知识条目',
+      docLibActionQuiz: 'Make a quiz',
+      docLibActionQuizText: '针对第 <文档编号> 份文档出 3 道题',
+      docLibActionChart: 'Read chart data',
+      docLibActionChartText: '抓图表数据：第 <文档编号> 份文档第 <页码> 页，看图把数据读出来',
+      docLibRun: 'Run',
+      docLibRunning: 'Running…',
+      docLibCopy: 'Copy',
+      docLibCopied: 'Copied',
+      docLibCopyFailed: 'Copy failed; select the text manually',
+      docLibSent: 'Sent to the current conversation; the model is running it',
+      docLibRunFallback: 'One-click run is not enabled here; the instruction is copied, paste it into the conversation',
+      docLibRunFailed: 'Run failed: {message}',
+      docLibRunNoSession: 'Open a conversation first, then press Run',
+      docLibLoading: 'Reading the document library…',
+      docLibMissing: 'knowledge-reader is not installed for this account or no source documents have been imported.',
+      docLibMissingPath: 'Looked for: {path}',
+      docLibSelectAccount: 'Raw documents are isolated per account: administrators must pick a specific account with the switcher above.',
+      docLibEmpty: 'This account document library is empty.',
+      docLibAuthAnonymous: 'Sign in to use the document library: the host guard resolved no identity',
+      docLibAccountNote: 'Data comes only from this account own knowledge-reader database, physically isolated per account.',
     };
 
     // ───────────────────────────── 样式 ─────────────────────────────
@@ -789,6 +915,194 @@ window.__ModuleLoader__.load({
           })));
     }
 
+    // ── 文档库(原始文档) ──
+    function docLibLocator(t, point) {
+      if (point.page !== null && point.page !== undefined) return t('docLibLocPage', { page: point.page });
+      if (point.line !== null && point.line !== undefined) return t('docLibLocLine', { line: point.line });
+      return t('docLibLocBlock', { ord: Number(point.ord) + 1 });
+    }
+
+    function DocLibraryPanel(props) {
+      var t = props.t;
+      var ui = props.ui;
+      var state = props.state;
+      var docLib = state.docLib || {
+        phase: 'loading', available: false, databasePath: '',
+        totals: { documents: 0, blocks: 0, anchors: 0 }, documents: [], total: 0,
+        query: '', search: null, error: '', busy: false, running: false, flash: '',
+      };
+      var totals = docLib.totals || { documents: 0, blocks: 0, anchors: 0 };
+      var documents = docLib.documents || [];
+      var search = docLib.search;
+      var guides = [
+        { key: 'g1', title: t('docLibStep1Title'), text: t('docLibStep1Text') },
+        { key: 'g2', title: t('docLibStep2Title'), text: t('docLibStep2Text') },
+        { key: 'g3', title: t('docLibStep3Title'), text: t('docLibStep3Text') },
+        { key: 'g4', title: t('docLibStep4Title'), text: t('docLibStep4Text') },
+      ];
+      var actions = [
+        { key: 'a1', label: t('docLibActionImport'), text: t('docLibActionImportText') },
+        { key: 'a2', label: t('docLibActionExtract'), text: t('docLibActionExtractText') },
+        { key: 'a3', label: t('docLibActionDistill'), text: t('docLibActionDistillText') },
+        { key: 'a4', label: t('docLibActionQuiz'), text: t('docLibActionQuizText') },
+        { key: 'a5', label: t('docLibActionChart'), text: t('docLibActionChartText') },
+      ];
+
+      if (state.auth === 'anonymous') {
+        return h('div', { 'data-kb': 'root' },
+          h('div', { 'data-kb': 'head' },
+            h('div', null,
+              h('h1', { 'data-kb': 'h1' }, t('docLibTitle')),
+              h('p', { 'data-kb': 'sub' }, t('docLibSubtitle')))),
+          h(ErrorBox, { message: t('docLibAuthAnonymous') }));
+      }
+
+      var pane = null;
+      if (state.auth === 'pending' || docLib.phase === 'loading') {
+        pane = h(Empty, null, t('docLibLoading'));
+      } else if (docLib.phase === 'global') {
+        pane = h(Empty, null, t('docLibSelectAccount'));
+      } else if (docLib.phase === 'error') {
+        pane = h(ErrorBox, { message: t('error') + ': ' + docLib.error });
+      } else {
+        var searchResults = null;
+        if (search !== null) {
+          if (search.hits.length === 0) {
+            searchResults = h(Empty, null, t('docLibSearchEmpty'));
+          } else {
+            searchResults = h('div', null,
+              h('div', { 'data-kb': 'meta' }, t('docLibSearchSummary', { documents: search.documents, occurrences: search.occurrences })),
+              search.hits.map(function (hit) {
+                return h('div', { key: 'hit-' + hit.id },
+                  h('div', { 'data-kb': 'bar' },
+                    h('strong', null, '#' + hit.id + ' ' + hit.title),
+                    hit.format ? h(Badge, null, String(hit.format).toUpperCase()) : null),
+                  hit.points.map(function (point, index) {
+                    return h(Row, {
+                      key: 'point-' + hit.id + '-' + index,
+                      left: h('div', { 'data-kb': 'meta' }, point.excerpt || ''),
+                      right: h(Badge, null, docLibLocator(t, point)),
+                    });
+                  }));
+              }),
+              search.truncated === true ? h('div', { 'data-kb': 'meta' }, t('searchTruncated')) : null);
+          }
+        }
+        var searchBlock = h(Card, null,
+          h(Input, {
+            label: t('docLibSearchTitle'),
+            value: docLib.query,
+            placeholder: t('docLibSearchPlaceholder'),
+            onChange: function (value) { ui.setDocLibQuery(value); },
+          }),
+          h('div', { 'data-kb': 'bar' },
+            h(Button, { tone: 'primary', busy: docLib.busy, onClick: function () { ui.searchRawDocs(); } }, t('docLibSearchAction')),
+            h(Button, { onClick: function () { ui.clearDocLibSearch(); } }, t('docLibSearchClear')),
+            h('span', { 'data-kb': 'meta' }, t('docLibSearchHint'))),
+          h('div', { 'data-kb': 'meta' }, t('docLibAccountNote')),
+          searchResults);
+
+        var guideBlock = h(Card, null,
+          h('div', { 'data-kb': 'bar' }, h('strong', null, t('docLibGuideTitle'))),
+          guides.map(function (step) {
+            return h('div', { key: step.key },
+              h('div', null, step.title),
+              h('div', { 'data-kb': 'meta' }, step.text),
+              h('div', { 'data-kb': 'bar' },
+                h(Button, {
+                  tone: 'primary',
+                  busy: docLib.running,
+                  onClick: function () { ui.runDocInstruction(step.text); },
+                }, docLib.running ? t('docLibRunning') : t('docLibRun')),
+                h(Button, {
+                  onClick: function () { ui.copyDocInstruction(step.text); },
+                }, t('docLibCopy'))));
+          }));
+
+        var docsBody = null;
+        if (documents.length === 0) {
+          docsBody = h(Empty, null, docLib.phase === 'missing' ? t('docLibMissing') : t('docLibEmpty'));
+        } else {
+          docsBody = documents.map(function (doc) {
+            var meta = [String(doc.format || '').toUpperCase()];
+            if (doc.pages !== null && doc.pages !== undefined) meta.push(t('docLibDocPages', { count: doc.pages }));
+            meta.push(t('docLibDocBlocks', { count: doc.blocks }));
+            meta.push(t('docLibDocChars', { count: doc.chars }));
+            if (Number(doc.anchors) > 0) meta.push(t('docLibDocAnchors', { count: doc.anchors }));
+            return h(Row, {
+              key: 'doc-' + doc.id,
+              left: h('div', null,
+                h('div', null, '#' + doc.id + ' ' + doc.title),
+                h('div', { 'data-kb': 'meta' }, meta.join(' · '))),
+              right: h('div', { 'data-kb': 'bar' },
+                h(Button, {
+                  busy: docLib.running,
+                  onClick: function () { ui.runDocInstruction(t('docLibUseInstruction', { id: doc.id, title: doc.title })); },
+                }, t('docLibDocUse')),
+                h(Button, {
+                  busy: docLib.running,
+                  onClick: function () { ui.runDocInstruction(t('docLibOutlineInstruction', { id: doc.id, title: doc.title })); },
+                }, t('docLibDocOutline')),
+                h(Button, {
+                  tone: 'danger',
+                  title: t('docLibDocDeleteHint'),
+                  onClick: function () { ui.copyDocInstruction(t('docLibDeleteInstruction', { id: doc.id, title: doc.title })); },
+                }, t('docLibDocDelete'))),
+            });
+          });
+        }
+        var docsBlock = h(Card, null,
+          h('div', { 'data-kb': 'bar' },
+            h('strong', null, t('docLibDocsTitle')),
+            h('span', { 'data-kb': 'meta' }, t('docLibDocsCount', { count: docLib.total }))),
+          docsBody);
+
+        var actionsBlock = h(Card, null,
+          h('div', { 'data-kb': 'bar' }, h('strong', null, t('docLibActionsTitle'))),
+          actions.map(function (action) {
+            return h('div', { 'data-kb': 'bar', key: action.key },
+              h('span', { 'data-kb': 'meta' }, action.label),
+              h(Button, {
+                busy: docLib.running,
+                onClick: function () { ui.runDocInstruction(action.text); },
+              }, docLib.running ? t('docLibRunning') : t('docLibRun')),
+              h(Button, {
+                onClick: function () { ui.copyDocInstruction(action.text); },
+              }, t('docLibCopy')));
+          }));
+
+        var missingBlock = docLib.phase === 'missing'
+          ? h('div', null,
+            h('p', { 'data-kb': 'meta' }, t('docLibMissing')),
+            docLib.databasePath !== ''
+              ? h('p', { 'data-kb': 'meta' }, t('docLibMissingPath', { path: docLib.databasePath }))
+              : null)
+          : null;
+
+        pane = h('div', null,
+          h('div', { 'data-kb': 'meta' }, t('docLibSummary', { documents: totals.documents, blocks: totals.blocks, anchors: totals.anchors })),
+          missingBlock,
+          searchBlock,
+          guideBlock,
+          docsBlock,
+          actionsBlock,
+          docLib.error !== '' ? h(ErrorBox, { message: t('error') + ': ' + docLib.error }) : null,
+          docLib.flash !== ''
+            ? h('div', { 'data-kb': 'meta', role: 'status', 'aria-live': 'polite' }, docLib.flash)
+            : null);
+      }
+
+      return h('div', { 'data-kb': 'root' },
+        h('div', { 'data-kb': 'head' },
+          h('div', null,
+            h('h1', { 'data-kb': 'h1' }, t('docLibTitle')),
+            h('p', { 'data-kb': 'sub' }, t('docLibSubtitle'))),
+          h(Toolbar, null,
+            h(AccountSwitcher, { t: t, state: state, ui: ui }),
+            h(Button, { busy: docLib.busy, onClick: function () { ui.refreshDocLib(); } }, t('refresh')))),
+        pane);
+    }
+
     // ───────────────────────────── 状态源 ─────────────────────────────
     /**
      * 裸 observable 源:渲染器按 inject 面 `hooks.<name>` 绑成 `props.use<Name>`
@@ -846,6 +1160,21 @@ window.__ModuleLoader__.load({
         docTotal: 0,
         pendingCount: 0,
         degraded: [],
+        /** 文档库(原始文档)页:独立于知识条目页的状态切片。 */
+        docLib: {
+          phase: 'loading',
+          available: false,
+          databasePath: '',
+          totals: { documents: 0, blocks: 0, anchors: 0 },
+          documents: [],
+          total: 0,
+          query: '',
+          search: null,
+          error: '',
+          busy: false,
+          running: false,
+          flash: '',
+        },
       };
     }
 
@@ -891,6 +1220,9 @@ window.__ModuleLoader__.load({
         var setMemberDraft = function (partial) {
           patch(function (state) { return Object.assign({}, state, { memberDraft: Object.assign({}, state.memberDraft, partial) }); });
         };
+        var setDocLib = function (partial) {
+          patch(function (state) { return Object.assign({}, state, { docLib: Object.assign({}, state.docLib, partial) }); });
+        };
         var current = function () { return source.getSnapshot(); };
         var knownUser = 0;
         /** 目标账号注入:所有分库方法显式带 account(admin= `*` 或切换目标;普通=本人)。 */
@@ -903,6 +1235,159 @@ window.__ModuleLoader__.load({
           if (result.ok === true) return true;
           set({ error: result.code + ': ' + result.message, busy: false, loading: false });
           return false;
+        };
+
+        // ── 文档库(原始文档)数据与动作 ──────────────────────────────────────────
+        var docFlashTimer = 0;
+        var showDocFlash = function (text) {
+          setDocLib({ flash: text });
+          if (docFlashTimer) clearTimeout(docFlashTimer);
+          docFlashTimer = setTimeout(function () {
+            docFlashTimer = 0;
+            setDocLib({ flash: '' });
+          }, 2400);
+          if (docFlashTimer && typeof docFlashTimer.unref === 'function') docFlashTimer.unref();
+        };
+        var legacyCopyText = function (text) {
+          try {
+            var area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', '');
+            area.style.position = 'fixed';
+            area.style.top = '-1000px';
+            area.style.opacity = '0';
+            document.body.append(area);
+            area.select();
+            var ok = document.execCommand('copy');
+            area.remove();
+            return ok === true;
+          } catch (error) {
+            return false;
+          }
+        };
+        var copyText = function (text) {
+          try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return legacyCopyText(text); });
+            }
+          } catch (error) {
+            // 落到 execCommand 兜底
+          }
+          return Promise.resolve(legacyCopyText(text));
+        };
+        /** 访问桥(access 提供);缺席时退回复制并说明。 */
+        var docRunBridge = function () {
+          try {
+            return typeof ctx.get === 'function' ? ctx.get('eternaTenantRun') : undefined;
+          } catch (error) {
+            return undefined;
+          }
+        };
+        var emptyDocLibState = function () {
+          return {
+            phase: 'loading',
+            available: false,
+            databasePath: '',
+            totals: { documents: 0, blocks: 0, anchors: 0 },
+            documents: [],
+            total: 0,
+            query: '',
+            search: null,
+            error: '',
+            busy: false,
+            running: false,
+            flash: '',
+          };
+        };
+        var loadRawDocs = function () {
+          var account = current().account;
+          if (account === '') return Promise.resolve();
+          setDocLib({ phase: 'loading', error: '', search: null, busy: false });
+          return call(ctx.connection.rpc, 'listRawDocs', withAccount({ limit: 200 })).then(function (result) {
+            if (result.ok !== true) {
+              setDocLib({ phase: 'error', error: result.code + ': ' + result.message, busy: false });
+              return;
+            }
+            var value = result.value || {};
+            if (value.global === true) {
+              setDocLib({
+                phase: 'global',
+                available: false,
+                databasePath: '',
+                totals: value.totals || { documents: 0, blocks: 0, anchors: 0 },
+                documents: [],
+                total: 0,
+                search: null,
+                busy: false,
+                error: '',
+              });
+              return;
+            }
+            setDocLib({
+              phase: value.available === true ? 'ready' : 'missing',
+              available: value.available === true,
+              databasePath: typeof value.database_path === 'string' ? value.database_path : '',
+              totals: value.totals || { documents: 0, blocks: 0, anchors: 0 },
+              documents: value.items || [],
+              total: value.total || 0,
+              search: null,
+              busy: false,
+              error: '',
+            });
+          });
+        };
+        var searchRawDocs = function () {
+          var query = current().docLib.query.trim();
+          if (query === '') {
+            setDocLib({ search: null, error: '' });
+            return Promise.resolve();
+          }
+          setDocLib({ busy: true, error: '' });
+          return call(ctx.connection.rpc, 'searchRawDocs', withAccount({ query: query, limit: 20 })).then(function (result) {
+            if (result.ok !== true) {
+              setDocLib({ busy: false, error: result.code + ': ' + result.message });
+              return;
+            }
+            var value = result.value || {};
+            setDocLib({
+              busy: false,
+              search: {
+                query: typeof value.query === 'string' ? value.query : query,
+                documents: value.documents || 0,
+                occurrences: value.occurrences || 0,
+                truncated: value.truncated === true,
+                hits: value.hits || [],
+              },
+            });
+          });
+        };
+        var runDocInstruction = function (text) {
+          var bridge = docRunBridge();
+          if (bridge === undefined || typeof bridge.run !== 'function') {
+            return copyText(text).then(function (ok) {
+              showDocFlash(ok ? t('docLibRunFallback') : t('docLibCopyFailed'));
+            });
+          }
+          setDocLib({ running: true, flash: '' });
+          return Promise.resolve(bridge.run(text)).then(function (result) {
+            if (result !== null && result !== undefined && result.ok === true) {
+              showDocFlash(t('docLibSent'));
+              return;
+            }
+            var message = result !== null && result !== undefined && typeof result.message === 'string' && result.message !== ''
+              ? result.message
+              : t('docLibRunNoSession');
+            showDocFlash(t('docLibRunFailed', { message: message }));
+          }).catch(function (error) {
+            showDocFlash(t('docLibRunFailed', { message: String(error && error.message ? error.message : error) }));
+          }).then(function () {
+            setDocLib({ running: false });
+          });
+        };
+        var copyDocInstruction = function (text) {
+          return copyText(text).then(function (ok) {
+            showDocFlash(ok ? t('docLibCopied') : t('docLibCopyFailed'));
+          });
         };
 
         var loadAccounts = function () {
@@ -921,6 +1406,7 @@ window.__ModuleLoader__.load({
               account: admin ? '*' : (selfInfo ? selfInfo.account : ''),
             });
             loadOverview();
+            loadRawDocs();
           });
         };
 
@@ -973,8 +1459,10 @@ window.__ModuleLoader__.load({
             selected: null,
             confirmDoc: null,
             successor: '',
+            docLib: emptyDocLibState(),
           });
           loadOverview();
+          loadRawDocs();
           if (current().tab === 'proposals') listProposals();
           if (current().tab === 'members') listMembers();
           if (current().tab === 'audit') listAudit();
@@ -1214,6 +1702,12 @@ window.__ModuleLoader__.load({
               set({ busy: false, sources: sources });
             });
           },
+          refreshDocLib: function () { loadRawDocs(); },
+          setDocLibQuery: function (v) { setDocLib({ query: v }); },
+          searchRawDocs: searchRawDocs,
+          clearDocLibSearch: function () { setDocLib({ query: '', search: null, error: '' }); },
+          runDocInstruction: runDocInstruction,
+          copyDocInstruction: copyDocInstruction,
         };
 
         // 身份探测:listAccounts 非 admin 只返回本人账号 —— 缺席/未登录即匿名。
@@ -1251,8 +1745,43 @@ window.__ModuleLoader__.load({
           });
         });
 
+        ctx.slots.inject('sidebar.panellist', function () {
+          return ctx.slots.register({
+            name: 'sidebar.panellist',
+            id: DOC_LIBRARY_PANEL_KEY,
+            order: 31,
+            locale: NS,
+            label: function () { return t('docLibTitle'); },
+          }, function DocumentLibraryIcon(props) {
+            return h('svg', {
+              viewBox: '0 0 24 24', width: props.size || 20, height: props.size || 20,
+              fill: 'none', stroke: 'currentColor', strokeWidth: 1.6,
+              strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+              dangerouslySetInnerHTML: { __html: iconInner('document') },
+            });
+          });
+        });
+
+        ctx.slots.inject('main', function () {
+          return ctx.slots.register({
+            name: 'main',
+            key: DOC_LIBRARY_PANEL_KEY,
+            locale: NS,
+            inject: function () { return { hooks: { kbState: source }, ui: ui, t: t }; },
+          }, function DocumentLibraryMainPanel(props) {
+            return h(DocLibraryPanel, Object.assign({}, props.ui, {
+              state: props.useKbState(function (s) { return s; }),
+              ui: props.ui,
+              t: props.t,
+            }));
+          });
+        });
+
         ctx.effect(function () {
-          return function () { disposers.forEach(function (dispose) { dispose(); }); };
+          return function () {
+            if (docFlashTimer) clearTimeout(docFlashTimer);
+            disposers.forEach(function (dispose) { dispose(); });
+          };
         });
       },
     };

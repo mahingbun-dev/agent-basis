@@ -755,6 +755,8 @@ export interface ProposalProvenance {
   readonly sessionId: string
   readonly turnRef: string
   readonly source: ExtractionSource
+  /** 来源会话快照(后台提案证据准入核验；缺席时不做证据门控)。 */
+  readonly transcript?: string
 }
 
 /** 落库报告(决策计数 + 被跳过条目的原因,进任务 detail 与审计日志)。 */
@@ -866,6 +868,7 @@ export async function applyExtractionProposals(
               source: provenance.source,
               originSessionId: provenance.sessionId,
               originTurnRef: provenance.turnRef,
+              ...(provenance.transcript !== undefined && { transcript: provenance.transcript }),
             }))
             continue
           }
@@ -926,6 +929,7 @@ function writeInputOf(proposal: MemoryExtractionProposal, provenance: ProposalPr
     source: provenance.source,
     originSessionId: provenance.sessionId,
     originTurnRef: provenance.turnRef,
+    ...(provenance.transcript !== undefined && { transcript: provenance.transcript }),
   }
 }
 
@@ -1003,6 +1007,9 @@ export interface ExtractionTaskOptions {
  */
 export function createExtractionTask(options: ExtractionTaskOptions): ConsolidationTask {
   return async (snapshot, signal) => {
+    if (options.memory.isIncognito(snapshot.sessionId)) {
+      return { kind: 'nothing-to-save', detail: '当前会话处于不记模式(incognito),跳过提取' }
+    }
     // WP2.7 数据源:logPath=null 时若 ctx.sessionQuery 在场(且未显式 legacy)
     // 经官方 readSession 读取事件流;logPath 提供时仍按冻结路径旧直读(校验/
     // 测试与显式 legacy 回退)。两者后续共用同一文本投影与落库链路。
@@ -1064,6 +1071,7 @@ export function createExtractionTask(options: ExtractionTaskOptions): Consolidat
         sessionId: snapshot.sessionId,
         turnRef: `turn:${snapshot.lastTurn}`,
         source: proposalSource,
+        transcript,
       }, options.logger, {
         judge: createGm1Judge(options.ctx, route, {
           ...(options.judgmentMaxTokens !== undefined && { maxTokens: options.judgmentMaxTokens }),
@@ -1158,6 +1166,7 @@ async function writeSessionEpisodicSummary(
   signal: AbortSignal,
 ): Promise<boolean | 'llm' | 'fallback'> {
   if (options.domainOf === undefined) return false
+  if (options.memory.isIncognito(snapshot.sessionId)) return false
   const domainKey = options.domainOf(snapshot.sessionId) ?? 'default'
   const subject = `domain:${domainKey}`
   const key = `session-${snapshot.sessionId}`

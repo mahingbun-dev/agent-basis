@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import type { MemoryPendingView } from '../src/types.ts'
 import {
-  filterPending, isAttentionPending, pendingConfidenceOf, pendingScopeOf, pendingSignalOf,
+  filterPending, isAttentionPending, pendingConfidenceOf, pendingPriorityOf, pendingScopeOf, pendingSignalOf,
   pruneSelection, selectAllOf, selectionState, splitPending, toggleSelected, PENDING_ATTENTION_CONFIDENCE,
 } from '../src/client/pending-triage.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -42,6 +42,20 @@ describe('pending triage(重点/常规)', () => {
     expect(isAttentionPending(item({ id: 6, scope: 'user' }))).toBe(true)
     expect(isAttentionPending(item({ id: 7, source: 'compaction' }))).toBe(true)
     expect(isAttentionPending(item({ id: 8, confidence: 0.9 }))).toBe(false)
+  })
+
+  it('上游治理优先级优先:P0 高优先、P1 画像、P2 常规', () => {
+    expect(pendingPriorityOf(item({ id: 1, reviewPriority: 'P0' }))).toBe('P0')
+    expect(pendingPriorityOf(item({ id: 2, reviewPriority: 'P1' }))).toBe('P1')
+    expect(pendingPriorityOf(item({ id: 3, reviewPriority: 'P2', confidence: 0.4 }))).toBe('P2')
+    expect(pendingPriorityOf(item({ id: 4 }))).toBeNull()
+    // P0(冲突/敏感/摘要类)即使域层也算需要确认;P2 域事实即使低置信也归常规(按上游分级)
+    expect(pendingSignalOf(item({ id: 10, reviewPriority: 'P0' }))).toBe('priority-p0')
+    expect(isAttentionPending(item({ id: 10, reviewPriority: 'P0' }))).toBe(true)
+    expect(pendingSignalOf(item({ id: 11, reviewPriority: 'P1', scope: 'domain' }))).toBe('profile')
+    expect(isAttentionPending(item({ id: 11, reviewPriority: 'P1' }))).toBe(true)
+    expect(pendingSignalOf(item({ id: 12, reviewPriority: 'P2', confidence: 0.4 }))).toBe('routine')
+    expect(isAttentionPending(item({ id: 12, reviewPriority: 'P2', confidence: 0.4 }))).toBe(false)
   })
 
   it('旧宿主缺 scope/confidence 字段:按 subject 前缀与缺省置信 0.8 兜底', () => {
@@ -117,6 +131,8 @@ describe('新面板文案键面(zh/en)', () => {
     'memory.pendingFilterRoutine', 'memory.pendingSelectAllCount', 'memory.pendingApproveSelected',
     'memory.pendingRejectSelected', 'memory.pendingApproveRoutine', 'memory.pendingTagProfile',
     'memory.pendingTagLowConfidence', 'memory.pendingTagRoutine', 'memory.pendingShowMore',
+    'memory.pendingTagP0', 'memory.pendingPriorityP0', 'memory.pendingPriorityP1', 'memory.pendingPriorityP2',
+    'memory.pendingEvidenceLabel',
     'memory.searchPlaceholder', 'memory.totalSummary', 'memory.groupExpandAll',
     'services.toolsShowAll', 'guide.showAll', 'compaction.title', 'compaction.hint',
   ] as const

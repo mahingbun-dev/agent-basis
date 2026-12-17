@@ -89,6 +89,7 @@ import {
   userMessageTextOf,
   attachMemory,
   createExtractionTask,
+  parseControlInstruction,
   createMemory,
   createDeniedMemory,
   defaultMemoryAuditPath,
@@ -363,6 +364,8 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         const wire = domainWire
         domainOfFace = (sessionId): string | undefined => wire.domainOf(sessionId)
       }
+      const memoryForSession = (sessionId: string): Memory | undefined =>
+        sessionResolver === undefined ? auditedMemory : sessionResolver.forSession(sessionId)
       const detachMemory = attachMemory(dshHost(ctx), auditedMemory, {
         index: resolveIndexOptions,
         promptSource: livePromptSource(ctx),
@@ -405,6 +408,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         : wireConsolidation(ctx, dbPath, auditedMemory, audit, {
           ...(config.consolidation?.model !== undefined && { curatorModel: config.consolidation.model }),
           ...(domainOfFace !== undefined && { domainOf: domainOfFace }),
+          memoryForSession,
           ...(consolidationOff && { skipExtraction: true }),
           distill: {
             enabled: (): boolean => resolveDistillGate(distillConfig?.enabled, readMemoryOverridesFile(overridesFile)),
@@ -525,6 +529,8 @@ interface ConsolidationWiring {
   readonly curatorModel?: string
   /** 会话域归属读取面(T11 轻量:episodic 会话史行落域;wireDomainContext 提供)。 */
   readonly domainOf?: (sessionId: string) => string | undefined
+  /** 用户控制指令与过期清理的会话记忆解析面(PRD FR-W-10)。 */
+  readonly memoryForSession?: (sessionId: string) => Memory | undefined
   /** 成本合并(low#12,19 §10-#3):距上次触发 < minIntervalMs 跳过本次 schedule
    *(游标不推进、信息不丢——下次触发重跑整段)。缺省 0=每回合触发(现行为)。
    */
@@ -790,6 +796,23 @@ function wireConsolidation(
   const offEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session)
     if (sessionId === null) return
+    // 用户控制指令(PRD FR-W-10)与过期清理：复用同一 session/event 监听，
+    // 不新增监听器(保持既有监听数量契约)。
+    const controlMemory = wiring.memoryForSession !== undefined
+      ? wiring.memoryForSession(sessionId)
+      : (routing !== undefined && routing.active()
+        ? (() => {
+          const account = routing.accountOfSession(sessionId)
+          return account === undefined ? undefined : routing.memoryForAccount(account)
+        })()
+        : memory)
+    if (controlMemory !== undefined) {
+      controlMemory.expireDue(event.time)
+      if (event.type === 'user/message') {
+        const instruction = parseControlInstruction(userMessageTextOf(event))
+        if (instruction !== null) controlMemory.recordControl({ ...instruction, sessionId })
+      }
+    }
     // 会话尾主触发:dsh 无 session/end,turn/end(completed) 代理(S1 结论 B);
     // 非 completed(aborted/blocked/error/…)不是落定收尾,不触发
     if (event.type === 'turn/end') {
