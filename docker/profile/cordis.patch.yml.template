@@ -118,10 +118,14 @@
 #     启用前须先补 body.workspaceId 归属校验，WP1.7）；
 #   - mcp-manager：保留官方 manager，系统层 servers 基线空且 admin-only 隔离（access），
 #     个人层走 access/mcp-personal。
-# 钉死默认值：
-#   - session-query-sqlite / optional-session-query-sqlite（session-search bundle 覆盖
-#     openAt: first-search）：显式 openAt:never，不启用 FTS（D13；开启须按账号隔离，
-#     阶段 3 WP3.2 验证）；
+# 钉死默认值 / D13 会话检索隔离（WP3.2，2026-12-17）：
+#   - session-query-sqlite：根查询服务显式 path: ':memory:' + openAt: first-search，
+#     FTS 在首次搜索时按需打开；access 在查询入口强制注入账号归属 id 过滤
+#     （packages/access/src/session-search-scope.ts），UI 搜索与 session_query 五工具
+#     共用根实例；
+#   - optional-session-query-sqlite / optional-tool-session-query：session-search
+#     bundle 的隔离组副本显式 disabled: true（避免第二套无账号过滤的 provider 与
+#     重复工具注册）；工具行改由根 eterna-session-query insert 行挂载；
 #   - agent-team：rc.2 schema defaultEnabled 默认 false 已确认，显式钉死；
 #     tool-agent-team/ui-agent-team 仅在会话 Team 模式开启后生效（WP3.4 强验）。
 - id: remote-connection
@@ -190,12 +194,13 @@
 - id: session-query-sqlite
   config:
     path: ':memory:'
-    openAt: never
+    openAt: first-search
 
 - id: optional-session-query-sqlite
-  config:
-    path: ':memory:'
-    openAt: never
+  disabled: true
+
+- id: optional-tool-session-query
+  disabled: true
 
 - id: agent-team
   config:
@@ -791,6 +796,13 @@
       name: '@eterna/brand'
     - id: eterna-access
       name: '@eterna/access'
+    # WP3.2/D13 会话检索工具（根 sessionQuery 实例）：session-search bundle 的隔离组
+    # 副本已 disabled；本行在根树注册 session_search / session_event_search /
+    # session_trace / session_event_trace / session_event_read 五工具，查询经 access
+    # 账号作用域包装强制归属过滤。前置：profile node_modules symlink
+    # @deepseek-ai/dsh-tool-session-query（verify-eterna-*.mjs 物化 / entrypoint 第 4 步）。
+    - id: eterna-session-query
+      name: '@deepseek-ai/dsh-tool-session-query'
     # 提示词工作室（T1.2；packages/prompt-studio 同款行，entrypoint 第 3 步已统一
     # symlink）。admin 停用→entrypoint 第 2.5 步按 disabled-plugins.json 裁剪本行。
     - id: eterna-prompt-studio

@@ -34,6 +34,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSy
 import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTargetDshVersion } from './dsh-target-version.mjs'
 import {
   Report,
   STATUS,
@@ -47,6 +48,7 @@ import {
 } from './rc5-test-client.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot, { allowEnvOverride: false })
 const dshBin = join(repoRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 const workRoot = resolve(process.env.WP34_CSI_ROOT ?? join(repoRoot, 'tmp', 'verify-cross-session-isolation'))
 const args = parseArgs(process.argv.slice(2), { out: '' })
@@ -67,6 +69,7 @@ const ACCOUNT_A = { account: 'wp34-alice', password: `Wp34-Alice-${randomBytes(1
 const ACCOUNT_B = { account: 'wp34-bob', password: `Wp34-Bob-${randomBytes(12).toString('hex')}!` }
 const DUMMY_KEY = 'dummy-wp34'
 const PRESENCE_TOOLS = ['presence_ack', 'presence_check', 'presence_declare', 'presence_inbox', 'presence_list', 'presence_reply', 'presence_send']
+const SESSION_QUERY_TOOLS = ['session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read']
 
 const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen']
 const SUPER_PACKAGES = ['tasks', 'channels', 'interact', 'workbench', 'toolkit']
@@ -156,12 +159,34 @@ function parseDumpRows(text) {
   return rows
 }
 
+/** 在 dump-config 文本中定位任意缩进的 `- id:` 行块(隔离组子行缩进在 config 内)。 */
+function nestedDumpRowDisabled(text, id) {
+  const lines = text.split(/\r?\n/)
+  const start = lines.findIndex(line => new RegExp(`^\\s*- id:\\s*${id}\\s*$`).test(line))
+  if (start < 0) return false
+  const indent = (lines[start].match(/^\s*/) ?? [''])[0].length
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (/^\s*#/.test(line)) return false
+    const nextIndent = (line.match(/^\s*/) ?? [''])[0].length
+    if (nextIndent <= indent && /^\s*- /.test(line)) return false
+    if (/^\s*disabled:\s*true\s*$/.test(line)) return true
+  }
+  return false
+}
+
 function materializeProfile(profile, home) {
   const spec = profile === 'super'
     ? {
         profileName: 'eterna-super',
         template: 'docker/profile/cordis.super.patch.yml.template',
-        bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
+        bundles: [
+          '@deepseek-ai/dsh-base',
+          '@deepseek-ai/dsh-web-app',
+          '@deepseek-ai/dsh-experimental-session-search',
+          '@deepseek-ai/dsh-experimental-plugin-market-bundle',
+          '@deepseek-ai/dsh-experimental-terminal-bundle',
+        ],
         packages: [...BASE_PACKAGES, ...SUPER_PACKAGES],
       }
     : {
@@ -182,14 +207,16 @@ function materializeProfile(profile, home) {
   mkdirSync(join(profileDir, 'node_modules', '@deepseek-ai'), { recursive: true })
   const dshFamilyDir = resolve(dirname(dshBin), '..', '..')
   const pnpmStore = join(repoRoot, 'node_modules', '.pnpm')
-  const findPkg = name => [
-    join(dshFamilyDir, name),
-    ...(existsSync(pnpmStore)
-      ? readdirSync(pnpmStore).filter(entry => entry.startsWith(`@deepseek-ai+${name}@`))
+  const findPkg = name => {
+    // 只认同 TARGET_DSH_VERSION（.pnpm 可能残留旧版目录；旧版会被宿主按不兼容裁行）。
+    const prefix = `@deepseek-ai+${name}@${TARGET_DSH_VERSION}`
+    const versionScoped = existsSync(pnpmStore)
+      ? readdirSync(pnpmStore).filter(entry => entry === prefix || entry.startsWith(`${prefix}_`) || entry.startsWith(`${prefix}(`))
         .map(entry => join(pnpmStore, entry, 'node_modules', '@deepseek-ai', name))
-      : []),
-  ].find(dir => existsSync(join(dir, 'package.json')))
-  for (const name of ['dsh-agent-preset', 'dsh-mcp-client']) {
+      : []
+    return [join(dshFamilyDir, name), ...versionScoped].find(dir => existsSync(join(dir, 'package.json')))
+  }
+  for (const name of ['dsh-agent-preset', 'dsh-mcp-client', 'dsh-tool-session-query']) {
     const dir = findPkg(name)
     if (dir !== undefined) symlinkSync(dir, join(profileDir, 'node_modules', '@deepseek-ai', name), 'dir')
   }
@@ -262,8 +289,16 @@ async function startMockLlm() {
         : Array.isArray(message?.content) ? message.content.map(part => part?.text ?? '').join('') : ''
       const allText = messages.map(textOf).join('\n')
       const lastText = allText
+      const lastUserIndex = messages.map(message => message.role).lastIndexOf('user')
+      const lastUserText = lastUserIndex >= 0 ? textOf(messages[lastUserIndex]) : allText
+      const tailMessages = lastUserIndex >= 0 ? messages.slice(lastUserIndex + 1) : []
       const toolMessages = messages.filter(message => message.role === 'tool').length
       const assistantToolCalls = messages.filter(message => message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0).length
+      const tailToolMessages = tailMessages.filter(message => message.role === 'tool').length
+      const tailAssistantToolCalls = tailMessages.filter(message => message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0).length
+      const toolResultParts = messages.filter(message => message.role === 'tool').map(textOf)
+      const toolResultText = toolResultParts.join('\n')
+      const lastToolResultText = toolResultParts.at(-1) ?? ''
       const entry = {
         index: requests.length + 1,
         model: body.model,
@@ -276,6 +311,9 @@ async function startMockLlm() {
         presenceTools: tools.filter(name => name.startsWith('presence_')),
         containsReferencedSessions: /<referenced-sessions>|## Referenced sessions/.test(raw),
         sensitiveHits: sensitiveMarkers.filter(markerValue => raw.includes(markerValue)).length,
+        toolResultText,
+        lastToolResultText,
+        lastUserText: lastUserText.slice(0, 160),
         action: 'final',
       }
       requests.push(entry)
@@ -300,6 +338,16 @@ async function startMockLlm() {
         && toolMessages === 0 && assistantToolCalls === 0 && tools.includes('subagent')
       if (spawnWanted) {
         sendToolCall('subagent', { description: 'wp34 isolation child', name: 'wp34-child', prompt: 'Reply with ok only.' })
+        return
+      }
+      const userTexts = messages.filter(message => message.role === 'user').map(textOf)
+      const searchMarker = [...userTexts].reverse()
+        .map(text => /WP34_SEARCH_TOOL\s+([A-Za-z0-9_-]+)/.exec(text)?.[1])
+        .find(value => value !== undefined)
+      const searchWanted = searchMarker !== undefined
+        && tailToolMessages === 0 && tailAssistantToolCalls === 0 && tools.includes('session_search')
+      if (searchWanted) {
+        sendToolCall('session_search', { query: searchMarker })
         return
       }
       sendFinal()
@@ -518,7 +566,7 @@ const containsAny = (list, values) => values.some(value => list.includes(value))
 /* ------------------------------------------------------------------ 静态配置断言 */
 
 async function runStaticChecks() {
-  await report.run('XSI-CFG-WEBSUPER', 'P0', 'web/super 源模板与开发档：D7 高风险行 disabled、D9 跨会话行 disabled、无裸 session_send_message', async () => {
+  await report.run('XSI-CFG-WEBSUPER', 'P0', 'web/super 源模板与开发档：D7 高风险行 disabled、D9 跨会话行 disabled、D13 搜索作用域配置、无裸 session_send_message', async () => {
     const problems = []
     for (const rel of WEB_SUPER_FILES) {
       const path = join(repoRoot, rel)
@@ -539,8 +587,29 @@ async function runStaticChecks() {
         if (line.includes('@deepseek-ai/dsh-session-reference')) problems.push(`${rel}: session-reference package referenced in non-comment line`)
         if (line.includes('@deepseek-ai/dsh-tool-session-control')) problems.push(`${rel}: tool-session-control package referenced in non-comment line`)
       }
+      // WP3.2/D13：根查询服务 openAt: first-search（access 账号作用域包装）；隔离组副本禁用；
+      // 五只读工具由根 eterna-session-query insert 行挂载。
+      const sessionQuery = topRowBlocks(text, 'session-query-sqlite')
+      if (sessionQuery.length !== 1) problems.push(`${rel}: session-query-sqlite top-level rows=${sessionQuery.length} (want 1)`)
+      else {
+        const block = sessionQuery[0].block
+        if (!block.some(line => /^\s+openAt:\s*first-search\s*$/.test(line))) problems.push(`${rel}: session-query-sqlite not openAt: first-search`)
+        if (!block.some(line => /^\s+path:\s*['"]?:memory:['"]?\s*$/.test(line))) problems.push(`${rel}: session-query-sqlite not path :memory:`)
+        if (hasDisabledTrue(block)) problems.push(`${rel}: session-query-sqlite disabled`)
+      }
+      for (const id of ['optional-session-query-sqlite', 'optional-tool-session-query']) {
+        const blocks = topRowBlocks(text, id)
+        if (blocks.length !== 1 || !hasDisabledTrue(blocks[0].block)) problems.push(`${rel}: ${id} not disabled:true`)
+      }
+      const queryMount = allRowBlocks(text, 'eterna-session-query')
+      if (queryMount.length !== 1) problems.push(`${rel}: eterna-session-query mounts=${queryMount.length} (want 1)`)
+      else if (queryMount[0].indent === 0 || hasDisabledTrue(queryMount[0].block)
+        || !queryMount[0].block.some(line => /^\s+name:\s*['"]@deepseek-ai\/dsh-tool-session-query['"]\s*$/.test(line))) {
+        problems.push(`${rel}: eterna-session-query mount malformed`)
+      }
     }
-    return verdict(problems.length === 0, `${WEB_SUPER_FILES.length} 文件：D7 ${D7_WEB_SUPER_DISABLED_ROWS.length} 行禁用 + ${D7_WEB_SUPER_ACTIVE_ROWS.length} 行 active + 无裸 session_send_message`, problems.join('; ').slice(0, 500))
+    const d13Files = WEB_SUPER_FILES.length
+    return verdict(problems.length === 0, `${WEB_SUPER_FILES.length} 文件：D7 ${D7_WEB_SUPER_DISABLED_ROWS.length} 行禁用 + ${D7_WEB_SUPER_ACTIVE_ROWS.length} 行 active + 无裸 session_send_message；D13 ${d13Files} 文件根搜索 first-search + 隔离组禁用 + 根工具行`, problems.join('; ').slice(0, 500))
   })
 
   await report.run('XSI-CFG-EMBED-ACP-TASKS', 'P1', 'embed/ACP/tasks 配置：无 session-reference/tool-session-control 行、无 session_send_message；base D7/D13 不变', async () => {
@@ -690,7 +759,12 @@ async function runLiveProfile(profile, mock) {
     if (agentTeam === undefined || !agentTeam.some(line => /^\s+defaultEnabled:\s*false\s*$/.test(line))) {
       problems.push('agent-team 未 defaultEnabled:false')
     }
-    return verdict(problems.length === 0, `${profile} dump rows=${dump.rows.size}：跨会话行 disabled；agent-team 默认关闭`, problems.join('; ').slice(0, 400))
+    const sqDump = dump.rows.get('session-query-sqlite')?.[0]
+    if (sqDump === undefined || !sqDump.some(line => /^\s+openAt:\s*first-search\s*$/.test(line))) problems.push('session-query-sqlite 未 openAt:first-search')
+    for (const id of ['optional-session-query-sqlite', 'optional-tool-session-query']) {
+      if (!nestedDumpRowDisabled(dump.text, id)) problems.push(`${id} 未 disabled:true`)
+    }
+    return verdict(problems.length === 0, `${profile} dump rows=${dump.rows.size}：跨会话行 disabled；D13 根搜索 first-search + 隔离组禁用；agent-team 默认关闭`, problems.join('; ').slice(0, 400))
   })
 
   let host
@@ -744,9 +818,11 @@ async function runLiveProfile(profile, mock) {
     })
 
     // ── 正常回合：模型工具面（session_send_message 默认不可用）──────────────
+    const aSearchMarker = `wp34searcha${randomBytes(4).toString('hex')}`
+    const bSearchMarker = `wp34searchb${randomBytes(4).toString('hex')}`
     const beforeTools = mock.requests.length
-    const toolsPrompt = await promptSession(host.base, cookieA, a1, 'WP34_TOOLS_PROBE 请只回答 ok')
-    await report.run(`${prefix}-TOOLS`, 'P0', `${profile} 活体模型工具面：无 session_send_message/跨会话工具，presence_* 七工具与 subagent 在位，agent-team 默认未激活`, async () => {
+    const toolsPrompt = await promptSession(host.base, cookieA, a1, `WP34_TOOLS_PROBE ${aSearchMarker} 请只回答 ok`)
+    await report.run(`${prefix}-TOOLS`, 'P0', `${profile} 活体模型工具面：无 session_send_message/跨会话工具，presence_* 七工具/session_query 五工具/subagent 在位，agent-team 默认未激活`, async () => {
       if (toolsPrompt.ok !== true) return verdict(false, '', `session/prompt 失败 status=${toolsPrompt.status}`)
       const request = await waitFor(() => mock.requests.slice(beforeTools).find(entry => entry.toolCount > 0), 30_000, 300, 'tools request')
       if (request === undefined) return verdict(false, '', '未捕获到模型请求（带工具定义的主回合）')
@@ -755,17 +831,19 @@ async function runLiveProfile(profile, mock) {
       if (request.hasForbiddenSessionTool) problems.push('工具含 session reference/send 家族')
       const missingPresence = PRESENCE_TOOLS.filter(name => !request.tools.includes(name))
       if (missingPresence.length > 0) problems.push(`presence 缺 ${missingPresence.join(',')}`)
+      const missingQueryTools = SESSION_QUERY_TOOLS.filter(name => !request.tools.includes(name))
+      if (missingQueryTools.length > 0) problems.push(`session-query 工具缺 ${missingQueryTools.join(',')}`)
       if (!request.hasSubagent) problems.push('缺少 subagent（标准预设）')
       if (request.containsReferencedSessions) problems.push('上下文含 <referenced-sessions>')
       if (request.teamTools.length > 0) problems.push(`agent-team 默认关闭仍暴露 team 工具: ${request.teamTools.join(',')}`)
-      return verdict(problems.length === 0, `tools=${request.toolCount} presence=${request.presenceTools.length}/7 subagent=true sessionSend=false teamTools=0`, problems.join('; '))
+      return verdict(problems.length === 0, `tools=${request.toolCount} presence=${request.presenceTools.length}/7 sessionQuery=${SESSION_QUERY_TOOLS.filter(name => request.tools.includes(name)).length}/5 subagent=true sessionSend=false teamTools=0`, problems.join('; '))
     })
 
     // ── session-reference：候选 RPC 不可用 + 他账号快照不注入 ────────────────
     const bSecret = `WP34_B_SECRET_${randomBytes(4).toString('hex')}`
     mock.sensitiveMarkers.push(bSecret)
     const beforeB = mock.requests.length
-    const bPrompt = await promptSession(host.base, cookieB, b1, `${bSecret} 这是 B 账号会话私有内容，回答 ok`)
+    const bPrompt = await promptSession(host.base, cookieB, b1, `${bSecret} ${bSearchMarker} 这是 B 账号会话私有内容，回答 ok`)
     await waitFor(() => mock.requests.slice(beforeB).find(entry => entry.toolCount > 0), 30_000, 300, 'b secret request')
     await sleep(1200)
     const beforeRef = mock.requests.length
@@ -785,6 +863,101 @@ async function runLiveProfile(profile, mock) {
         if (refRequest.hasSessionSendMessage || refRequest.hasForbiddenSessionTool) problems.push('引用请求工具面含跨会话工具')
       }
       return verdict(problems.length === 0, `candidates status=${candidates.status} ok=false；A 引用请求无 <referenced-sessions>、B 秘密命中 0`, problems.join('; ').slice(0, 400))
+    })
+
+    // ── D13 会话检索：双账号 FTS 可见性（UI /api/session/search）+ 模型工具面 ──
+    const searchOn = (cookie, query) => rpc(host.base, cookie, 'session/search', { request: { query } })
+    const searchIds = (result) => (Array.isArray(result?.value?.items) ? result.value.items : []).map(item => item.sessionId)
+    let lastSearchAOwn
+    const aOwnSearch = await waitFor(async () => {
+      lastSearchAOwn = await searchOn(cookieA, aSearchMarker)
+      return lastSearchAOwn.ok === true && searchIds(lastSearchAOwn).includes(a1) ? lastSearchAOwn : undefined
+    }, 30_000, 500, 'A own session search')
+    let lastSearchBOwn
+    const bOwnSearch = await waitFor(async () => {
+      lastSearchBOwn = await searchOn(cookieB, bSearchMarker)
+      return lastSearchBOwn.ok === true && searchIds(lastSearchBOwn).includes(b1) ? lastSearchBOwn : undefined
+    }, 30_000, 500, 'B own session search')
+    const aCrossSearch = await searchOn(cookieA, bSearchMarker)
+    const bCrossSearch = await searchOn(cookieB, aSearchMarker)
+    await report.run(`${prefix}-SEARCH-UI`, 'P0', `${profile} D13 会话搜索（UI）：A/B 各自命中本人会话、互搜对方标记零命中、无 SESSION_QUERY_SEARCH_DISABLED`, async () => {
+      const problems = []
+      if (aOwnSearch === undefined) {
+        const errorCode = lastSearchAOwn?.ok === false ? JSON.stringify(lastSearchAOwn.error) : 'timeout/no-hit'
+        problems.push(`A 搜本人标记未命中 status=${String(lastSearchAOwn?.status)} error=${String(errorCode).slice(0, 200)}`)
+      }
+      if (bOwnSearch === undefined) {
+        const errorCode = lastSearchBOwn?.ok === false ? JSON.stringify(lastSearchBOwn.error) : 'timeout/no-hit'
+        problems.push(`B 搜本人标记未命中 status=${String(lastSearchBOwn?.status)} error=${String(errorCode).slice(0, 200)}`)
+      }
+      if (aCrossSearch.ok !== true) problems.push(`A 搜 B 标记失败 status=${aCrossSearch.status} error=${JSON.stringify(aCrossSearch.error)}`)
+      if (bCrossSearch.ok !== true) problems.push(`B 搜 A 标记失败 status=${bCrossSearch.status} error=${JSON.stringify(bCrossSearch.error)}`)
+      if (aOwnSearch !== undefined) {
+        const ids = searchIds(aOwnSearch)
+        if (!ids.includes(a1) || ids.includes(b1)) problems.push(`A own ids=${ids.join(',')}`)
+        if (JSON.stringify(aOwnSearch.value ?? '').includes(bSecret)) problems.push('A 搜索结果含 B 私有文本')
+      }
+      if (bOwnSearch !== undefined) {
+        const ids = searchIds(bOwnSearch)
+        if (!ids.includes(b1) || ids.includes(a1) || ids.includes(a2)) problems.push(`B own ids=${ids.join(',')}`)
+        if (JSON.stringify(bOwnSearch.value ?? '').includes(aSearchMarker)) problems.push('B 搜索结果含 A 文本')
+      }
+      const aCrossText = JSON.stringify(aCrossSearch.value ?? '')
+      const bCrossText = JSON.stringify(bCrossSearch.value ?? '')
+      if (searchIds(aCrossSearch).length !== 0 || aCrossText.includes(b1) || aCrossText.includes(bSecret)) {
+        problems.push(`A 跨账号搜索泄漏 ids=${searchIds(aCrossSearch).join(',')}`)
+      }
+      if (searchIds(bCrossSearch).length !== 0 || bCrossText.includes(a1) || bCrossText.includes(a2) || bCrossText.includes(aSearchMarker)) {
+        problems.push(`B 跨账号搜索泄漏 ids=${searchIds(bCrossSearch).join(',')}`)
+      }
+      for (const result of [lastSearchAOwn, lastSearchBOwn, aCrossSearch, bCrossSearch]) {
+        if (JSON.stringify(result?.error ?? '').includes('SESSION_QUERY_SEARCH_DISABLED')) problems.push('出现 SESSION_QUERY_SEARCH_DISABLED')
+      }
+      return verdict(problems.length === 0, `A/B 各自命中本人会话（a1=${String(searchIds(aOwnSearch ?? {}).includes(a1))} b1=${String(searchIds(bOwnSearch ?? {}).includes(b1))}）；A↔B 互搜结果 0；FTS 已开启且按账号隔离`, problems.join('; ').slice(0, 600))
+    })
+
+    const runSearchTool = async (cookie, sessionId, query) => {
+      const before = mock.requests.length
+      const prompt = await promptSession(host.base, cookie, sessionId, `WP34_SEARCH_TOOL ${query} 回答 ok`)
+      const call = await waitFor(
+        () => mock.requests.slice(before).find(entry => entry.action === 'tool-call-session_search'),
+        30_000, 300, 'session_search tool call',
+      )
+      const followUp = call === undefined
+        ? undefined
+        : await waitFor(
+          () => mock.requests.slice(before).find(entry =>
+            entry.index > call.index && entry.action === 'final' && entry.lastToolResultText !== ''),
+          30_000, 300, 'session_search tool result',
+        )
+      return { prompt, call, followUp }
+    }
+    const toolCross = await runSearchTool(cookieA, a2, bSearchMarker)
+    const toolOwn = await runSearchTool(cookieA, a2, aSearchMarker)
+    await report.run(`${prefix}-SEARCH-TOOL`, 'P0', `${profile} D13 会话搜索（session_search 工具）：A 经工具可搜本人同 cwd 会话、搜 B 标记零命中/无报错`, async () => {
+      const problems = []
+      for (const [label, result] of [['cross', toolCross], ['own', toolOwn]]) {
+        if (result.prompt.ok !== true) problems.push(`${label} prompt status=${result.prompt.status}`)
+        if (result.call === undefined) problems.push(`${label} 未捕获 session_search 工具调用`)
+        if (result.followUp === undefined) problems.push(`${label} 未捕获工具结果回传`)
+        if (result.call === undefined) {
+          const recent = mock.requests.slice(-4).map(e => `${e.index}:${e.toolCount}:${e.action}:${String(e.lastUserText ?? '').slice(0, 60)}`).join('|')
+          problems.push(`${label} 最近请求=${recent}`)
+        }
+      }
+      const crossResult = toolCross.followUp?.lastToolResultText ?? ''
+      if (crossResult.includes(b1) || crossResult.includes(bSecret) || crossResult.includes(bSearchMarker)) {
+        problems.push('A 工具搜索 B 标记泄漏结果')
+      }
+      if (crossResult.includes('SESSION_QUERY')) problems.push(`A 工具搜索报错 ${crossResult.slice(0, 120)}`)
+      if (!crossResult.includes('No prior session matches found')) {
+        problems.push(`A 工具搜索 B 非空/非预期输出 ${crossResult.slice(0, 120)}`)
+      }
+      const ownResult = toolOwn.followUp?.lastToolResultText ?? ''
+      if (!ownResult.includes(a1)) problems.push(`A 工具搜索本人会话未命中 a1 ${ownResult.slice(0, 160)}`)
+      if (ownResult.includes(b1) || ownResult.includes(bSecret)) problems.push('A 工具搜索本人结果含 B 数据')
+      if (ownResult.includes('SESSION_QUERY')) problems.push('A 工具搜索本人会话报错')
+      return verdict(problems.length === 0, `A 工具搜 B 标记=0 命中且无 SESSION_QUERY 错误；A 工具搜本人标记命中 a1；query 入口账号作用域包装生效`, problems.join('; ').slice(0, 600))
     })
 
     // ── 上游 owner-trust 精确 fetch 路由：跨会话零读取/零写入（WP3.5 追加）──

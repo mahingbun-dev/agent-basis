@@ -61,6 +61,7 @@ import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
 import { installHistoryWindowClamp, resolvedPageMessages, type ClampableService } from './history-window.ts'
+import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQueryService } from './session-search-scope.ts'
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
@@ -672,6 +673,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       disposers.push(offQuestionAnswerer)
       disposers.push(offThinkingAuto)
       disposers.push(offSubagentStart)
+      // WP3.2/D13(2026-12-17):会话检索/读面的账号作用域。UI 搜索(`/api/session/
+      // search` 守卫)与会话内工具(`session_search` 等五工具)都经宿主 sessionQuery;
+      // 本监听按调用 agent 会话的归属账本(含子代理父链)注入 AsyncLocalStorage
+      // 作用域,包装层据此强制按归属集合过滤。必须 {global:true}(同 mcp-personal)。
+      disposers.push(ctx.on('tools/execute', async (exec, next) => {
+        const sessionId = exec.agent?.session.id
+        const ownerId = typeof sessionId === 'string' ? store.sessionOwner(sessionId) : undefined
+        if (ownerId === undefined) return next()
+        return runWithSessionSearchUser(ownerId, () => next())
+      }, { global: true }))
       // ── T6 自研安装工具(2026-11-18):install_personal_plugin。注册走 apply 直注
       // (glue knowledge/memory 先例;inject ['tools'] 使 ctx.tools 就绪),失败只降级
       // (审计+日志,不炸装配);装载器 disposer 随插件卸载(全部 mount 子树回收)。
@@ -923,6 +934,26 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           ok: true,
           detail: { clamped: install.clamped, pageMessages: historyPageMessages },
         })
+      })
+      // WP3.2/D13:会话查询服务实例级账号作用域包装(先于守卫/工具调用的就绪时机;
+      // sessionQuery 可能晚于本插件挂载,走 inject 子 fiber)。包装缺席/漂移只审计
+      // 不炸 boot;搜索入口在包装层 fail-closed,未包装时由守卫响应裁剪兜底。
+      ctx.inject(['sessionQuery'], (inner: Context) => {
+        const query: unknown = inner.reflect.get('sessionQuery', false)
+        const install = installSessionQueryScope(
+          query as ScopedSessionQueryService | undefined,
+          { sessionIdsAccessibleBy: (ownerId: number) => store.sessionIdsAccessibleBy(ownerId) },
+        )
+        if (install === undefined) {
+          audit({
+            kind: 'access.sessionQuery.scope',
+            ok: false,
+            detail: { reason: 'sessionQuery 形态不匹配(上游漂移?)' },
+          })
+          return
+        }
+        disposers.push(install.dispose)
+        audit({ kind: 'access.sessionQuery.scope', ok: true, detail: { wrapped: install.wrapped } })
       })
       disposers.push(registerTenantGuards({
         store,

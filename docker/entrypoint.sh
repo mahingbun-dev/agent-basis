@@ -413,7 +413,7 @@ KBADMIN_LEGACY_PATCH
   # disable mcp-browser 行,日志里必须看得见。
   # DSH_PKG 在 2.4 段计算（profile 预检的安装锚点复用同一值）。
   if [ "$ETERNA_FORM" = "acp" ]; then
-    log "[entrypoint] form=acp:不链 dsh-agent-preset/dsh-mcp-client(ACP 清单用 dsh 自带 bundle 解析)"
+    log "[entrypoint] form=acp:不链 dsh-agent-preset/dsh-mcp-client/dsh-tool-session-query(ACP 清单用 dsh 自带 bundle 解析)"
   else
     resolve_dsh_subpkg() {
       _subpkg_name="$1"
@@ -459,6 +459,23 @@ KBADMIN_LEGACY_PATCH
     else
       rm -f "$MCP_CLI_DST"
       log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-mcp-client（DSH_PKG=$DSH_PKG）——mcp-browser 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
+    fi
+
+    # WP3.2/D13 会话检索工具（根 sessionQuery 实例，eterna-session-query insert 行引用）
+    SESSION_QUERY_TOOL_DST="$PROFILE_DIR/node_modules/@deepseek-ai/dsh-tool-session-query"
+    if resolve_dsh_subpkg dsh-tool-session-query; then
+      SESSION_QUERY_TOOL="$RESOLVED_SUBPKG"
+      ln -sfn "$SESSION_QUERY_TOOL" "$SESSION_QUERY_TOOL_DST"
+      SQT_VER="$(node -e 'try { console.log(require(process.argv[1] + "/package.json").version) } catch { console.log("unreadable") }' "$SESSION_QUERY_TOOL")"
+      DSH_VER="$(node -e 'try { console.log(require(process.argv[1] + "/package.json").version) } catch { console.log("unreadable") }' "$DSH_PKG")"
+      if [ "$SQT_VER" = "$DSH_VER" ]; then
+        log "[entrypoint] dsh-tool-session-query $SQT_VER == dsh $DSH_VER ($SESSION_QUERY_TOOL)"
+      else
+        log "[entrypoint] WARNING dsh-tool-session-query($SQT_VER) 与 dsh($DSH_VER) 版本不一致——eterna-session-query 挂载会被静默 disable"
+      fi
+    else
+      rm -f "$SESSION_QUERY_TOOL_DST"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-tool-session-query（DSH_PKG=$DSH_PKG）——eterna-session-query 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
     fi
   fi
 }
