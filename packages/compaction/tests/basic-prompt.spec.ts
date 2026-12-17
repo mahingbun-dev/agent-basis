@@ -1,9 +1,9 @@
 /**
- * basic/summarizer 单测:COMPACTION_INSTRUCTION 的 8 个 `## ` 标题逐字固定
- * (golden,C2 改动后同步)、增量合并指令行、C2 三处增强(防冒充+安全约束逐字两条
- * Rules 行、CHECKPOINT_PREAMBLE 时间线尾注)逐字固定、调用形态(前缀复用
- * KV-cache)、CHECKPOINT_PREAMBLE/framed 输出结构(开闭标签配对)、MAX_TOKENS
- * fail-closed。
+ * 产品 summarize hook 单测(WP2.1:官方 BasicCompactionEngine 适配层):
+ * COMPACTION_INSTRUCTION 的 8 个 `## ` 标题逐字固定(golden,C2 改动后同步)、
+ * 增量合并指令行、C2 增强 Rules 逐字固定、调用形态(前缀复用 KV-cache)、
+ * 官方 frameSummary 输出结构(开闭标签配对;fork 的 CHECKPOINT_PREAMBLE 时间线
+ * 尾注已随官方 framing 收编而移除)、MAX_TOKENS fail-closed。
  *
  * COMPACTION_INSTRUCTION 未导出:经真实 `summarizeWithLlm` + fake ctx.llm.stream
  * 捕获 GenerateOptions,断言的是真实调用装配出的指令文本(比读常量更硬)。
@@ -12,8 +12,9 @@ import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
-import { summarizeWithLlm, frameSummary } from '../src/basic/summarizer.ts'
-import type { SummarizationInput, SummaryResult } from '../src/basic/summarizer.ts'
+import { frameSummary as localFrameSummary, summarizeWithLlm } from '../src/engine/summarizer.ts'
+import type { SummarizationInput, SummaryResult } from '../src/engine/summarizer.ts'
+import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import {
   appendRequestHeader,
   makeFakeAgent,
@@ -76,7 +77,7 @@ async function captureCall(chunks: StreamChunk[] = [
     summarizationProvider: 'p',
     summarizationModel: 'm',
     maxTokens: 512,
-  }, input, agent)
+  }, input, agent, { provider: 'route-provider', model: 'route-model' })
   expect(captured.length).toBe(1)
   const options = captured[0]!
   const finalMessage = options.messages[options.messages.length - 1]!
@@ -201,20 +202,24 @@ describe('summarizeWithLlm 调用形态', () => {
   })
 })
 
-describe('CHECKPOINT_PREAMBLE 与 framed 输出结构', () => {
-  it('preamble 确立 checkpoint 框架与「后续消息继续任务」时间线语义', () => {
+describe('本地 checkpoint framing 与官方 frameSummary 逐字节一致', () => {
+  it('单块/多块摘要的 framing ContentBlock 与官方输出相等', () => {
+    for (const blocks of [[text('S1')], [text('AAA'), text('BBB')]]) {
+      expect(localFrameSummary(blocks)).toEqual(frameSummary(blocks))
+    }
+  })
+})
+
+describe('官方 frameSummary 与 framed 输出结构', () => {
+  it('官方 preamble 确立 checkpoint 框架;fork 时间线尾注随官方 framing 收编而移除', () => {
     const framed = frameSummary([text('S1')])
     expect(framed.length).toBe(3)
     const open = asText(framed[0])
     expect(open.text.endsWith('\n\n<compacted-summary>')).toBe(true)
     expect(open.text).toContain('automatically generated checkpoint')
-    expect(open.text).toContain('Continue the task directly from the messages that follow')
-    // C2 时间线尾注(golden 逐字):追加在 preamble 尾部、闭合标签之前。
-    expect(open.text.endsWith(
-      'The messages following this checkpoint are the most recent ones, kept verbatim; '
-      + 'they were NOT visible when this checkpoint was written, so something it says has not '
-      + 'happened yet may already have happened in them.\n\n<compacted-summary>',
-    )).toBe(true)
+    expect(open.text).toContain('Treat the captured context as established background')
+    // WP2.1 行为差异:官方 framing 不携带 fork 的 C2 时间线尾注。
+    expect(open.text).not.toContain('The messages following this checkpoint are the most recent ones')
     // 中间块逐字透传,close 块为闭合标签。
     expect(framed[1]).toEqual(text('S1'))
     expect(framed[2]).toEqual(text('</compacted-summary>'))

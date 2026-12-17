@@ -25,6 +25,8 @@
  *     --json artifacts/rc5/p5/testbed/chat-import/report.json
  *   --workspace-id <B 的 workspaceId>   显式指定（缺省从 access 库发现）
  *   --fixture <path>                    覆盖归档路径
+ *   本地隔离实例：boot token 可用环境变量 DSH_BOOT_TOKEN 传入（不进 argv）；
+ *   此时 --container 仅作报告标签，不会调用 docker。
  *
  * 写操作只发生在 E1 测试容器/数据根；导入的会话保留供人工复查（--cleanup 删除）。
  */
@@ -48,15 +50,23 @@ import {
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = parseArgs(process.argv.slice(2), { ...defaultPaths() })
 const BASE = String(args.base)
-const ACCOUNTS_FILE = String(args.accountsFile)
-const DATA_ROOT = String(args.dataRoot)
+// 连字符参数别名（与 verify-mcp-personal 同口径）：--accounts-file / --data-root 文档用法可直接生效。
+const ACCOUNTS_FILE = String(args['accounts-file'] ?? args.accountsFile)
+const DATA_ROOT = String(args['data-root'] ?? args.dataRoot)
 const CONTAINER = String(args.container)
 const FIXTURE = resolve(typeof args.fixture === 'string' ? args.fixture : join(repoRoot, 'tests/fixtures/chat-import/deepseek-export-11.zip'))
 const OUT = args.json === undefined ? undefined : String(args.json)
 
 const report = new Report({ suite: 'IMP', env: { base: BASE, container: CONTAINER, dataRoot: DATA_ROOT, fixture: FIXTURE }, out: OUT })
 const accounts = loadAccounts(ACCOUNTS_FILE)
-const dshCookie = await bootstrapDshSession(BASE, typeof args['boot-token'] === 'string' ? args['boot-token'] : bootTokenFromContainer(CONTAINER))
+// 本地隔离实例：boot token 优先 --boot-token，其次环境变量 DSH_BOOT_TOKEN（不进 argv），最后容器日志。
+const envBootToken = process.env.DSH_BOOT_TOKEN
+const bootToken = typeof args['boot-token'] === 'string'
+  ? args['boot-token']
+  : typeof envBootToken === 'string' && envBootToken !== ''
+    ? envBootToken
+    : bootTokenFromContainer(CONTAINER)
+const dshCookie = await bootstrapDshSession(BASE, bootToken)
 
 const authA = await login(BASE, accounts.admin.account, accounts.admin.password)
 const authB = await login(BASE, accounts.user_b.account, accounts.user_b.password)

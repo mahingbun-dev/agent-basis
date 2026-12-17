@@ -77,7 +77,7 @@ profiles/eterna-web/cordis.patch.yml       profile 用户层（最后写赢，�
 base 树根级行 `llm-pi-ai` 休眠零路由，dsh-base `cordis.patch.yml:128-136`）。客户端
 `ui-settings-models` 对 ns `llm-pi-ai` 渲染**完整编辑器**（`ProviderEditor.tsx:154-158`
 layoutOf 精确匹配；第三方 ns 一律 unknown 只渲染「其余字段在 cordis.patch.yml 中」提示，
-dsh 包只读不可改——这是本档弃 `@eterna/llm-openai` Web 承载的根因）：Base URL、API 协议
+dsh 包只读不可改——这是本档弃自研 OpenAI 兼容适配器 Web 承载的根因）：Base URL、API 协议
 下拉（OpenAI Chat Completions / Responses / Anthropic Messages）、API Key（掩码，
 env 探测提示）、模型目录（逐行 ID/名称/上下文窗口/最大输出/输入类型〔视觉〕/推理等级）、
 **获取可用模型**连接测试（`registerModelDiscovery` 拉网关 `/models`）。
@@ -155,32 +155,38 @@ tag 在名前、菜单在名后，只读面不追改）。客户端 chip 全 `--
 - **不变式**：探测只判路径存在性，网络不可达（非 404 失败）一律不改写；
   修正前后 base 只在原值±/v1 之间选择，不做其它猜测。
 
-**企业挂载集第 7 行（@eterna/brand 品牌替换，2026-11-09 补）**：UI 品牌面
+**企业挂载集第 7 行（@eterna/brand 品牌替换；WP2.4 去 fork 后形态）**：UI 品牌面
 「DeepSeek Harness」→「**恒灵·EternaAgent**」（中英文名由用户 2026-11-09 从第三轮候选定名；恒=企业永恒基因、灵=Agent 智能体灵性；左上角显示「中文·英文」组合名(恒灵·EternaAgent),本地构建字样与版本号去除——brand.name slot 只渲染组合名；
 命名经两轮侵权检索（EternaGrid 全网零冲突；EverVolt=松下注册商标、
 恒擎/恒辉=同行业重叠/第 9 类在先商标、智枢=AI 赛道多家撞名均已排除；
-正式商用前应到中国商标网做第 9/42 类精确查询）。五个替换面（零上游改动——
-tab 标题 productTitle 硬编码在 ui-layout、badge 走 locale 内置键，均无配置缝）：
-①tab 标题 MutationObserver 拦截改写（会话切换形态 `${title} — ${product}` 同覆盖）；
-②favicon 换装 SVG data-URI（assets/icon-mono.svg 同源，v2=纯粗壮闪电——旧版细环+小闪电在 24px 退化为圆+点，用户实测反馈）；③侧栏 badge
-（locale 键 brand.localBuild）字典覆写 + DOM 文本观察器双保险；④侧栏 logo 走
-官方 slot `sidebar.brand.mark`（上游 fallback=FishLogo 深海鲸，正式席位注入粗壮
-闪电标）；⑤残余鲸鱼按 viewBox 签名 "0 0 23.16 17.04"（FISH_LOGO_VIEWBOX
-唯一）DOM 置换 + 文案地图（探索未至之境→方寸灵台，运筹万里——文化向标语，《庄子》灵台=心之神明、台=工作台双关、灵=品牌呼应）。
-**教训四则**：esbuild 默认 charset=ascii 会把 bundle 中文转义为 \u 序列——
-`charset: 'utf8'` 对齐官方 client bundle；文本观察器必须「命中才回写」——
-无条件回写 nodeValue 会在 characterData 变更上自激死循环，页面永久卡 loading
-（v2 首版实测）；slot 组件必须返回 React 元素——返回 SVG 字符串会被当纯文本
-渲染，页面直接显示标签源码（v2 实测）；预览版说明弹窗的确认状态是持久
-settings（ns `ui-settings-general`）但跨重启仍重现——品牌插件检测到弹窗即
-程序化点「继续」（与手点同路径写真实确认）。预览版 chip 只清文字会残留空
-样式块——按类名注入 `display:none!important` 样式表规则（React 重渲染不可
-复活）；隐藏触发器必须计入扫描命中判定（scanText 只按 TEXT_MAP 过滤会漏掉
-非 map 触发器，v5 首版实测漏检）（v3-v5 实测）。装载 = 挂载集 insert 块加
-`- id: eterna-brand, name: '@eterna/brand'` + profile node_modules symlink。
+正式商用前应到中国商标网做第 9/42 类精确查询）。
+- **Host 面**：`webServer.tapIndex` 改写 index.html 的 `<title>`/apple 短名与文案；
+  `/manifest.webmanifest` 同路径 `auth: 'anonymous'` named route 接替并改写
+  name/short_name；`system-prompt/assemble` 改写模型身份句与运行时上下文；
+  `packages/brand/skills` 作为 `@eterna/creation-skills` 提供品牌化技能 fork。
+- **客户端面（WP2.4）**：只占用官方槽位——`sidebar.brand.mark`（恒灵单色标，
+  currentColor 随主题）、`sidebar.brand.name`（组合名）、`conversation.hero.frame`
+  （hoc，首屏装饰层，hero=false 零 DOM 增量）、`conversation.hero.brand.mark`
+  （首屏标题前恒灵标）。与官方 `ui-brand-official` 同一槽位契约；产品 profile
+  维持 `ui-brand-official` 整行 `disabled: true`（避免官方首页鲸鱼层叠加及
+  single 槽重复注册）。hero 样式按 D14 幂等自注入 `<style>`（`--et-*` 令牌桥接，
+  不统一改 `meta().stylesheets`）。
+- **运行时标题守卫**：rc.2 官方预构建 `dsh-client-ui-layout/lib/client.js` 把
+  `DSH_CLIENT_TITLE` 构建期固化为字面量 `DeepSeek Harness`（`productTitle`），
+  slot 系统无标题席位；Host `tapIndex` 只覆盖首屏 HTML。客户端仅拦截
+  `document.title` 写入把上游名替换为 `EternaAgent`（含 `${会话标题} — ${product}`
+  形态；不建 MutationObserver、不扫描 DOM，撤销时恢复原属性描述符）。
+- **已移除面**：品牌文本节点/属性 DOM 观察器、按 viewBox 置换鲸鱼 svg、favicon
+  data-URI 注入、`brand.localBuild` locale 字典覆写、预览版 chip 隐藏规则。
+  因此上游 `conversation.hero` 默认标题与「预览版」徽标回到官方文案/形态；
+  插件描述等上游 locale 文本不再做客户端批量替换。
+- **装载** = 挂载集 insert 块加 `- id: eterna-brand, name: '@eterna/brand'` +
+  profile node_modules symlink；`scripts/build-client.mjs` 继续 `charset: 'utf8'`
+  对齐官方 bundle，slot 组件仍返回 React 元素。
 
-**两档分工**：Web 档模型经 pi-ai（UI 可配、人工可运维）；embed 档维持
-`@eterna/llm-openai`（无头环境变量形态，无 UI 面）——`docs/embed-profile.md` 同步注。
+**两档分工**：Web 档与 embed 档模型均已统一经官方 `llm-pi-ai`（Web 档 UI 可配、人工可运维；
+embed 档为无头环境变量形态，自定义 provider `eterna`，WP2.3 已退役旧自研适配器）——
+`docs/embed-profile.md` 同步注。
 
 ## 创造模式回加（preset-cordis，2026-11-09 用户裁定「很重要」）
 

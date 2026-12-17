@@ -28,7 +28,7 @@ L1 通道插件:渠道绑定存储、webhook 入站网关、一次性审批令�
 - SMTP transport:本地 `SmtpTransportLike` ← nodemailer `Transporter`(0.2.x 家族
   外的独立 npm 依赖,仅取类型)。
 - 绑定数据面:`asDomainKvTable()` ← `@deepseek-ai/dsh-storage-domain`
-  `KvTable<string, ChannelBindingRecord>`(0.2.2-alpha.2)。
+  `KvTable<string, ChannelBindingRecord>`(0.3.0-rc.2)。
 - 会话接口 `SessionPort`(deliverInbound/answerApproval)对齐 acp
   `session/prompt` 与 `client.session.requestPermission` 的编程形态
   (deepseek-harness packages/acp/acp/src/index.ts:171,361);真实桥接**需运行时联调**。

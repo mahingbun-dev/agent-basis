@@ -143,7 +143,6 @@ function ensureProfile() {
     name: 'dsh-profile-t7-studio',
     private: true,
     dependencies: {
-      '@eterna/llm-openai': `file:${resolve(repoRoot, 'packages/llm-openai')}`,
       '@deepseek-ai/dsh': TARGET_DSH_VERSION,
       '@deepseek-ai/dsh-base': TARGET_DSH_VERSION,
       '@deepseek-ai/dsh-web-app': TARGET_DSH_VERSION,
@@ -192,15 +191,23 @@ function buildPatch(marker) {
   }
   if (prefixSeen !== 1) throw new Error(`expected exactly one prefix: line, got ${prefixSeen}`)
   const llmBlock = [
-    '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
-    '      config:',
-    `        baseURL: '${mimoBaseUrl()}'`,
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      eterna:',
+    '        displayName: Eterna 网关（OpenAI 兼容）',
     '        apiKeyEnv: MIMO_API_KEY',
-    "        provider: 'eterna'",
+    '        api: openai-completions',
+    `        baseURL: '${mimoBaseUrl()}'`,
+    '        compat:',
+    '          supportsStore: false',
+    '          supportsDeveloperRole: false',
+    '          maxTokensField: max_tokens',
     '        models:',
     '          - id: deepseek-flash',
+    '            name: deepseek-flash',
+    '            contextWindow: 128000',
+    '            maxTokens: 8192',
     '',
     '- id: llm-deepseek',
     '  disabled: true',
@@ -350,7 +357,7 @@ try {
   // 3) 会话 A：系统提示含标记 A（运行中断言走 session/events）
   sessionAId = (await dsh.createSession()).sessionId
   await dsh.prompt(sessionAId)
-  await dsh.awaitTurnEnd(sessionAId, 1)
+  const pageA = await dsh.awaitTurnEnd(sessionAId, 1)
   {
     const texts = await dsh.liveSystemPromptTexts(sessionAId)
     check('会话 A 系统提示含标记 A', texts.includes(MARKER_A), `session=${sessionAId}`)
@@ -381,7 +388,17 @@ try {
   {
     const log = readFileSync(hostLog, 'utf8')
     check('宿主日志只有一次 dsh web: 启动行（无二次 boot）', (log.match(/dsh web: /g) ?? []).length === 1)
-    check('宿主日志含 eterna-llm-openai → MiMo 直连 调用证据', log.includes('[eterna-llm-openai] POST'))
+    const assistantTextA = pageA.records
+      .filter((record) => record.event?.type === 'assistant/message')
+      .flatMap((record) => {
+        const content = record.event?.data?.message?.content
+        return Array.isArray(content) ? content : []
+      })
+      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('\n')
+    check('会话 A 收到模型回复文本（官方 llm-pi-ai 自定义 provider eterna 调用证据）',
+      assistantTextA.trim().length > 0, `assistantTextBytes=${assistantTextA.length}`)
   }
 
   // 6) 旧会话不受影响：patch=B 后给会话 A 再补一轮，运行中日志不出现标记 B

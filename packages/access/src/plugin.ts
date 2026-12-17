@@ -47,7 +47,6 @@ import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
-import { registerAttachmentPathRoute } from './attachment-paths.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -232,7 +231,7 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
                   ? await handleModelPolicyRequest(deps, request)
                   : handleAccessRequest(deps, request)
       res.statusCode = reply.status
-      for (const [name, value] of reply.headers) res.setHeader(name, value)
+      writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
       else if (typeof reply.body === 'string') res.end(reply.body)
       else res.end(Buffer.from(reply.body))
@@ -248,6 +247,21 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
       }
     }
   }
+}
+
+/** 把 AccessReply 头写回 Node 响应:同名多值 Set-Cookie 聚合为数组一次写回。 */
+export function writeReplyHeaders(
+  res: { setHeader(name: string, value: string | string[]): void },
+  headers: ReadonlyArray<readonly [string, string]>,
+): void {
+  // 登出需同时清 eterna_session 与官方 dsh-auth-* 多个 Set-Cookie;逐次 setHeader
+  // 会让 Node 后者覆盖前者(实测只剩官方 cookie 清零,产品 cookie 残留)。
+  const setCookies: string[] = []
+  for (const [name, value] of headers) {
+    if (name.toLowerCase() === 'set-cookie') setCookies.push(value)
+    else res.setHeader(name, value)
+  }
+  if (setCookies.length > 0) res.setHeader('set-cookie', setCookies)
 }
 
 export function defineAccessPlugin(config: AccessPluginConfig = {}) {
@@ -685,6 +699,14 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             if (current === undefined) throw new Error('connection.admit unavailable')
             return current.call(ctx.connection, request)
           },
+          // WP3.1:索引页还要求有效产品会话(eterna_session 签名 + pwv + 用户存在);
+          // 官方 dsh-auth 单独有效(登出残留/直接入口)时回 /login 登录产品账号。
+          hasProductSession: (request) => {
+            const claims = session.resolveUser(request.headers.cookie)
+            if (claims === undefined) return false
+            if (store.getPasswordVersion(claims.userId) !== claims.passwordVersion) return false
+            return store.getUserById(claims.userId) !== undefined
+          },
         })
       }
       if (loginGateDispose !== undefined) disposers.push(loginGateDispose)
@@ -717,7 +739,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         const connService = ctx.connection as unknown
         const accessService = ctx.reflect.get('remoteAccess', false)
         muxInstall = installMuxIsolation(
-          { store, session },
+          { store, session, tenantRoot },
           connService as never,
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
@@ -913,13 +935,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
         ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
       }, ctx.connection))
-      disposers.push(registerAttachmentPathRoute({
-        sessionOwner: (sessionId: string) => store.sessionOwner(sessionId),
-        resolveUser: (cookie: string | undefined) => session.resolveUser(cookie),
-        passwordVersion: (userId: number) => store.getPasswordVersion(userId),
-        service: (key: string) => ctx.reflect.get(key, false) as Record<string, unknown> | undefined,
-        audit: (action, detail) => { audit({ kind: 'access.tenant', detail: { action, ...detail } }) },
-      }, ctx.connection.fetch))
+      // 注：原 `/api/eterna/attachmentPath`（产品自研附件卡预览一跳）已随 WP2.2 D8
+      // 收敛移除；附件上传/草稿/图片预览全走上游 file-upload/ui-attachment。
       // ── 租户产物服务(2026-11-30):domain-expert 等 Tier1 插件经进程内服务面消费
       // 「会话 → 用户根/插件根 / 安装个人插件 / 我的插件列表」,不 import access 内部
       // 模块(铁律 T2 的服务面口径;presence 的 eternaPresence 同款)。

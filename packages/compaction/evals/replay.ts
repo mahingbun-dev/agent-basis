@@ -29,7 +29,7 @@ import type {
 } from '@deepseek-ai/dsh-session-data'
 import { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
 import type { Message } from '@deepseek-ai/dsh-llm'
-import type { SummarizationInput } from '../src/basic/summarizer.ts'
+import type { SummarizationInput } from '../src/engine/summarizer.ts'
 
 /** 回放用内存 sessionData provider:只提供 detached 构造所需的数据绑定。 */
 class ReplaySessionDataService extends SessionDataService {

@@ -11,7 +11,9 @@
  *   data-sidebar-right-expand(会话头开右栏钮);
  * - dsh-client-ui-conversation: data-composer-card(落座判定,access BADGE 同锚);
  * - dsh-client-ui-settings-general: settings.open 命令(设置入口);
- * - dsh-client-modules: data-shortcut-modal(模态锚,返回仲裁第一层)。
+ * - dsh-client-modules: data-shortcut-modal(模态锚,返回仲裁第一层);
+ * - dsh-client-ui-responsive: uiResponsive 服务与 mediaQuery/useMobile 根标准组件
+ *   (WP2.5 环境探测/断点/键盘门控的官方 hooks 来源)。
  */
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -68,6 +70,10 @@ const ANCHORS: readonly { readonly pkg: string; readonly needle: string; readonl
   { pkg: 'dsh-client-ui-settings-general', needle: 'settings.open', why: '设置入口命令' },
   { pkg: 'dsh-client-ui-sidebar', needle: 'data-shortcut-modal', why: '模态锚(返回仲裁第一层;抽屉对话框)' },
   { pkg: 'dsh-client-ui-settings-general', needle: 'sidebar.settings', why: '设置触发钮席位(底部导航「设置」的齿轮路径)' },
+  { pkg: 'dsh-client-ui-responsive', needle: 'uiResponsive', why: '官方 uiResponsive 服务名(本包 client inject 依赖)' },
+  { pkg: 'dsh-client-ui-responsive', needle: 'mediaQuery', why: 'useMediaQuery 根标准 hook 源(keyedHooks.mediaQuery)' },
+  { pkg: 'dsh-client-ui-responsive', needle: 'useMobile', why: 'useMobile 根标准 prop(软键盘行为门控)' },
+  { pkg: 'dsh-client-ui-responsive', needle: 'provideRoot', why: '根标准 props 发布通道' },
 ]
 
 /** 仓内兄弟包契约(不是上游产物,单独校验):底部导航依赖的 kind/席位字符串。 */

@@ -88,6 +88,41 @@ export interface CatalogValueShape {
   readonly groups?: unknown
 }
 
+/**
+ * 读宿主模型目录值(rc.2,2026-12-16):
+ * - rc.2 把模型目录从 `sessionController.modelCatalog` 迁到 `settings-controller`
+ *   的 `modelController.catalog()`(namespace `models`;返回 `{groups:[{id,models,...}]}`),
+ *   `api-session-controller` 已无 `modelCatalog` 方法;
+ * - 先取旧 `sessionController.modelCatalog`(rc.5 兼容/单测桩),缺席或非函数时回退
+ *   `modelController.catalog()`;两者都缺席/调用失败返回 undefined(调用方按空目录处理)。
+ */
+export async function readHostModelCatalog(
+  reflect: { get(name: string, strict?: boolean): unknown } | undefined,
+  signal?: AbortSignal,
+): Promise<CatalogValueShape | undefined> {
+  const sc = reflect?.get('sessionController', false) as
+    | { modelCatalog?: (args: unknown, signal?: AbortSignal) => Promise<unknown> }
+    | undefined
+  if (sc !== undefined && typeof sc.modelCatalog === 'function') {
+    try {
+      return await sc.modelCatalog({}, signal) as CatalogValueShape
+    } catch {
+      return undefined
+    }
+  }
+  const mc = reflect?.get('modelController', false) as
+    | { catalog?: (signal?: AbortSignal) => Promise<unknown> }
+    | undefined
+  if (mc !== undefined && typeof mc.catalog === 'function') {
+    try {
+      return await mc.catalog(signal) as CatalogValueShape
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 /** configEditor 行形状(readRows 同款防御:数组或 {entries},行={entry,override})。 */
 interface ConfigEditorRowShape {
   readonly entry?: { readonly options?: { readonly id?: unknown } }

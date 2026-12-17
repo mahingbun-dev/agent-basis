@@ -189,12 +189,13 @@ const UPGRADE_OVERWRITE_RISK = 'profile/pack 升级合并可能覆盖本地编�
  * T3.1 新增的元提示词登记;runtime.memory.search-prefix 为 M-M1 T5 新增,
  * 19 §3-T5;原 v1 线两条运行时条目已随 WP0.1 删除 legacy 包移除)。
  * 行号锚 2026-12-16 按 rc.2 模板重放（WP1.3：5 preset 重放 / preset-chat/minimal
- * 禁用 / preset-cordis order 5 / tool-document / session-log 收敛）重测:
- * persona×2 = :525-526(standard 块标量 >-)/:332-333(cordis 块标量 >-);
- * agent-instructions = :353/:544(maxBytes: 65536);
- * plan-mode section = :388-399/:589-600(| 多段字面块);
- * domain-expert-builder persona = :977,
- * image-gen persona = :1055,video-gen persona = :1072。
+ * 禁用 / preset-cordis order 5 / tool-document / session-log 收敛）重测,
+ * 并随阶段 2 模板注释插行（WP2.1/WP2.2/WP2.4/WP2.5）重测:
+ * persona×2 = :529-530(standard 块标量 >-)/:336-337(cordis 块标量 >-);
+ * agent-instructions = :357/:548(maxBytes: 65536);
+ * plan-mode section = :392-403/:593-604(| 多段字面块);
+ * domain-expert-builder persona = :985,
+ * image-gen persona = :1063,video-gen persona = :1080。
  * time-context 两行仍在 live patch 里,但按 2026-11-11
  * 用户裁定不登记(见文件头「注册表不变量」),不再是注册表条目。
  */
@@ -207,8 +208,8 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-persona',
     yaml: { file: WEB_PATCH, rowId: 'preset-standard', pluginPath: ['persona'], configKey: 'prefix' },
     anchors: [
-      { file: WEB_PATCH, line: 525, contains: 'prefix: >-' },
-      { file: WEB_PATCH, line: 526, contains: 'You are a coding agent powered by the {{model}} model.' },
+      { file: WEB_PATCH, line: 529, contains: 'prefix: >-' },
+      { file: WEB_PATCH, line: 530, contains: 'You are a coding agent powered by the {{model}} model.' },
     ],
     note: '默认预设 persona 前缀(块标量 >-,2026-11-12 起基线自含三红线锚点):preset-standard 行 plugins[id=persona].config.prefix。',
     description: '所有标准会话系统提示的第一段:告诉模型它是谁、用哪个模型,并钉住三条全局红线(预算不超支/不代付/比选中立)。改动会影响之后每一个新会话的开场人设。',
@@ -228,7 +229,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-agent-instructions',
     yaml: { file: WEB_PATCH, rowId: 'preset-standard', pluginPath: ['agent-instructions'], configKey: 'maxBytes' },
     anchors: [
-      { file: WEB_PATCH, line: 544, contains: 'maxBytes: 65536' },
+      { file: WEB_PATCH, line: 548, contains: 'maxBytes: 65536' },
     ],
     note: '指令段容量上限(数值配置,非提示词文本):每条指令链(用户级/项目级 AGENTS.md)的渲染字节上限。',
     description: '指令链(用户级/项目级 AGENTS.md 等)渲染进系统提示时的字节容量上限(数值参数,非提示词文本):调小会截断长指令链,调大放宽。只影响 standard 预设会话。',
@@ -247,10 +248,10 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-plan-mode',
     yaml: { file: WEB_PATCH, rowId: 'preset-standard', pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
     anchors: [
-      { file: WEB_PATCH, line: 589, contains: 'section: |' },
-      { file: WEB_PATCH, line: 590, contains: 'You are in plan mode.' },
+      { file: WEB_PATCH, line: 593, contains: 'section: |' },
+      { file: WEB_PATCH, line: 594, contains: 'You are in plan mode.' },
     ],
-    note: 'plan 模式整段系统提示(| 多段字面块,行 589 起):planning 组内 plan-mode 插件的 config.section。',
+    note: 'plan 模式整段系统提示(| 多段字面块,行 593 起):planning 组内 plan-mode 插件的 config.section。',
     description: 'plan 模式激活时注入的整段系统提示:规定模型只做只读探索与计划制定,必须经 exit_plan_mode 提交计划并获用户明确批准才能进入实现;plan 会话开场即带上。',
     risks: [UPGRADE_OVERWRITE_RISK, '上游 @deepseek-ai/dsh-plan-mode 升级改写该段时,本地编辑需与新版重新对齐(计划书 §3 风险标注)。'],
     redLine: 'exempt',
@@ -268,10 +269,10 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-persona',
     yaml: { file: WEB_PATCH, rowId: 'preset-cordis', pluginPath: ['persona'], configKey: 'prefix' },
     anchors: [
-      { file: WEB_PATCH, line: 332, contains: 'prefix: >-' },
-      { file: WEB_PATCH, line: 333, contains: 'You are a coding agent powered by the {{model}} model.' },
+      { file: WEB_PATCH, line: 336, contains: 'prefix: >-' },
+      { file: WEB_PATCH, line: 337, contains: 'You are a coding agent powered by the {{model}} model.' },
     ],
-    note: '创造模式 persona 前缀(>- 折叠块标量,行 332 起;2026-11-12 起基线自含三红线锚点,rc.5 补第三行定制句):preset-cordis 行 plugins[id=persona].config.prefix。',
+    note: '创造模式 persona 前缀(>- 折叠块标量,行 336 起;2026-11-12 起基线自含三红线锚点,rc.5 补第三行定制句):preset-cordis 行 plugins[id=persona].config.prefix。',
     description: '创造模式(cordis 预设)会话系统提示的第一段:定位与默认 persona 同源,同样钉三条全局红线;只影响创造模式会话。',
     risks: [UPGRADE_OVERWRITE_RISK, '块标量写回必须整块替换(块头+续行),单行替换会残留续行产生脏 YAML(测试计划 §9.5)。'],
     redLine: 'required',
@@ -289,7 +290,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-agent-instructions',
     yaml: { file: WEB_PATCH, rowId: 'preset-cordis', pluginPath: ['agent-instructions'], configKey: 'maxBytes' },
     anchors: [
-      { file: WEB_PATCH, line: 353, contains: 'maxBytes: 65536' },
+      { file: WEB_PATCH, line: 357, contains: 'maxBytes: 65536' },
     ],
     note: '指令段容量上限(数值配置,非提示词文本),preset-cordis 行内与 standard 同值 65536。',
     description: '创造模式会话的指令链渲染字节上限(数值参数),作用同 standard 档;只影响 cordis 预设会话。',
@@ -308,10 +309,10 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-plan-mode',
     yaml: { file: WEB_PATCH, rowId: 'preset-cordis', pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
     anchors: [
-      { file: WEB_PATCH, line: 388, contains: 'section: |' },
-      { file: WEB_PATCH, line: 389, contains: 'You are in plan mode.' },
+      { file: WEB_PATCH, line: 392, contains: 'section: |' },
+      { file: WEB_PATCH, line: 393, contains: 'You are in plan mode.' },
     ],
-    note: 'plan 模式整段系统提示(| 多段字面块,行 388-399):preset-cordis 行内 planning 组的 plan-mode config.section。',
+    note: 'plan 模式整段系统提示(| 多段字面块,行 392-403):preset-cordis 行内 planning 组的 plan-mode config.section。',
     description: '创造模式下的 plan 模式整段系统提示,作用同 standard 档;只影响 cordis 预设的 plan 会话。',
     risks: [UPGRADE_OVERWRITE_RISK, '上游 @deepseek-ai/dsh-plan-mode 升级改写该段时,本地编辑需与新版重新对齐。'],
     redLine: 'exempt',
@@ -332,7 +333,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // 真值文件(readEntryText 以 anchors[0].file 全文为值)。
     anchors: [
       { file: 'packages/domain-expert/persona.md', line: 1, contains: '# 领域专家开发助手' },
-      { file: WEB_PATCH, line: 977, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 985, contains: 'prefix: !!js' },
     ],
     note: '创建器人格整文件值(模板行 prefix 用 !!js 从 @eterna/domain-expert/persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「领域专家开发助手」预设的人格前缀:访谈优先、安装前必须用户明确同意、需要界面时如实说明个人层不支持 dsh.client、停用/删除会注销预设并让已有会话不可恢复。只影响选择了该预设的会话。',
@@ -356,7 +357,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // yaml.file=WEB_PATCH 的 StructuredLocator 条目)。
     anchors: [
       { file: 'packages/imagegen/persona-image.md', line: 1, contains: '# 文生图专家（eterna-image-gen）' },
-      { file: WEB_PATCH, line: 1055, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 1063, contains: 'prefix: !!js' },
     ],
     note: '文生图预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-image.md 读取):persona-image.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「文生图」预设的人格前缀:定位为专注图像生成的多模态助手,按文字描述出图、产物保存到工作区 .eterna/images/;只影响选择了该预设的会话。',
@@ -375,7 +376,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-persona',
     anchors: [
       { file: 'packages/imagegen/persona-video.md', line: 1, contains: '# 视频生成专家（eterna-video-gen）' },
-      { file: WEB_PATCH, line: 1072, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 1080, contains: 'prefix: !!js' },
     ],
     note: '视频生成预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-video.md 读取):persona-video.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「视频生成」预设的人格前缀:定位为专注视频生成的多模态助手,按分镜/主体/动作/镜头描述出片、产物保存到工作区 .eterna/videos/;只影响选择了该预设的会话。',

@@ -1,6 +1,9 @@
 /** 富审批卡片 payload 构造器测试(卡片字段完整,设计文档 08 §6.2 五必备字段 + R3 附加)。 */
 import { describe, expect, it } from 'vitest'
-import { PARAMS_PREVIEW_LIMIT, buildApprovalCard, cardToQuestionItems } from '../src/index.ts'
+import {
+  PARAMS_PREVIEW_LIMIT, buildApprovalCard, cardToQuestionItems, cardToQuestionPayloads, mergeQuestionDrafts,
+  validateQuestionPayload,
+} from '../src/index.ts'
 import type { ApprovalCardInput } from '../src/index.ts'
 
 const R2_INPUT: ApprovalCardInput = {
@@ -108,13 +111,49 @@ describe('cardToQuestionItems → 官方 user-questions 载荷', () => {
     }
   })
 
-  it('R3 二次确认 → 同卡 2 问(≤3 上限内),第二问为复核确认', () => {
-    const items = cardToQuestionItems(buildApprovalCard(R3_INPUT))
+  it('R3 二次确认 → 同卡 2 问(UI 展示项),第二问为复核确认,两问均带 scope detail', () => {
+    const card = buildApprovalCard(R3_INPUT)
+    const items = cardToQuestionItems(card)
     expect(items).toHaveLength(2)
     expect(items[0]?.header).toBe('R3 高危审批')
+    expect(items[0]?.detail).toBe(card.renderedDetail)
     expect(items[1]?.id).toBe('approve:contract-sign:confirm')
     expect(items[1]?.question).toContain('二次确认')
+    expect(items[1]?.detail).toBe(card.renderedDetail)
     expect(items.length).toBeLessThanOrEqual(3)
+  })
+
+  it('rc.2 投递载荷:cardToQuestionPayloads 每项单问,approval intent 合请求校验', () => {
+    const r2 = buildApprovalCard(R2_INPUT)
+    const r2Payloads = cardToQuestionPayloads(r2)
+    expect(r2Payloads).toHaveLength(1)
+    expect(r2Payloads[0]?.questions).toHaveLength(1)
+    expect(() => { validateQuestionPayload(r2Payloads[0]) }).not.toThrow()
+
+    const r3 = buildApprovalCard(R3_INPUT)
+    const r3Payloads = cardToQuestionPayloads(r3)
+    expect(r3Payloads.map(payload => payload.questions.map(item => item.id))).toEqual([
+      ['approve:contract-sign'],
+      ['approve:contract-sign:confirm'],
+    ])
+    expect(r3Payloads[0]?.questions[0]?.intent?.kind).toBe('approval')
+    for (const payload of r3Payloads) {
+      expect(() => { validateQuestionPayload(payload) }).not.toThrow()
+    }
+    // 合并器也把同一 R3 卡的主问/二次确认拆成两张单问卡(顺序保持)。
+    const merged = mergeQuestionDrafts([cardToQuestionItems(r3)])
+    expect(merged.cards.map(card => card.map(item => item.id))).toEqual([
+      ['approve:contract-sign'],
+      ['approve:contract-sign:confirm'],
+    ])
+  })
+
+  it('renderedDetail 为空串时主问仍显式携带 detail(rc.2 要求 detail !== undefined)', () => {
+    const card = { ...buildApprovalCard(R2_INPUT), renderedDetail: '' }
+    const items = cardToQuestionItems(card)
+    expect(items[0] !== undefined && 'detail' in items[0]).toBe(true)
+    expect(items[0]?.detail).toBe('')
+    expect(() => { validateQuestionPayload(cardToQuestionPayloads(card)[0]) }).not.toThrow()
   })
 
   it('自定义按钮文案传递且 intent 与选项一致', () => {

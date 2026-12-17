@@ -69,6 +69,29 @@ describe('readPackPresets', () => {
     expect(result).toEqual(expect.stringContaining('控制面'))
   })
 
+  it('个人预设 MCP 行:免凭据放行;模板 / expandTemplates / oauth 被拒(全局凭据跨账号越权)', () => {
+    const ok = readPackPresets(dir, writePack({
+      plugins: [{
+        id: 'demo-mcp',
+        name: '@deepseek-ai/dsh-mcp-client',
+        config: { serverName: 'demo', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' },
+      }],
+    }))
+    expect(typeof ok).not.toBe('string')
+
+    for (const config of [
+      { serverName: 'erp', transport: 'streamable-http', url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer ${credential:DEEPSEEK_API_KEY}' } },
+      { serverName: 'erp', transport: 'streamable-http', url: 'https://mcp.example.com/mcp', expandTemplates: true },
+      { serverName: 'erp', transport: 'streamable-http', url: 'https://mcp.example.com/mcp', oauth: { credentialKey: 'mcp-client/erp' } },
+      { serverName: 'erp', transport: 'stdio', command: 'npx', args: ['${secret:X}'] },
+    ]) {
+      const manifest = writePack({ plugins: [{ id: 'erp-mcp', name: '@deepseek-ai/dsh-mcp-client', config }] })
+      const result = readPackPresets(dir, manifest)
+      expect(typeof result).toBe('string')
+      expect(result).toEqual(expect.stringContaining('个人 MCP'))
+    }
+  })
+
   it('persona 越出包目录被拒', () => {
     const manifest = writePack({ persona: '../persona.md' })
     const result = readPackPresets(dir, manifest)

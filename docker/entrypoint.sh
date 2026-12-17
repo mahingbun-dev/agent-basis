@@ -322,7 +322,7 @@ render_profile() {
     # 这种"静默降级"最容易漏出部署,清单必须与 patch 模板逐包对齐。
     # imagegen(2026-11-30):多模态生成(文生图/视频生成双预设 + opendesign-media 适配器 +
     # image_generate/video_generate 工具 + 设置分区)。缺链即 insert 行与双预设静默失效。
-    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile imagegen"
+    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile imagegen"
   fi
   for pkg in $ETERNA_PKGS; do
     ln -sfn "$REPO/packages/$pkg" "$PROFILE_DIR/node_modules/@eterna/$pkg"
@@ -344,6 +344,15 @@ render_profile() {
       fi
     done
   fi
+  # 失效 @eterna 软链清理(2026-12-17 WP4.2 容器迁移实测):退役包(如已退役的
+  # @eterna/llm-openai)在旧卷 profile/node_modules/@eterna 留下指向新镜像不存在路径
+  # /repo/packages/<pkg> 的悬空 symlink。只删已断链([ -L ] && [ ! -e ]),不碰有效链。
+  for link in "$PROFILE_DIR/node_modules/@eterna"/*; do
+    if [ -L "$link" ] && [ ! -e "$link" ]; then
+      rm -f "$link"
+      log "[entrypoint] 清理失效 @eterna 软链: $(basename "$link")"
+    fi
+  done
 
   # ── 3.5 旧卷迁移(2026-11-19 知识底座融合)──────────────────────────────
   # 融合前 PR #121 曾把 @eterna/knowledge-admin 登记为 profile bundle,另有旧模板/

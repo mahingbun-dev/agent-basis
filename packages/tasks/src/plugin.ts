@@ -95,6 +95,64 @@ export const DEFAULT_TASKS_REALM = 'default'
 export const PASS_INTERVAL_MS = 2000
 
 /**
+ * 官方 `schedule` 桥接开关(WP2.9 / D9,2026-12-16)。
+ *
+ * - `off`(缺省):不桥接官方 `schedule`;profile 中 `schedule`/`ui-schedule` 行保持
+ *   `disabled: true`,产品 tasks 仅消费既有 channels/webchat Source;
+ * - `isolated`:路线预留——上游 `ScheduleService` 把任务写到 Host 级 storage domain
+ *   `schedule`(`<DSH_HOME>/storages/schedule.json`),任务记录无 creator/tenant 字段且
+ *   target 可为任意 sessionId;在完成「按租户隔离存储 + 创建者/目标作用域」前**严禁**
+ *   桥接。当前该值装配期 fail-closed 抛错,不会静默退回全局存储。
+ *
+ * 环境变量 `ETERNA_TASKS_SCHEDULE_SOURCE` 优先于行配置(便于不改 profile 回退 `off`)。
+ */
+export type ScheduleSource = 'off' | 'isolated'
+export const SCHEDULE_SOURCE_ENV = 'ETERNA_TASKS_SCHEDULE_SOURCE'
+export const OFFICIAL_SCHEDULE_BOUNDARY_REASON =
+  '官方 schedule 服务使用 Host 全局存储且任务记录无 creator/tenant 字段,WP2.9/D9 裁定未完成隔离存储前不桥接'
+
+/** 解析 scheduleSource 开关(非法值 fail-closed;空/缺席 → undefined)。 */
+function parseScheduleSource(raw: unknown, origin: string): ScheduleSource | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') throw new Error(`tasks.scheduleSource 配置非法(${origin}):仅支持 off|isolated`)
+  const value = raw.trim().toLowerCase()
+  if (value === '') return undefined
+  if (value === 'off' || value === 'isolated') return value
+  throw new Error(`tasks.scheduleSource 配置非法(${origin}=${JSON.stringify(raw)}):仅支持 off|isolated`)
+}
+
+/**
+ * 解析生效的 scheduleSource:环境变量 > 行配置 > 缺省 `off`。
+ * 非法值抛错(fail-closed,不把拼错的开关静默当成缺省)。
+ */
+export function resolveScheduleSource(
+  configured?: ScheduleSource,
+  env: string | undefined = process.env[SCHEDULE_SOURCE_ENV],
+): ScheduleSource {
+  return parseScheduleSource(env, SCHEDULE_SOURCE_ENV)
+    ?? parseScheduleSource(configured, 'tasks.scheduleSource')
+    ?? 'off'
+}
+
+/**
+ * WP2.9/D9 装配期守卫:解析开关并拒绝 `'isolated'`(未实现隔离存储)。
+ * 当前唯一合法值是 `'off'`;返回收窄后的 `'off'`。
+ */
+export function assertSupportedScheduleSource(
+  configured?: ScheduleSource,
+  env: string | undefined = process.env[SCHEDULE_SOURCE_ENV],
+): 'off' {
+  const source = resolveScheduleSource(configured, env)
+  if (source !== 'off') {
+    throw new Error(
+      `tasks.scheduleSource=${source} 不可用(fail-closed):${OFFICIAL_SCHEDULE_BOUNDARY_REASON};`
+      + '须先交付带 tenant/creator 隔离的存储与 Source 适配后再启用',
+    )
+  }
+  return 'off'
+}
+
+/**
  * realm 工作区目录缺省解析:部署指名的 realm 直接派生 `<tenantRoot>/<realm>`——Store 引导
  * 时自建 `.eterna/` 库目录(mode 0700,store.ts 同款),与 access 登录开通的账号工作区同布局。
  * fail-closed 铁律(23 号 §3.1「宁可拒一次,不可跨租户写」)由**注入的** dirOf 承担:glue 按
@@ -388,6 +446,12 @@ export interface TasksOptions {
   /** pass 周期 ms(缺省 PASS_INTERVAL_MS=2000,28 号 §8-3)。 */
   readonly passIntervalMs?: number
   /**
+   * 官方 schedule 桥接开关(WP2.9/D9;缺省 `'off'`,可经 `ETERNA_TASKS_SCHEDULE_SOURCE`
+   * 覆盖)。官方 schedule 无 tenant/creator 隔离 → 当前不桥接;`'isolated'` 路线预留且
+   * 尚未实现,装配期 fail-closed 拒绝。
+   */
+  readonly scheduleSource?: ScheduleSource
+  /**
    * 主会话(orchestrator)的 session id([active-tickets] section 的会话过滤面,A24;SA
    * masterId 模式,SA app/sessions.ts ROUTER_PRESET 同位):master 会话引导解析的最高优先级
    * 来源(config 显式 > sessionHost.masterId > KV 既有约定 > 约定派生;解析结果恒写 KV,
@@ -565,6 +629,8 @@ export interface TasksRuntime extends TasksWorld {
   readonly board: HealthBoard
   /** 生效的 D1 subagent_policies(35 号 A18;缺省 DEFAULT_SUBAGENT_POLICIES;A20 worker 派生工具消费)。 */
   readonly subagentPolicies: SubagentPolicies
+  /** WP2.9/D9:官方 schedule 桥接状态(当前恒为 `'off'`;`'isolated'` 未实现前装配即拒)。 */
+  readonly scheduleSource: ScheduleSource
 }
 
 /** ctx.tasks 服务属性(governance-plugin 的 declare module 增广同款;provide('tasks') → ctx.tasks)。 */
@@ -716,6 +782,9 @@ export class BoundaryCompaction {
  * @throws 当注入的 dirOf 解析失败(fail-closed,23 号 §3.1)或 Store 开库失败时。
  */
 export function createTasks(options: TasksOptions = {}): TasksRuntime {
+  // WP2.9/D9:官方 schedule 无 tenant/creator 隔离,当前只允许 off;isolated 预留但未
+  // 实现 → 装配期 fail-closed 抛错(不静默桥接全局 schedule.json,也不静默降级)。
+  const scheduleSource = assertSupportedScheduleSource(options.scheduleSource)
   const realm = options.realm ?? DEFAULT_TASKS_REALM
   const tenantRoot = options.tenantRoot ?? defaultTenantRoot()
   const dirOf = options.dirOf ?? defaultTasksDirOf(tenantRoot)
@@ -1151,6 +1220,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     board,
     engine,
     subagentPolicies,
+    scheduleSource,
     masterId,
     wiring,
     settingsFace,

@@ -1,11 +1,11 @@
 /**
- * basic/region 单测:selectCompactableRange 的空 surface、systemHead 首切点、
+ * 官方 compaction-basic region 单测(保留为产品契约回归;fork 副本已删):selectCompactableRange 的空 surface、systemHead 首切点、
  * retain 从尾累计切点、tool 配对回退不拆对、keepFromIdx≤firstIdx 拒绝、
  * meter/surface 失配抛错。
  */
 import { describe, expect, it } from 'vitest'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { selectCompactableRange } from '../src/basic/region.ts'
+import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import {
   appendAssistantToolCall,
   appendSystemMessage,

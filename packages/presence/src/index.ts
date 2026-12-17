@@ -19,7 +19,14 @@ export {
   REPLAY_INTERVAL_MS,
   type PresenceAssembly,
 } from './plugin.ts'
-export { PresenceService, PresenceFailure, resolveConfig } from './service.ts'
+export {
+  PresenceService,
+  PresenceFailure,
+  resolveConfig,
+  resolveMessageSource,
+  PRESENCE_MESSAGE_SOURCE_ENV,
+} from './service.ts'
+export { agentMessage } from './host.ts'
 export { createSessionProbe, isSafeAccountName, type SessionProbe, type TargetProjection } from './session-probe.ts'
 export { PRESENCE_SECTION_NAME, PRESENCE_SECTION_ORDER, createPresenceSection } from './section.ts'
 export { TOOL_NAMES, registerPresenceTools } from './tools.ts'

@@ -22,8 +22,8 @@ function fixturePatch(persona: string): string {
   return [
     '# T7.0 spike patch layer — persona 前缀为被测值(由 scripts/t7-spike-verify.mjs 生成)。',
     '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
+    '    - id: compat-llm',
+    "      name: '@example/openai-compatible'",
     '      config:',
     "        baseURL: 'https://api.xiaomimimo.com/v1'",
     '        apiKeyEnv: MIMO_API_KEY',

@@ -49,11 +49,13 @@ import {
   createUserMessage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
-import { resolveConfig } from '../../src/basic/config.ts'
-import type { SummarizationInput, SummaryResult } from '../../src/basic/summarizer.ts'
-import type { BasicCompactionConfig, ResolvedConfig } from '../../src/basic/types.ts'
-import { BasicCompactionEngine } from '../../src/basic/index.ts'
+import type { ContentBlock, GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { AnsweredRoute } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
+import { resolveEternaConfig } from '../../src/engine/config.ts'
+import type { EternaCompactionConfig, ResolvedEternaConfig } from '../../src/engine/config.ts'
+import type { SummarizationInput, SummaryResult } from '../../src/engine/summarizer.ts'
+import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
+import { EternaCompactionEngine } from '../../src/engine/index.ts'
 
 /** 单文本块快捷构造。 */
 export function text(text: string): ContentBlock {
@@ -155,9 +157,10 @@ export function appendAssistantToolCall(
   step: number,
   callId: string,
   name = 'read',
+  args = '{}',
 ): SessionSeqType {
   const message = createAssistantMessage({
-    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: '{}' }],
+    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: args }],
     source: { provider: 'p', model: 'm' },
   })
   const event = session.append('assistant/message', { turn, step, message, stream: [] }, { surfaceOp: 'append' })
@@ -330,6 +333,10 @@ export interface FakeEngineContextHarness {
   setModelInfo(info: FakeModelInfo | undefined): void
   /** 配置 ctx.waterfall('compaction/summary-error') 的返回(true=有 recover 监听者接住)。 */
   setWaterfallResult(result: boolean): void
+  /** 配置 ctx.llm.stream 的脚本(真实 adapter summarize 路径的测试面)。 */
+  setLlmStream(stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>): void
+  /** 捕获到的 ctx.llm.stream 调用参数。 */
+  readonly llmStreamCalls: readonly GenerateOptions[]
 }
 
 /**
@@ -344,6 +351,8 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
   let pruner: FakePrunerFace | undefined
   let modelInfo: FakeModelInfo | undefined
   let waterfallResult = false
+  let llmStream: ((options: GenerateOptions) => AsyncIterable<StreamChunk>) | undefined
+  const llmStreamCalls: GenerateOptions[] = []
   const ctx = {
     on: (event: string, listener: (...args: never[]) => unknown) => {
       const set = listeners.get(event) ?? []
@@ -369,6 +378,11 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
           ...modelInfo.defaultMaxTokens === undefined ? {} : { defaultMaxTokens: modelInfo.defaultMaxTokens },
         }
       },
+      stream: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
+        if (llmStream === undefined) throw new Error('fake llm: no stream configured')
+        llmStreamCalls.push(options)
+        return llmStream(options)
+      },
     },
     waterfall: (_event: string, _payload: unknown, _fallback: () => boolean) => waterfallResult,
     sessions: { flush: async () => {} },
@@ -381,6 +395,8 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
     setPruner: (value) => { pruner = value },
     setModelInfo: (value) => { modelInfo = value },
     setWaterfallResult: (value) => { waterfallResult = value },
+    setLlmStream: (stream) => { llmStream = stream },
+    llmStreamCalls,
   }
 }
 
@@ -388,19 +404,26 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
 // 引擎实例构造(Object.create 绕开构造器的文件/监听器副作用)
 // ---------------------------------------------------------------------------
 
-/** 引擎私有字段的写入面(2026-11-12 fork 的字段表,见 basic/index.ts:140-147)。 */
+/** 引擎私有字段的写入面(WP2.1:官方 BasicCompactionEngine + Eterna 适配层字段)。 */
 export interface EngineInternals {
-  baselineConfig: BasicCompactionConfig
+  baselineConfig: EternaCompactionConfig
+  attachmentsConfig: ResolvedEternaConfig
   config: ResolvedConfig
   appliedOverridesMtimeMs: number
   warnedPressureConfigTargets: Set<string>
   overflowRetries: WeakMap<Agent, number>
   overflowAgents: WeakMap<Session, Agent>
+  answeredRoute: Promise<{ stateOf(session: Session): AnsweredRoute }>
+  productAnsweredRoute: Promise<{ stateOf(session: Session): AnsweredRoute }>
+  refillStates: WeakMap<Agent, { stepsSinceCompaction: number; rapidStreak: number }>
+  rapidRefillCount: number
+  lastRapidRefillAt: string | null
+  routeBudgets: WeakMap<Session, number>
   ctx: unknown
 }
 
 /** 取引擎实例的私有字段面(测试只写不读原型方法之外的封装)。 */
-export function engineInternals(engine: BasicCompactionEngine): EngineInternals {
+export function engineInternals(engine: EternaCompactionEngine): EngineInternals {
   return engine as unknown as EngineInternals
 }
 
@@ -408,34 +431,43 @@ export function engineInternals(engine: BasicCompactionEngine): EngineInternals 
  * 不经构造器构造引擎实例:铺齐私有字段(config 解析与构造器同源),不落状态
  * 文件、不注册监听器、不读 overrides——需要哪个副作用由测试显式调用。
  */
-export function makeEngine(ctx: unknown, baselineConfig: BasicCompactionConfig = {}): BasicCompactionEngine {
-  const engine = Object.create(BasicCompactionEngine.prototype) as BasicCompactionEngine
+export function makeEngine(ctx: unknown, baselineConfig: EternaCompactionConfig = {}): EternaCompactionEngine {
+  const engine = Object.create(EternaCompactionEngine.prototype) as EternaCompactionEngine
   const internals = engineInternals(engine)
+  const product = resolveEternaConfig(baselineConfig)
   internals.baselineConfig = baselineConfig
-  internals.config = resolveConfig(baselineConfig)
+  internals.attachmentsConfig = product
+  internals.config = product.official
   internals.appliedOverridesMtimeMs = -1
   internals.warnedPressureConfigTargets = new Set()
   internals.overflowRetries = new WeakMap()
   internals.overflowAgents = new WeakMap()
+  const answeredRoute = Promise.resolve({ stateOf: () => null as AnsweredRoute })
+  internals.answeredRoute = answeredRoute
+  internals.productAnsweredRoute = answeredRoute
+  internals.refillStates = new WeakMap()
+  internals.rapidRefillCount = 0
+  internals.lastRapidRefillAt = null
+  internals.routeBudgets = new WeakMap()
   internals.ctx = ctx
   return engine
 }
 
-/** 显式注册引擎的五个常驻监听器(私有方法,经结构面调用)。 */
-export function registerAutomaticCompaction(engine: BasicCompactionEngine): void {
+/** 显式注册引擎的常驻监听器(官方基类私有方法,经结构面调用)。 */
+export function registerAutomaticCompaction(engine: EternaCompactionEngine): void {
   const internals = engine as unknown as { _registerAutomaticCompaction(): void }
   internals._registerAutomaticCompaction()
 }
 
-/** 调用引擎私有 `_applyOverridesFromFile`(hotreload 面入口)。 */
-export function applyOverridesFromFile(engine: BasicCompactionEngine, force = false): void {
-  const internals = engine as unknown as { _applyOverridesFromFile(force?: boolean): void }
-  internals._applyOverridesFromFile(force)
+/** 调用引擎私有 `refreshOverridesFromFile`(hotreload 面入口)。 */
+export function applyOverridesFromFile(engine: EternaCompactionEngine, force = false): void {
+  const internals = engine as unknown as { refreshOverridesFromFile(force?: boolean): void }
+  internals.refreshOverridesFromFile(force)
 }
 
 /** 调用引擎私有 `compactPressure`(convergence/压力循环入口)。 */
 export function callCompactPressure(
-  engine: BasicCompactionEngine,
+  engine: EternaCompactionEngine,
   agent: Agent,
   header: EpochHeader,
   signal: AbortSignal,

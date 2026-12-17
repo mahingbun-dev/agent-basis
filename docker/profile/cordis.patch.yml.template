@@ -263,6 +263,10 @@
 - id: ui-shortcuts
   disabled: true
 
+# 官方品牌行维持禁用（WP2.4）：客户端品牌由 @eterna/brand 占用官方槽位
+# sidebar.brand.mark/name 与 conversation.hero.frame/brand.mark；官方行虽以
+# DSH_CLIENT_BUILD_PROFILE 门控侧栏图形，但首页鲸鱼层仍会与产品 hero 装饰叠加
+# （且 single 槽同占会抛重复注册），故不启用。
 - id: ui-brand-official
   disabled: true
 
@@ -415,19 +419,19 @@
               minSavingsTokens: 4096
               thresholdRatio: 0.7
           - id: compaction-basic
-            name: '@eterna/compaction/basic-plugin'
+            name: '@eterna/compaction/engine-plugin'
             # 压缩策略沿用上游默认(thresholdRatio 0.8 / retainRatio 0.16 / 重试 1),
-            # 不覆写即取 basic/config.ts 的 DEFAULT_*;此处留空 config 而非省略整行,
+            # 不覆写即取官方 @deepseek-ai/dsh-compaction-basic config 的 DEFAULT_*;此处留空 config 而非省略整行,
             # 便于后续按部署调参时直接加键。
             config: {}
           - id: command-compact
-            name: '@eterna/compaction/command-plugin'
+            name: '@deepseek-ai/dsh-command-compact'
           # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；与
           # command-compact 同进退：同一组内挂载，acp 模板无 compact 不挂。
           - id: command-clear
             name: '@eterna/compaction/clear-plugin'
           - id: tool-result-pruner
-            name: '@eterna/compaction/pruner-plugin'
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
             config:
               thresholdChars: 8192
               headChars: 4096
@@ -616,19 +620,19 @@
               minSavingsTokens: 4096
               thresholdRatio: 0.7
           - id: compaction-basic
-            name: '@eterna/compaction/basic-plugin'
+            name: '@eterna/compaction/engine-plugin'
             # 压缩策略沿用上游默认(thresholdRatio 0.8 / retainRatio 0.16 / 重试 1),
-            # 不覆写即取 basic/config.ts 的 DEFAULT_*;此处留空 config 而非省略整行,
+            # 不覆写即取官方 @deepseek-ai/dsh-compaction-basic config 的 DEFAULT_*;此处留空 config 而非省略整行,
             # 便于后续按部署调参时直接加键。
             config: {}
           - id: command-compact
-            name: '@eterna/compaction/command-plugin'
+            name: '@deepseek-ai/dsh-command-compact'
           # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；与
           # command-compact 同进退：同一组内挂载，acp 模板无 compact 不挂。
           - id: command-clear
             name: '@eterna/compaction/clear-plugin'
           - id: tool-result-pruner
-            name: '@eterna/compaction/pruner-plugin'
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
             config:
               thresholdChars: 8192
               headChars: 4096
@@ -781,6 +785,8 @@
       name: '@eterna/knowledge-admin'
     - id: eterna-llm-doctor
       name: '@eterna/llm-doctor'
+    # 品牌层（WP2.4）：Host tapIndex/manifest/system-prompt/creation-skills +
+    # 客户端官方槽位（sidebar.brand.* / conversation.hero.*）+ D14 自注入样式。
     - id: eterna-brand
       name: '@eterna/brand'
     - id: eterna-access
@@ -796,9 +802,9 @@
     # Host 行,浏览器花名册从未收录(实测容器内无侧栏入口);行形态同 usage-stats。
     - id: eterna-panel
       name: '@eterna/panel'
-    # 附件入口（2026-11-12）：输入框工具行「附件」按钮（客户端双面包，Host 半边
-    # idle 载具；entrypoint 第 3 步已统一 symlink）。上传/预览/重试链路全在上游
-    # file-upload/ui-attachment；按钮可见性另由 mux 策略 fileUploads/upload 动作开闸。
+    # 附件入口薄插件（WP2.2，2026-11-12 引入）：输入框工具行「附件」按钮（客户端
+    # 双面包，Host 半边 idle 载具；entrypoint 第 3 步已统一 symlink）。上传/草稿栏/
+    # 图片预览全在上游 file-upload/ui-attachment；按钮可见性另由 mux 策略 fileUploads/upload 动作开闸。
     # admin 停用=工具行按钮消失，「+」菜单"文件"命令/粘贴/拖拽不受影响。
     - id: eterna-attachments
       name: '@eterna/attachments'
@@ -831,11 +837,13 @@
     # 全不出现，access 的 /access/api/adviser/* 恒 503 fail-closed）。
     - id: eterna-adviser
       name: '@eterna/adviser'
-    # ── 移动端适配层挂载（2026-11-30，56 号）────────────────────────────────
+    # ── 移动端适配层挂载（2026-11-30，56 号；WP2.5 接官方 uiResponsive）──────────
     # @eterna/mobile 双面插件（Host 半边 tapIndex:viewport/theme-color；浏览器半边
-    # shell.bottom 底部导航 + 设备形态/安全区/键盘让位/返回仲裁）。前置：profile
-    # node_modules symlink @eterna/mobile（verify-eterna-*.mjs 物化）；缺链即整行
-    # 静默 disable（导航/探测全不出现，桌面照旧）。
+    # shell.bottom 底部导航 + 设备形态/安全区/键盘让位/返回仲裁）。环境探测改由官方
+    # uiResponsive 标准 props 驱动（useMediaQuery 官方 shell 断点 / useMobile 门控软键盘 /
+    # useDocumentViewport 帧宽），依赖上游 web-app bundle 的 ui-responsive 行保持启用；
+    # 前置：profile node_modules symlink @eterna/mobile（verify-eterna-*.mjs 物化）；
+    # 缺链即整行静默 disable（导航/探测全不出现，桌面照旧）。
     - id: eterna-mobile
       name: '@eterna/mobile'
 
@@ -934,14 +942,14 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config:
                   summarizationProvider: ''
                   summarizationModel: ''
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096
@@ -1022,12 +1030,12 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config: {}
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096

@@ -53,11 +53,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
 import { STALE_PRUNE_MARKER } from '../src/stale/config.ts'
 import { StaleToolResultPruner } from '../src/stale/index.ts'
-import { REQUIRED_SUMMARY_TITLES } from '../src/basic/summarizer.ts'
-import type { SummarizationInput } from '../src/basic/summarizer.ts'
-import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '../src/basic/config.ts'
-import type { BasicCompactionConfig } from '../src/basic/types.ts'
-import type { BasicCompactionEngine } from '../src/basic/index.ts'
+import { REQUIRED_SUMMARY_TITLES } from '../src/engine/summarizer.ts'
+import type { SummarizationInput } from '../src/engine/summarizer.ts'
+import { resolveCompactSpec, resolveTargetPolicy } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
+import { resolveEternaConfig } from '../src/engine/config.ts'
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
+import type { EternaCompactionEngine } from '../src/engine/index.ts'
+import type { EternaCompactionConfig } from '../src/engine/config.ts'
 import {
   appendRequestHeader,
   appendTurnStart,
@@ -83,7 +85,7 @@ import type { FakeEngineContextHarness, FakeMeterFace, FakeSummarizerFace } from
 const BASE_CONFIG: BasicCompactionConfig = { headroomTokens: 0, maxTokens: 4_096 }
 
 /** C11 附件开启（22 号 §5-C11 默认预算 5/5000/50000 走 DEFAULT_ATTACHMENT_BUDGET）。 */
-const L3_CONFIG: BasicCompactionConfig = { ...BASE_CONFIG, attachments: true }
+const L3_CONFIG: EternaCompactionConfig = { ...BASE_CONFIG, attachments: true }
 
 /** 压力会话的固定负载（纯字母填充，不含 cache-guard 易变模式 token）。 */
 const USER_PAD = 2_600
@@ -161,7 +163,7 @@ function makeE2eContext(meter: FakeMeterFace = createFakeMeter()): {
  * makeEngine 绕过构造器(不落状态文件),C7 私有字段必须显式铺齐
  * (basic-refill.spec.ts:111-118 先例——字段初始化器只在真构造器里跑)。
  */
-function makeE2eEngine(ctx: Context, config: BasicCompactionConfig): BasicCompactionEngine {
+function makeE2eEngine(ctx: Context, config: EternaCompactionConfig): EternaCompactionEngine {
   const engine = makeEngine(ctx, config)
   const seeded = engine as unknown as {
     refillStates: WeakMap<Agent, { stepsSinceCompaction: number; rapidStreak: number }>
@@ -197,7 +199,11 @@ function instrumentSession(session: Session, harness: FakeEngineContextHarness):
 }
 
 type PreStepListener = (
-  payload: { agent: Agent; signal: AbortSignal },
+  payload: {
+    agent: Agent
+    signal: AbortSignal
+    modelSelection: { provider: string; model: string }
+  },
   next: () => Promise<unknown>,
 ) => Promise<unknown>
 
@@ -205,13 +211,26 @@ type PreStepListener = (
 async function dispatchPreStep(harness: FakeEngineContextHarness, agent: Agent): Promise<void> {
   const signal = new AbortController().signal
   for (const listener of harness.listenersOf('agent/pre-step')) {
-    await (listener as unknown as PreStepListener)({ agent, signal }, async () => 'next-result')
+    await (listener as unknown as PreStepListener)(
+      { agent, signal, modelSelection: { provider: 'p', model: 'm' } },
+      async () => 'next-result',
+    )
   }
 }
 
 /** 影子化受保护 summarize(face.calls 记录;basic-overflow.spec.ts:44 先例)。 */
-function stubSummarize(engine: BasicCompactionEngine, face: FakeSummarizerFace): void {
+function stubSummarize(engine: EternaCompactionEngine, face: FakeSummarizerFace): void {
   ;(engine as unknown as { summarize: unknown }).summarize = face
+}
+
+/** 固定文本摘要的假 LLM stream(走真实 adapter summarize → C3/C11 全链)。 */
+function textLlmStream(body: string): () => AsyncIterable<import('@deepseek-ai/dsh-llm').StreamChunk> {
+  return () => (async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: body }
+    yield { type: 'block-end', index: 0, block: textBlock(body) }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
 }
 
 function firstSummarizeCall(face: FakeSummarizerFace): SummarizationInput {
@@ -245,9 +264,16 @@ function putUserMessage(session: Session, body: string): void {
   session.append('user/message', createUserMessage({ content: [textBlock(body)], source: { kind: 'user' } }), { surfaceOp: 'append' })
 }
 
-function putAssistantToolCall(session: Session, turn: number, step: number, callId: string, name: string): void {
+function putAssistantToolCall(
+  session: Session,
+  turn: number,
+  step: number,
+  callId: string,
+  name: string,
+  argsJson = '{}',
+): void {
   const message = createAssistantMessage({
-    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: '{}' }],
+    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: argsJson }],
     source: { provider: 'p', model: 'm' },
   })
   session.append('assistant/message', { turn, step, message, stream: [] }, { surfaceOp: 'append' })
@@ -284,7 +310,7 @@ function putToolStep(
   argsJson: string,
   resultBody: string,
 ): SessionEvent<'tool/result'> {
-  putAssistantToolCall(session, turn, step, callId, name)
+  putAssistantToolCall(session, turn, step, callId, name, argsJson)
   putToolCallRecord(session, turn, step, callId, name, argsJson)
   return putToolResult(session, turn, step, callId, resultBody)
 }
@@ -327,8 +353,12 @@ function expectedStaleSavings(session: Session, results: readonly SessionEvent<'
 }
 
 /** 压力规格镜像(threshold = floor(min(W×ratio, W−O−B)),compactPressure 同源)。 */
-function specOf(config: BasicCompactionConfig, contextWindow: number, reserved: number) {
-  return resolveCompactSpec(resolveTargetPolicy(resolveConfig(config), { provider: 'p', model: 'm' }), contextWindow, reserved)
+function specOf(config: EternaCompactionConfig, contextWindow: number, reserved: number) {
+  return resolveCompactSpec(
+    resolveTargetPolicy(resolveEternaConfig(config).official, { provider: 'p', model: 'm' }),
+    contextWindow,
+    reserved,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -475,14 +505,13 @@ function staleMarkerLanded(session: Session): boolean {
 // ---------------------------------------------------------------------------
 
 describe('C12 E2E:L3 长会话压缩(附件 + 持久日志)', () => {
-  it('pre-step 触发 L3:checkpoint 8 标题+尾注+附件块并入单条 user/message,start|end 配对,遮蔽原文仍在持久日志,尾段逐字', async () => {
+  it('pre-step 触发 L3:checkpoint 8 标题+官方 framing+附件块并入单条 user/message,start|end 配对,遮蔽原文仍在持久日志,尾段逐字', async () => {
     const workspace = await makeWorkspace()
     const meter = createFakeMeter()
     const { harness, ctx } = makeE2eContext(meter)
     harness.setModelInfo({ contextWindow: L3_WINDOW, defaultMaxTokens: L3_RESERVED })
-    const engine = makeE2eEngine(ctx, L3_CONFIG)
-    const face = fakeSummarizer([MINIMAL_VALID_SUMMARY])
-    stubSummarize(engine, face)
+    makeE2eEngine(ctx, L3_CONFIG)
+    harness.setLlmStream(textLlmStream(MINIMAL_VALID_SUMMARY))
     const { session, results, sink } = buildLongSession(workspace, harness)
     const agent = makeFakeAgent(session, 'p', 'm')
 
@@ -498,7 +527,7 @@ describe('C12 E2E:L3 长会话压缩(附件 + 持久日志)', () => {
     const elapsedMs = performance.now() - startedAt
 
     // 摘要恰好一次,无引擎告警(熔断零误报、TargetPressureConfigError 零抛出)。
-    expect(face.calls.length).toBe(1)
+    expect(harness.llmStreamCalls.length).toBe(1)
     expect(harness.warns).toEqual([])
 
     // compaction/start|summary|checkpoint|end 事务序 + 配对 + 无 error。
@@ -520,15 +549,19 @@ describe('C12 E2E:L3 长会话压缩(附件 + 持久日志)', () => {
     for (const title of REQUIRED_SUMMARY_TITLES) {
       expect(checkpointText).toContain(`## ${title}`)
     }
-    expect(checkpointText).toContain('The messages following this checkpoint are the most recent ones')
+    // 官方 framing 的 checkpoint 前言(WP2.1 起 fork 时间线尾注随官方收编移除)。
+    expect(checkpointText).toContain('automatically generated checkpoint')
+    expect(checkpointText).toContain('Treat the captured context as established background')
     expect(checkpointText).toContain('## Attached Recent Files (re-read after compaction)')
     expect(checkpointText).toContain(`### ${join(workspace, 'notes.md')}`)
     expect(checkpointText).toContain(`### ${join(workspace, 'brief.md')}`)
     expect(checkpointText).toContain('venue booking confirmed for the grand hall')
     expect(checkpointText).toContain('gala brief: two hundred guests, seated dinner, live quartet')
     expect(blocks.length).toBe(4)
-    const attachmentBlock = blocks[3]
+    expect(blocks[0]?.type === 'text' && blocks[0].text.includes('<compacted-summary>')).toBe(true)
+    const attachmentBlock = blocks[2]
     expect(attachmentBlock?.type === 'text' && attachmentBlock.text.includes('## Attached Recent Files')).toBe(true)
+    expect(blocks[3]).toEqual(textBlock('</compacted-summary>'))
 
     // 持久日志:遮蔽段原文仍在(snapshotEvents 回读;测试面只读豁免)。
     // oxlint-disable-next-line typescript/no-deprecated -- 测试面回放只读(S'-1 行内豁免)。
@@ -574,8 +607,8 @@ describe('C12 cache-guard 对照:L3 单 replace', () => {
     const meter = createFakeMeter()
     const { harness, ctx } = makeE2eContext(meter)
     harness.setModelInfo({ contextWindow: L3_WINDOW, defaultMaxTokens: L3_RESERVED })
-    const engine = makeE2eEngine(ctx, L3_CONFIG)
-    stubSummarize(engine, fakeSummarizer([MINIMAL_VALID_SUMMARY]))
+    makeE2eEngine(ctx, L3_CONFIG)
+    harness.setLlmStream(textLlmStream(MINIMAL_VALID_SUMMARY))
     const { session } = buildLongSession(workspace, harness)
     const agent = makeFakeAgent(session, 'p', 'm')
     const b1 = assemblyOf(1, session.deriveMessages())

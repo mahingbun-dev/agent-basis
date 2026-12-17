@@ -85,6 +85,6 @@ T2 指定 M2 用 `node:sqlite`(Node ≥22 内建,免原生编译)六列表形态
 
 ## Blockers / 后置项
 
-- **需运行时联调**:seam 已用已发布 `@deepseek-ai/dsh-*` 0.2.2-alpha.2 类型编译期钉住,但未在真实 DSH 宿主(agent loop + prompt assembly)里跑过 `ctx.tools.register` / `ctx.systemPrompt.section` 的运行时行为;
+- **需运行时联调**:seam 已用已发布 `@deepseek-ai/dsh-*` 0.3.0-rc.2 类型编译期钉住,但未在真实 DSH 宿主(agent loop + prompt assembly)里跑过 `ctx.tools.register` / `ctx.systemPrompt.section` 的运行时行为;
 - PII 降级路径(governance 服务未就绪时用 BuiltinPiiGuard)在真实组合层需接审计信号,本包仅以 `piiGuard` 字段暴露实际生效守卫;
 - 整固(consolidation,设计文档 08 §5.4:小模型从 session log 抽记忆提案+审批)不在 T2 范围,属 memory v1(T10 后)。

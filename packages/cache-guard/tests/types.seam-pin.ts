@@ -1,17 +1,20 @@
 /**
  * DSH seam 编译期钉住(只被 tsc --noEmit 消费;vitest include 只收 *.spec.ts,不运行本文件)。
  *
+ * ★冻结状态(D8/WP2.11,2026-12-16):本包已冻结(保留源码不删包、未挂载/无运行时消费方、
+ * 不纳入升级门禁);本文件随冻结源码保留供显式复验,升级门禁工作量不含本包。
+ *
  * 目的(设计文档 08 §8 风险 1):DSH 处于 pre-stable,所有 L1 插件的适配面要在 CI 里
  * 用接口冒烟测试钉住。本文件用**已发布的 @deepseek-ai/dsh-*(与 deepseek-harness 同为
- * 0.2.2-alpha.2)类型**断言:缓存守护的最小接口与官方 seam 双向兼容——DSH 升级破坏
+ * 0.3.0-rc.2)类型**断言:缓存守护的最小接口与官方 seam 双向兼容——DSH 升级破坏
  * seam 形态时,`pnpm --filter @eterna/cache-guard run verify` 的 tsc 阶段即失败。
  *
- * 依据(deepseek-harness,只读):
- * - packages/core/session/src/types.ts:497-518(SessionEvent 事件包)、258-436(SessionEventMap:
+ * 依据(deepseek-harness 0.3.0-rc.2,只读):
+ * - packages/core/session/src/types.ts:498-512(SessionEvent 事件包)、282-430(SessionEventMap:
  *   request/header|context、assistant/message 携带 usage)
- * - packages/llm/llm/src/types.ts:182-196(TokenUsage,互斥桶)
- * - packages/llm/llm/src/call-config.ts:31(LlmCallConfig:provider/model)
- * - 压缩事件载荷:@deepseek-ai/dsh-compaction 0.2.2-rc.5 src/types.ts:24,72(钉住 ⑧)
+ * - packages/llm/llm/src/types.ts(TokenUsage,互斥桶)
+ * - packages/llm/llm/src/call-config.ts(LlmCallConfig:provider/model)
+ * - 压缩事件载荷:@deepseek-ai/dsh-compaction 0.3.0-rc.2(钉住 ⑧;D8/WP2.11 冻结,行为不改)
  */
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
@@ -62,10 +65,10 @@ export const pinEventLike: SessionEventLike = assistantMessageEvent
 
 /**
  * 钉住 ⑧(53 号 D6 压缩事件打标):官方压缩事务载荷可直喂 `compaction-event` 提取器。
- * 载荷依据 @deepseek-ai/dsh-compaction 0.2.2-rc.5 src/types.ts:24,72(SessionEventMap
- * 插件合并:start/end = `{ compactionId, sourceCommandId?, turn: number|null }`,
- * end 失败追加 `error?: string`;CompactionId/CommandId 为字符串品牌,src/brand.ts:4,
- * dsh-brand brand.ts:18 `string & {…}` → 可赋值 string)。本包不依赖 dsh-compaction
+ * 载荷依据 @deepseek-ai/dsh-compaction 0.3.0-rc.2(SessionEventMap 插件合并:
+ * start/end = `{ compactionId, sourceCommandId?, turn: number|null }`,
+ * end 失败追加 `error?: string`;CompactionId/CommandId 为字符串品牌,
+ * dsh-brand `string & {…}` → 可赋值 string)。本包不依赖 dsh-compaction
  * (零依赖纪律,压缩事件与 cache-usage/request-route 同骑 session 事件流),按官方
  * 载荷的结构子集钉住:DSH 升级改形时 tsc --noEmit 即失败。
  */

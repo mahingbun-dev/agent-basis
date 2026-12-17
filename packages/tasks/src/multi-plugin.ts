@@ -20,7 +20,10 @@
  * 60 号 §3.2 明确的越权面正是「一个全局 engine 让所有账号共用」。
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { TASKS_PLUGIN_NAME, TASKS_SERVICE_ID, createTasks, type TasksOptions, type TasksRuntime } from './plugin.ts'
+import {
+  assertSupportedScheduleSource, TASKS_PLUGIN_NAME, TASKS_SERVICE_ID, createTasks,
+  type TasksOptions, type TasksRuntime,
+} from './plugin.ts'
 import { TasksHub } from './session/tasks-hub.ts'
 import { perAccountOptions, type MultiAccountOptions } from './session/multi-account.ts'
 import type { AccountSessionDirectory } from './session/account-router.ts'
@@ -95,6 +98,8 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       'sessionPersistence', 'agents', 'tools', 'systemPrompt'],
     apply(ctx: Context, rowConfig?: Partial<MultiAccountTasksConfig>): () => void {
       const merged: MultiAccountTasksConfig = { ...config, ...(rowConfig ?? {}) }
+      // WP2.9/D9:装配期先验 scheduleSource(多账号形态也 fail-fast,不等首个账号懒建)。
+      assertSupportedScheduleSource(merged.scheduleSource)
       const multi = merged.multiAccount
       // 账号接线缺席:单账号形态完全照旧(同一行配置两种部署共用)。
       if (multi === undefined) {
@@ -113,7 +118,12 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       // 每账号健康项名字:带 realm(§5.2 约束 3「不得让多个 AccountRuntime 认领同名全局健康项」)。
       const healthName = (realm: string): string => `tasks:${realm}`
       const hub = new TasksHub<TasksRuntime>({
-        create: account => createTasks(perAccountOptions(merged, account, multi).options),
+        create: (account) => {
+          // perAccountOptions 刻意把 realm 独立返回(见 wp1b 契约);装配 createTasks 时必须
+          // 显式并回,否则每个账号都落到缺省 realm,行级归属与 master 派生都会错位。
+          const derived = perAccountOptions(merged, account, multi)
+          return createTasks({ ...derived.options, realm: derived.realm })
+        },
         directory: multi.directory,
         ...(multi.pinned === undefined ? {} : { pinned: (account, runtime) => multi.pinned?.(account, runtime) === true }),
         onDispose: (realm) => { logger?.info?.(`[tasks] 账号 runtime 已回收 realm=${realm}`) },

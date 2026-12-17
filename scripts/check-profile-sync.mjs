@@ -28,6 +28,21 @@
  * WP1.7 bundle 退役断言：`docker/profile/package.json` 的 dsh.profile.bundles
  * 须为 rc.2 五项默认集（不含已退役的 `@deepseek-ai/dsh-deepseek-chat-import`）。
  *
+ * WP2.1 compaction 官方组合断言：web/super 模板与开发档、adviser、domain-expert、
+ * tasks 补丁中 compaction-basic 行 name=@eterna/compaction/engine-plugin（薄适配层），
+ * command-compact/tool-result-pruner 行名用官方 @deepseek-ai/dsh-command-compact /
+ * @deepseek-ai/dsh-compaction-tool-result-pruner，stale-tool-result-pruner 保留
+ * @eterna/compaction/stale-plugin；旧 fork 行名（basic/command/pruner-plugin）与
+ * eterna-tool-result-pruner 一律清零；embed 不再覆写/换装 pruner（沿用 base 官方行）。
+ *
+ * WP2.4 品牌槽位断言：web/super 四份工件 `ui-brand-official` 顶层行恰 1 行且
+ * 显式 `disabled: true`（由 @eterna/brand 占用官方品牌槽位 `sidebar.brand.*` /
+ * `conversation.hero.*`），`eterna-brand` insert 挂载行在位且 name 为 `@eterna/brand`、
+ * 未被整行禁用。
+ *
+ * WP2.5 mobile 官方化断言：web/super 四份工件不得禁用 `ui-responsive`（@eterna/mobile
+ * 依赖官方 uiResponsive 标准 props），`eterna-mobile` insert 挂载行在位、name 成对且未被禁用。
+ *
  * WP1.10 LLM 配置断言：web/super 模板的 `llm-pi-ai` 行恰含 deepseek(2)/
  * mimo(3)/glm(2)/opendesign(50) 四 provider；所有 `reasoningEfforts` 档位键/
  * 值满足 rc.2 严格校验（仅 off 可 null、至少一个非 off 档位）；GLM 强制思考
@@ -35,8 +50,16 @@
  * supportsReasoningEffort+thinkingFormat:zai、档位 low/high/max；opendesign
  * 实测 12 个对 thinking disabled 回 400 的模型不声明 off，其余 38 个保留
  * off:null，4 个低档不可用模型恰为 off/medium/high；旧 2026-11-30 反转注释
- * 不得回潮；ACP 模板 mimo 行与 embed `@eterna/llm-openai` 的 MIMO_API_KEY
- * 路由保持在位。
+ * 不得回潮；ACP 模板 mimo 行与 embed 的官方 llm-pi-ai 自定义 provider eterna
+ * （MIMO_API_KEY / MIMO_BASE_URL、deepseek-flash 单模型表）保持在位。
+ *
+ * WP2.11 cache-guard 冻结断言（D8，2026-12-16）：`packages/cache-guard` 保留源码不删包
+ * （`package.json` `eterna.status=frozen` / `decision=D8` / `upgradeGate=excluded`、README、
+ * `src/index.ts` 与 `tests/types.seam-pin.ts` 标注冻结、`pnpm-lock.yaml` importer 与
+ * `docs/tiers.yml` tier1 保留）；未挂载、无运行时/组合/清单依赖引用（唯一外部引用为
+ * `packages/compaction/tests/e2e-compaction.spec.ts` 测试面相对路径结构导入）；root
+ * `verify` 仍含全量 36 包（不回归），升级门禁 `verify:upgrade-gate` 与 CI `upgrade-gate`
+ * job 排除 `@eterna/cache-guard`（35 个 verify 任务）。
  *
  * 只读，不写任何文件；不依赖第三方包。
  *
@@ -46,7 +69,7 @@
  *         2 = 用法/工件缺失错误。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -582,21 +605,31 @@ function checkWp110LlmConfig(root, failures) {
     }
   }
 
-  // embed：@eterna/llm-openai 经 apiKeyEnv: MIMO_API_KEY 取密钥，默认模型走 eterna 路由。
+  // embed：官方 llm-pi-ai 根级行激活自定义 provider eterna（MIMO_API_KEY /
+  // MIMO_BASE_URL），默认模型走 eterna/deepseek-flash；旧自研挂载行须退役。
   const embedPath = join(root, WP110_EMBED_PROFILE)
   if (!existsSync(embedPath)) {
-    failures.push(`${WP110_EMBED_PROFILE}: 文件缺失，无法校验 WP1.10 embed llm-openai 行为`)
+    failures.push(`${WP110_EMBED_PROFILE}: 文件缺失，无法校验 embed llm-pi-ai 路由`)
   } else {
     const embedText = readFileSync(embedPath, 'utf8')
-    const embedLines = embedText.split(/\r?\n/)
-    const llmAt = embedLines.findIndex(line => /^\s+- id:\s*eterna-llm\s*$/.test(line))
-    if (llmAt < 0) {
-      failures.push(`${WP110_EMBED_PROFILE}: 缺 eterna-llm 挂载行`)
+    const embedLlm = topRowBlocks(embedText, 'llm-pi-ai')
+    if (embedLlm.length !== 1) {
+      failures.push(`${WP110_EMBED_PROFILE}: llm-pi-ai 顶层行数=${embedLlm.length}（应为 1，根级覆写 base 休眠行）`)
     } else {
-      const snippet = embedLines.slice(llmAt, llmAt + 12).join('\n')
-      if (!/name:\s*['"]?@eterna\/llm-openai['"]?\s*$/m.test(snippet)) failures.push(`${WP110_EMBED_PROFILE}: eterna-llm 行缺 name: '@eterna/llm-openai'`)
-      if (!/apiKeyEnv:\s*MIMO_API_KEY\s*$/m.test(snippet)) failures.push(`${WP110_EMBED_PROFILE}: eterna-llm 行须 apiKeyEnv: MIMO_API_KEY`)
-      if (!/provider:\s*eterna\s*$/m.test(snippet)) failures.push(`${WP110_EMBED_PROFILE}: eterna-llm 行须 provider: eterna`)
+      const block = embedLlm[0]
+      if (!hasLine(block, /^\s+eterna:\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: llm-pi-ai 须声明 provider eterna`)
+      if (!hasLine(block, /^\s+apiKeyEnv:\s*MIMO_API_KEY\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: provider eterna 须 apiKeyEnv: MIMO_API_KEY`)
+      if (!hasLine(block, /^\s+api:\s*openai-completions\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: provider eterna 须 api: openai-completions`)
+      if (!hasLine(block, /^\s+baseURL:\s*!!js process\.env\.MIMO_BASE_URL \?\? ''\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: provider eterna 须 baseURL: !!js process.env.MIMO_BASE_URL ?? ''`)
+      if (!hasLine(block, /^\s+supportsStore:\s*false\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: compat 须 supportsStore: false`)
+      if (!hasLine(block, /^\s+supportsDeveloperRole:\s*false\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: compat 须 supportsDeveloperRole: false`)
+      if (!hasLine(block, /^\s+maxTokensField:\s*max_tokens\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: compat 须 maxTokensField: max_tokens`)
+      if (!hasLine(block, /^\s+- id:\s*deepseek-flash\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: provider eterna 模型表缺 deepseek-flash`)
+      if (!hasLine(block, /^\s+contextWindow:\s*128000\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: deepseek-flash 须 contextWindow: 128000`)
+      if (!hasLine(block, /^\s+maxTokens:\s*8192\s*$/)) failures.push(`${WP110_EMBED_PROFILE}: deepseek-flash 须 maxTokens: 8192`)
+    }
+    if (allRowBlocks(embedText, 'eterna-llm').length !== 0) {
+      failures.push(`${WP110_EMBED_PROFILE}: 旧 eterna-llm 挂载行须移除（D8 退役）`)
     }
     const defaults = topRowBlocks(embedText, 'agent-default-model')
     if (defaults.length !== 1) {
@@ -673,6 +706,69 @@ function expectAgentTeamDefaultOff(text, rel, id, failures) {
   if (!hasLine(block, /^\s+defaultEnabled:\s*false\s*$/)) failures.push(`${rel}: ${id} 须显式 config.defaultEnabled: false`)
   if (!hasLine(block, /^\s+maxTasks:\s*256\s*$/)) failures.push(`${rel}: ${id} 须重述 config.maxTasks: 256（config 整份替换）`)
   if (hasLine(block, /^\s+disabled:\s*true\s*$/)) failures.push(`${rel}: ${id} 维持激活 + defaultEnabled:false（勿整行禁用）`)
+}
+
+/* ── WP3.2 会话存储边界（D13 + 默认 JSONL）────────────────────────────── */
+
+const WP32_PROFILE_MANIFEST = 'docker/profile/package.json'
+const WP32_PERSISTENCE_RE = /(?:@deepseek-ai\/dsh-)?session-persistence-sqlite/u
+
+/** 递归收集产品侧 cordis 补丁/模板（跳过 node_modules 与点目录）。 */
+function collectWp32ConfigFiles(root) {
+  const results = []
+  const visit = (absolute, relative) => {
+    let entries
+    try { entries = readdirSync(absolute, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules') continue
+        visit(join(absolute, entry.name), relative === '' ? entry.name : `${relative}/${entry.name}`)
+      } else if (entry.isFile() && /^cordis.*\.ya?ml(?:\.template)?$/u.test(entry.name)) {
+        results.push(relative === '' ? entry.name : `${relative}/${entry.name}`)
+      }
+    }
+  }
+  for (const base of ['docker/profile', 'profiles', 'packages', 'packs', 'market']) {
+    visit(join(root, base), base)
+  }
+  return results.sort()
+}
+
+/** WP3.2：所有产品 profile/模板/包补丁不得启用 SQLite 会话持久化；FTS 仅 openAt: never（D13）。 */
+function checkWp32SessionStorageBoundary(root, failures) {
+  for (const rel of collectWp32ConfigFiles(root)) {
+    const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim()
+      if (trimmed === '' || trimmed.startsWith('#')) continue
+      const active = lines[i].replace(/\s+#.*$/u, '')
+      if (WP32_PERSISTENCE_RE.test(active)) {
+        failures.push(`${rel}:${i + 1}: 不得启用 SQLite 会话持久化（产品默认 JSONL，WP3.2/D13）`)
+      }
+      const openAt = /^\s+openAt:\s*(.*?)\s*$/u.exec(active)
+      if (openAt !== null && openAt[1] !== 'never') {
+        failures.push(`${rel}:${i + 1}: openAt 仅允许 never（D13 默认关闭 FTS；当前=${openAt[1]}）`)
+      }
+    }
+  }
+  const manifestPath = join(root, WP32_PROFILE_MANIFEST)
+  if (existsSync(manifestPath)) {
+    let manifest
+    try { manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) } catch { manifest = undefined }
+    if (manifest === undefined) {
+      failures.push(`${WP32_PROFILE_MANIFEST}: JSON 解析失败，无法校验会话后端 bundle`)
+    } else {
+      const bundles = manifest?.dsh?.profile?.bundles
+      const deps = Object.keys(manifest?.dependencies ?? {})
+      const merged = [...(Array.isArray(bundles) ? bundles : []), ...deps]
+      for (const item of merged) {
+        if (WP32_PERSISTENCE_RE.test(String(item))) {
+          failures.push(`${WP32_PROFILE_MANIFEST}: 默认 bundle/依赖不得含 SQLite 会话持久化（${item}）`)
+        }
+      }
+    }
+  }
 }
 
 function policyChecks(root) {
@@ -817,7 +913,614 @@ function policyChecks(root) {
   // WP1.10：四 provider reasoningEfforts/compat/off 语义 + GLM 强制思考 + embed MIMO_API_KEY。
   checkWp110LlmConfig(root, failures)
 
+  // WP2.1：compaction 官方组合 / 旧 fork 行名清零 / embed 沿用 base 官方行。
+  checkWp21CompactionComposition(root, failures)
+
+  // WP2.4：品牌客户端改官方槽位——四份 web/super 工件 official 行禁用 + eterna-brand 挂载在位。
+  checkWp24BrandComposition(root, failures)
+
+  // WP2.5：mobile 接官方 uiResponsive——四份 web/super 工件 ui-responsive 不得禁用 + eterna-mobile 挂载在位。
+  checkWp25MobileComposition(root, failures)
+
+  // WP2.8（D10）：官方实验 IM（飞书/Lark/QQ）纳入路线评估、不默认启用——
+  // 默认 profile 行与 docker 默认 bundle 集不得出现 im-bundle / im-* 行。
+  checkWp28D10ImBoundary(root, failures)
+
+  // WP2.9（D9）：schedule/ui-schedule/tool-session-control/session-reference 保持禁用、
+  // 不启用裸 session_send_message；presence/prompt-studio/tasks 行与 flag 取值合法。
+  checkWp29Boundary(root, failures)
+
+  // WP3.4：跨会话官方能力（session-reference/tool-session-control/session_send_message）
+  // 在全部产品 profile/模板（含 embed/ACP/tasks）保持禁用/缺席。
+  checkWp34CrossSessionBoundary(root, failures)
+
+  // WP2.11（D8）：cache-guard 保留源码并标注冻结；无运行时/profile/清单依赖引用；
+  // 升级门禁（verify:upgrade-gate / CI upgrade-gate job）排除冻结包，root verify 仍全量。
+  checkWp211CacheGuardFrozen(root, failures)
+
+  // WP3.2（D13）：产品默认 JSONL 会话持久化，不启用 SQLite 后端；FTS 仅 openAt: never。
+  checkWp32SessionStorageBoundary(root, failures)
+
   return failures
+}
+
+/** WP2.11（D8）：cache-guard 冻结不删断言（见文件头 WP2.11 段）。
+ *
+ *  - 保留：`packages/cache-guard` 源码/README/manifest 在位，`eterna.status=frozen`、
+ *    `decision=D8`、`since=2026-12-16`、`upgradeGate=excluded`；README、`src/index.ts`、
+ *    `tests/types.seam-pin.ts` 均标注冻结；`pnpm-lock.yaml` importer、`pnpm-workspace.yaml`
+ *    `packages/*` 与 `docs/tiers.yml` tier1 保留（D8：不删包/不清 lockfile）；
+ *  - 无运行时/组合/清单引用：所有 profile/模板/patch（docker/profile、profiles、
+ *    各包根 `cordis.patch.yml`、packs、market）零 `cache-guard` 引用；workspace/root/
+ *    docker/profile/market/packs 的 package.json 零 `@eterna/cache-guard` 依赖或 bundle；
+ *    各包 `src`/`tests` 非注释代码零引用——唯一许可为
+ *    `packages/compaction/tests/e2e-compaction.spec.ts` 的测试面相对路径结构导入
+ *    （`../../cache-guard/src/prefix.ts` 等），不得出现 `@eterna/cache-guard` 包名导入；
+ *  - 门禁隔离：root `verify` 仍跑全量（`pnpm -r --if-present run verify`），
+ *    `verify:upgrade-gate` 带 `--filter '!@eterna/cache-guard'`；CI `upgrade-gate` job
+ *    用 `verify:upgrade-gate` 且不再跑全量 `run verify`；`docs/upgrade-gate.md` 记录口径。 */
+const WP211_ALLOWED_TEST_REF = 'packages/compaction/tests/e2e-compaction.spec.ts'
+const WP211_CACHE_GUARD_RE = /cache[-_]?guard/iu
+
+function stripJsComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/(^|[^:])\/\/.*$/gmu, '$1')
+}
+
+function walkCodeFiles(dir, out = []) {
+  if (!existsSync(dir)) return out
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'lib') continue
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) walkCodeFiles(path, out)
+    else if (/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name)) out.push(path)
+  }
+  return out
+}
+
+function checkWp211CacheGuardFrozen(root, failures) {
+  const pkgDir = join(root, 'packages/cache-guard')
+  const manifestPath = join(pkgDir, 'package.json')
+  if (!existsSync(pkgDir) || !existsSync(manifestPath)) {
+    failures.push('packages/cache-guard: 缺失（WP2.11/D8 冻结不删：必须保留源码，不得删包/清 lockfile）')
+    return
+  }
+  let manifest
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  } catch {
+    failures.push('packages/cache-guard/package.json: JSON 不可解析，无法校验冻结标注')
+    manifest = undefined
+  }
+  if (manifest !== undefined) {
+    if (manifest?.name !== '@eterna/cache-guard') {
+      failures.push(`packages/cache-guard/package.json: name=${String(manifest?.name)}（应为 @eterna/cache-guard）`)
+    }
+    if (manifest?.eterna?.status !== 'frozen') {
+      failures.push('packages/cache-guard/package.json: 缺 frozen 标注（eterna.status 应为 frozen）')
+    }
+    if (manifest?.eterna?.decision !== 'D8') {
+      failures.push('packages/cache-guard/package.json: 缺决策标注（eterna.decision 应为 D8）')
+    }
+    if (manifest?.eterna?.since !== '2026-12-16') {
+      failures.push('packages/cache-guard/package.json: 缺冻结日期（eterna.since 应为 2026-12-16）')
+    }
+    if (manifest?.eterna?.upgradeGate !== 'excluded') {
+      failures.push('packages/cache-guard/package.json: 应标注不纳入升级门禁（eterna.upgradeGate 应为 excluded）')
+    }
+    if (typeof manifest?.description !== 'string' || !/已冻结/.test(manifest.description) || !/D8/.test(manifest.description)) {
+      failures.push('packages/cache-guard/package.json: description 未标注「已冻结·D8」')
+    }
+  }
+
+  const frozenDocs = [
+    ['packages/cache-guard/README.md', join(pkgDir, 'README.md')],
+    ['packages/cache-guard/src/index.ts', join(pkgDir, 'src/index.ts')],
+    ['packages/cache-guard/tests/types.seam-pin.ts', join(pkgDir, 'tests/types.seam-pin.ts')],
+  ]
+  for (const [rel, path] of frozenDocs) {
+    if (!existsSync(path)) {
+      failures.push(`${rel}: 文件缺失（WP2.11/D8 冻结保留源码与冻结标注）`)
+      continue
+    }
+    const text = readFileSync(path, 'utf8')
+    if (!/已冻结|冻结状态/.test(text) || !/D8/.test(text) || !/WP2\.11/.test(text)) {
+      failures.push(`${rel}: 缺 frozen 标注（应含「已冻结/冻结状态」+ D8 + WP2.11）`)
+    }
+  }
+  const readmePath = join(pkgDir, 'README.md')
+  if (existsSync(readmePath)) {
+    const readme = readFileSync(readmePath, 'utf8')
+    if (!/不纳入上游升级门禁|不纳入升级门禁/.test(readme)) {
+      failures.push('packages/cache-guard/README.md: 未写明「不纳入升级门禁」')
+    }
+    if (!/不删包|保留源码/.test(readme)) {
+      failures.push('packages/cache-guard/README.md: 未写明 D8 保留源码不删包')
+    }
+  }
+
+  // D8：不删包/不清 lockfile/保留 tier1 登记与 workspace 收录。
+  const lockPath = join(root, 'pnpm-lock.yaml')
+  if (!existsSync(lockPath) || !/^  packages\/cache-guard:\s*$/m.test(readFileSync(lockPath, 'utf8'))) {
+    failures.push('pnpm-lock.yaml: 缺 packages/cache-guard importer（D8 冻结不删：不得清理 lockfile）')
+  }
+  const workspacePath = join(root, 'pnpm-workspace.yaml')
+  if (!existsSync(workspacePath) || !/^\s*-\s*packages\/\*\s*$/m.test(readFileSync(workspacePath, 'utf8'))) {
+    failures.push('pnpm-workspace.yaml: 缺 packages/* workspace 条目（D8 冻结不删：包仍须被 workspace 收录）')
+  }
+  const tiersPath = join(root, 'docs/tiers.yml')
+  if (!existsSync(tiersPath) || !/^\s*-\s*cache-guard(?:\s|#|$)/m.test(readFileSync(tiersPath, 'utf8'))) {
+    failures.push('docs/tiers.yml: tier1 缺 cache-guard 条目（D8 冻结不删：保留包登记，应标注 frozen）')
+  }
+
+  // 无 profile/模板/patch 引用。
+  const patchFiles = []
+  const dockerProfileDir = join(root, 'docker/profile')
+  if (existsSync(dockerProfileDir)) {
+    for (const name of readdirSync(dockerProfileDir)) {
+      if (/^cordis(?:\.[\w-]+)?\.patch\.yml\.template$/.test(name)) patchFiles.push(`docker/profile/${name}`)
+    }
+  }
+  for (const base of ['profiles', 'packages', 'packs', 'market']) {
+    const dir = join(root, base)
+    if (!existsSync(dir)) continue
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const rel = `${base}/${entry.name}/cordis.patch.yml`
+      if (existsSync(join(root, rel))) patchFiles.push(rel)
+    }
+  }
+  for (const rel of patchFiles) {
+    const lines = readFileSync(join(root, rel), 'utf8').split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*#/.test(lines[i])) continue
+      if (WP211_CACHE_GUARD_RE.test(lines[i])) {
+        failures.push(`${rel}:${i + 1}: 不得含 cache-guard 组合/挂载引用（WP2.11 冻结：未挂载/无运行时消费方）: ${lines[i].trim()}`)
+      }
+    }
+  }
+
+  // 无清单/依赖/bundle 引用（自身清单除外）。
+  const manifestRels = ['package.json', 'docker/profile/package.json', 'docker/profile/package.acp.json']
+  for (const base of ['packages', 'tools', 'packs', 'market']) {
+    const dir = join(root, base)
+    if (!existsSync(dir)) continue
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const rel = `${base}/${entry.name}/package.json`
+      if (existsSync(join(root, rel))) manifestRels.push(rel)
+    }
+  }
+  for (const rel of manifestRels) {
+    if (rel === 'packages/cache-guard/package.json') continue
+    const path = join(root, rel)
+    if (!existsSync(path)) continue
+    let json
+    try {
+      json = JSON.parse(readFileSync(path, 'utf8'))
+    } catch {
+      continue
+    }
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      const table = json?.[section]
+      if (table !== null && typeof table === 'object' && '@eterna/cache-guard' in table) {
+        failures.push(`${rel}: ${section} 不得依赖 @eterna/cache-guard（WP2.11 冻结：无运行时消费方）`)
+      }
+    }
+    const bundles = json?.dsh?.profile?.bundles
+    if (Array.isArray(bundles) && bundles.some(item => typeof item === 'string' && WP211_CACHE_GUARD_RE.test(item))) {
+      failures.push(`${rel}: dsh.profile.bundles 不得含 cache-guard（WP2.11 冻结：未挂载）`)
+    }
+  }
+
+  // 源码/测试非注释引用：唯一许可为 compaction e2e 测试面相对路径结构导入。
+  const codeDirs = []
+  for (const base of ['packages', 'tools']) {
+    const dir = join(root, base)
+    if (!existsSync(dir)) continue
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || (base === 'packages' && entry.name === 'cache-guard')) continue
+      codeDirs.push(join(dir, entry.name, 'src'), join(dir, entry.name, 'tests'))
+    }
+  }
+  for (const dir of codeDirs) {
+    for (const path of walkCodeFiles(dir)) {
+      const rel = path.slice(root.length + 1).split('\\').join('/')
+      const code = stripJsComments(readFileSync(path, 'utf8'))
+      if (!WP211_CACHE_GUARD_RE.test(code)) continue
+      if (rel === WP211_ALLOWED_TEST_REF) {
+        const hasRelative = /from\s+['"]\.\.\/\.\.\/cache-guard\/src\/[^'"]+['"]/.test(code)
+        const hasPackageImport = /from\s+['"]@eterna\/cache-guard(?:\/[^'"]*)?['"]/.test(code)
+        if (!hasRelative || hasPackageImport) {
+          failures.push(`${rel}: cache-guard 引用仅允许测试面相对路径结构导入（不得改用 @eterna/cache-guard 包名导入，无运行时依赖）`)
+        }
+        continue
+      }
+      failures.push(`${rel}: 存在 cache-guard 非许可引用（WP2.11 冻结：未挂载/无运行时消费方；测试引用仅限 ${WP211_ALLOWED_TEST_REF}）`)
+    }
+  }
+
+  // 升级门禁隔离：root verify 全量不回归；verify:upgrade-gate 排除冻结包；CI upgrade-gate 同口径。
+  const rootManifestPath = join(root, 'package.json')
+  if (!existsSync(rootManifestPath)) {
+    failures.push('package.json: 根清单缺失，无法校验升级门禁脚本')
+  } else {
+    let rootManifest
+    try {
+      rootManifest = JSON.parse(readFileSync(rootManifestPath, 'utf8'))
+    } catch {
+      rootManifest = undefined
+    }
+    const verifyScript = rootManifest?.scripts?.verify
+    const upgradeScript = rootManifest?.scripts?.['verify:upgrade-gate']
+    if (typeof verifyScript !== 'string' || !/pnpm -r --if-present run verify/.test(verifyScript)) {
+      failures.push('package.json: scripts.verify 应保留全量 `pnpm -r --if-present run verify`（root verify 不回归，含冻结包）')
+    } else if (/!@eterna\/cache-guard/.test(verifyScript)) {
+      failures.push('package.json: scripts.verify 不得排除 @eterna/cache-guard（全量不回归；仅升级门禁排除冻结包）')
+    }
+    if (typeof upgradeScript !== 'string') {
+      failures.push('package.json: 缺 scripts["verify:upgrade-gate"]（升级门禁需排除冻结包 @eterna/cache-guard）')
+    } else {
+      if (!/--filter\s+['"]?!@eterna\/cache-guard['"]?/.test(upgradeScript)) {
+        failures.push('package.json: scripts["verify:upgrade-gate"] 须含 --filter \'!@eterna/cache-guard\'（冻结包不纳入升级门禁）')
+      }
+      if (!/run verify\s*$/.test(upgradeScript)) {
+        failures.push('package.json: scripts["verify:upgrade-gate"] 末尾须为 `run verify` 递归执行')
+      }
+      if (!/check-profile-sync\.mjs/.test(upgradeScript)) {
+        failures.push('package.json: scripts["verify:upgrade-gate"] 须与 root verify 同款前置门禁（含 check-profile-sync.mjs）')
+      }
+    }
+  }
+  const ciPath = join(root, '.github/workflows/ci.yml')
+  if (!existsSync(ciPath)) {
+    failures.push('.github/workflows/ci.yml: 缺失，无法校验 upgrade-gate job')
+  } else {
+    const lines = readFileSync(ciPath, 'utf8').split(/\r?\n/)
+    const start = lines.findIndex(line => /^ {2}upgrade-gate:\s*$/.test(line))
+    if (start < 0) {
+      failures.push('.github/workflows/ci.yml: 缺 upgrade-gate job')
+    } else {
+      let end = lines.length
+      for (let i = start + 1; i < lines.length; i++) {
+        if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[i])) { end = i; break }
+      }
+      const job = lines.slice(start, end).join('\n')
+      if (!/verify:upgrade-gate/.test(job)) {
+        failures.push('.github/workflows/ci.yml: upgrade-gate job 未使用 scripts.verify:upgrade-gate（应排除冻结包 @eterna/cache-guard）')
+      }
+      if (!/冻结/.test(job)) {
+        failures.push('.github/workflows/ci.yml: upgrade-gate job 缺 D8 冻结包说明注释（verify:upgrade-gate 排除冻结包）')
+      }
+      if (/^\s*run:\s*pnpm(?:\s+-w)?\s+run\s+verify\s*$/m.test(job)) {
+        failures.push('.github/workflows/ci.yml: upgrade-gate job 仍直接运行全量 `pnpm -w run verify`（应改用 verify:upgrade-gate 排除冻结包）')
+      }
+    }
+  }
+  const gateDocPath = join(root, 'docs/upgrade-gate.md')
+  if (!existsSync(gateDocPath)) {
+    failures.push('docs/upgrade-gate.md: 缺失，无法校验冻结包升级门禁口径')
+  } else {
+    const doc = readFileSync(gateDocPath, 'utf8')
+    if (!/verify:upgrade-gate/.test(doc)) {
+      failures.push('docs/upgrade-gate.md: 未记录升级门禁使用 verify:upgrade-gate 排除冻结包')
+    }
+    if (!/@eterna\/cache-guard/.test(doc) || !/冻结/.test(doc)) {
+      failures.push('docs/upgrade-gate.md: 未记录 @eterna/cache-guard 冻结口径（D8/WP2.11）')
+    }
+  }
+}
+
+/** WP2.9（D9）：schedule/presence/prompt-studio/session-reference 多租户边界断言。
+ *
+ *  - `schedule`/`ui-schedule`：官方全局存储无 creator/tenant（D9 未隔离不桥接）——
+ *    四份 web/super 工件顶层恰 1 行且 disabled:true（含任何嵌套/insert 行不得启用）；
+ *  - `tool-session-control`：裸 `session_send_message` 工具属主行——保持 disabled:true，
+ *    且非注释行不得出现 `session_send_message` 工具声明/启用配置；
+ *  - `session-reference`：`listCandidates` 遍历全 Host 会话无租户过滤（D9 多账号禁用，
+ *    决策见计划 §8；不写 `scope: same-account`）；
+ *  - `eterna-presence` / `eterna-prompt-studio` 挂载行在位且 name 成对，若配置 flag 则
+ *    取值合法：`messageSource ∈ legacy|official-prefix`、`writeback ∈ legacy|config-editor`；
+ *  - `eterna-tasks` 行（super 形态）若配置 `scheduleSource` 只允许 `off`（默认 profile
+ *    不得启用当前 fail-closed 的 `isolated` 预留分支）。 */
+const WP29_DISABLED_ROWS = ['schedule', 'ui-schedule', 'session-reference', 'tool-session-control']
+const WP29_ALLOWED_FLAGS = new Map([
+  ['messageSource', new Set(['legacy', 'official-prefix'])],
+  ['writeback', new Set(['legacy', 'config-editor'])],
+  ['scheduleSource', new Set(['off'])],
+])
+
+/** 检查一个行块内可选 flag 的取值（缺省允许，出现则必须合法）。 */
+function checkWp29Flag(block, key, rel, id, failures) {
+  const allowed = WP29_ALLOWED_FLAGS.get(key)
+  const flagLines = block.filter(line => new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`).test(line))
+  for (const line of flagLines) {
+    const raw = new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`).exec(line)?.[1] ?? ''
+    const value = raw.replace(/^['"]|['"]$/g, '')
+    if (!allowed.has(value)) {
+      failures.push(`${rel}: ${id} 的配置 ${key}=${value} 非法（WP2.9 允许值：${[...allowed].join('|')}；缺省合法）`)
+    }
+  }
+}
+
+function checkWp29Boundary(root, failures) {
+  for (const rel of WEB_SUPER_POLICY_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) {
+      failures.push(`${rel}: 文件缺失，无法校验 WP2.9 边界`)
+      continue
+    }
+    const text = readFileSync(path, 'utf8')
+    const lines = text.split(/\r?\n/)
+
+    for (const id of WP29_DISABLED_ROWS) {
+      const blocks = allRowBlocks(text, id)
+      if (blocks.length !== 1) {
+        failures.push(`${rel}: WP2.9 要求 ${id} 恰 1 个顶层禁用行（实际 ${blocks.length} 个行块）`)
+      } else if (blocks[0].indent !== 0 || !hasLine(blocks[0].block, /^\s+disabled:\s*true\s*$/)) {
+        failures.push(`${rel}:${blocks[0].line}: WP2.9 要求 ${id} 位于顶层且显式 disabled: true（多账号隔离红线）`)
+      }
+    }
+
+    // 裸 session_send_message 不得出现在任何非注释行（工具声明/agent preset 启用均算）。
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*#/.test(lines[i])) continue
+      if (/session_send_message/.test(lines[i])) {
+        failures.push(`${rel}:${i + 1}: 不得启用/声明裸 session_send_message（D9：presence 保留授权层）`)
+      }
+    }
+
+    // 产品挂载行与配置 flag 合法性。
+    const requiredMounts = new Map([
+      ['eterna-presence', { pkg: '@eterna/presence', flag: 'messageSource' }],
+      ['eterna-prompt-studio', { pkg: '@eterna/prompt-studio', flag: 'writeback' }],
+    ])
+    for (const [id, spec] of requiredMounts) {
+      const blocks = allRowBlocks(text, id).filter(entry => entry.indent > 0)
+      if (blocks.length !== 1) {
+        failures.push(`${rel}: ${id} 挂载行数=${blocks.length}（WP2.9 应恰 1 行 insert）`)
+        continue
+      }
+      const block = blocks[0].block
+      if (!hasLine(block, new RegExp(`^\\s+name:\\s*['"]${spec.pkg.replace('/', '\\/')}['"]\\s*$`))) {
+        failures.push(`${rel}: ${id} 挂载行缺成对 name: '${spec.pkg}'`)
+      }
+      if (hasLine(block, /^\s+disabled:\s*true\s*$/)) {
+        failures.push(`${rel}: ${id} 挂载行不得禁用（WP2.9 要求 presence/prompt-studio 在位）`)
+      }
+      checkWp29Flag(block, spec.flag, rel, id, failures)
+    }
+
+    for (const entry of allRowBlocks(text, 'eterna-tasks').filter(item => item.indent > 0)) {
+      const block = entry.block
+      if (!hasLine(block, /^\s+name:\s*['"]@eterna\/tasks['"]\s*$/)) {
+        failures.push(`${rel}:${entry.line}: eterna-tasks 挂载行缺成对 name: '@eterna/tasks'`)
+      }
+      if (hasLine(block, /^\s+disabled:\s*true\s*$/)) {
+        failures.push(`${rel}:${entry.line}: eterna-tasks 挂载行不得禁用`)
+      }
+      checkWp29Flag(block, 'scheduleSource', rel, 'eterna-tasks', failures)
+    }
+
+    // sessionReference 同账号作用域未接线（D9 决策：保持 off/禁用），不得在默认 profile
+    // 写 same-account 配置假装已隔离。
+    if (/\bscope:\s*['"]?same-account['"]?\s*$/.test(text)) {
+      failures.push(`${rel}: 出现 sessionReference.scope=same-account，但 WP2.9 决策为 off/保持 session-reference 禁用（未实现同账号候选过滤）`)
+    }
+  }
+}
+
+/** WP3.4（跨会话隔离，rc.2 阶段 3）：
+ *  - embed / ACP 走 base（无 web-app 预设层）：不得声明 session-reference /
+ *    tool-session-control 行，保持官方跨会话能力默认禁用/缺席；
+ *  - 全部 7 份产品 profile/模板/包补丁：任何 session-reference / tool-session-control
+ *    行必须顶层且显式 disabled: true；非 web/super 文件（embed/ACP/tasks）非注释行
+ *    不得出现裸 session_send_message（web/super 已由 WP2.9 逐行钉死）；
+ *  - 任一非 web/super 文件不得以 sessionReference.scope=same-account 假装同账号已隔离
+ *    （D9 决策：session-reference 未接线同账号候选过滤，保持禁用）。
+ *  运行期断言见 scripts/verify-cross-session-isolation.mjs（web/super 活体 + embed headless）。 */
+function checkWp34CrossSessionBoundary(root, failures) {
+  const baseOnlyFiles = [
+    'profiles/eterna-embed/cordis.patch.yml',
+    'docker/profile/cordis.acp.patch.yml.template',
+  ]
+  for (const rel of TOOL_FS_POLICY_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) continue
+    const text = readFileSync(path, 'utf8')
+    const lines = text.split(/\r?\n/)
+    for (const id of ['session-reference', 'tool-session-control']) {
+      const blocks = allRowBlocks(text, id)
+      if (baseOnlyFiles.includes(rel) && blocks.length > 0) {
+        failures.push(`${rel}:${blocks[0].line}: base-only 形态不得声明 ${id} 行（WP3.4：官方跨会话能力保持禁用/缺席）`)
+      }
+      for (const entry of blocks) {
+        if (entry.indent !== 0) {
+          failures.push(`${rel}:${entry.line}: ${id} 须为顶层行（WP3.4 跨会话隔离）`)
+        } else if (!hasLine(entry.block, /^\s+disabled:\s*true\s*$/)) {
+          failures.push(`${rel}:${entry.line}: ${id} 须显式 disabled: true（WP3.4 跨会话隔离）`)
+        }
+      }
+    }
+    if (!WEB_SUPER_POLICY_FILES.includes(rel)) {
+      for (let i = 0; i < lines.length; i++) {
+        if (/^\s*#/.test(lines[i])) continue
+        if (/session_send_message/.test(lines[i])) {
+          failures.push(`${rel}:${i + 1}: 不得声明/启用裸 session_send_message（WP3.4 跨会话隔离）`)
+        }
+      }
+      if (/\bscope:\s*['"]?same-account['"]?\s*$/.test(text)) {
+        failures.push(`${rel}: 出现 sessionReference.scope=same-account，但 WP2.9/D9 决策为保持 session-reference 禁用（未实现同账号候选过滤）`)
+      }
+    }
+  }
+}
+
+/** WP2.8（D10）：官方实验 IM（Feishu/Lark/QQ）默认关闭边界。
+ *
+ *  事实依据（rc.2 只读实读）：
+ *  - `packages/experimental/im-bundle/README.md:81-82` 仅 WebSocket 长连接、每
+ *    `$DSH_HOME` 单进程独占；
+ *  - `packages/experimental/im-connector/README.md:90,133` bot 记录落全局
+ *    `im_connector` storage domain，密钥落 profile 全局 credentials
+ *    (`im-connector/<bot id>`)；
+ *  - `packages/experimental/im/README.md:289,301-304` dispatcher 跨聊天共享单会话、
+ *    `im_read_file`/`im_send_file` 读面无隔离且 `im_*` 工具全局注册；
+ *  - 绑定归属按平台 bot owner/allowlist，无 EternaAccess 账号维度，bots 页面全局。
+ *  结论：不默认启用、不默认开放给所有账号、不替换产品 channels/presence/board/
+ *  workbench，仅登记为后续路线评估项（负责人待路线管理指定）。 */
+const WP28_IM_ROW_ID = /^\s*- id:\s*(?:im|im-http|im-core|im-markdown|im-session-commands|im-connector|im-connector-ui|im-connector-lark|im-connector-qq)\s*$/
+const WP28_IM_PACKAGE = /@deepseek-ai\/(?:dsh|cordis-plugin)-(?:experimental-)?im(?:-|['"]|\/)/
+function checkWp28D10ImBoundary(root, failures) {
+  for (const rel of TOOL_FS_POLICY_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) continue
+    const lines = readFileSync(path, 'utf8').split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (WP28_IM_ROW_ID.test(line) || WP28_IM_PACKAGE.test(line)) {
+        failures.push(`${rel}:${i + 1}: 不得含 D10 官方实验 IM（飞书/Lark/QQ）默认行: ${line.trim()}`)
+      }
+    }
+  }
+  const manifests = [WP17_PROFILE_PACKAGE]
+  for (const rel of manifests) {
+    const path = join(root, rel)
+    if (!existsSync(path)) continue
+    let manifest
+    try {
+      manifest = JSON.parse(readFileSync(path, 'utf8'))
+    } catch {
+      continue // JSON 解析失败已由 WP1.7 断言报告
+    }
+    const bundles = manifest?.dsh?.profile?.bundles
+    if (Array.isArray(bundles)) {
+      for (const bundle of bundles) {
+        if (typeof bundle === 'string' && bundle.includes('im-bundle')) {
+          failures.push(`${rel}: dsh.profile.bundles 不得含 D10 官方实验 IM bundle: ${bundle}`)
+        }
+      }
+    }
+  }
+}
+
+/** WP2.5：mobile 依赖官方 ui-responsive —— 四份 web/super 工件不得禁用 ui-responsive，eterna-mobile 挂载行在位。 */
+function checkWp25MobileComposition(root, failures) {
+  for (const rel of WEB_SUPER_POLICY_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) {
+      failures.push(`${rel}: 文件缺失，无法校验 WP2.5 mobile 行`)
+      continue
+    }
+    const text = readFileSync(path, 'utf8')
+    const responsive = topRowBlocks(text, 'ui-responsive')
+    if (responsive.length > 1) {
+      failures.push(`${rel}: ui-responsive 顶层行数=${responsive.length}（WP2.5 mobile 依赖官方 ui-responsive，至多 1 行覆写）`)
+    } else if (responsive.length === 1 && hasLine(responsive[0], /^\s+disabled:\s*true\s*$/)) {
+      failures.push(`${rel}: ui-responsive 不得禁用（WP2.5 @eterna/mobile 依赖 uiResponsive 标准 props）`)
+    }
+    const mobileInsert = allRowBlocks(text, 'eterna-mobile').filter(entry => entry.indent > 0)
+    if (mobileInsert.length !== 1) {
+      failures.push(`${rel}: eterna-mobile 挂载行数=${mobileInsert.length}（WP2.5 应恰 1 行 insert）`)
+    } else if (!hasLine(mobileInsert[0].block, /^\s+name:\s*['"]@eterna\/mobile['"]\s*$/)) {
+      failures.push(`${rel}: eterna-mobile 挂载行缺成对 name: '@eterna/mobile'`)
+    } else if (hasLine(mobileInsert[0].block, /^\s+disabled:\s*true\s*$/)) {
+      failures.push(`${rel}: eterna-mobile 不得整行禁用（WP2.5 移动端适配层挂载行）`)
+    }
+  }
+}
+
+/** WP2.4：web/super 四份工件维持 ui-brand-official disabled + eterna-brand 挂载行在位。 */
+function checkWp24BrandComposition(root, failures) {
+  for (const rel of WEB_SUPER_POLICY_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) {
+      failures.push(`${rel}: 文件缺失，无法校验 WP2.4 brand 行`)
+      continue
+    }
+    const text = readFileSync(path, 'utf8')
+    const brandOfficial = topRowBlocks(text, 'ui-brand-official')
+    if (brandOfficial.length !== 1) {
+      failures.push(`${rel}: ui-brand-official 顶层行数=${brandOfficial.length}（WP2.4 应恰 1 行 disabled: true）`)
+    } else if (!hasLine(brandOfficial[0], /^\s+disabled:\s*true\s*$/)) {
+      failures.push(`${rel}: ui-brand-official 须显式 disabled: true（WP2.4 由 @eterna/brand 占用官方品牌槽位）`)
+    }
+    const brandInsert = allRowBlocks(text, 'eterna-brand').filter(entry => entry.indent > 0)
+    if (brandInsert.length !== 1) {
+      failures.push(`${rel}: eterna-brand 挂载行数=${brandInsert.length}（WP2.4 应恰 1 行 insert）`)
+    } else if (!hasLine(brandInsert[0].block, /^\s+name:\s*['"]@eterna\/brand['"]\s*$/)) {
+      failures.push(`${rel}: eterna-brand 挂载行缺成对 name: '@eterna/brand'`)
+    } else if (hasLine(brandInsert[0].block, /^\s+disabled:\s*true\s*$/)) {
+      failures.push(`${rel}: eterna-brand 不得整行禁用（WP2.4 品牌槽位占用方）`)
+    }
+  }
+}
+
+const WP21_COMPACTION_FILES = [
+  'docker/profile/cordis.patch.yml.template',
+  'docker/profile/cordis.super.patch.yml.template',
+  'profiles/eterna-web/cordis.patch.yml',
+  'profiles/eterna-super/cordis.patch.yml',
+  'profiles/eterna-embed/cordis.patch.yml',
+  'packages/adviser/cordis.patch.yml',
+  'packages/domain-expert/cordis.patch.yml',
+  'packages/tasks/cordis.patch.yml',
+]
+
+const WP21_EXPECTED_ROW_NAMES = {
+  'compaction-basic': '@eterna/compaction/engine-plugin',
+  'command-compact': '@deepseek-ai/dsh-command-compact',
+  'tool-result-pruner': '@deepseek-ai/dsh-compaction-tool-result-pruner',
+  'stale-tool-result-pruner': '@eterna/compaction/stale-plugin',
+}
+
+const WP21_OLD_ROW_PATTERN = /'@eterna\/compaction\/(?:basic|command|pruner)-plugin'|eterna-tool-result-pruner|name:\s*'@deepseek-ai\/dsh-compaction-basic'/
+
+/** WP2.1：代码块外的行结构/行名断言（旧 fork 行名清零 + 官方组合行名逐行钉住）。 */
+function checkWp21CompactionComposition(root, failures) {
+  for (const rel of WP21_COMPACTION_FILES) {
+    const path = join(root, rel)
+    if (!existsSync(path)) {
+      failures.push(`${rel}: 文件缺失，无法校验 WP2.1 compaction 行`)
+      continue
+    }
+    const text = readFileSync(path, 'utf8')
+    const lines = text.split(/\r?\n/)
+    const isEmbed = rel === 'profiles/eterna-embed/cordis.patch.yml'
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim()
+      if (trimmed.startsWith('#')) continue
+      if (WP21_OLD_ROW_PATTERN.test(lines[i])) {
+        failures.push(`${rel}:${i + 1}: compaction 旧 fork 行名/独立 basic 行残留`)
+      }
+      const m = /^- id:\s*(compaction-basic|command-compact|tool-result-pruner|stale-tool-result-pruner)\s*(?:#.*)?$/.exec(trimmed)
+      if (m === null) continue
+      if (isEmbed) {
+        failures.push(`${rel}:${i + 1}: embed 档应沿用 base 官方 compaction 行，不应重述 ${m[1]} 覆写/换装行`)
+        continue
+      }
+      let foundName
+      for (let j = i + 1; j < lines.length && j < i + 8; j++) {
+        const next = lines[j].trim()
+        if (next.startsWith('- id:') || next.startsWith('- insert:')) break
+        const nameMatch = /^name:\s*(.+?)\s*$/.exec(next)
+        if (nameMatch !== null) { foundName = nameMatch[1].replace(/^['"]|['"]$/g, ''); break }
+      }
+      const expected = WP21_EXPECTED_ROW_NAMES[m[1]]
+      if (foundName !== expected) {
+        failures.push(`${rel}:${i + 1}: 行 id=${m[1]} name=${foundName ?? '缺失'}（WP2.1 应为 ${expected}）`)
+      }
+    }
+    if (!isEmbed) {
+      const compactText = lines.filter(line => !line.trim().startsWith('#')).join('\n')
+      for (const [id, expected] of Object.entries(WP21_EXPECTED_ROW_NAMES)) {
+        const count = (compactText.match(new RegExp(`^\\s*- id:\\s*${id}\\s*(?:#.*)?$`, 'gm')) ?? []).length
+        if (count === 0) failures.push(`${rel}: 缺 compaction 行 id=${id}（WP2.1 官方组合）`)
+        else if (!compactText.includes(`name: '${expected}'`)) {
+          failures.push(`${rel}: 行 id=${id} 缺官方组合 name=${expected}`)
+        }
+      }
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ 解析 */
@@ -1312,9 +2015,9 @@ function main() {
   }
 
   const policyFailures = policyChecks(args.root)
-  console.log('\n=== 策略断言（WP1.3 产品定制重放 + WP1.4 默认行与多租户收口 + WP1.6 旧行迁移/包快照 + WP1.7 bundle 退役 + WP1.10 LLM off/compat 语义）===')
+  console.log('\n=== 策略断言（WP1.3 产品定制重放 + WP1.4 默认行与多租户收口 + WP1.6 旧行迁移/包快照 + WP1.7 bundle 退役 + WP1.10 LLM off/compat 语义 + WP2.1 compaction 官方组合 + WP2.4 品牌槽位 + WP2.5 mobile 官方化 + WP2.8 D10 IM 边界 + WP2.9 D9 schedule/presence/prompt-studio 写回边界 + WP2.11 D8 cache-guard 冻结/升级门禁排除 + WP3.2 D13 会话存储默认 JSONL/FTS 关闭边界 + WP3.4 跨会话官方能力禁用/缺席边界）===')
   if (policyFailures.length === 0) {
-    console.log('  PASS：tool-fs 全部显式 applyPatch:false；WP1.6 七份配置旧行/旧包名清零且 tool-document 行块 id+包名逐块成对、dsh-doc packages.md 为 rc.2 快照；WP1.7 docker/profile/package.json 为 rc.2 五项默认 bundle 集（chat-import 已移除）；preset 策略与 session-log 收敛；§5.4 高风险默认行显式禁用/隔离/断言、session-query-sqlite openAt:never、agent-team 默认关；WP1.10 四 provider schema 形状/off 语义/GLM 强制思考/opendesign 实测矩阵/ACP mimo/embed MIMO_API_KEY 全部符合。')
+    console.log('  PASS：tool-fs 全部显式 applyPatch:false；WP1.6 七份配置旧行/旧包名清零且 tool-document 行块 id+包名逐块成对、dsh-doc packages.md 为 rc.2 快照；WP1.7 docker/profile/package.json 为 rc.2 五项默认 bundle 集（chat-import 已移除）；preset 策略与 session-log 收敛；§5.4 高风险默认行显式禁用/隔离/断言、session-query-sqlite openAt:never、agent-team 默认关；WP1.10 四 provider schema 形状/off 语义/GLM 强制思考/opendesign 实测矩阵/ACP mimo/embed MIMO_API_KEY 全部符合；WP2.1 compaction 官方组合行名与 embed 沿用 base 官方行全部符合；WP2.4 ui-brand-official 四工件显式禁用 + eterna-brand 挂载行在位；WP2.5 ui-responsive 四工件未禁用 + eterna-mobile 挂载行在位；WP2.8 D10 官方实验 IM 行/bundle 零引入默认 profile；WP2.9/D9 schedule/ui-schedule/session-reference/tool-session-control 四工件顶层显式禁用、无裸 session_send_message、presence/prompt-studio/tasks 挂载与 flag 合法（含 legacy|official-prefix、legacy|config-editor、scheduleSource 默认 off）；WP2.11/D8 cache-guard 保留源码并标注 frozen（D8/2026-12-16/upgradeGate excluded，lockfile importer 与 tier1 保留）、零 profile/组合/清单依赖/源码运行时引用（仅 compaction e2e 测试面相对路径结构导入）、root verify 全量不回归且 verify:upgrade-gate 与 CI upgrade-gate job 排除 @eterna/cache-guard；WP3.2/D13 全部产品 profile/模板/包补丁不启用 session-persistence-sqlite、openAt 仅 never，docker/profile 默认 bundle/依赖零 SQLite 会话持久化；WP3.4 全部 7 份产品 profile/模板/包补丁跨会话行（session-reference/tool-session-control）顶层 disabled:true 或（embed/ACP）缺席，非 web/super 文件无裸 session_send_message、无 scope=same-account 假隔离。')
   } else {
     console.log(`  FAIL（${policyFailures.length} 项）`)
     for (const failure of policyFailures) console.log(`  - ${failure}`)

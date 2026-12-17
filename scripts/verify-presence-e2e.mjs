@@ -35,6 +35,13 @@
  *     --accountsFile ~/eterna-data/test-presence-e2e/.test-accounts.json \
  *     [--restart] [--json artifacts/presence-e2e/report.json]
  *
+ * 本地隔离实例(WP2.9 起;独立 DSH_HOME,不触碰容器/生产):
+ *   DSH_BOOT_TOKEN=<启动日志内 token> node scripts/verify-presence-e2e.mjs \
+ *     --base http://127.0.0.1:<port> --accountsFile <0600 accounts json> \
+ *     --local [--skipModel] --json <report.json>
+ *   --skipModel 只跳过两条依赖真实模型回合的用例(PRES-004/PRES-004b,记 SKIP);
+ *   数据面/授权/设置仍按端点与台账事实断言。
+ *
  *   ⚠️ 参数名是 **--accountsFile**(驼峰),不是 --accounts-file。parseArgs 只把
  *   `--name` 原样当键,不做 kebab→camel 转换;写成 kebab 时它**静默被忽略**,
  *   脚本回落到默认路径,报"账号文件不存在"——看起来像文件没准备好,其实是参数
@@ -67,8 +74,8 @@
  * 凭据只从 0600 账号文件读入内存，不打印；证据不含明文密钥。
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import {
   bootTokenFromContainer,
   bootstrapDshSession,
@@ -88,6 +95,8 @@ const args = parseArgs(process.argv.slice(2), {
   accountsFile: resolve(process.env.HOME ?? '', 'eterna-data', 'test-presence-e2e', '.test-accounts.json'),
   json: '',
   restart: false,
+  local: false,
+  skipModel: false,
 })
 const BASE = String(args.base)
 const CONTAINER = String(args.container)
@@ -116,7 +125,12 @@ function loadAccounts() {
 
 /** 登录两个账号 + 上游 dsh-auth cookie。 */
 async function loginAll(accounts) {
-  const bootToken = bootTokenFromContainer(CONTAINER)
+  // 本地隔离实例经环境变量传 boot token(不写 argv/日志);容器模式仍从 docker logs 取。
+  const envToken = process.env.DSH_BOOT_TOKEN
+  const bootToken = typeof envToken === 'string' && envToken !== ''
+    ? envToken
+    : (args.local ? '' : bootTokenFromContainer(CONTAINER))
+  if (bootToken === '') throw new Error('本地模式缺少 DSH_BOOT_TOKEN 环境变量')
   const dshCookie = await bootstrapDshSession(BASE, bootToken)
   const a = await login(BASE, accounts.admin.account, accounts.admin.password)
   const b = await login(BASE, accounts.user_b.account, accounts.user_b.password)
@@ -247,6 +261,9 @@ async function main() {
   })
 
   await report.run('PRES-004', 'P1', '主 → 子会话：子会话出现在花名册且可投递（subagents 通道可用）', async () => {
+    if (args.skipModel) {
+      return { status: STATUS.SKIP, detail: '--skipModel：本地隔离实例未配置模型路由,跳过依赖真实模型派子会话的用例(子会话通道/授权矩阵由单测与 verify-eterna-* 运行时清单覆盖)' }
+    }
     // 本用例需要模型真的派一个子会话 —— 这是全脚本唯一依赖模型行为的环节。
     // 因此「模型没派」记 SKIP 不记 FAIL：它证明的是模型的选择，不是本次改动对错。
     // 反过来一旦子会话起来了而它没进花名册 / 不可投递,就是本功能的真缺陷(FAIL)。
@@ -328,6 +345,9 @@ async function main() {
   })
 
   await report.run('PRES-004b', 'P0', 'presence_* 工具已注册（模型真的调得动）', async () => {
+    if (args.skipModel) {
+      return { status: STATUS.SKIP, detail: '--skipModel：本地隔离实例未配置模型路由,PRES-004b 依赖模型实际调用;presence_* 七工具注册由 @eterna/presence verify 单测钉住' }
+    }
     // 这条用例是「装配期契约」的唯一可靠探针:端点全绿不代表工具注册了——
     // 缺 inject 时 cordis 拦截 ctx.tools 访问,apply 静默降级,端点照常工作,
     // 而模型侧七工具完全不存在。只有让模型真的调一次才能证伪/证实。
@@ -412,8 +432,22 @@ async function main() {
 
 /* ────────────────────────────── 辅助 ────────────────────────────── */
 
-/** 本实例是否有 adviser 插件行（读 profile 渲染产物）。 */
+/** 本实例是否有 adviser 插件行（读 profile 渲染产物;本地模式读 DSH_HOME）。 */
 function serviceHasAdviser() {
+  if (args.local) {
+    const home = process.env.DSH_HOME
+    if (typeof home !== 'string' || home === '') return false
+    try {
+      const profilesRoot = join(home, 'profiles')
+      for (const entry of readdirSync(profilesRoot)) {
+        const patch = join(profilesRoot, entry, 'cordis.patch.yml')
+        if (existsSync(patch) && readFileSync(patch, 'utf8').includes('id: eterna-adviser')) return true
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
   try {
     const out = execFileSync('docker', ['exec', CONTAINER, 'sh', '-c',
       'grep -l "eterna-adviser" /data/profiles/*/cordis.patch.yml 2>/dev/null | head -1'],

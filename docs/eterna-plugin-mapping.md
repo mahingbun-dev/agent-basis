@@ -28,20 +28,20 @@
 | `eterna-egress` | `@eterna/glue/egress-plugin` | `basis-egress` | 三层出网判定（工具级→域名级→代理强注） | 无直接上游（自研） |
 | `eterna-memory` | `@eterna/glue/memory-plugin` | `basis-memory` | 记忆面板/注入 | 无直接上游（自研） |
 | `eterna-knowledge` | `@eterna/knowledge-admin` | `basis-knowledge`（2026-11-19 融合后：装载 id/显示名不变，glue knowledge-plugin 退场） | 知识底座（唯一宿主）：4 个 Agent 工具 `knowledge_search/read/status/propose` + `knowledge_admin`；侧栏「知识库」+ 七标签工作台（文档/编辑/问答/提案/导入/成员/审计）；Host 半边 18 个 access 守卫端点；单 `BackendPool` 复用 `@eterna/knowledge` wiki-local 分库。Agent 写入一律 pending，人工在面板审批/直接发布 | 无直接上游（自研；DeepWiki 为可选外源） |
-| `eterna-llm` | `@eterna/llm-openai` | `basis-llm` | OpenAI 兼容适配器（embed 档无头 env-only） | packages/llm/llm-pi-ai（同类适配器形态） |
-| **包位置迁移** | `packages/llm-openai` | `/basis/llm-openai`（gitignored 本地目录） | **2026-11-09 迁入仓库**——自包含要求基础插件入库；本地 `basis/` 目录仅存 basis-minimal 实验启动器 | — |
+| `llm-pi-ai`（官方行，provider `eterna`） | `@deepseek-ai/dsh-llm-pi-ai` | — | 官方 pi-ai 适配器自定义 provider（embed 档无头 env-only；WP2.3 起取代旧自研路由） | packages/llm/llm-pi-ai |
 | `eterna-llm-doctor` | `@eterna/llm-doctor` | `basis-llm-doctor` | LLM 连通性诊断 | packages/llm/llm-pi-ai（承载联动） |
-| `eterna-brand` | `@eterna/brand` | `basis-brand` | 品牌替换面（五面）+ creation-skills fork | packages/skill/skill-filesystem（customSkillDirs seam） |
+| `eterna-brand` | `@eterna/brand` | `basis-brand` | 品牌层（WP2.4）：Host `tapIndex`/manifest/system-prompt/creation-skills fork + 客户端官方槽位 `sidebar.brand.mark/name`、`conversation.hero.frame/brand.mark` + `document.title` 写入守卫（D14 自注入样式） | packages/client/ui-brand-official（槽位契约）、packages/skill/skill-filesystem（customSkillDirs seam） |
 | `eterna-panel` | `@eterna/panel` | `basis-panel` | 记忆/治理面板 UI | packages/client/ui-*（双面配方参照） |
 | `eterna-prompt-studio` | `@eterna/prompt-studio` | `basis-prompt-studio` | system prompt 工作室 | packages/core/system-prompt（section seam） |
 | `eterna-access` | `@eterna/access` | —（新增，2026-11-09） | 账号门禁：登录/用户管理/自助资料页/登录桥接 authenticatedUrl/tapIndex 角标 | packages/client/connection（BrowserAuth/authenticatedUrl seam + WebServer.register 路由面） |
-| `eterna-*`（其余自研包） | `@eterna/{audit,cache-guard,channels,evolve,extra,governance,interact,knowledge,memory,observe}` | `@basis/*` 同名 | 见各包 README | 无直接上游（自研） |
+| `eterna-*`（其余自研包） | `@eterna/{audit,channels,evolve,extra,governance,interact,knowledge,memory,observe}` | `@basis/*` 同名 | 见各包 README | 无直接上游（自研） |
+| —（已冻结，无 profile entry id） | `@eterna/cache-guard` | `@basis/cache-guard` | **已冻结 · D8/WP2.11，2026-12-16**：KV-cache 前缀稳定性检查 + 命中率口径；保留源码不删包、未挂载/无运行时消费方、不纳入升级门禁（见 `packages/cache-guard/README.md`） | 无直接上游（自研） |
 | `eterna-smoke`（工具） | `@eterna/smoke` | `@basis/smoke`（tools/basis-smoke） | 冒烟 CLI | — |
 | `eterna-evals`（工具） | `@eterna/evals` | `@basis/evals`（tools/evals） | 评测 CLI/ACP 驱动 | python/sdk（上游评估驱动参照） |
 | `eterna-packctl`（工具） | `@eterna/packctl` | `@basis/packctl`（tools/packctl） | 行业包脚手架 CLI | — |
 | `eterna-web`（profile） | profiles/eterna-web | `basis-web` | Web 档裁切组合 | packages/bundle/base + web-app |
 | `eterna-embed`（profile） | profiles/eterna-embed | `basis-embed` | 嵌入档裁切组合 | packages/bundle/base + headless |
-| `provider: eterna` | `@eterna/llm-openai` 路由键 | `provider: basis` | agent-default-model 指向 | — |
+| `provider: eterna` | 官方 `@deepseek-ai/dsh-llm-pi-ai` 自定义 provider 键（WP2.3 起） | — | agent-default-model 指向 | — |
 
 ## 3. 上游依赖表（@deepseek-ai/* npm ↔ deepseek-harness 源仓路径）
 

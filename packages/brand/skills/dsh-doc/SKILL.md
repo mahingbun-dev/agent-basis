@@ -12,8 +12,10 @@ description: Use when a task needs facts about EternaAgent itself, such as how a
 <!-- 全员可用走「我的插件」转内置(admin 审批);bundle 型需管理员手工 bundle 安装。 -->
 <!-- 其余上游散文(segment 下方的 installation flow、references)仍适用于 bundle 形态的 -->
 <!-- 设计参考;其中所有 install_bundle 指令在本部署中不可执行,替换为上述两条路径。 -->
-<!-- 本 skill 是品牌化 fork(基线 dsh-v0.2.2-rc.5 dsh-doc):源文件位于 EternaAgent 仓库 -->
+<!-- 本 skill 是品牌化 fork(基线 dsh-v0.2.2-rc.5 + dsh-0.3.0-rc.2 dsh-doc 刷新):源文件位于 EternaAgent 仓库 -->
 <!-- packages/brand/skills/dsh-doc;部署时经 @eterna/creation-skills(=packages/brand)装载。 -->
+<!-- 2026-12-16 rc.2 刷新:工具名统一 cordis_inspect,新增 references/dsh-version.md;上游新增的 -->
+<!-- dsh-upgrade-plugin 技能依赖已裁切的 plugin_manager/list_bundles/list_plugins,本部署不装载。 -->
 
 **EternaAgent 安装路径(本部署唯一有效)**:插件作者到工作区 `plugins/<目录名>/`(契约见 `references/personal-tools.md`;纯工具模板 `templates/personal-tool/`,带界面模板 `templates/personal-ui/`),然后调用 `install_personal_plugin`(`dir`=目录名)——进程内即时装载,免审批免重启,仅本人会话可见,装完即用;UI 半边随清单热加载,数据面走 `ctx.http`(属主鉴权);全局可用让用户在设置弹窗「我的插件」发起转内置(管理员审批后即刻全员生效)。上游 `plugin_manager` 在 EternaAgent 已裁切,不要调用。
 
@@ -27,7 +29,7 @@ Loading this skill does not authorize changes. Write bundle files, run mutating 
 
 ## Find facts in this order
 
-1. Runtime inspection, when `cordis_inspect_list` and `cordis_inspect_query` are among your tools: exact Service methods and Event modes, a mounted plugin's Config schema and `packageDir`, the Tools this Agent can call, and live Client Slots and theme tokens.
+1. Runtime inspection, when `cordis_inspect` is among your tools: exact Service methods and Event modes, a mounted plugin's Config schema and `packageDir`, the Tools this Agent can call, and live Client Slots and theme tokens.
 2. The installed documentation and package sources, located as `references/locate-docs.md` describes.
 3. When an answer depends on a live API that you can neither inspect nor read, state what remains unverified. Do not change a preset or the profile to gain tools.
 
@@ -40,6 +42,7 @@ The files below live in this skill's base directory, which the `skill` tool repo
 | Find the installed version's documentation and package sources | `references/locate-docs.md` |
 | Build, install, enable, or debug a plugin or bundle | `references/plugin-development.md` |
 | Bundle manifest, locale resources, detail document, icons, installation, Host exports and Config | `references/host-plugin.md` |
+| Read the running EternaAgent version; declare `engines.dsh` | `references/dsh-version.md` |
 | Bundle descriptions, optional single-image details, locale paths and preview verification | `references/plugin-details.md` |
 | Save plugin configuration or credentials | `references/configuration.md` |
 | Web UI: Client manifest, module loader, slot registration | `references/ui-plugin.md` |
@@ -58,3 +61,5 @@ The files below live in this skill's base directory, which the `skill` tool repo
 | MCP bundle template | `templates/mcp/package.json`, `templates/mcp/cordis.patch.yml`, `templates/mcp/locale`, `templates/mcp/docs/DETAIL.md`, `templates/mcp/docs/preview.svg`, `templates/mcp/icon.svg` |
 | 个人工具插件模板(本部署增量) | `templates/personal-tool/package.json`, `templates/personal-tool/index.js`, `templates/personal-tool/icon.svg`, `templates/personal-tool/locale`, `templates/personal-tool/docs/DETAIL.md` |
 | 个人 UI 插件模板(本部署增量) | `templates/personal-ui/package.json`, `templates/personal-ui/index.js`, `templates/personal-ui/lib/client.js`, `templates/personal-ui/icon.svg`, `templates/personal-ui/locale`, `templates/personal-ui/docs/DETAIL.md` |
+
+For an installed bundle the running EternaAgent version refuses to load, read `references/dsh-version.md` and `references/upgrading.md` directly and ask the administrator to fix its version declaration; 上游 `dsh-upgrade-plugin` 技能依赖已裁切的 `plugin_manager` 工具，未随本部署装载。

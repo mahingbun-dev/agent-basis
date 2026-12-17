@@ -79,7 +79,7 @@ export interface GenericChatResponse {
   readonly error?: { readonly message?: string; readonly code?: string } & Record<string, unknown>
 }
 
-/** 非流式传输面(注入;宿主接 llm-openai 传输层或测试 mock)。 */
+/** 非流式传输面(注入;宿主接官方 llm-pi-ai 传输层或测试 mock)。 */
 export type GenericChatTransport = (request: GenericChatRequest, signal?: AbortSignal) => Promise<GenericChatResponse>
 
 /** 流式传输面:产出原始 SSE 行(含 `data: …`/`data: [DONE]`;同步生成器或其 Promise 均可;驱动见 collectChatStream)。 */

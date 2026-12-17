@@ -32,6 +32,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
@@ -43,6 +44,12 @@ const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot, { allowEnvOverride:
 const dshBin = join(repoRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 const sourcePatch = join(repoRoot, 'docker', 'profile', 'cordis.patch.yml.template')
 const home = resolve(process.env.ETERNA_PROFILE_HOME ?? join(repoRoot, '.eterna-home'))
+// WP3.1 登录门禁后 /api/* 需「官方 dsh-auth + 产品 eterna_session」双 cookie：
+// 探针以本次运行随机管理员口令（或调用方 env）做产品登录，口令只进子进程 env/内存。
+const VERIFY_ADMIN = {
+  account: process.env.ETERNA_ACCESS_ADMIN_USER ?? 'verify-eterna-admin',
+  password: process.env.ETERNA_ACCESS_ADMIN_PASSWORD ?? `Verify-${randomBytes(12).toString('hex')}!`,
+}
 const profileName = 'eterna-web'
 const profileDir = join(home, 'profiles', profileName)
 
@@ -265,7 +272,7 @@ if (!existsSync(join(attachmentsPkg, 'lib', 'client.js'))) {
 }
 symlinkSync(attachmentsPkg, join(profileDir, 'node_modules', '@eterna', 'attachments'), 'dir')
 // 上下文压缩家族（2026-11-12 fork 本地化）：compaction group 三行 name 解析
-// '@eterna/compaction/*-plugin' 同样只经 profile node_modules。缺此行时三行解析失败，
+// '@eterna/compaction/{engine,stale,clear}-plugin' 与官方 command-compact/pruner 同样只经 profile node_modules。缺此行时解析失败，
 // 整组 standard 预设行静默不激活（fiberPhase=null）——与 entrypoint 记载的
 // @deepseek-ai 版本错配同一种「静默 disable」表现。
 symlinkSync(join(repoRoot, 'packages', 'compaction'), join(profileDir, 'node_modules', '@eterna', 'compaction'), 'dir')
@@ -324,7 +331,12 @@ const templateStats = summarizeTemplate(copied)
 
 const child = spawn(process.execPath, [dshBin, '--profile', profileName, '--no-open', '--port', '0'], {
   cwd: repoRoot,
-  env: { ...process.env, DSH_HOME: home },
+  env: {
+    ...process.env,
+    DSH_HOME: home,
+    ETERNA_ACCESS_ADMIN_USER: VERIFY_ADMIN.account,
+    ETERNA_ACCESS_ADMIN_PASSWORD: VERIFY_ADMIN.password,
+  },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 const output = []
@@ -932,14 +944,41 @@ function sanitizeLog(text) {
   return text.replace(/token=[A-Za-z0-9_-]+/g, 'token=<redacted>')
 }
 
+/** 产品登录换 eterna_session（与官方 dsh-auth 叠成双 cookie；WP3.1 登录门禁后必需）。 */
+async function productLoginCookie(origin) {
+  const response = await fetch(new URL('/login', origin), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ account: VERIFY_ADMIN.account, password: VERIFY_ADMIN.password }),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  })
+  const sets = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers.get('set-cookie') ?? '']
+  const pair = sets.flatMap(item => item.split(/,(?=\s*[A-Za-z0-9_-]+=)/))
+    .map(item => item.split(';')[0])
+    .find(item => item.startsWith('eterna_session='))
+  if (pair === undefined) throw new Error(`产品登录 status=${response.status} 无 eterna_session Set-Cookie`)
+  return pair
+}
+
 /** One authenticated pluginInventory/list call against the booted web host. */
 async function probe(url) {
   const index = new URL(url)
   const auth = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
-  const cookie = auth.headers.get('set-cookie')?.split(';')[0]
+  const authSets = typeof auth.headers.getSetCookie === 'function'
+    ? auth.headers.getSetCookie()
+    : [auth.headers.get('set-cookie') ?? '']
+  const dshCookie = authSets.map(item => item.split(';')[0]).filter(Boolean).join('; ')
   if (!auth.ok && auth.status !== 303) {
     return { ok: false, error: { code: 'auth', message: `index request returned ${auth.status}` } }
   }
+  let productCookie
+  try { productCookie = await productLoginCookie(index.origin) } catch (error) {
+    return { ok: false, error: { code: 'login', message: String(error?.message ?? error) } }
+  }
+  const cookie = [dshCookie, productCookie].filter(Boolean).join('; ')
   const response = await fetch(new URL('/api/pluginInventory/list', index.origin), {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
@@ -963,11 +1002,12 @@ async function probeRoster(url) {
     const index = new URL(url)
     const token = index.searchParams.get('token')
     if (token === null) return { ok: false, error: { code: 'token', message: `boot url 无 token: ${url}` } }
-    let cookie
+    const productCookie = await productLoginCookie(index.origin)
+    let cookie = productCookie
     const step = async (u) => {
-      const res = await fetch(u, { redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), headers: cookie === undefined ? {} : { cookie } })
+      const res = await fetch(u, { redirect: 'manual', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), headers: cookie === '' ? {} : { cookie } })
       const set = res.headers.get('set-cookie')
-      if (set !== null) cookie = set.split(';')[0]
+      if (set !== null) cookie = `${productCookie}; ${set.split(';')[0]}`
       return res
     }
     const connect = await step(`${index.origin}/connect?token=${token}&interactions=answer`)

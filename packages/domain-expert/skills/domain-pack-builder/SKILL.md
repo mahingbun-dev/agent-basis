@@ -154,21 +154,20 @@ export function apply(ctx) {
 
 ```json
 {
-  "id": "erp-mcp",
+  "id": "demo-mcp",
   "name": "@deepseek-ai/dsh-mcp-client",
   "config": {
-    "serverName": "erp",
+    "serverName": "demo",
     "transport": "streamable-http",
     "url": "https://mcp.example.com/mcp",
-    "headers": { "Authorization": "Bearer ${credential:ERP_TOKEN}" },
     "failOnStartupError": false
   }
 }
 ```
 
 - 优先 HTTP；stdio 会以宿主进程身份执行，必须向用户明示。
-- 凭据只写占位符；明文会被校验器拒绝（PACK007）。
-- 已有「个人 MCP」服务器可直接复用，不必进预设。
+- 预设内 MCP 行**只放免凭据服务器**：不得写明文凭据，也不得写 `${...}` 模板、`expandTemplates` 或 `oauth`（rc.2 会从宿主全局凭据库解析，跨账号越权）；校验器拒绝（PACK007）。
+- 需要凭据的 MCP 不要进预设：让用户在设置中配置产品「个人 MCP」服务器（按账号加密存储），其工具会自动出现在该账号会话中，可直接复用。
 
 ## 8. 校验与修复
 
@@ -182,7 +181,7 @@ export function apply(ctx) {
 | PACK004 | 插件行补 name；删控制面插件；拆小 config |
 | PACK005 | 技能目录补 SKILL.md；frontmatter 改单行；name=目录名 |
 | PACK006 | 补 persona.md 或改小到 16KB 内 |
-| PACK007 | MCP 补 serverName/transport/url/command；凭据改占位符 |
+| PACK007 | MCP 补 serverName/transport/url/command；删明文凭据、`${...}` 模板、`expandTemplates`/`oauth`（凭据型 MCP 改用「个人 MCP」） |
 | PACK008 | 路径改包内相对路径，禁止 `..` 与绝对路径 |
 | PACK009 | 缩短名称/描述；slug 改 kebab-case |
 

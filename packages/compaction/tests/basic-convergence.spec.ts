@@ -1,6 +1,7 @@
 /**
- * basic/region 事务收敛单测:shrink 校验(错误文案含两数)、recover 链(true=重新
- * prepare 再摘要 / false=重抛)、compactPressure 重试耗尽后的错误链。
+ * 官方 region 事务收敛单测(WP2.1 起官方 compactSurfaceRegion + 适配层 C3 校验 wrapper):
+ * shrink 校验(错误文案含两数)、recover 链(true=重新 prepare 再摘要 / false=重抛)、
+ * compactPressure 重试耗尽后的错误链。
  *
  * C3 摘要结构校验:parse/validate 四型(正常/缺段/双关键段空/其余段 none 合法)、
  * REQUIRED_SUMMARY_TITLES 与模板 golden 逐字一致、空壳摘要经 recover 重试与
@@ -16,16 +17,16 @@ import { compactCheckpointSource, CompactionId } from '@deepseek-ai/dsh-compacti
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
-import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '../src/basic/config.ts'
-import { compactSurfaceRegion } from '../src/basic/region.ts'
+import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
+import { compactSurfaceRegion } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import {
-  frameSummary,
   InvalidSummaryError,
   parseSummarySections,
   REQUIRED_SUMMARY_TITLES,
   summaryToText,
   validateSummaryStructure,
-} from '../src/basic/summarizer.ts'
+} from '../src/engine/summarizer.ts'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -62,7 +63,13 @@ function makeDeps(
   const meter = createFakeMeter()
   return {
     meter,
-    summarize: face,
+    // 官方 region 不做 C3 结构校验;生产由适配层 summarize hook 校验,测试在
+    // 同一注入接缝包一层以模拟生产契约。
+    summarize: async (input: Parameters<typeof face>[0], owner: Agent, signal?: AbortSignal) => {
+      const result = await face(input, owner, signal)
+      validateSummaryStructure(summaryToText(result.summary))
+      return result
+    },
     recover: (error: unknown, agent: Agent, sourceEventSeqs: readonly SessionSeqType[]): boolean =>
       recover(error, agent, sourceEventSeqs),
   } as unknown as Parameters<typeof compactSurfaceRegion>[0]
@@ -96,7 +103,7 @@ type GoldenTitle = (typeof GOLDEN_TITLES)[number]
 const REALISTIC_BODIES: Record<GoldenTitle, string> = {
   'Primary Request and Intent': '- 把上下文压缩系统做出来',
   'Key Technical Concepts': '- vitest 单测与 oxlint 门禁',
-  'Files and Code': '- packages/compaction/src/basic/region.ts: 压缩事务',
+  'Files and Code': '- packages/compaction/src/engine/index.ts: 压缩适配层',
   'Errors and Fixes': '- oxlint no-non-null-assertion: 行内豁免修复',
   'Pending Jobs': '- C4 golden 评估 harness',
   'Current Work': '- 正在实现摘要结构校验',

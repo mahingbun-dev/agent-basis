@@ -27,7 +27,8 @@ import { factTokens, GOLDEN_THRESHOLDS, scoreSummary, summaryBullets } from '../
 import { parseSessionJsonl, replaySession, SessionFormatError } from '../evals/replay.ts'
 import { listGoldenCases, loadGoldenCase, runGoldenCase } from '../evals/runner.ts'
 import type { GoldenCase } from '../evals/runner.ts'
-import { validateSummaryStructure } from '../src/basic/summarizer.ts'
+import { validateSummaryStructure } from '../src/engine/summarizer.ts'
+import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import { fakeSummarizer } from './helpers/fakes.ts'
 import type { CaseSummarizer } from '../evals/runner.ts'
 
@@ -45,11 +46,7 @@ function loadCase(id: string): GoldenCase {
 /** 期望摘要的 framed 价(与 region shrink 校验同源的估算)。 */
 function framedTokensOf(summaryText: string): number {
   return estimateMessage(createUserMessage({
-    content: [
-      { type: 'text', text: 'checkpoint preamble' },
-      { type: 'text', text: summaryText },
-      { type: 'text', text: '</compacted-summary>' },
-    ],
+    content: frameSummary([{ type: 'text', text: summaryText }]),
     source: compactCheckpointSource(CompactionId('00000000-0000-4000-8000-000000000000')),
   }))
 }

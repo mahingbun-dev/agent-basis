@@ -3,8 +3,9 @@
  * - Host 半边:服务端 index.html/manifest 改写、模型侧 assemble 文案改写、
  *   webServer 缺席(embed 档)时降级不炸;
  * - 默认导出插件形态;
- * - client bundle 工件形态 + vm 冒烟(伪 window 装载断言 apply/inject,
- *   并实际驱动 apply:伪 document 断言 title 改写与 favicon 注入)。
+ * - client bundle 工件形态 + vm 冒烟(伪 window 装载断言 apply/inject,并驱动 apply:
+ *   注册四个官方品牌槽位、document.title 写入守卫与 disposer 恢复;旧 DOM 文本/鲸鱼/
+ *   favicon/locale/观察器面已按 WP2.4 移除)。
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +15,6 @@ import { describe, expect, it, vi } from 'vitest'
 import plugin, {
   ASSEMBLE_EVENT, defineBrandPlugin, rebrandAssembly, rebrandIndexHtml, rebrandManifest, rebrandText,
 } from '../src/index.ts'
-import { rebrandUiText } from '../src/client/text-rules.ts'
 
 const root = join(import.meta.dirname, '..')
 const bundle = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
@@ -103,152 +103,120 @@ describe('模型侧文案改写(assemble 瀑布)', () => {
   })
 })
 
-describe('客户端文案规则(裸 DSH 的词位边界)', () => {
-  it('品牌展示位的裸 DSH 换成英文品牌名', () => {
-    // badge 整串优先(长串在前):「DSH 本地构建」→ 恒灵·EternaAgent(版本号一并去掉)
-    expect(rebrandUiText('DSH 本地构建')).toBe('恒灵·EternaAgent')
-    expect(rebrandUiText('DSH Local Build')).toBe('恒灵·EternaAgent')
-    expect(rebrandUiText('为命令执行工具统一提供 DSH 环境变量。')).toBe('为命令执行工具统一提供 EternaAgent 环境变量。')
-  })
-
-  it('DSH 标识符族一律原样(设置页会展示真实路径,改错即误导用户)', () => {
-    expect(rebrandUiText('$DSH_HOME/.env')).toBe('$DSH_HOME/.env')
-    expect(rebrandUiText('DSH_PROFILE_DIR=/x DSH_SESSION_ID=-1 __DSH_BOOT__')).toBe(
-      'DSH_PROFILE_DIR=/x DSH_SESSION_ID=-1 __DSH_BOOT__')
-    expect(rebrandUiText('@deepseek-ai/dsh-shell-env')).toBe('@deepseek-ai/dsh-shell-env')
-  })
-
-  it('上游产品名与被替换的 DSH 描述文案', () => {
-    expect(rebrandUiText('DeepSeek Harness')).toBe('EternaAgent')
-    expect(rebrandUiText('通过 pi-ai 为 DeepSeek Harness 提供 DeepSeek 模型适配，作为 dsh-llm-deepseek 的设计验证实现。'))
-      .toBe('通过 pi-ai 为 EternaAgent 提供 DeepSeek 模型适配，作为 dsh-llm-deepseek 的设计验证实现。')
-  })
-
-  it('上游营销徽章短语:整短语替换,真实包名不受影响', () => {
-    // badge 技能插件描述(2026-11-13 用户实测:插件页仍显示 powered by dsh)
-    expect(rebrandUiText('让 Agent 为文档、PR 等产出添加「powered by dsh」徽章。'))
-      .toBe('让 Agent 为文档、PR 等产出添加「powered by EternaAgent」徽章。')
-    expect(rebrandUiText('powered_by-dsh-4D6BFE')).toBe('powered_by-EternaAgent-4D6BFE')
-    // 裸小写 dsh 绝不泛化替换:它在描述里充当真实包名
-    expect(rebrandUiText('在 dsh-base 上提供自动化专用的 ACP 通信与进程生命周期。'))
-      .toBe('在 dsh-base 上提供自动化专用的 ACP 通信与进程生命周期。')
-    expect(rebrandUiText('作为 dsh-llm-deepseek 的设计验证实现。'))
-      .toBe('作为 dsh-llm-deepseek 的设计验证实现。')
-  })
-
-  it('无命中时逐字返回(观察器据此跳过回写,避免自激死循环)', () => {
-    expect(rebrandUiText('模型名 deepseek-flash 与恒灵·EternaAgent')).toBe('模型名 deepseek-flash 与恒灵·EternaAgent')
-  })
-})
-
-describe('title 改写语义(经 bundle vm 驱动伪 DOM 验证)', () => {
+describe('客户端 bundle 契约(WP2.4:官方槽位 + 标题写入守卫)', () => {
   it('bundle 工件形态:闭包工厂 + id 对齐', () => {
     expect(bundle.startsWith('window.__ModuleLoader__.load({')).toBe(true)
     expect(bundle).toContain('id: "@eterna/brand"')
     expect(bundle.trimEnd().endsWith('});')).toBe(true)
   })
 
-  it('vm 冒烟:伪 window/document 装载并 apply → title/favicon/locale 三面生效', () => {
-    const loaded: Record<string, unknown> = {}
-    const locales: { ns: string; dicts: Record<string, Record<string, string>> }[] = []
+  it('旧 DOM 覆写面已移除:无文本规则/鲸鱼置换/favicon/locale/观察器', () => {
+    expect(bundle).not.toContain('方寸灵台')
+    expect(bundle).not.toContain('探索未至之境')
+    expect(bundle).not.toContain('powered by')
+    expect(bundle).not.toContain('data:image/svg+xml')
+    expect(bundle).not.toContain('MutationObserver')
+    expect(bundle).not.toContain('createTreeWalker')
+    expect(bundle).not.toContain('brand.localBuild')
+    expect(bundle).not.toContain('0 0 23.16 17.04')
+  })
 
-    /** 伪 <title> 元素(document.title 访问器与之联动,模拟浏览器行为)。 */
-    const titleEl = {
-      textContent: 'DeepSeek Harness',
-      tag: 'title',
+  it('vm 冒烟:inject=[slots];apply 注册四个官方槽位;title 写入替换且 disposer 恢复', () => {
+    const loaded: Record<string, unknown> = {}
+
+    interface FakeNode {
+      tag: string
+      id: string
+      textContent: string
+      attrs: Record<string, string>
+      setAttribute(name: string, value: string): void
+      remove(): void
     }
-    const document = {
-      get title(): string {
-        return titleEl.textContent
-      },
-      set title(value: string) {
-        titleEl.textContent = value
-      },
-      head: {
-        children: [] as { rel?: string; type?: string; href?: string }[],
-        append(child: { rel?: string; type?: string; href?: string }): void {
-          document.head.children.push(child)
-        },
-      },
-      querySelector(selector: string) {
-        if (selector === 'title') return titleEl
+
+    class FakeDocument {
+      readonly head: { append(node: FakeNode): void }
+      readonly body = { setAttribute: () => undefined, removeAttribute: () => undefined }
+      readonly nodes: FakeNode[] = []
+      private readonly titleNode: FakeNode
+      constructor() {
+        this.head = { append: (node) => { this.nodes.push(node) } }
+        this.titleNode = {
+          tag: 'title', id: '', textContent: 'DeepSeek Harness', attrs: {},
+          setAttribute: () => undefined, remove: () => undefined,
+        }
+      }
+      get title(): string { return this.titleNode.textContent }
+      set title(value: string) { this.titleNode.textContent = value }
+      querySelector(selector: string): FakeNode | null {
+        if (selector.startsWith('#')) return this.nodes.find(node => node.id === selector.slice(1)) ?? null
+        const attr = /^style\[([a-z-]+)\]$/u.exec(selector)
+        if (attr !== null) return this.nodes.find(node => node.attrs[attr[1] as string] !== undefined) ?? null
         return null
-      },
-      querySelectorAll(): never[] {
-        return []
-      },
-      createElement(): { textContent: string } {
-        return { textContent: '' }
-      },
-      body: {
-        innerText: 'DSH 本地构建\n0.0.0-mock',
-      },
-      createTreeWalker(): { nextNode(): null } {
-        return { nextNode: () => null }
-      },
+      }
+      querySelectorAll(): FakeNode[] { return [] }
+      createElement(tag: string): FakeNode {
+        const node: FakeNode = {
+          tag, id: '', textContent: '', attrs: {},
+          setAttribute(name: string, value: string) { node.attrs[name] = value },
+          remove: () => {
+            const index = this.nodes.indexOf(node)
+            if (index >= 0) this.nodes.splice(index, 1)
+          },
+        }
+        return node
+      }
     }
-    const observers: { observe(): void; disconnect(): void }[] = []
+    const doc = new FakeDocument()
+
     const sandbox = {
       window: {
         __ModuleLoader__: {
           load: (spec: { id: string; factory: (require: (name: string) => unknown) => unknown }) => {
-            loaded[spec.id] = spec.factory((name: string) => {
-              if (name === '@deepseek-ai/dsh-client-locale') {
-                return { register: (ns: string, dicts: Record<string, Record<string, string>>) => {
-                  locales.push({ ns, dicts })
-                  return () => undefined
-                } }
-              }
-              return undefined
-            })
+            loaded[spec.id] = spec.factory(() => undefined)
           },
         },
       },
-      document,
-      MutationObserver: class {
-        observe(): void {
-          observers.push(this)
-        }
-        disconnect(): void {}
-      },
-      NodeFilter: { SHOW_TEXT: 4 },
-      Node: { TEXT_NODE: 3 },
-      Element: function ElementStub() {},
-      // 占位全局:scanAll 的 instanceof Element 检查(空函数即够)
+      document: doc,
+      Document: FakeDocument,
     }
-    vm.createContext(sandbox)
-    vm.runInContext(bundle, sandbox)
+    vm.runInContext(bundle, vm.createContext(sandbox))
     const exports = loaded['@eterna/brand'] as { apply: (ctx: unknown) => () => void; inject?: string[] }
-    expect(exports.inject).toEqual(['slots', 'locale'])
+    expect(exports.inject).toEqual(['slots'])
 
-    const fakeLocale = {
-      register: (ns: string, dicts: Record<string, Record<string, string>>) => {
-        locales.push({ ns, dicts })
-        return () => undefined
+    const injected: string[] = []
+    const registered: string[] = []
+    const disposed: string[] = []
+    const dispose = exports.apply({
+      slots: {
+        inject(name: string, contribute: () => unknown): () => void {
+          injected.push(name)
+          const handle = contribute()
+          return typeof handle === 'function' ? handle as () => void : () => undefined
+        },
+        register(options: { name: string }): () => void {
+          registered.push(options.name)
+          return () => { disposed.push(options.name) }
+        },
       },
-    }
-    const dispose = exports.apply({ locale: fakeLocale })
-    // ① locale 字典覆写已注册(brand.localBuild 键)
-    expect(locales.length).toBeGreaterThanOrEqual(1)
-    const firstLocale = locales[0]
-    expect(firstLocale?.ns).toBe('common')
-    expect(firstLocale?.dicts.zh?.['brand.localBuild']).toBe('恒灵·EternaAgent')
-    // ② favicon 已注入(SVG data-URI)
-    const icons = document.head.children.filter(child => child.rel === 'icon')
-    expect(icons).toHaveLength(1)
-    expect(icons[0]?.href).toContain('data:image/svg+xml')
-    // ③ title 观察器首轮已改写
-    expect(document.title).toBe('EternaAgent')
-    expect(titleEl.textContent).toBe('EternaAgent')
-    // ④ 模拟 ui-layout 会话切换重写(浏览器 setter 联动元素文本)
-    document.title = '我的会话 — DeepSeek Harness'
-    // MutationObserver 为伪类不回调 —— 直接断言改写函数存在于 bundle 且幂等:
-    // ④ 文案地图覆盖:裸 DSH 只按独立词位替换(标识符族必须原样保留)
-    expect(bundle).toContain('EternaAgent')
-    expect(bundle).toContain('方寸灵台')
-    expect(bundle).toContain('探索未至之境')
-    expect(bundle).toContain('sidebar.brand.mark')
+    })
+    // ① 只注册四个官方槽位(顺序与 ui-sidebar / ui-conversation 声明一致)
+    expect(injected).toEqual([
+      'sidebar.brand.mark', 'sidebar.brand.name', 'conversation.hero.frame', 'conversation.hero.brand.mark',
+    ])
+    expect(registered).toEqual(injected)
+    // ② title 写入守卫:启动时纠正已有上游名,后续会话标题写入同样替换
+    expect(doc.title).toBe('EternaAgent')
+    doc.title = '我的会话 — DeepSeek Harness'
+    expect(doc.title).toBe('我的会话 — EternaAgent')
+    // ③ 无 favicon 注入、无 locale 覆写;D14 自注入令牌与 hero 样式保留
+    expect(doc.nodes.some(node => node.tag === 'link')).toBe(false)
+    expect(doc.nodes.find(node => node.id === 'eterna-ui-tokens')).toBeDefined()
+    expect(doc.nodes.find(node => node.attrs['data-eterna-hero-styles'] !== undefined)).toBeDefined()
+    // ④ disposer 撤销四槽位并恢复 document.title 原属性描述符
     dispose()
+    expect(disposed).toEqual(injected)
+    doc.title = '恢复 — DeepSeek Harness'
+    expect(doc.title).toBe('恢复 — DeepSeek Harness')
   })
 })
 

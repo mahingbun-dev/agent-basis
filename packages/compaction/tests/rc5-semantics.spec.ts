@@ -11,7 +11,7 @@
  * 2. **摘要失败走 `LlmError.fromFailure`**(upstream `summarizer.ts` finishError;
  *    P1 H1 已切换):error/aborted 终止把 provider 的 message/code/status/
  *    providerRetryAfterMs/requestId 原样带出,不再用 `new LlmError(msg, code)`。
- * 3. **fork/压缩行为**(upstream `compaction-basic/tests/manual-compaction.spec.ts`):
+ * 3. **官方压缩行为**(upstream `compaction-basic/tests/manual-compaction.spec.ts`;WP2.1 起走官方 region):
  *    fork 种子切开的残留 compaction/start 不阻塞子会话手动压缩;reload/fork 后出现
  *    end-seed 的孤儿 bracket 视为陈旧;活 bracket 与开 turn 仍 busy 且零摘要调用。
  *
@@ -42,10 +42,10 @@ import type { Session as SessionType } from '@deepseek-ai/dsh-session'
 import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
-import { PRUNE_MARKER, ToolResultPruner } from '../src/pruner/index.ts'
-import type { ToolResultPruneConfig } from '../src/pruner/types.ts'
-import { selectCompactableRange } from '../src/basic/region.ts'
-import { summarizeWithLlm } from '../src/basic/summarizer.ts'
+import { PRUNE_MARKER, ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import type { ToolResultPruneConfig } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { summarizeWithLlm } from '../src/engine/summarizer.ts'
 import {
   appendAssistantToolCall,
   appendRequestHeader,
@@ -62,7 +62,7 @@ import {
   text,
 } from './helpers/fakes.ts'
 import type { FakeSummarizerFace } from './helpers/fakes.ts'
-import type { BasicCompactionEngine } from '../src/basic/index.ts'
+import type { EternaCompactionEngine } from '../src/engine/index.ts'
 
 const SIGNAL = new AbortController().signal
 
@@ -87,7 +87,7 @@ async function publishedSession(ctx: Context, id: string): Promise<SessionType> 
 
 /** fake summarizer 的脚本面(compactNow 用例注入)。 */
 function makeManualHarness(): {
-  engine: BasicCompactionEngine
+  engine: EternaCompactionEngine
   face: FakeSummarizerFace
 } {
   const harness = makeFakeEngineContext(createFakeMeter())
@@ -138,7 +138,7 @@ async function summarizeFailure(reason: FinishReason): Promise<unknown> {
       maxTokens: 256,
     }, {
       messages: [createUserMessage({ content: [text('hello')], source: { kind: 'user' } })],
-    }, agent)
+    }, agent, { provider: 'p', model: 'm' })
   } catch (error: unknown) {
     return error
   }

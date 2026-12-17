@@ -367,6 +367,11 @@ html body {
   --dsw-alias-card-fill-hover: #efede5;
   --dsw-alias-card-tile-fill: rgba(251, 250, 246, 0.7);
   --dsw-alias-border-selected: #8f8a80;
+  /* rc.2 新增宿主别名：外观选择态描边/填充与演示舞台底（上游分别指
+     bluish-700 / ghost-active-fill / neutral-1000，这里给暖玉等价色）。 */
+  --dsw-alias-appearance-selected-fill: #efede5;
+  --dsw-alias-appearance-selected-border: #5f655f;
+  --dsw-alias-bg-presentation-stage: #0f1210;
   --dsw-alias-label-on-color: #fbfaf6;
   --dsw-alias-trajectory-accent: #2b6272;
   --dsw-alias-chart-messages: #548697;
@@ -693,6 +698,10 @@ html body[data-ds-dark-theme] {
   --dsw-alias-card-fill-hover: #2c312e;
   --dsw-alias-card-tile-fill: rgba(236, 238, 233, 0.06);
   --dsw-alias-border-selected: #8b9188;
+  /* rc.2 新增宿主别名（深色侧；与浅色那批一一对应） */
+  --dsw-alias-appearance-selected-fill: #2c312e;
+  --dsw-alias-appearance-selected-border: #8f8a80;
+  --dsw-alias-bg-presentation-stage: #0f1210;
   --dsw-alias-label-on-color: #fbfaf6;
   --dsw-alias-trajectory-accent: #7fb2bd;
   --dsw-alias-chart-messages: #7fb2bd;

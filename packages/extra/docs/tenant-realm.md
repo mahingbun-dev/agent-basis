@@ -26,8 +26,11 @@ root(host,全局:audit / governance 规则装载)
 ## 3. Cordis 承载面(原生机制,不改内核)
 
 1. **服务隔离**:`ctx.isolate(serviceName, label)`(@deepseek-ai/cordis)。同 label 相连、异 label 隔离。label 一律取 `tenantRealmLabel(realm)` = `Symbol.for('eterna:tenant-realm:<key>')`——用 `Symbol.for` 保证跨插件实例/跨 fiber 同 key 相连,异租户天然隔离。
-2. **配置结构**:`cordis:group` 装载器行(vendor/group/README.md)嵌套:行业组行 → 客户组行,嵌套 id 以 `:` 连接(如 `ind-event-planning:cust-acme`)。租户作用域插件行放在客户组 config 内。
+2. **配置结构**:`cordis:group` 装载器行(vendor/group/README.md)嵌套:行业组行 → 客户组行。租户作用域插件行放在客户组 config 内。**Cordis 4.2 实测**:嵌套组行与其子插件行共享同一 EntryTree store,子行 id 不自动带组前缀(只有 `cordis:include` 子树会在 Entry.id 加 `<include-id>:`),同 id 后创建者会顶替先创建者 → id 必须树内唯一。`buildTenantGroupRows()` 自动生成唯一 id:`ind-<industry>` / `cust-<industry>-<customer>` / `cust-<industry>-<customer>-<row.id>`。
 3. **纪律先例**:dsh agent-preset-registry 已强制「provider 与 consumer 必须同 isolate realm」(packages/preset/agent-preset-registry/src/mount.ts:213)——本规范沿用同一纪律:**租户作用域服务的 provide 与 inject 必须发生在同一客户 realm 内**。
+4. **两种等价承载(均经 `tenant-realm-runtime.spec.ts` 真内核验证)**:
+   - 服务代码内:`ctx.isolate(serviceName, tenantRealmLabel(realm))` 取子上下文后再 provide/inject(本规范首选,label 由 `Symbol.for` 稳定跨插件实例);
+   - 装载器级:在客户组行声明 `isolate: { memory: formatRealm(realm) }`,子插件静态 `inject`/`provide` 自动继承同一 loader realm(GFW `planMode`/`compaction` 同款;label 为字符串,同 label 相连)。
 
 ## 4. 隔离面(哪些服务隔离、哪些共享)
 
@@ -62,4 +65,5 @@ root(host,全局:audit / governance 规则装载)
 
 - Cordis isolate realm 是**服务作用域隔离,不是沙箱**(dsh-scope README 原话:"The primitive routes trusted same-process plugins; it is not a sandbox or an authority boundary")。插件代码级恶意行为不在本规范防线内——那属于 governance 规则引擎与 plugin_manager 安装审批(12 §4.6)。
 - 多进程/多 host 部署下,label 相连仅在同一 Cordis 运行时内成立;跨进程隔离靠「每租户独立配置目录 + 独立 profile」承载(部署约定,不在本包代码内)。
-- 需要运行时联调:与真实 DSH host 的 `cordis:group` 装载、preset registry realm 审计联动,属 T14 总装验证项。
+- 已做运行时验证(WP3.1,2026-12-17):`packages/extra/tests/tenant-realm-runtime.spec.ts` 用 Cordis 4.2 真实 `Context.isolate` + `Loader`/`Group` 装载 `buildTenantGroupRows` 行树,证明同 label 相连、异 label 隔离、root 不回落、未提供 realm 的消费者不激活;并覆盖 loader 原生 `isolate` 组选项。
+- 仍属总装验证项(T14):与真实 DSH host profile 的 `cordis:group` 装载(经 app-boot/Include)及 preset registry realm 审计联动;本包测试覆盖内核语义与行树形态,不替代 host 全链路。

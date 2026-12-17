@@ -17,7 +17,7 @@
  * seam 编译期钉住见 tests/types.seam-pin.ts。
  */
 import { TurnQuestionMerger } from './ask.ts'
-import { buildApprovalCard, cardToQuestionItems } from './card.ts'
+import { buildApprovalCard, cardToQuestionItems, cardToQuestionPayloads } from './card.ts'
 import { InteractConfigError } from './errors.ts'
 import { HitlPolicy } from './hitl.ts'
 import { ApprovalSignalBus } from './negative.ts'
@@ -30,12 +30,14 @@ import type { GeneratePresetOptions, PermissionPresetArtifact } from './presets.
 import type { ToolCallLike } from './types.ts'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 
-export { TurnQuestionMerger, mergeQuestionDrafts, validateDraft, MAX_QUESTIONS_PER_CARD } from './ask.ts'
+export {
+  TurnQuestionMerger, mergeQuestionDrafts, validateDraft, validateQuestionPayload, MAX_QUESTIONS_PER_CARD,
+} from './ask.ts'
 export type {
   AskMergeStats, AskUserQuestionPayload, MergeResult, MergedCard, QuestionDraft, TurnFlushResult,
   TurnQuestionMergerOptions,
 } from './ask.ts'
-export { buildApprovalCard, cardToQuestionItems, PARAMS_PREVIEW_LIMIT } from './card.ts'
+export { buildApprovalCard, cardToQuestionItems, cardToQuestionPayloads, PARAMS_PREVIEW_LIMIT } from './card.ts'
 export type {
   ApprovalCard, ApprovalCardInput, CardAction, CardExternalImpact, CardFileImpact, CardImpact, CardMatchedRule,
   CardQuestionOptions, CardR3Controls, CardRollback, CardWhy,
@@ -82,8 +84,10 @@ export interface Interact {
   gradeFor(call: ToolCallLike): GradeDecision
   /** 富审批卡片构造便捷入口。 */
   buildApprovalCard(input: ApprovalCardInput): ApprovalCard
-  /** 卡片 → 官方 user-questions 载荷便捷入口。 */
+  /** 卡片 → 官方 user-questions 展示项便捷入口(UI 主问 + 可选 R3 二次确认)。 */
   cardToQuestionItems(card: ApprovalCard, options?: CardQuestionOptions): AskUserQuestionItem[]
+  /** 卡片 → rc.2 ask() 可用单问请求载荷列表(approval intent 必须单问)。 */
+  cardToQuestionPayloads(card: ApprovalCard, options?: CardQuestionOptions): { readonly questions: readonly AskUserQuestionItem[] }[]
 }
 
 export interface InteractOptions {
@@ -120,6 +124,7 @@ export function createInteract(options: InteractOptions): Interact {
     gradeFor: (call: ToolCallLike): GradeDecision => hitl.gradeFor(call),
     buildApprovalCard,
     cardToQuestionItems,
+    cardToQuestionPayloads,
   }
 }
 

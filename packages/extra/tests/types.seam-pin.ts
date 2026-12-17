@@ -4,7 +4,7 @@
  * 目的(设计文档 08 §8 风险 1,与 @eterna/governance types.seam-pin 同款纪律):
  * DSH pre-stable,本包的三个适配面要在 verify 的 tsc 阶段钉死——
  * ① egress 包装器包装的 ToolDefinition / 输出契约(ToolOutputDefinition.render
- *    返回 ContentBlock[])与已发布 0.2.2-alpha.2 类型双向兼容;
+ *    返回 ContentBlock[])与已发布 0.3.0-rc.2 类型双向兼容;
  * ② reviewer 工具门 → ctx.tools.restrict(ToolRestriction) 原生 disposer;
  * ③ reviewer persona 行配置 = @deepseek-ai/dsh-persona Config 形态;
  * ④ subagent 独立 preset 选项(SubagentStartRequest.agentPreset,spawn 专属);
@@ -121,10 +121,18 @@ export function pinToolHostSeam(
 export const pinToolRuntimeAlias: ToolRuntime = liveCtx.tools
 export const pinToolHostErrorClasses = [HostUnsupportedError, HostUnavailableError] as const
 
-/** 钉住 ⑦d:rc.2 已移除旧 environment* 成员与 ToolsService.definitions()(WP1.11 实机发现,防静默回退漂移)。 */
+/** 钉住 ⑦d:rc.2 已移除旧 environment* 成员与 ToolsService 旧激活/枚举 API(WP1.11 实机发现,防静默回退漂移)。 */
 // @ts-expect-error rc.2 removed ToolDefinition.environment
 export type RemovedToolDefinitionEnvironment = ToolDefinition['environment']
 // @ts-expect-error rc.2 removed ToolRunContext.environment
 export type RemovedToolRunContextEnvironment = ToolRunContext['environment']
 // @ts-expect-error rc.2 removed ToolsService.definitions()
 export type RemovedToolsServiceDefinitions = ToolRuntime['definitions']
+// @ts-expect-error rc.2 removed ToolsService.executable()
+export type RemovedToolsServiceExecutable = ToolRuntime['executable']
+// @ts-expect-error rc.2 removed ToolsService.schemas()
+export type RemovedToolsServiceSchemas = ToolRuntime['schemas']
+// @ts-expect-error rc.2 removed ToolsService.resolve()
+export type RemovedToolsServiceResolve = ToolRuntime['resolve']
+// @ts-expect-error rc.2 ToolRegistry.register accepts exactly one argument
+export type RemovedToolRegistryRegisterOptions = Parameters<ToolRegistry['register']>[1]

@@ -5,7 +5,7 @@
  * 起隔离档 t7-studio 宿主(隔离纪律照抄 t7-smoke.mjs:运行态全在 .eterna-home-t7,
  * 宿主一律 3108,清理只 pkill -f 'profile t7-studio' 精确模式),对 loopPrompt 的
  * 三个 AI 端点真发模型调用:
- *  1. loopPrompt/ai-status:可用性自检 ok(路由=agent-default-model→eterna-llm 行,
+ *  1. loopPrompt/ai-status:可用性自检 ok(路由=agent-default-model→llm-pi-ai provider eterna,
  *     keySource=env——凭据从 .secrets/litellm-*.txt 只读进宿主进程环境);
  *  2. loopPrompt/ai-polish:选中 preset.standard.persona(content 显式传底稿)→
  *     建议稿非空、meta 携 provider/model/latencyMs、metaPromptEntryId=
@@ -82,7 +82,6 @@ function ensureProfile() {
     name: 'dsh-profile-t7-studio',
     private: true,
     dependencies: {
-      '@eterna/llm-openai': `file:${resolve(repoRoot, 'packages/llm-openai')}`,
       '@deepseek-ai/dsh': TARGET_DSH_VERSION,
       '@deepseek-ai/dsh-base': TARGET_DSH_VERSION,
       '@deepseek-ai/dsh-web-app': TARGET_DSH_VERSION,
@@ -129,15 +128,23 @@ function buildPatch() {
   const body = lines.slice(insLine + 1).map((l) => (l.startsWith('    ') ? l.slice(4) : l))
   const head = [
     '# ps-v2 AI 冒烟 patch 层(LLM 路由 + eterna-prompt-studio 行;由 scripts/ps-v2-ai-smoke.mjs 生成)。',
-    '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
-    '      config:',
-    `        baseURL: '${litellmBase}'`,
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      eterna:',
+    '        displayName: Eterna 网关（OpenAI 兼容）',
     '        apiKeyEnv: LITELLM_API_KEY',
-    "        provider: 'eterna'",
+    '        api: openai-completions',
+    `        baseURL: '${litellmBase}'`,
+    '        compat:',
+    '          supportsStore: false',
+    '          supportsDeveloperRole: false',
+    '          maxTokensField: max_tokens',
     '        models:',
     '          - id: deepseek-flash',
+    '            name: deepseek-flash',
+    '            contextWindow: 128000',
+    '            maxTokens: 8192',
     '',
     '- id: llm-deepseek',
     '  disabled: true',
@@ -262,7 +269,7 @@ async function main() {
     const dsh = api(token)
     await dsh.connect()
 
-    // 1) 可用性自检:零模型调用;路由 = agent-default-model → eterna-llm 行。
+    // 1) 可用性自检:零模型调用;路由 = agent-default-model → llm-pi-ai provider eterna。
     const status = await dsh.call('loopPrompt/ai-status')
     check('ai-status: available=true + 路由三元组 + keySource=env',
       status.available === true

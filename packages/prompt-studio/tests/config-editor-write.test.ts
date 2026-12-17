@@ -22,7 +22,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { KvUnit } from '@deepseek-ai/dsh-storage'
-import { LoopPromptGateway } from '../src/index.ts'
+import {
+  LoopPromptGateway,
+  LOOP_PROMPT_SERVICE_ID,
+  PROMPT_STUDIO_WRITEBACK_ENV,
+  definePromptStudioPlugin,
+  resolveWriteback,
+} from '../src/index.ts'
+import type { PromptStudioPluginConfig } from '../src/index.ts'
 import { EntryPatchFile, EntryToctouError } from '../src/entry-patch.ts'
 import { applyEntryToRowConfig, resolveConfigEditor } from '../src/config-editor-write.ts'
 import type { ConfigEditorFace } from '../src/config-editor-write.ts'
@@ -253,8 +260,17 @@ describe('写链路 configEditor 通道(真实 cordis 根 Context + 桩注入)',
     await rmRetry(dir)
   })
 
-  async function makeGateway(ctx: StudioContextLike): Promise<LoopPromptGateway> {
-    const gateway = new LoopPromptGateway(ctx, { patchPath, sessionsRoot: join(dir, 'sessions'), auditFilePath: auditPath, dryRunVerify: false })
+  async function makeGateway(
+    ctx: StudioContextLike,
+    overrides: Partial<PromptStudioPluginConfig> = {},
+  ): Promise<LoopPromptGateway> {
+    const gateway = new LoopPromptGateway(ctx, {
+      patchPath,
+      sessionsRoot: join(dir, 'sessions'),
+      auditFilePath: auditPath,
+      dryRunVerify: false,
+      ...overrides,
+    })
     const backend = { kv: { open: async () => unit as unknown as KvUnit }, close: async () => undefined }
     await gateway.attachBackend(backend)
     return gateway
@@ -300,6 +316,83 @@ describe('写链路 configEditor 通道(真实 cordis 根 Context + 桩注入)',
     expect(committed?.channel).toBe('entry-patch')
     expect(String(committed?.channelNote)).toContain('configEditor 服务缺席')
     await gateway.dispose()
+  })
+
+  it('WP2.9:writeback=legacy 即使 configEditor 在场也走直写兜底 + 审计 channelNote 明示 flag', async () => {
+    const ctx = new Context()
+    const editor = fakeEditor([{ id: 'preset-standard', override: presetRowConfig(PERSONA_V1) }])
+    ctx.provide('configEditor', editor.face)
+    const gateway = await makeGateway(asStudio(ctx), { writeback: 'legacy' })
+    const next = `${PERSONA_V1}\n${RED_LINES} legacy 强制直写`
+    await twoPhaseSave(gateway, next)
+    expect(gateway.writeback).toBe('legacy')
+    expect(editor.edits).toHaveLength(0)
+    expect(readFileSync(patchPath, 'utf8')).toContain('legacy 强制直写')
+    const committed = (await auditDetails(gateway, auditPath)).find(record => record.action === 'prompt-save.committed')
+    expect(committed?.channel).toBe('entry-patch')
+    expect(String(committed?.channelNote)).toContain('promptStudio.writeback=legacy')
+    await gateway.dispose()
+  })
+
+  it('WP2.9:环境变量 ETERNA_PROMPT_STUDIO_WRITEBACK 优先于行配置;非法值 fail-closed', async () => {
+    expect(resolveWriteback(undefined, '')).toBe('config-editor')
+    expect(resolveWriteback('legacy', '')).toBe('legacy')
+    expect(resolveWriteback('legacy', 'config-editor')).toBe('config-editor')
+    expect(resolveWriteback('config-editor', 'legacy')).toBe('legacy')
+    expect(() => resolveWriteback('bogus' as never, '')).toThrow(/仅支持 legacy\|config-editor/)
+    expect(() => resolveWriteback('config-editor', 'bogus')).toThrow(PROMPT_STUDIO_WRITEBACK_ENV)
+
+    const previous = process.env[PROMPT_STUDIO_WRITEBACK_ENV]
+    process.env[PROMPT_STUDIO_WRITEBACK_ENV] = 'legacy'
+    try {
+      const ctx = new Context()
+      const editor = fakeEditor([{ id: 'preset-standard', override: presetRowConfig(PERSONA_V1) }])
+      ctx.provide('configEditor', editor.face)
+      const gateway = await makeGateway(asStudio(ctx), { writeback: 'config-editor' })
+      const next = `${PERSONA_V1}\n${RED_LINES} env legacy`
+      await twoPhaseSave(gateway, next)
+      expect(editor.edits).toHaveLength(0)
+      expect(readFileSync(patchPath, 'utf8')).toContain('env legacy')
+      const committed = (await auditDetails(gateway, auditPath)).find(record => record.action === 'prompt-save.committed')
+      expect(committed?.channel).toBe('entry-patch')
+      expect(String(committed?.channelNote)).toContain('promptStudio.writeback=legacy')
+      await gateway.dispose()
+    } finally {
+      if (previous === undefined) delete process.env.ETERNA_PROMPT_STUDIO_WRITEBACK
+      else process.env.ETERNA_PROMPT_STUDIO_WRITEBACK = previous
+    }
+
+    const previousBad = process.env.ETERNA_PROMPT_STUDIO_WRITEBACK
+    process.env.ETERNA_PROMPT_STUDIO_WRITEBACK = 'bogus'
+    try {
+      expect(() => new LoopPromptGateway(asStudio(new Context()), { patchPath, auditFilePath: auditPath }))
+        .toThrow(PROMPT_STUDIO_WRITEBACK_ENV)
+    } finally {
+      if (previousBad === undefined) delete process.env.ETERNA_PROMPT_STUDIO_WRITEBACK
+      else process.env.ETERNA_PROMPT_STUDIO_WRITEBACK = previousBad
+    }
+  })
+
+  it('WP2.9:插件 apply 第二参 rowConfig 合并进配置(rc.2 行配置接线)', async () => {
+    const ctx = new Context()
+    const disposer = definePromptStudioPlugin({
+      patchPath: join(dir, 'factory-wrong.patch.yml'),
+      sessionsRoot: join(dir, 'sessions'),
+      auditFilePath: auditPath,
+      dryRunVerify: false,
+      writeback: 'config-editor',
+    }).apply(asStudio(ctx), {
+      patchPath,
+      writeback: 'legacy',
+    })
+    try {
+      const gateway = ctx.get(LOOP_PROMPT_SERVICE_ID) as LoopPromptGateway | undefined
+      expect(gateway).toBeDefined()
+      expect(gateway?.writeback).toBe('legacy')
+      expect(gateway?.patch.path).toBe(patchPath)
+    } finally {
+      disposer()
+    }
   })
 
   it('② ctx.get(非 configEditor) 解析正常但 get(configEditor) 抛 → 同样兜底不炸', async () => {

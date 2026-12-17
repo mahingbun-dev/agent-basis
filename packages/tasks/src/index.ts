@@ -258,11 +258,13 @@ export {
 // 反射派生(sessionHostFromContext;缺席回落 stub,联合类型保持)、缺省 scope 真实现与
 // webchat 入口安装——裸挂载行即可走通 Trigger→Eval→出票→worker。
 export {
-  createTasks, defaultTasksDirOf, defineTasksPlugin, sessionHostFromContext, DEFAULT_TASKS_REALM,
-  PASS_INTERVAL_MS, StubExecutor, TASKS_PLUGIN_NAME, TASKS_SERVICE_ID,
+  assertSupportedScheduleSource, createTasks, defaultTasksDirOf, defineTasksPlugin, sessionHostFromContext,
+  DEFAULT_TASKS_REALM, OFFICIAL_SCHEDULE_BOUNDARY_REASON, PASS_INTERVAL_MS, resolveScheduleSource,
+  SCHEDULE_SOURCE_ENV, StubExecutor, TASKS_PLUGIN_NAME, TASKS_SERVICE_ID,
 } from './plugin.ts'
 export type {
-  ExecutorCall, TasksHealth, TasksOptions, TasksPluginConfig, TasksRuntime, TasksSnapshotView, TasksStats, TasksWorld,
+  ExecutorCall, ScheduleSource, TasksHealth, TasksOptions, TasksPluginConfig, TasksRuntime,
+  TasksSnapshotView, TasksStats, TasksWorld,
 } from './plugin.ts'
 // 任务设置面(2026-11-19 任务设置分区):面板/宿主面的读/roles/分块保存缝——写只经
 // saveSettingsBlock,跨层以结果 union 返回(access 路由结构映射,不 import 本包)。

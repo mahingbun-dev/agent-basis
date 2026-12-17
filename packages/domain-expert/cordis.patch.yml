@@ -77,12 +77,12 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config: {}
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096

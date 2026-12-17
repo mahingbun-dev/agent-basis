@@ -1,8 +1,10 @@
 /**
  * T2 换血防漂移(2026-11-11):admit 包装行为断言(假 connection)。
  * - mux 路径 + 合法 eterna_session → per-user Peer(principal={kind:'eterna-user',userId}),按用户缓存;
- * - mux 路径 + 无/非法 cookie → 原 admit 兜底(owner);
- * - 非 mux/非市场路径(含 unary HTTP)→ 原 admit(owner——上游 fetch 路由硬性要求 owner);
+ * - mux 路径 + 无/非法 cookie → 401(fail-closed,WP3.1 起绝不退回 owner Peer);策略面未就绪 503;
+ * - 所有 /api/* required 路径(WP3.1)→ 必须带有效产品会话(无 401),官方认证通过后交原 admit;
+ * - 裸知识库管理网关面 /api/eternaKnowledgeAdmin/* → 403(守卫路由独占);
+ * - agentPresets 一元 RPC → eterna-user Peer(与 terminal/workspaceFiles 同款换血);
  * - dispose 后 admit 还原、Peer dispose。
  *
  * T6.1 市场面 admin 门(2026-11-19)→ T6.2 读放行/写 admin(2026-11-24):同一包装对
@@ -100,24 +102,81 @@ describe('T2 换血:admit 包装', () => {
     install?.dispose()
   })
 
-  it('mux+无 cookie → 原 admit 兜底(owner);mux+非法 cookie 同', () => {
+  it('mux+无/非法产品 cookie → 401 fail-closed(不退回 owner Peer);策略面未就绪 503', () => {
     const connection = fakeConnection()
     const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
-    const noCookie = admitOf(connection)(muxReq())
-    expect(noCookie.peer).toBe('owner-peer')
-    const badCookie = admitOf(connection)(muxReq('eterna_session=garbage'))
-    expect(badCookie.peer).toBe('owner-peer')
+    expect(admitOf(connection)(muxReq()).rejection).toBe(401)
+    expect(admitOf(connection)(muxReq('eterna_session=garbage')).rejection).toBe(401)
+    expect(connection.original).not.toHaveBeenCalled()
     expect(connection.created).toHaveLength(0)
+    install?.dispose()
+
+    // 策略面未就绪:合法 cookie 也 503(fail-closed,绝不退回 owner)
+    const c2 = fakeConnection()
+    const install2 = installMuxIsolation({ store, session }, c2, () => undefined)
+    expect(admitOf(c2)(muxReq(aliceCookie)).rejection).toBe(503)
+    expect(c2.original).not.toHaveBeenCalled()
+    expect(c2.created).toHaveLength(0)
+    install2?.dispose()
+  })
+
+  it('WP3.1 无状态 cookie 逐请求对账账本:密码版本不匹配/用户已删 → 401', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    const stale = `eterna_session=${session.issue({ userId: aliceId, passwordVersion: 999 })}`
+    expect(admitOf(connection)(muxReq(stale)).rejection).toBe(401)
+    expect(admitOf(connection)(marketReq('/api/session/list', stale)).rejection).toBe(401)
+    expect(install?.authorize({ headers: { cookie: stale }, method: 'GET', url: new URL(`http://app.local${MUX_PATH}`), transport: 'upgrade' }, 'required'))
+      .toEqual({ kind: 'deny', status: 401 })
+    // 改密后旧 cookie 即刻失效(pwv 递增),新 cookie 可用
+    store.setPassword(aliceId, 'password8', 'newpassword9')
+    expect(admitOf(connection)(muxReq(aliceCookie)).rejection).toBe(401)
+    const fresh = cookieOf(aliceId)
+    expect((admitOf(connection)(muxReq(fresh)).peer as { principal: unknown }).principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+    // 删除用户后旧 cookie 失效
+    store.deleteUser(aliceId, adminId)
+    expect(admitOf(connection)(muxReq(fresh)).rejection).toBe(401)
+    expect(connection.created).toHaveLength(1)
     install?.dispose()
   })
 
-  it('非 mux/非市场/非 terminal 路径(含 unary HTTP+合法 cookie)→ 原 admit(owner,守卫路由硬性要求)', () => {
+  it('非 mux/非市场/非 terminal 的 /api 路径:合法 cookie → 原 admit(owner,守卫路由硬性要求);无 cookie 401', () => {
     const connection = fakeConnection()
     const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
     const unary = admitOf(connection)(httpReq(aliceCookie))
     expect(unary.peer).toBe('owner-peer')
+    expect(admitOf(connection)(httpReq()).rejection).toBe(401)
+    expect(admitOf(connection)(httpReq('eterna_session=garbage')).rejection).toBe(401)
     expect(connection.created).toHaveLength(0)
     install?.dispose()
+  })
+
+  it('WP3.1 裸知识库管理网关面 /api/eternaKnowledgeAdmin/* → 403(admin 也不放行);非 /api 路径不受影响', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    expect(admitOf(connection)(marketReq('/api/eternaKnowledgeAdmin/listAccounts', aliceCookie)).rejection).toBe(403)
+    expect(admitOf(connection)(marketReq('/api/eternaKnowledgeAdmin/saveDoc', adminCookie)).rejection).toBe(403)
+    expect(admitOf(connection)(marketReq('/api/eternaKnowledgeAdmin/listAccounts')).rejection).toBe(401)
+    expect(admitOf(connection)(marketReq('/api/knowledgeAdmin/listAccounts', aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(marketReq('/assets/app.js', aliceCookie)).peer).toBe('owner-peer')
+    install?.dispose()
+  })
+
+  it('WP3.1 agentPresets 一元 RPC → eterna-user Peer(无 cookie 401 / 策略未就绪 503 / 近形路径不卷入)', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    for (const method of ['list', 'read', 'select', 'composed']) {
+      const admitted = admitOf(connection)(marketReq(`/api/agentPresets/${method}`, aliceCookie))
+      expect((admitted.peer as { principal: unknown }).principal, method).toEqual({ kind: 'eterna-user', userId: aliceId })
+    }
+    expect(admitOf(connection)(marketReq('/api/agentPresets/list')).rejection).toBe(401)
+    expect(admitOf(connection)(marketReq('/api/agentPresetsX/list', aliceCookie)).peer).toBe('owner-peer')
+    expect(connection.created).toHaveLength(1)
+    install?.dispose()
+    const c2 = fakeConnection()
+    const i2 = installMuxIsolation({ store, session }, c2, () => undefined)
+    expect(admitOf(c2)(marketReq('/api/agentPresets/list', aliceCookie)).rejection).toBe(503)
+    i2?.dispose()
   })
 
   it('TERM-004 终端一元路径 → eterna-user Peer(与 mux 同用户缓存;无 cookie 401)', () => {
@@ -296,8 +355,8 @@ describe('T2 换血:admit 包装', () => {
     const install = installMuxIsolation({ store, session }, connection, () => box.service)
     expect(install?.wrapped).toBe(true)
     expect(install?.muxActive).toBe(false)
-    // 过渡态:mux 维持原 admit(owner);市场门已生效
-    expect(admitOf(connection)(muxReq(aliceCookie)).peer).toBe('owner-peer')
+    // 过渡态:策略面未就绪时 mux fail-closed 503(绝不退回 owner);市场门已生效
+    expect(admitOf(connection)(muxReq(aliceCookie)).rejection).toBe(503)
     expect(admitOf(connection)(marketReq('/api/pluginManager/installBundle', aliceCookie)).rejection).toBe(403)
     // 服务晚挂载 → retryPolicy 补注册,换血即刻生效
     const disposePolicy = vi.fn()
@@ -318,19 +377,37 @@ describe('T2 换血:admit 包装', () => {
       transport,
     })
 
-    it('非管理路径/anonymous 返回 undefined 且不触碰原 admit;管理路径先经原 admit 且传 href', () => {
+    it('非 /api 路径与 anonymous 返回 undefined 且不触碰原 admit;/api required 先经原 admit 且传 href', () => {
       const connection = fakeConnection()
       const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
       expect(install).toBeDefined()
-      expect(install?.authorize(authorizeReq('/api/session/list', aliceCookie), 'required')).toBeUndefined()
+      expect(install?.authorize(authorizeReq('/index.html', aliceCookie), 'required')).toBeUndefined()
+      expect(install?.authorize(authorizeReq('/assets/app.js', aliceCookie), 'required')).toBeUndefined()
       expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'anonymous')).toBeUndefined()
+      expect(install?.authorize(authorizeReq('/api/session/list', aliceCookie), 'anonymous')).toBeUndefined()
       expect(connection.original).not.toHaveBeenCalled()
 
-      expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')).toMatchObject({ kind: 'allow' })
+      // /api/* required + 合法产品会话 → 官方认证 owner Peer(guard 路由/上游 unary 同现有语义)
+      expect(install?.authorize(authorizeReq('/api/session/list', aliceCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
       expect(connection.original).toHaveBeenCalledTimes(1)
       const facts = connection.original.mock.calls[0]?.[0] as { url?: unknown; transport?: unknown }
-      expect(facts.url).toBe(`http://app.local${MUX_PATH}`)
-      expect(facts.transport).toBe('upgrade')
+      expect(facts.url).toBe('http://app.local/api/session/list')
+      // 无/非法产品会话 → 401(官方 cookie 单独不足以访问 API)
+      expect(install?.authorize(authorizeReq('/api/session/list'), 'required')).toEqual({ kind: 'deny', status: 401 })
+      expect(install?.authorize(authorizeReq('/api/session/list', 'eterna_session=garbage'), 'required'))
+        .toEqual({ kind: 'deny', status: 401 })
+      // bare knowledge admin 403;agentPresets 换血
+      expect(install?.authorize(authorizeReq('/api/eternaKnowledgeAdmin/listAccounts', adminCookie), 'required'))
+        .toEqual({ kind: 'deny', status: 403 })
+      expect(install?.authorize(authorizeReq('/api/eternaKnowledgeAdmin/listAccounts'), 'required'))
+        .toEqual({ kind: 'deny', status: 401 })
+      const preset = install?.authorize(authorizeReq('/api/agentPresets/list', aliceCookie), 'required')
+      expect(preset).toMatchObject({ kind: 'allow' })
+      expect((preset as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+      expect(install?.authorize(authorizeReq('/api/agentPresets/list'), 'required')).toEqual({ kind: 'deny', status: 401 })
+      // 请求未带产品会话时不建 per-user Peer
+      expect(connection.created).toHaveLength(1)
       install?.dispose()
     })
 
@@ -349,25 +426,24 @@ describe('T2 换血:admit 包装', () => {
       install?.dispose()
     })
 
-    it('mux:官方认证 + 合法产品 cookie → per-user Peer;无/非法产品 cookie 维持官方 owner Peer', () => {
+    it('WP3.1 mux:官方认证 + 合法产品 cookie → per-user Peer;无/非法产品 cookie 401 fail-closed(不退回 owner)', () => {
       const connection = fakeConnection()
       const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
       const swapped = install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')
       expect(swapped).toMatchObject({ kind: 'allow' })
       expect((swapped as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: aliceId })
-      const noCookie = install?.authorize(authorizeReq(MUX_PATH), 'required')
-      expect(noCookie).toEqual({ kind: 'allow', peer: 'owner-peer' })
-      const badCookie = install?.authorize(authorizeReq(MUX_PATH, 'eterna_session=garbage'), 'required')
-      expect(badCookie).toEqual({ kind: 'allow', peer: 'owner-peer' })
+      expect(install?.authorize(authorizeReq(MUX_PATH), 'required')).toEqual({ kind: 'deny', status: 401 })
+      expect(install?.authorize(authorizeReq(MUX_PATH, 'eterna_session=garbage'), 'required'))
+        .toEqual({ kind: 'deny', status: 401 })
       expect(connection.created).toHaveLength(1)
       install?.dispose()
     })
 
-    it('mux:策略面未就绪时维持官方 owner Peer(不越权换血);官方认证仍必过', () => {
+    it('WP3.1 mux:策略面未就绪时 503 fail-closed(绝不退回 owner);官方认证拒绝仍先映射', () => {
       const connection = fakeConnection()
       const install = installMuxIsolation({ store, session }, connection, () => undefined)
       expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required'))
-        .toEqual({ kind: 'allow', peer: 'owner-peer' })
+        .toEqual({ kind: 'deny', status: 503 })
       connection.original.mockReturnValueOnce({ rejection: 401 })
       expect(install?.authorize(authorizeReq(MUX_PATH, aliceCookie), 'required')).toEqual({ kind: 'deny', status: 401 })
       expect(connection.created).toHaveLength(0)

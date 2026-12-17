@@ -61,7 +61,7 @@ export interface ModelCaller {
 /**
  * DSH llm seam 适配器:消费 ctx.llm.catalog 路由 + stream 的最小面。
  * 形态对齐 deepseek-harness packages/llm/llm(src/index.ts LlmRuntime.stream +
- * src/types.ts GenerateOptions/StreamChunk,0.2.2-alpha.2):
+ * src/types.ts GenerateOptions/StreamChunk,0.3.0-rc.2):
  * - 请求:{ provider, model, messages, system?, temperature?, maxTokens? };
  * - 流:聚合 text-delta.text 直到 finish;error/aborted finish → reject。
  */
@@ -78,7 +78,7 @@ export interface DshLlmLike {
 
 /**
  * chunk 消费面:text-delta 聚合文本;finish.reason 取官方 FinishReason 的结构形态
- * (判别联合,kind 判别;0.2.2-alpha.2 packages/llm/llm/src/types.ts:163-172)。
+ * (判别联合,kind 判别;0.3.0-rc.2 packages/llm/llm/src/types.ts:163-172)。
  */
 export type DshChunkLike =
   | { readonly type: 'text-delta'; readonly text: string }

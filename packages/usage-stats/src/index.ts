@@ -6,7 +6,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { aggregate, type UsageAggregates, type OwnershipLedger } from './aggregate.ts'
+import { aggregate, aggregateFromOfficial, type UsageAggregates, type OwnershipLedger } from './aggregate.ts'
+import { resolveSessionSource } from './session-source.ts'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -44,10 +45,17 @@ export class EternaUsageStatsGateway extends TypertRemoteService {
     this.deps = deps
   }
 
-  /** 全量聚合(带进程内缓存;调用方轮询频率低,增量=mtime 面已足够)。 */
-  private build(): UsageAggregates {
+  /**
+   * 全量聚合(带进程内缓存;调用方轮询频率低,增量=mtime 面已足够)。
+   * WP2.7:经 ctx.sessionQuery 官方数据源读取;服务缺席或显式
+   * ETERNA_SESSION_SOURCE=legacy 时回退旧盘面直读(同口径折叠)。
+   */
+  private async build(): Promise<UsageAggregates> {
     if (this.cache !== null && Date.now() - this.cache.builtAt < 60_000) return this.cache.aggregates
-    const aggregates = aggregate(this.deps.sessionsRoot, this.deps.ledger)
+    const source = resolveSessionSource(this.ctx)
+    const aggregates = source.mode === 'official' && source.query !== undefined
+      ? await aggregateFromOfficial(source.query, this.deps.ledger)
+      : aggregate(this.deps.sessionsRoot, this.deps.ledger)
     this.cache = { aggregates, builtAt: Date.now() }
     // 派生缓存落盘(DSH_HOME 语义;目录不存在则跳过持久化)
     if (this.deps.cacheDir !== undefined) {
@@ -60,28 +68,31 @@ export class EternaUsageStatsGateway extends TypertRemoteService {
   }
 
   /** admin 账号 id 集(启动时由 access 插件种子;经 userRole 判定)。 */
-  stats(): Promise<unknown> {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
-    const aggregates = this.build()
+  async stats(): Promise<unknown> {
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
+    const aggregates = await this.build()
     if (principal?.kind === 'eterna-user' && typeof principal.userId === 'number') {
       const role = this.deps.userRole(principal.userId)
       const account = this.deps.ledger.accountOf(principal.userId)
       if (role === 'admin') {
-        return Promise.resolve({ scope: 'global', aggregates })
+        return { scope: 'global', aggregates }
       }
       const empty = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0, sessions: 0 }
       const mine = account !== undefined ? aggregates.byAccount[account] : undefined
       const mineView = mine ?? empty
       const byAccountView = account !== undefined ? { [account]: mineView } : {}
-      return Promise.resolve({
+      return {
         scope: 'self',
         account: account ?? null,
         aggregates: { ...aggregates, total: mineView, byAccount: byAccountView },
-      })
+      }
     }
     // owner/本地流(panel 老链)——全局视图
-    return Promise.resolve({ scope: 'global', aggregates })
+    return { scope: 'global', aggregates }
   }
 }
 

@@ -7,13 +7,15 @@
  * 2. 预设服务不达宿主树——宿主注入 'compaction' 恒 pending(boot 日志
  *    `waiting for service: compaction` 实证),引擎实例跨不过 realm。
  * 因此本端点不持有引擎,改走**文件桥**(DSH_HOME 语义,多租户铁律合规):
- * - 引擎侧(basic,组内):压力评估前按 mtime 热应用 overrides 文件,并把生效
- *   配置落 state 文件——见 basic/index.ts `_applyOverridesFromFile/_persistStateFile`;
+ * - 引擎侧(engine 适配层,组内):压力评估前按 mtime 热应用 overrides 文件,并把生效
+ *   配置落 state 文件——见 engine/index.ts `refreshOverridesFromFile/persistStateFile`;
  * - 本端点:state() 读 state 文件(生效真值)+ overrides 文件;updateConfig 用
- *   包内纯函数 resolveConfig 对「基线+存量覆盖+本次输入」整体校验,通过才落
+ *   与官方逐项同源的本地 resolveConfig 镜像对「基线+存量覆盖+本次输入」整体校验,通过才落
  *   overrides 文件,引擎下一次压力评估即热生效。
- * - 统计:扫描 $DSH_HOME/sessions/**\/session.v4.jsonl.zstd 的 compaction/summary|prune
- *   事件(与 packages/usage-stats/src/aggregate.ts 同套多帧 zstd 解码算法),60s 缓存。
+ * - 统计:WP2.7 默认经官方 ctx.sessionQuery(listSessions/readSession)扫描
+ *   compaction/summary|prune|end 等事件;服务缺席或 ETERNA_SESSION_SOURCE=legacy
+ *   时回退扫描 $DSH_HOME/sessions/**\/session.v4.jsonl.zstd(多帧 zstd 解码算法),
+ *   两条路径共用同一事件折叠口径,60s 缓存。
  *   2026-11-13 C9(22 号 §4)扩展:invalidSummaryCount(compaction/end.error 带
  *   `invalid-summary:` 前缀,C3 约定)、stalePruneCount/staleSavedTokens(L2 占位符
  *   与相邻 shadow-price 事件配对)、rapidRefillCount/lastRapidRefillAt(C7,state
@@ -30,8 +32,9 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
-import { resolveConfig } from './basic/config.ts'
+import { resolveOfficialConfig as resolveConfig } from './engine/config.ts'
 import { STALE_PRUNE_MARKER } from './stale/config.ts'
+import { resolveSessionSource, type OfficialSessionQueryLike } from './session-source.ts'
 
 export const ETERNA_COMPACTION_SERVICE_ID = 'eternaCompaction'
 
@@ -238,20 +241,80 @@ function isStalePlaceholder(event: ScannedEvent): boolean {
   return block?.type === 'text' && block.text === STALE_PRUNE_MARKER
 }
 
+interface CompactionScanState {
+  stats: CompactionEventStats
+  lastTime: number
+  lastPrune: PendingShadowPrune | null
+  lastLineWasPrune: boolean
+}
+
+function createScanState(): CompactionScanState {
+  return {
+    stats: {
+      summaryCount: 0, pruneCount: 0, shadowedTokenCount: 0, lastCompactedAt: null,
+      invalidSummaryCount: 0, stalePruneCount: 0, staleSavedTokens: 0,
+    },
+    lastTime: 0, lastPrune: null, lastLineWasPrune: false,
+  }
+}
+
+function resetSessionScanState(state: CompactionScanState): void {
+  state.lastPrune = null
+  state.lastLineWasPrune = false
+}
+
 /**
- * 同一遍 zstd 扫描统计全部压缩观测面。stale 配对规则:stale 落盘时
+ * 单事件扫描(盘面行与官方事件数组共用同一口径)。stale 配对规则:stale 落盘时
  * shadow-price 事件与占位符替换同步相邻(dsh append 串行),且替换的
  * surfaceOp.startSeq 必须落在该 prune 的 shadowedSeqs 内——两条件同时成立才
  * 计入,防止工具原文恰好回显占位符文案的误配;日志无 surfaceOp 字段时退化为
  * 仅相邻性判定。
  */
+function applyScannedEvent(state: CompactionScanState, event: ScannedEvent): void {
+  const stats = state.stats
+  if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
+    const shadowed = event.data?.shadowedTokenCount
+    if (event.type === 'compaction/summary') {
+      stats.summaryCount += 1
+      state.lastLineWasPrune = false
+    } else {
+      stats.pruneCount += 1
+      state.lastPrune = {
+        shadowedTokenCount: typeof shadowed === 'number' ? shadowed : 0,
+        shadowedSeqs: Array.isArray(event.data?.shadowedSeqs) ? event.data.shadowedSeqs as number[] : [],
+      }
+      state.lastLineWasPrune = true
+    }
+    stats.shadowedTokenCount += typeof shadowed === 'number' ? shadowed : 0
+    if (typeof event.time === 'number' && event.time > state.lastTime) state.lastTime = event.time
+    return
+  }
+  if (event.type === 'compaction/end') {
+    if (typeof event.data?.error === 'string' && event.data.error.includes('invalid-summary:')) {
+      stats.invalidSummaryCount += 1
+    }
+    state.lastLineWasPrune = false
+    return
+  }
+  if (event.type === 'tool/result' && isStalePlaceholder(event) && state.lastPrune !== null && state.lastLineWasPrune) {
+    const startSeq = event.surfaceOp?.startSeq
+    if (typeof startSeq !== 'number' || state.lastPrune.shadowedSeqs.includes(startSeq)) {
+      stats.stalePruneCount += 1
+      stats.staleSavedTokens += state.lastPrune.shadowedTokenCount
+    }
+  }
+  state.lastLineWasPrune = false
+}
+
+function finalizeScanState(state: CompactionScanState): CompactionEventStats {
+  state.stats.lastCompactedAt = state.lastTime > 0 ? new Date(state.lastTime).toISOString() : null
+  return state.stats
+}
+
+/** 旧数据源:同一遍 zstd 扫描统计全部压缩观测面(legacy 回退/校验期)。 */
 export function scanCompactionStats(sessionsRoot: string): CompactionEventStats {
   if (statsCache !== null && Date.now() - statsCache.builtAt < 60_000) return statsCache.stats
-  const stats: CompactionEventStats = {
-    summaryCount: 0, pruneCount: 0, shadowedTokenCount: 0, lastCompactedAt: null,
-    invalidSummaryCount: 0, stalePruneCount: 0, staleSavedTokens: 0,
-  }
-  let lastTime = 0
+  const state = createScanState()
   for (const file of collectSessionFiles(sessionsRoot)) {
     let text: string
     try {
@@ -259,14 +322,13 @@ export function scanCompactionStats(sessionsRoot: string): CompactionEventStats 
     } catch {
       continue
     }
-    let lastPrune: PendingShadowPrune | null = null
-    let lastLineWasPrune = false
+    resetSessionScanState(state)
     for (const line of text.split('\n')) {
       // 快路径:只解析 compaction/* 与可能携带 stale 占位符的行(占位符文案
       // 无 JSON 转义字符,逐字出现在行内)。
       const isCompactionLine = line.includes('compaction/')
       if (!isCompactionLine && !line.includes(STALE_PRUNE_MARKER)) {
-        lastLineWasPrune = false
+        state.lastLineWasPrune = false
         continue
       }
       let event: ScannedEvent
@@ -275,43 +337,78 @@ export function scanCompactionStats(sessionsRoot: string): CompactionEventStats 
       } catch {
         continue
       }
-      if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
-        const shadowed = event.data?.shadowedTokenCount
-        if (event.type === 'compaction/summary') {
-          stats.summaryCount += 1
-          lastLineWasPrune = false
-        } else {
-          stats.pruneCount += 1
-          lastPrune = {
-            shadowedTokenCount: typeof shadowed === 'number' ? shadowed : 0,
-            shadowedSeqs: Array.isArray(event.data?.shadowedSeqs) ? event.data.shadowedSeqs as number[] : [],
-          }
-          lastLineWasPrune = true
-        }
-        stats.shadowedTokenCount += typeof shadowed === 'number' ? shadowed : 0
-        if (typeof event.time === 'number' && event.time > lastTime) lastTime = event.time
-        continue
-      }
-      if (event.type === 'compaction/end') {
-        if (typeof event.data?.error === 'string' && event.data.error.includes('invalid-summary:')) {
-          stats.invalidSummaryCount += 1
-        }
-        lastLineWasPrune = false
-        continue
-      }
-      if (event.type === 'tool/result' && isStalePlaceholder(event) && lastPrune !== null && lastLineWasPrune) {
-        const startSeq = event.surfaceOp?.startSeq
-        if (typeof startSeq !== 'number' || lastPrune.shadowedSeqs.includes(startSeq)) {
-          stats.stalePruneCount += 1
-          stats.staleSavedTokens += lastPrune.shadowedTokenCount
-        }
-      }
-      lastLineWasPrune = false
+      applyScannedEvent(state, event)
     }
   }
-  stats.lastCompactedAt = lastTime > 0 ? new Date(lastTime).toISOString() : null
+  const stats = finalizeScanState(state)
   statsCache = { builtAt: Date.now(), stats }
   return stats
+}
+
+let officialStatsCache: StatsCache | null = null
+
+/** WP2.7 官方数据源:经 ctx.sessionQuery 逐会话读事件,共用同一扫描折叠与 60s 缓存。 */
+export async function scanCompactionStatsFromOfficial(
+  query: OfficialSessionQueryLike,
+): Promise<CompactionEventStats> {
+  if (officialStatsCache !== null && Date.now() - officialStatsCache.builtAt < 60_000) {
+    return officialStatsCache.stats
+  }
+  const state = createScanState()
+  let records: readonly { readonly header: { readonly id: string } }[]
+  try {
+    records = await query.listSessions()
+  } catch {
+    records = []
+  }
+  for (const record of records) {
+    const sessionId = record.header.id
+    if (typeof sessionId !== 'string' || sessionId === '') continue
+    resetSessionScanState(state)
+    let events: readonly unknown[]
+    try {
+      const snapshot = await query.readSession(sessionId)
+      events = Array.isArray(snapshot.events) ? snapshot.events : []
+    } catch {
+      continue
+    }
+    for (const raw of events) {
+      if (typeof raw !== 'object' || raw === null) {
+        state.lastLineWasPrune = false
+        continue
+      }
+      applyScannedEvent(state, raw)
+    }
+  }
+  const stats = finalizeScanState(state)
+  officialStatsCache = { builtAt: Date.now(), stats }
+  return stats
+}
+
+function checkpointOf(event: ScannedEvent, session: string): RecentCheckpoint | null {
+  if (event.type !== 'compaction/summary') return null
+  const shadowed = event.data?.shadowedTokenCount
+  const blocks = Array.isArray(event.data?.summary) ? event.data.summary as Array<{ type?: string; text?: string }> : []
+  const summaryText = blocks
+    .map(block => typeof block.text === 'string' ? block.text : '')
+    .join('\n')
+    .slice(0, 400)
+  const provider = event.data?.provider
+  const model = event.data?.model
+  return {
+    at: typeof event.time === 'number' ? event.time : null,
+    session,
+    shadowedTokenCount: typeof shadowed === 'number' ? shadowed : 0,
+    provider: typeof provider === 'string' ? provider : '',
+    model: typeof model === 'string' ? model : '',
+    summary: summaryText,
+  }
+}
+
+function sortAndLimitCheckpoints(rows: RecentCheckpoint[], limit: number): RecentCheckpoint[] {
+  return rows
+    .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+    .slice(0, limit)
 }
 
 /**
@@ -337,33 +434,48 @@ export function scanRecentCheckpoints(sessionsRoot: string, limit = 8): RecentCh
       } catch {
         continue
       }
-      if (event.type !== 'compaction/summary') continue
-      const shadowed = event.data?.shadowedTokenCount
-      const blocks = Array.isArray(event.data?.summary) ? event.data.summary as Array<{ type?: string; text?: string }> : []
-      const summaryText = blocks
-        .map(block => typeof block.text === 'string' ? block.text : '')
-        .join('\n')
-        .slice(0, 400)
-      const provider = event.data?.provider
-      const model = event.data?.model
-      rows.push({
-        at: typeof event.time === 'number' ? event.time : null,
-        session,
-        shadowedTokenCount: typeof shadowed === 'number' ? shadowed : 0,
-        provider: typeof provider === 'string' ? provider : '',
-        model: typeof model === 'string' ? model : '',
-        summary: summaryText,
-      })
+      const row = checkpointOf(event, session)
+      if (row !== null) rows.push(row)
     }
   }
-  return rows
-    .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
-    .slice(0, limit)
+  return sortAndLimitCheckpoints(rows, limit)
+}
+
+/** WP2.7 官方数据源最近压缩 checkpoint(与旧扫描同口径,不共享 stats 缓存)。 */
+export async function scanRecentCheckpointsFromOfficial(
+  query: OfficialSessionQueryLike,
+  limit = 8,
+): Promise<RecentCheckpoint[]> {
+  const rows: RecentCheckpoint[] = []
+  let records: readonly { readonly header: { readonly id: string } }[]
+  try {
+    records = await query.listSessions()
+  } catch {
+    return []
+  }
+  for (const record of records) {
+    const sessionId = record.header.id
+    if (typeof sessionId !== 'string' || sessionId === '') continue
+    let events: readonly unknown[]
+    try {
+      const snapshot = await query.readSession(sessionId)
+      events = Array.isArray(snapshot.events) ? snapshot.events : []
+    } catch {
+      continue
+    }
+    for (const raw of events) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const row = checkpointOf(raw, sessionId)
+      if (row !== null) rows.push(row)
+    }
+  }
+  return sortAndLimitCheckpoints(rows, limit)
 }
 
 /** 缓存失效(测试与写入路径共用;updateConfig 后统计随之重扫)。 */
 export function resetStatsCache(): void {
   statsCache = null
+  officialStatsCache = null
 }
 
 // ── 文件桥(state=引擎落的生效真值;overrides=设置分区覆盖键) ──
@@ -482,19 +594,30 @@ export class EternaCompactionGateway extends TypertRemoteService {
    * - eterna-user principal(流通道)→ 查 access store 必须是 admin。
    */
   private adminAllowed(): boolean {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return true
     const reflect = this.ctx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }
     const store = reflect.reflect?.get('eternaAccessStore', false) as AccessStoreView | undefined
     return store?.getUserById(principal.userId)?.role === 'admin'
   }
 
-  state(): CompactionStateView | CompactionStateError {
+  /**
+   * 压缩观测状态(WP2.7:官方 sessionQuery 优先,服务缺席/legacy 回退旧盘面扫描)。
+   * 方法改为 async 以容纳官方 readSession;SRC Remote 支持异步返回。
+   */
+  async state(): Promise<CompactionStateView | CompactionStateError> {
     if (!this.adminAllowed()) {
       return { ok: false, code: 'forbidden', message: '需要管理员权限' }
     }
     const config = readEffectiveConfig()
+    const source = resolveSessionSource(this.ctx)
+    const eventStats = source.mode === 'official' && source.query !== undefined
+      ? await scanCompactionStatsFromOfficial(source.query)
+      : scanCompactionStats(this.deps.sessionsRoot)
     return {
       ok: true,
       viewer: 'admin',
@@ -509,12 +632,12 @@ export class EternaCompactionGateway extends TypertRemoteService {
         summarization: readSummarizationTarget(),
       },
       // C9:事件扫描统计与 state 文件熔断计数合并汇出。
-      stats: { ...scanCompactionStats(this.deps.sessionsRoot), ...readRapidRefillStats() },
+      stats: { ...eventStats, ...readRapidRefillStats() },
     }
   }
 
   /** 最近压缩 checkpoint 列表(M-C4 视图;管理员可见,压缩可审计的产品面)。 */
-  recentCheckpoints(payload: unknown): CompactionCheckpointsView | CompactionCheckpointsError {
+  async recentCheckpoints(payload: unknown): Promise<CompactionCheckpointsView | CompactionCheckpointsError> {
     if (!this.adminAllowed()) {
       return { ok: false, code: 'forbidden', message: '需要管理员权限' }
     }
@@ -523,10 +646,14 @@ export class EternaCompactionGateway extends TypertRemoteService {
     const limit = typeof rawLimit === 'number' && Number.isInteger(rawLimit) && rawLimit > 0 && rawLimit <= 50
       ? rawLimit
       : 8
-    return { ok: true, checkpoints: scanRecentCheckpoints(this.deps.sessionsRoot, limit) }
+    const source = resolveSessionSource(this.ctx)
+    const checkpoints = source.mode === 'official' && source.query !== undefined
+      ? await scanRecentCheckpointsFromOfficial(source.query, limit)
+      : scanRecentCheckpoints(this.deps.sessionsRoot, limit)
+    return { ok: true, checkpoints }
   }
 
-  updateConfig(payload: unknown): CompactionStateView | CompactionStateError {
+  async updateConfig(payload: unknown): Promise<CompactionStateView | CompactionStateError> {
     if (!this.adminAllowed()) {
       return { ok: false, code: 'forbidden', message: '需要管理员权限' }
     }

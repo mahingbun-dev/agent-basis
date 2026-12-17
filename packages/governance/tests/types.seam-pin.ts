@@ -3,19 +3,20 @@
  *
  * 目的(设计文档 08 §8 风险 1):DSH 处于 pre-stable,所有 L1 插件的适配面要在 CI 里
  * 用接口冒烟测试钉住。本文件用**已发布的 @deepseek-ai/dsh-*(与 deepseek-harness 同为
- * 0.2.2-alpha.2)类型**断言:治理包的最小接口与官方 seam 双向兼容——DSH 升级破坏
+ * 0.3.0-rc.2)类型**断言:治理包的最小接口与官方 seam 双向兼容——DSH 升级破坏
  * seam 形态时,`pnpm --filter @eterna/governance run verify` 的 tsc 阶段即失败。
  *
- * 依据(deepseek-harness,只读):
+ * 依据(deepseek-harness 0.3.0-rc.2,只读):
  * - packages/core/tools/src/events.ts:18(tools/pre-execute waterfall 签名)
- * - packages/core/tools/src/contracts.ts:357-363(PreToolDecision)、180-219(ToolExecution)
- * - packages/core/agent/src/runtime-types.ts:417(agent/turn-stopping)、206-208(live Agent.cancel)
- * - packages/core/session/src/types.ts:504-518(SessionEvent 事件包)
+ * - packages/core/tools/src/contracts.ts:481-492(PreToolDecision:allow/deny/cancel/ask+displayReason)、
+ *   311-323(ToolExecution.definition)
+ * - packages/core/agent/src/runtime-types.ts:418(agent/turn-stopping)、213(live Agent.cancel)
+ * - packages/core/session/src/types.ts:498-512(SessionEvent 事件包)
  */
 import type { Events } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ToolExecution, ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { AuditProjector, BudgetGuard, MemoryAuditSink, RuleEngine } from '../src/index.ts'
 
 declare const liveAgent: Agent
@@ -71,3 +72,37 @@ export const pinSessionEventFeed: readonly number[] = sessionEvents.map((event) 
 
 /** 钉住 ④:预算截断守卫可装配为 pre-execute(或 ctx.tools.guard 邻接)处的工具闸。 */
 export const pinBudgetGuardOnToolExec: PreToolDecision = budget.preExecuteGuard(toolExec)
+
+/**
+ * 钉住 ⑤(rc.2 PreToolDecision 扩展):上游新增 cancel 分支与 ask.displayReason
+ * (本地化提示文本)。治理包当前只用 allow/deny/ask(reason),仍须可赋值给官方
+ * 判别联合——上游删改这些成员时 tsc 即失败。
+ */
+export const pinPreToolDecisionCancel: PreToolDecision = { kind: 'cancel' }
+export const pinPreToolDecisionAskDisplayReason: PreToolDecision = {
+  kind: 'ask',
+  reason: '需要审批',
+  displayReason: { en: 'Approval required', zh: '需要审批' },
+}
+
+/**
+ * 钉住 ⑥(rc.2 ToolExecution.definition):pre-execute 阶段按本次调用可见定义
+ * 判定工具是否已知(上游 tools/pre-execute 升级指南:以 exec.definition 取代
+ * 全局 ctx.tools.get(exec.name))。定义可选——未解析到可见定义 / 调用声明了不同
+ * 定义时缺席,治理层须回退到旧探针且保持 fail-closed。
+ */
+export function pinExecutionDefinition(toolExecInput: ToolExecution): ToolExecution['definition'] {
+  return toolExecInput.definition
+}
+
+/** 钉住 ⑦(rc.2 移除项,防静默回退漂移):ToolsService 的旧激活/解析/枚举 API 与二参 register。 */
+// @ts-expect-error rc.2 removed ToolsService.resolve()
+export type RemovedToolsServiceResolve = ToolRuntime['resolve']
+// @ts-expect-error rc.2 removed ToolsService.executable()
+export type RemovedToolsServiceExecutable = ToolRuntime['executable']
+// @ts-expect-error rc.2 removed ToolsService.definitions()
+export type RemovedToolsServiceDefinitions = ToolRuntime['definitions']
+// @ts-expect-error rc.2 removed ToolsService.schemas()
+export type RemovedToolsServiceSchemas = ToolRuntime['schemas']
+// @ts-expect-error rc.2 register(tool) accepts exactly one argument
+export type RemovedToolsServiceRegisterOptions = Parameters<ToolRuntime['register']>[1]

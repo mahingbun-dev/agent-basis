@@ -3,25 +3,31 @@
  *
  * 目的(设计文档 08 §8 风险 1:DSH pre-stable,所有 L1 插件的适配面要在 CI 里用接口
  * 冒烟测试钉住):本文件用**已发布的 @deepseek-ai/dsh-user-questions / dsh-user-approval /
- * dsh-permission-presets / dsh-sandbox(均与 deepseek-harness 同为 0.2.2-alpha.2)类型**断言
+ * dsh-permission-presets / dsh-sandbox(均与 deepseek-harness 同为 0.3.0-rc.2)类型**断言
  * interact 包的产物与官方 seam 双向兼容——DSH 升级破坏 seam 形态时,
  * `pnpm --filter @eterna/interact run verify` 的 tsc 阶段即失败。
  *
- * 依据(deepseek-harness,只读):
+ * 依据(deepseek-harness 0.3.0-rc.2,只读):
  * - packages/interaction/user-questions/src/types.ts(AskUserQuestionItem/Intent approval 分支、
- *   AskUserQuestionRequestEvent、'user-questions/request' waterfall)
- * - packages/interaction/user-approval/src/types.ts(ApprovalOutcome、'approval/request' waterfall)
+ *   detail、AskUserQuestionRequestEvent/wait、'user-questions/request' waterfall)
+ * - packages/interaction/user-questions/src/index.ts(UserQuestionError 错误码、
+ *   approval intent 的 ask() 校验:单 question / detail 必填 / 选项与 label 严格对齐)
+ * - packages/interaction/user-approval/src/{types,index}.ts(ApprovalOutcome、ApprovalPolicy
+ *   'ask'|'never'、ApprovalRequestEvent.displayReason、'approval/request' waterfall)
  * - packages/interaction/permission-presets(PresetSpec、presets/defaultPreset 配置、保留名 custom/auto)
- * - packages/sandbox/sandbox/src/index.ts:30(SandboxMode = 'read-only'|'workspace-write'|'danger-full-access')
+ * - packages/sandbox/sandbox/src/index.ts(SandboxMode = 'read-only'|'workspace-write'|'danger-full-access')
  */
 import type { Events } from '@deepseek-ai/cordis'
-import { validateDraft } from '../src/index.ts'
-import type { ApprovalSignalBus, PermissionPresetArtifact, TurnQuestionMerger } from '../src/index.ts'
+import { cardToQuestionPayloads, validateDraft, validateQuestionPayload } from '../src/index.ts'
+import type { ApprovalCard, ApprovalSignalBus, PermissionPresetArtifact, TurnQuestionMerger } from '../src/index.ts'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
+import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
+import { APPROVAL_POLICIES } from '@deepseek-ai/dsh-user-approval'
+import type { ApprovalOutcome, ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import type { ApprovalRequestEvent } from '@deepseek-ai/dsh-user-approval/types'
 import type { PresetSpec } from '@deepseek-ai/dsh-permission-presets'
 import type {
-  AskUserQuestionAnswer, AskUserQuestionItem,
+  AskUserQuestionAnswer, AskUserQuestionIntent, AskUserQuestionItem,
 } from '@deepseek-ai/dsh-user-questions'
 import type { AskUserQuestionRequestEvent } from '@deepseek-ai/dsh-user-questions/types'
 
@@ -32,6 +38,7 @@ import type {} from '@deepseek-ai/dsh-user-approval'
 declare const merger: TurnQuestionMerger
 declare const bus: ApprovalSignalBus
 declare const artifact: PermissionPresetArtifact
+declare const card: ApprovalCard
 
 /**
  * 钉住 ①:合并器产出的卡即官方 ask_user_question 工具调用载荷——
@@ -83,4 +90,40 @@ export const pinSandboxVocabulary: readonly SandboxMode[] = ['read-only', 'works
 /** 钉住 ⑤:官方答案形态(AskUserQuestionAnswer)可被组合层原样回传,本包不改答案协议。 */
 export function pinAnswerPassthrough(answer: AskUserQuestionAnswer): AskUserQuestionAnswer {
   return answer
+}
+
+/**
+ * 钉住 ⑥(rc.2 approval intent 载荷):审批卡转官方请求必须切成单 question 载荷
+ * 且 detail 恒在场——rc.2 ask() 对 approval intent 校验 questions.length===1、
+ * detail!==undefined、无 wait/multiSelect、选项与 label 数一致;违反即抛
+ * UserQuestionError(BAD_INTENT)。本包 validateQuestionPayload 对官方请求同规则
+ * 复检(fail-closed)。
+ */
+export function pinCardPayloadsAreOfficial(): readonly AskUserQuestionRequestEvent[] {
+  return cardToQuestionPayloads(card).map(payload => ({ questions: [...payload.questions] }))
+}
+
+/** 钉住 ⑥b:官方请求(含 approval intent/wait 等可选字段)可被本包载荷校验器消费。 */
+export function pinOfficialRequestRevalidates(request: AskUserQuestionRequestEvent): void {
+  validateQuestionPayload(request)
+}
+
+/** 钉住 ⑥c:官方提问意图与请求字段在 rc.2 仍可达。 */
+export const pinIntentKind: AskUserQuestionIntent['kind'] = 'approval'
+export function pinOfficialQuestionDetail(request: AskUserQuestionRequestEvent): string | undefined {
+  return request.questions[0]?.detail
+}
+export function pinOfficialRequestWait(request: AskUserQuestionRequestEvent): AskUserQuestionRequestEvent['wait'] {
+  return request.wait
+}
+
+/** 钉住 ⑦(rc.2 user-approval):ApprovalPolicy 仅 ask|never;ApprovalRequestEvent 可带 displayReason。 */
+export const pinApprovalPolicies: readonly ApprovalPolicy[] = APPROVAL_POLICIES
+export function pinApprovalDisplayReason(req: ApprovalRequestEvent): ApprovalRequestEvent['displayReason'] {
+  return req.displayReason
+}
+
+/** 钉住 ⑧(rc.2 UserQuestionError):官方错误类由包根导出,便于组合层按 name/code 判别。 */
+export function pinUserQuestionError(): UserQuestionError {
+  return new UserQuestionError('审批意图不合法', 'BAD_INTENT')
 }

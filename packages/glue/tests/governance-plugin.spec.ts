@@ -156,6 +156,20 @@ default: ask
     addDownstream(harness)
     expect((await harness.dispatchPreExecute({ name: 'b=bash' })).kind).toBe('ask')
   })
+
+  it('rc.2 作用域工具经 exec.definition 识别 → 不因全局 get 查无此名而误 deny', async () => {
+    const { harness } = await mountGovernance()
+    // 作用域工具(AgentToolRegistry/include 提供)不在无 scope 的全局 get 视图里。
+    harness.provide('tools', { get: () => undefined })
+    addDownstream(harness)
+    const decision = await harness.dispatchPreExecute({
+      name: 'pay',
+      arguments: { action: 'payment' },
+      definition: { name: 'pay', output: { schema: { type: 'string' }, render: () => [] } },
+    })
+    expect(decision.kind).toBe('ask')
+    if (decision.kind === 'ask') expect(decision.reason).toContain('ask-money')
+  })
 })
 
 describe('governance 插件:决策审计直投(组合层桥接)', () => {

@@ -33,6 +33,8 @@
  *     --json artifacts/rc5/p5/testbed/mcp-personal/report.json
  *   --full       追加限额用例（会临时写 9 条，结束后清理）
  *   --restart    追加 MCPP-023（docker restart 测试容器）
+ *   --local      MCPP-007 直连本地已启动的 127.0.0.1:<http-port> HTTP 夹具（不要求 docker exec）
+ *   --log-file <path>  用该日志文件替代 docker logs 做 MCPP-012 明文泄漏检查
  *
  * 只读接口优先；写操作只落在测试容器/E1 数据根，结束后清理本轮创建的条目。
  * 凭据只从 0600 账号文件读入内存，不打印；证据不含明文密钥。
@@ -58,10 +60,10 @@ import {
   shape,
 } from './rc5-test-client.mjs'
 
-const args = parseArgs(process.argv.slice(2), { ...defaultPaths(), full: false, restart: false, keep: false })
+const args = parseArgs(process.argv.slice(2), { ...defaultPaths(), full: false, restart: false, keep: false, local: false })
 const BASE = String(args.base)
-const ACCOUNTS_FILE = String(args.accountsFile)
-const DATA_ROOT = String(args.dataRoot)
+const ACCOUNTS_FILE = String(args['accounts-file'] ?? args.accountsFile)
+const DATA_ROOT = String(args['data-root'] ?? args.dataRoot)
 const CONTAINER = String(args.container)
 const HTTP_PORT = Number.parseInt(String(args['http-port'] ?? '8765'), 10)
 const OUT = args.json === undefined ? undefined : String(args.json)
@@ -70,7 +72,13 @@ const report = new Report({ suite: 'MCPP', env: { base: BASE, container: CONTAIN
 
 const accounts = loadAccounts(ACCOUNTS_FILE)
 // /api/* 面需要上游 dsh-auth cookie（浏览器三步换票）；eterna_session 只解决租户身份。
-const bootToken = typeof args['boot-token'] === 'string' ? args['boot-token'] : bootTokenFromContainer(CONTAINER)
+// boot token 只进内存：优先 --boot-token，其次本地隔离实例用环境变量 DSH_BOOT_TOKEN（不进 argv），最后容器日志。
+const envBootToken = process.env.DSH_BOOT_TOKEN
+const bootToken = typeof args['boot-token'] === 'string'
+  ? args['boot-token']
+  : typeof envBootToken === 'string' && envBootToken !== ''
+    ? envBootToken
+    : bootTokenFromContainer(CONTAINER)
 const dshCookie = await bootstrapDshSession(BASE, bootToken)
 const created = { a: [], b: [], c: [] }
 
@@ -273,18 +281,29 @@ await report.run('RC5-MCPP-007', 'P0', '本地 HTTP MCP 新建并 probe 成功',
   if (!existsSync(join(DATA_ROOT, 'access', 'users.db'))) {
     return { status: STATUS.SKIP, detail: 'data-root 不可见，无法确认容器内夹具；--data-root 必须指向 E1 实例根' }
   }
-  const start = docker(['exec', '-d', CONTAINER, 'node', '/fixtures/mcp-http-server.mjs', '--port', String(HTTP_PORT)])
-  if (start.status !== 0) {
-    return { status: STATUS.SKIP, detail: `容器内 HTTP 夹具启动失败（/fixtures 未挂载？）: ${(start.stderr ?? '').slice(0, 160)}` }
-  }
-  // 等待监听（最多 3s）
+  const local = args.local === true || args.local === 'true'
   let up = false
-  for (let i = 0; i < 15; i++) {
-    const health = docker(['exec', CONTAINER, 'node', '-e', `fetch('http://127.0.0.1:${HTTP_PORT}/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))`])
-    if (health.status === 0) { up = true; break }
-    await new Promise(resolve => setTimeout(resolve, 200))
+  if (local) {
+    // 本地隔离实例模式：夹具由调用方在 127.0.0.1:<HTTP_PORT> 启动；等待监听（最多 3s）
+    for (let i = 0; i < 15; i++) {
+      const ok = await fetch(`http://127.0.0.1:${HTTP_PORT}/health`).then(r => r.ok).catch(() => false)
+      if (ok) { up = true; break }
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    if (!up) return { status: STATUS.SKIP, detail: '--local: 本地 HTTP 夹具未监听（先启动 tests/fixtures/mcp-http-server.mjs --port）' }
+  } else {
+    const start = docker(['exec', '-d', CONTAINER, 'node', '/fixtures/mcp-http-server.mjs', '--port', String(HTTP_PORT)])
+    if (start.status !== 0) {
+      return { status: STATUS.SKIP, detail: `容器内 HTTP 夹具启动失败（/fixtures 未挂载？）: ${(start.stderr ?? '').slice(0, 160)}` }
+    }
+    // 等待监听（最多 3s）
+    for (let i = 0; i < 15; i++) {
+      const health = docker(['exec', CONTAINER, 'node', '-e', `fetch('http://127.0.0.1:${HTTP_PORT}/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))`])
+      if (health.status === 0) { up = true; break }
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    if (!up) return { status: STATUS.SKIP, detail: '容器内 HTTP 夹具未监听（检查 node 与 /fixtures）' }
   }
-  if (!up) return { status: STATUS.SKIP, detail: '容器内 HTTP 夹具未监听（检查 node 与 /fixtures）' }
   const result = await upsert(AUTH.b, { name: 'http-b', transport: 'streamable-http', url: `http://127.0.0.1:${HTTP_PORT}/mcp` })
   if (result.ok !== true) return { status: STATUS.FAIL, detail: `upsert: ${shape(result.error)}` }
   const row = result.value?.item
@@ -344,8 +363,14 @@ await report.run('RC5-MCPP-012', 'P0', 'header secret 以 AES-GCM 密文落库�
       // 目录或不可读文件忽略
     }
   }
-  const logs = docker(['logs', CONTAINER], { timeoutMs: 120_000 })
-  const plaintextInLogs = (logs.stdout ?? '').includes(secretValue) || (logs.stderr ?? '').includes(secretValue)
+  let logText
+  if (typeof args['log-file'] === 'string') {
+    logText = readFileSync(args['log-file'], 'utf8')
+  } else {
+    const logs = docker(['logs', CONTAINER], { timeoutMs: 120_000 })
+    logText = `${logs.stdout ?? ''}\n${logs.stderr ?? ''}`
+  }
+  const plaintextInLogs = logText.includes(secretValue)
   const pass = plaintextInDb === 'ciphertext-only' && plaintextInFiles === 0 && !plaintextInLogs
   return {
     status: pass ? STATUS.PASS : STATUS.FAIL,

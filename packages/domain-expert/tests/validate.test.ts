@@ -126,7 +126,68 @@ description: 合法描述
     ]
     writeManifest(dir, manifest)
     const result = validatePackDir(dir)
-    expect(result.issues.some(issue => issue.code === 'PACK007' && issue.message.includes('明文凭据'))).toBe(true)
+    expect(result.issues.some(issue => issue.code === 'PACK007' && issue.message.includes('明文凭据') && issue.message.includes('个人 MCP'))).toBe(true)
+  })
+
+  it('免凭据 MCP 行通过校验', () => {
+    const dir = scaffold(tempRoot())
+    const manifest = readManifest(dir)
+    const preset = presetOf(manifest)
+    preset.plugins = [
+      ...(preset.plugins as unknown[]),
+      {
+        id: 'demo-mcp',
+        name: '@deepseek-ai/dsh-mcp-client',
+        config: {
+          serverName: 'demo',
+          transport: 'streamable-http',
+          url: 'https://mcp.example.com/mcp',
+          failOnStartupError: false,
+        },
+      },
+    ]
+    writeManifest(dir, manifest)
+    expect(validatePackDir(dir).ok).toBe(true)
+  })
+
+  it('MCP 凭据模板 / expandTemplates / oauth → PACK007(rc.2 全局凭据越权)', () => {
+    for (const config of [
+      {
+        serverName: 'erp',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: 'Bearer ${credential:ERP_TOKEN}' },
+      },
+      {
+        serverName: 'erp',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        expandTemplates: true,
+      },
+      {
+        serverName: 'erp',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        oauth: { credentialKey: 'mcp-client/erp' },
+      },
+      {
+        serverName: 'erp',
+        transport: 'stdio',
+        command: 'npx',
+        args: ['-y', '${secret:ERP_TOKEN}'],
+      },
+    ]) {
+      const dir = scaffold(tempRoot())
+      const manifest = readManifest(dir)
+      const preset = presetOf(manifest)
+      preset.plugins = [
+        ...(preset.plugins as unknown[]),
+        { id: 'erp-mcp', name: '@deepseek-ai/dsh-mcp-client', config },
+      ]
+      writeManifest(dir, manifest)
+      const result = validatePackDir(dir)
+      expect(result.issues.some(issue => issue.code === 'PACK007' && issue.message.includes('个人 MCP'))).toBe(true)
+    }
   })
 
   it('dsh.client / dsh.bundle → PACK003', () => {

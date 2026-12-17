@@ -5,14 +5,14 @@
  * executor 依赖的四类宿主事件与 sessions 面 seam 钉住本文件——DSH 升级破坏 seam 形态时,
  * `pnpm --filter @eterna/tasks run verify` 的 tsc 阶段即失败。
  *
- * 依据(本仓 node_modules 实测,catalog 均为 0.2.2-alpha.2):
- * - @deepseek-ai/dsh-agent lib/types/runtime-types.d.ts:279/304/437——'agent/status' /
+ * 依据(本仓 node_modules 实测, 0.3.0-rc.2):
+ * - @deepseek-ai/dsh-agent lib/types/runtime-types.d.ts——'agent/status' /
  *   'agent/inbox/claimed' / 'agent/error' 对 cordis Events 的 augmentation。
- * - @deepseek-ai/dsh-session lib/types/index.d.ts:63——'session/event' augmentation;
+ * - @deepseek-ai/dsh-session lib/types/index.d.ts——'session/event' augmentation;
  *   Session / SessionStore 类(worker session ensure/prompt/relay 的宿主对象面,35 号 A22)。
  *
- * 注:35 号 A0-2/A14 仍须对本仓 DSH 0.2.2-rc.1 宿主做全量 seam 复核与事件订阅对齐
- * (B9 版本差);本文件先钉已发布类型面上确定存在的四类事件与 sessions 面形状。
+ * 注:阶段 2 已在 WP2.10 按 0.3.0-rc.2 宿主复核事件订阅与 session 面形状;
+ * 本文件钉已发布类型面上确定存在的四类事件与 sessions 面形状。
  */
 import type { Events } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry, Inbox } from '@deepseek-ai/dsh-agent'

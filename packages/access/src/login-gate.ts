@@ -48,6 +48,12 @@ export interface LoginGateHost {
   onRequest(listener: LoginGateListener): (() => void) | undefined
   /** rc.2 `connection.admit(request)`:来源信任 + 官方凭据认证(容忍异常宿主返回空值)。 */
   admit(request: IncomingMessage): LoginGateAdmission | null | undefined
+  /**
+   * WP3.1(2026-12-17):产品会话校验(eterna_session 签名 + pwv + 用户存在)。
+   * 官方 dsh-auth cookie 仅证明宿主 owner 凭据;未登录产品账号时索引页也应跳
+   * /login(否则会先渲染无 API 权限的空壳)。缺席=旧行为(只做官方门禁,兼容单测)。
+   */
+  hasProductSession?(request: IncomingMessage): boolean
 }
 
 /** 解析请求目标;非法 URL 按非索引处理(交上游 400/404)。 */
@@ -96,6 +102,21 @@ export function installLoginGate(host: LoginGateHost | undefined): (() => void) 
     }
     if (admission !== null && admission !== undefined) {
       if ('peer' in admission) {
+        // WP3.1:官方凭据已认证但无有效产品会话(例如登出后旧 dsh-auth cookie 仍在)
+        // → 同样 302 /login,不放行产品壳;产品登录后再经官方 launch-token 桥接换新 cookie。
+        if (typeof host.hasProductSession === 'function') {
+          let productValid = false
+          try {
+            productValid = host.hasProductSession(request)
+          } catch {
+            productValid = false
+          }
+          if (!productValid) {
+            response.writeHead(302, { location: LOGIN_GATE_LOCATION, 'cache-control': 'no-store' })
+            response.end()
+            return
+          }
+        }
         await next()
         return
       }

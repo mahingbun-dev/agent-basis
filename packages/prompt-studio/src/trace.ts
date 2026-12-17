@@ -1,11 +1,13 @@
 /**
  * 循环轨迹投影(T7.4 正式管线;端点 loopPrompt/trace 与 snapshot.trace.recent 的
- * 数据面,管线标识仍为 'v0-disk-log'——数据源是磁盘会话日志)。
+ * 数据面,管线标识仍为 'v0-disk-log'——数据源是会话日志)。
  *
- * 数据源:DSH 会话持久化日志 session.v4.jsonl.zstd(多帧 zstd 容器;帧扫描/解码
- * 算法对齐 packages/panel/src/session-logs.ts 与 persistence-jsonl 公开解码路径,
- * 另加「窗口从帧中间开始」的魔数重同步——尾部读取防御必需)。事件形态以官方
- * SessionEventMap 为准(本仓库实测 0.2.2-rc.1):
+ * WP2.7 数据源:运行时默认经官方 `ctx.sessionQuery`(listSessions/readSession)
+ * 取完整校验后的事件并转为同一 JSONL 行流投影;旧磁盘直读
+ * session.v4.jsonl.zstd(多帧 zstd 容器;帧扫描/解码算法对齐
+ * packages/panel/src/session-logs.ts 与 persistence-jsonl 公开解码路径,另加
+ * 「窗口从帧中间开始」的魔数重同步)仅在 sessionQuery 缺席或显式
+ * ETERNA_SESSION_SOURCE=legacy 时回退。事件形态以官方 SessionEventMap 为准:
  *   - turn/start{turn} / turn/end{turn,reason{kind}}        (dsh-session types)
  *   - step/start{turn,step} / step/end{turn,step}            (一次模型调用 + 它请求的工具)
  *   - tool/call{turn,step,callId,name,arguments(原始 JSON 串)}
@@ -52,6 +54,10 @@ import type {
   TraceRepeatGroup, TraceSessionCard, TraceStep, TraceTokenBuckets,
   TraceToolStat, TraceTurn, TraceTurnTime,
 } from './types.ts'
+import {
+  officialEventsToJsonLines, projectAreaOf,
+  type OfficialSessionRecordLike, type OfficialSessionQueryLike,
+} from './session-source.ts'
 
 /** 列表默认条数(计划书 §4:最近 20 条会话)。 */
 export const TRACE_SESSION_LIMIT_DEFAULT = 20
@@ -1044,4 +1050,89 @@ export function readSessionTrace(
     return projectSessionTrace(log.sessionId, text.split('\n'))
   }
   return null
+}
+
+/** 官方数据源列表读选项(limit 缺省 20;filter 在 readSession 前按会话 id 过滤)。 */
+export interface OfficialTraceListOptions extends TraceReadOptions {
+  readonly filter?: (sessionId: string) => boolean
+}
+
+/**
+ * WP2.7 官方列表:ctx.sessionQuery listSessions + readSession 投影为会话卡。
+ * - 顺序:官方缺省 newest-first(header.createdAt desc;无文件 mtime 字段);
+ * - 官方 readSession 返回完整 replay 校验后事件(不受旧 8MB 尾部字节窗截断;
+ *   maxLogBytes 仅旧直读回退使用),单会话读失败按旧容错口径跳过;
+ * - area 由 header.cwd 按官方 projectKey 同算法还原;title/turns/usage 折叠同旧口径。
+ */
+export async function listTraceSessionsFromOfficial(
+  query: OfficialSessionQueryLike,
+  limit = TRACE_SESSION_LIMIT_DEFAULT,
+  opts: OfficialTraceListOptions = {},
+): Promise<readonly TraceSessionCard[]> {
+  let records: readonly OfficialSessionRecordLike[]
+  try {
+    records = await query.listSessions()
+  } catch {
+    return []
+  }
+  const cards: TraceSessionCard[] = []
+  for (const record of records) {
+    if (cards.length >= limit) break
+    const sessionId = record.header.id
+    if (typeof sessionId !== 'string' || sessionId === '') continue
+    if (opts.filter !== undefined && !opts.filter(sessionId)) continue
+    let events: readonly unknown[]
+    let header = record.header
+    try {
+      const snapshot = await query.readSession(sessionId)
+      events = Array.isArray(snapshot.events) ? snapshot.events : []
+      if (snapshot.session !== undefined) header = snapshot.session
+    } catch {
+      continue
+    }
+    const lines = officialEventsToJsonLines(header, events).split('\n')
+    const fold = foldSessionCard(lines)
+    cards.push({
+      sessionId,
+      area: projectAreaOf(header.cwd),
+      title: fold.title,
+      turns: fold.turns,
+      inputTokens: fold.inputTokens,
+      outputTokens: fold.outputTokens,
+      cacheReadTokens: fold.cacheReadTokens,
+      lastAt: fold.lastAt > 0 ? new Date(fold.lastAt).toISOString() : '',
+    })
+  }
+  return cards
+}
+
+/**
+ * WP2.7 官方详情:按 id(兼容无 `session-` 前缀输入,与旧口径一致)取完整事件流
+ * 投影轮次树;会话缺席/读取校验失败返回 null(轮询容错口径不抛错)。
+ */
+export async function readSessionTraceFromOfficial(
+  query: OfficialSessionQueryLike,
+  sessionId: string,
+  _opts: TraceReadOptions = {},
+): Promise<SessionTrace | null> {
+  let records: readonly OfficialSessionRecordLike[]
+  try {
+    records = await query.listSessions()
+  } catch {
+    return null
+  }
+  const matched = records.find(record =>
+    record.header.id === sessionId || record.header.id === `session-${sessionId}`)
+  if (matched === undefined) return null
+  let events: readonly unknown[]
+  let header = matched.header
+  try {
+    const snapshot = await query.readSession(matched.header.id)
+    events = Array.isArray(snapshot.events) ? snapshot.events : []
+    if (snapshot.session !== undefined) header = snapshot.session
+  } catch {
+    return null
+  }
+  const lines = officialEventsToJsonLines(header, events).split('\n')
+  return projectSessionTrace(matched.header.id, lines)
 }

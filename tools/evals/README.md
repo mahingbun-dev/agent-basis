@@ -3,7 +3,7 @@
 > T4 交付物(设计文档 08 §3-4 / 12 §8.1:承载方式 **B'** 独立 CLI,不进 agent 进程,避免污染被测会话)。
 > golden case 规范对齐 ai-evo(12 §8.3:S 文件约定,字段对齐 ai-evo);会话事件形态对齐 DSH
 > `SessionEvent`(deepseek-harness packages/core/session/src/types.ts:504-518),seam 由
-> `tests/types.seam-pin.ts` 用已发布 `@deepseek-ai/dsh-* 0.2.2-alpha.2` 类型编译期钉住。
+> `tests/types.seam-pin.ts` 用已发布 `@deepseek-ai/dsh-* 0.3.0-rc.2` 类型编译期钉住。
 
 ## 目录约定(pack)
 

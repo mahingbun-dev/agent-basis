@@ -5,7 +5,7 @@
  *  ① conversation.createDrafts 注册草稿附件(图片/文件后台上传即启动);
  *  ② inputActions.addAttachments 把草稿 id 挂进当前输入草稿(附件栏显示、
  *     发送时随消息提交——与上游「+」菜单"文件"命令/粘贴/拖拽的最终状态同源)。
- * 预览/上传进度/失败重试全部由上游 ui-attachment 附件栏接管,本按钮不自建上传态。
+ * 上传、草稿进度/失败重试与图片预览全部由上游 ui-attachment 附件栏接管,本按钮不自建上传或预览态。
  * 可见性门与上游 InputBar 同源:useAccess('fileUploads/upload')(租户策略
  * SESSION_UNARY_ACTIONS,T1 修复)为 false 时禁用;composer 锁定时禁用。
  */

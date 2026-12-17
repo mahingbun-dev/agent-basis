@@ -16,6 +16,7 @@
  * (同名族里只有 flash/pro/5.5 可用),种子表标注 available:false 保留目录条目,
  * 避免用户选了才发现不可用;设置分区可随时改回可用。
  */
+import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import {
   DEFAULT_CATALOG,
   resolveCatalog,
@@ -173,6 +174,8 @@ export async function generateImages(
   const response = await deps.fetch(url, {
     method: 'POST',
     headers: {
+      // rc.2 LlmAdapter 契约:每个 provider HTTP 请求必须携带 attributionHeaders()(产品归属 UA)。
+      ...attributionHeaders(),
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
     },

@@ -11,6 +11,7 @@
   },
   "scripts": {
     "verify": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && node scripts/check-profile-sync.mjs && pnpm -r --if-present run verify",
+    "verify:upgrade-gate": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && node scripts/check-profile-sync.mjs && pnpm -r --if-present --filter '!@eterna/cache-guard' run verify",
     "lint": "oxlint .",
     "lint:ui": "node scripts/lint-ui-tokens.mjs",
     "lint:css": "node scripts/lint-css-structure.mjs",

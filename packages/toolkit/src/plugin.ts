@@ -1,6 +1,6 @@
 /**
- * @eterna/toolkit dsh 插件入口(L1 插件定位:29 §4 落点行「新 L1 插件,与 llm-openai/
- * llm-doctor 同族」;36 号 §3 K1.1 包骨架行、§2.2 src/ 门面装配)。
+ * @eterna/toolkit dsh 插件入口(L1 插件定位:29 §4 落点行「新 L1 插件,与 llm-doctor
+ * 同族」;36 号 §3 K1.1 包骨架行、§2.2 src/ 门面装配)。
  *
  * 装配位:构造部署级 Toolkit 门面并 provide('toolkit')(cordis §3.0-1:服务名 = ctx
  * 属性名,provide('toolkit') → ctx.toolkit;audit 插件同款)。门面三件:

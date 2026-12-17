@@ -15,8 +15,11 @@
  *   5. 深浅两主题 × 1440/900/390 三视口:无横向溢出、无页面异常。
  *
  * 用法:
- *   node scripts/verify-plugin-details.mjs --token <token> [--base http://127.0.0.1:3237]
+ *   DSH_BOOT_TOKEN=<token> ETERNA_ACCESS_ADMIN_USER=<admin> ETERNA_ACCESS_ADMIN_PASSWORD=<pw> \
+ *     node scripts/verify-plugin-details.mjs [--base http://127.0.0.1:3237]
  *        [--out gui-test-screenshots/plugin-details]
+ *   --token 仍兼容(不推荐:launch token 会进 argv);本地隔离实例优先用环境变量 DSH_BOOT_TOKEN,
+ *   管理员凭据同样可用环境变量传入。仓库根按脚本位置推导,输出相对仓库根解析。
  *
  * 依赖:playwright-core(复用 packages/browser-relay 已装)+ 仓库内置 CfT Chromium。
  * 导航配方与 scripts/release-shots.mjs 同源:先关版本说明弹层(它会吞第一次点击),
@@ -24,16 +27,17 @@
  */
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const REPO = '/Users/sunny/code/agent-basis'
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
 const argOf = (name, fallback) => {
   const i = argv.indexOf(name)
   return i >= 0 ? argv[i + 1] : fallback
 }
 const BASE = argOf('--base', 'http://127.0.0.1:3237')
-const TOKEN = argOf('--token', '')
+const TOKEN = argOf('--token', process.env.DSH_BOOT_TOKEN ?? '')
 const USER = argOf('--user', process.env.ETERNA_ACCESS_ADMIN_USER ?? '')
 const PASSWORD = argOf('--password', process.env.ETERNA_ACCESS_ADMIN_PASSWORD ?? '')
 const OUT = join(REPO, argOf('--out', 'gui-test-screenshots/plugin-details'))

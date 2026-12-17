@@ -185,13 +185,15 @@ export function definePresencePlugin(config: PresenceConfig = {}) {
     // 工具不注册、systemPrompt 纪律段不挂),而日志只有一行 warning,极易漏看。
     // 列在这里的服务都是「有则用、无则降级」(读取点各自判 undefined)。
     inject: ['tools', 'systemPrompt', 'agents', 'subagents', 'sessionQuery', 'sessionController'],
-    apply(ctx: Context): () => void {
+    apply(ctx: Context, rowConfig?: PresenceConfig): () => void {
       const log = hostLogger(ctx)
       const disposers: Array<() => void> = []
+      // 行配置(rc.2 插件 apply 第二参)覆写工厂缺省;环境变量在 resolveConfig 内再优先。
+      const effective: PresenceConfig = { ...config, ...(rowConfig ?? {}) }
 
       let assembly: PresenceAssembly
       try {
-        assembly = assemblePresence(ctx, { config })
+        assembly = assemblePresence(ctx, { config: effective })
       } catch (error) {
         // 装配失败只降级:会话不该因为协作面起不来而不可用。
         log?.warn?.(`[eterna-presence] 服务装配失败,会话协作不可用:${errorText(error)}`)
@@ -232,7 +234,7 @@ export function definePresencePlugin(config: PresenceConfig = {}) {
       try {
         const systemPrompt = (ctx as unknown as { readonly systemPrompt?: SystemPromptFace }).systemPrompt
         if (systemPrompt !== undefined && typeof systemPrompt.section === 'function') {
-          disposers.push(systemPrompt.section(createPresenceSection(resolveConfig(config))))
+          disposers.push(systemPrompt.section(createPresenceSection(resolveConfig(effective))))
         }
       } catch (error) {
         log?.warn?.(`[eterna-presence] 纪律段注册失败:${errorText(error)}`)

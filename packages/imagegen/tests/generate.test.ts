@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import {
   DEFAULT_IMAGE_MODEL, IMAGE_MODELS, ImageGenError, buildRequestBody, extractUrls,
   generateImages, normalizeInput,
@@ -164,6 +165,8 @@ describe('generateImages', () => {
     await generateImages(normalizeInput({ prompt: 'x' }), deps)
     expect(headers['Authorization']).toBe('Bearer sk-test')
     expect(headers['x-api-key']).toBeUndefined()
+    // rc.2 LlmAdapter 契约:provider 请求必须带 attributionHeaders()。
+    expect(headers['user-agent']).toBe(attributionHeaders()['user-agent'])
   })
 
   it('HTTP 400 + 错误体:透出上游 code', async () => {

@@ -28,6 +28,9 @@ ARG DEBIAN_MIRROR=
 FROM node:24-bookworm-slim AS build
 # 把全局 ARG 带进本阶段作用域(ARG 在 FROM 前声明,阶段内须重新 ARG 才可见)。
 ARG DEBIAN_MIRROR
+# 可复现构建(WP4.2):配合 buildx `--output ...,rewrite-timestamp=true` 与
+# `--build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)` 使用;缺省 0。
+ARG SOURCE_DATE_EPOCH=0
 RUN corepack enable
 WORKDIR /repo
 COPY . .
@@ -47,7 +50,7 @@ RUN node -e 'const [maj, min, pat] = process.versions.node.split(".").map(Number
 # 保留下来的只是「按包的显式构建命令」本身(与 pnpm 自检无关)。
 # zip：companion 扩展分发包打包需要（仅 build 阶段，runtime 不带）
 # build:client=dsh 客户端半边 bundle（access/panel/brand/knowledge-admin 等）；build=各包产物
-# （browser-relay relay+mcp dist、extension-companion dist+zip、llm-openai tsc、
+# （browser-relay relay+mcp dist、extension-companion dist+zip、
 #   knowledge-admin 额外 tsc 仅留排查用 dist/——包 exports["."] 指 ./src/index.ts，
 #   Node 24 type-stripping 直读，不需要 dist 也能装载；客户端半边由 build-client 产出 lib/client.js）
 # knowledge-admin host 产物(2026-11-19 融合后不再是装载条件):exports["."] 指
@@ -85,8 +88,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     retry pnpm install --frozen-lockfile; \
     sh -c 'for d in /repo/packages/*/; do if [ -f "$d/scripts/build-client.mjs" ]; then (cd "$d" && node scripts/build-client.mjs); fi; done'; \
     sh -c 'cd /repo/packages/browser-relay && node build.mjs && cd /repo/packages/extension-companion && node build.mjs'; \
-    sh -c 'cd /repo/packages/llm-openai && ./node_modules/.bin/tsc -p tsconfig.build.json'; \
-    sh -c 'cd /repo/packages/knowledge-admin && ./node_modules/.bin/tsc -p tsconfig.build.json'
+    sh -c 'cd /repo/packages/knowledge-admin && ./node_modules/.bin/tsc -p tsconfig.build.json'; \
+    STAMP=$(( ${SOURCE_DATE_EPOCH:-0} * 1000 )); \
+    sed -i -E "s/\"lastValidatedTimestamp\": [0-9]+/\"lastValidatedTimestamp\": ${STAMP}/" /repo/node_modules/.pnpm-workspace-state-v1.json; \
+    PRUNED_AT="$(LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH:-0}" '+%a, %d %b %Y %H:%M:%S GMT')"; \
+    sed -i -E "s/\"prunedAt\": \"[^\"]*\"/\"prunedAt\": \"${PRUNED_AT}\"/" /repo/node_modules/.modules.yaml; \
+    grep -q "\"prunedAt\": \"${PRUNED_AT}\"" /repo/node_modules/.modules.yaml || { echo "[build] FATAL .modules.yaml prunedAt 归一化失败"; exit 1; }; \
+    find /repo/packages/extension-companion/dist -exec touch -h -d @315532800 {} +; \
+    rm -f /repo/packages/extension-companion/eterna-companion.zip; \
+    (cd /repo/packages/extension-companion/dist && find . -type f -printf '%P\n' | LC_ALL=C sort | TZ=UTC zip -X -q ../eterna-companion.zip -@)
 
 FROM node:24-bookworm-slim
 # dsh 内核版本唯一事实源(运行阶段):下方全局安装与构建期版本探针共用此 ARG 默认值;
@@ -94,6 +104,7 @@ FROM node:24-bookworm-slim
 # 与 build 阶段同一换源逃生口(ARG 作用域按阶段隔离,须重新声明)。
 ARG DSH_VERSION=0.3.0-rc.2
 ARG DEBIAN_MIRROR
+ARG SOURCE_DATE_EPOCH=0
 # python3/make/g++:npm 全局装 dsh 时 koffi/node-pty 等原生依赖 node-gyp 需要
 # git(2026-11-19):插件市场 git 源安装(plugin-manager→pnpm→git)与一键发布
 # (submit_plugin_to_market)都依赖 git CLI——此前镜像缺 git,发现页装 git 源
@@ -144,10 +155,15 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       python3 make g++ curl git ca-certificates \
       fontconfig fonts-noto-cjk fonts-liberation fonts-dejavu-core \
       python3-pip python3-docx python3-openpyxl; \
-    retry pip3 install --break-system-packages --retries 10 --timeout 60 "python-pptx==1.0.2"; \
+    retry pip3 install --no-compile --break-system-packages --retries 10 --timeout 60 "python-pptx==1.0.2"; \
     retry npm i -g --fetch-retries=5 --fetch-retry-maxtimeout=120000 @deepseek-ai/dsh@${DSH_VERSION}; \
     corepack enable; \
-    retry corepack prepare pnpm@11.7.0 --activate
+    retry corepack prepare pnpm@11.7.0 --activate; \
+    STAMP_EPOCH="${SOURCE_DATE_EPOCH:-0}"; \
+    find /usr/share/fonts /usr/share/fontconfig -exec touch -h -d "@${STAMP_EPOCH}" {} + 2>/dev/null || true; \
+    fc-cache -f >/dev/null 2>&1 || true; \
+    rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/apt/eipp.log.xz /var/log/dpkg.log /var/log/alternatives.log /var/log/fontconfig.log /var/cache/ldconfig/aux-cache; \
+    rm -rf /tmp/node-compile-cache
 
 # ── 构建期探针(T37/T40/T41/T48 的镜像内断言前置)────────────────────────────
 # 全部 fail-closed:任一不满足即构建失败,不让带病镜像出闸。
@@ -164,7 +180,7 @@ RUN set -eu; \
     test -d "$DSH_PKG/node_modules/@deepseek-ai/dsh-acp-app" || { echo "[build] FATAL dsh-acp-app 缺失(ACP profile 不可 boot)"; exit 1; }; \
     node -e 'const root = process.argv[1]; const kernel = require(root + "/package.json").version; const mcp = require(root + "/node_modules/@deepseek-ai/dsh-mcp-client/package.json").version; if (kernel !== mcp) { console.error("[build] FATAL mcp-client " + mcp + " != dsh " + kernel); process.exit(1); } console.log("[build] mcp-client " + mcp + " == dsh " + kernel)' "$DSH_PKG"; \
     command -v flock >/dev/null || { echo "[build] FATAL flock 缺失(entrypoint 渲染锁)"; exit 1; }; \
-    python3 -c 'import docx, openpyxl, pptx; print("[build] python-docx/openpyxl/python-pptx OK")'; \
+    PYTHONDONTWRITEBYTECODE=1 python3 -c 'import docx, openpyxl, pptx; print("[build] python-docx/openpyxl/python-pptx OK")'; \
     fc-list | grep -qi 'Noto Sans CJK' || { echo "[build] FATAL Noto Sans CJK 字体缺失"; exit 1; }; \
     fc-list | grep -qi 'Liberation' || { echo "[build] FATAL Liberation 字体缺失"; exit 1; }; \
     fc-list | grep -qi 'DejaVu' || { echo "[build] FATAL DejaVu 字体缺失"; exit 1; }; \

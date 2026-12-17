@@ -381,6 +381,21 @@ describe('access 路由核心', () => {
     expect(auditEvents.some(e => e.kind === 'access.logout')).toBe(true)
   })
 
+  it('WP3.1 登出同时清除官方 dsh-auth-* cookie(仅名字匹配 43 字符,不误删其它 cookie)', () => {
+    const official = `dsh-auth-${'A'.repeat(43)}`
+    const lookalike = 'dsh-auth-short'
+    const out = handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/logout',
+      cookie: `${adminCookie}; ${official}=signed-value; ${lookalike}=v; other=x`,
+    }))
+    const setCookies = out.headers.filter(([n]) => n === 'set-cookie').map(([, v]) => v)
+    expect(setCookies).toHaveLength(2)
+    expect(setCookies[0]).toContain('eterna_session=')
+    expect(setCookies[1]).toContain(`${official}=;`)
+    expect(setCookies[1]).toContain('Max-Age=0')
+    expect(setCookies.some(v => v.includes(lookalike))).toBe(false)
+  })
+
   it('页面门禁:匿名 /login 出登录页(no-store 响应头);/account 302 回应用;其余独立页 404', () => {
     const login = handleAccessRequest(deps, req({ pathname: '/login' }))
     expect(login.status).toBe(200)

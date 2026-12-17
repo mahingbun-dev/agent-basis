@@ -8,10 +8,9 @@
  * - 静默步(压力未达)不进连击——步距拉开后再次触发不熔断(零误报钉死);
  * - 手动 compactNow 与模型切换压缩路径不受熔断限制;auto=false 全跳过。
  *
- * 触发语义(以代码为准的钉死):连击只在"压力真实过阈值"时累计(判定点在
- * compactPressure 过阈值处,refillBreaker 仅 pre-step 路径传 true);熔断步上
- * compactPressure 仍被进入但零压缩工作(pruner/选区/摘要全不执行,surface 不变)。
- * "每 pre-step 递增"的步距计数在 pre-step 监听器 auto 块内先行递增,压缩成功归零。
+ * 触发语义(WP2.1 适配层):官方 compactPressure 负责阈值/选区/摘要事务;适配层
+ * compactIfNeeded(auto 门控 + 压力资格镜像判定 + C7 熔断)在真实过压时累计连击,
+ * 熔断步直接返回 null(零摘要工作、surface 不变),压缩成功归零步距。
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -33,23 +32,22 @@ import {
   registerAutomaticCompaction,
 } from './helpers/fakes.ts'
 import type { FakeMeterFace } from './helpers/fakes.ts'
-import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '../src/basic/config.ts'
-import type { BasicCompactionConfig } from '../src/basic/types.ts'
-import type { BasicCompactionEngine } from '../src/basic/index.ts'
+import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
+import type { EternaCompactionEngine } from '../src/engine/index.ts'
 
 const SIGNAL = new AbortController().signal
 
-/** pre-step 监听器的结构面(测试显式派发,与 stale.spec.ts 同型)。 */
+/** agent/pre-step 监听器结构面(official switchedHeader 读 payload.modelSelection)。 */
+type PreStepPayload = {
+  agent: Agent
+  signal: AbortSignal
+  modelSelection: { provider: string; model: string }
+}
 type PreStepListener = (
-  payload: { agent: Agent; signal: AbortSignal },
+  payload: PreStepPayload,
   next: () => Promise<unknown>,
 ) => Promise<unknown>
-
-/** agent/request 监听器的结构面(模型切换路径钉死用)。 */
-type RequestListener = (
-  payload: { agent: Agent; signal: AbortSignal },
-  next: () => Promise<{ provider: string; model: string }>,
-) => Promise<{ provider: string; model: string }>
 
 /** C7 per-agent 状态的测试读法面(与 basic/index.ts 的 RefillState 同构)。 */
 interface RefillStateShape {
@@ -90,7 +88,7 @@ function readState(): { rapidRefillCount?: number; lastRapidRefillAt?: string | 
 }
 
 function refillStateOf(
-  engine: BasicCompactionEngine,
+  engine: EternaCompactionEngine,
   agent: Agent,
 ): RefillStateShape | undefined {
   const states = (engine as unknown as {
@@ -122,7 +120,6 @@ function makeRefillHarness(config: BasicCompactionConfig = BASE_CONFIG) {
   const agent = makeFakeAgent(session, 'p', 'm')
   const preStep = harness.listenersOf('agent/pre-step')[0] as unknown as PreStepListener
   if (preStep === undefined) throw new Error('agent/pre-step listener not registered')
-  const request = harness.listenersOf('agent/request')[0] as unknown as RequestListener
 
   // 摘要桩:C3 结构合法摘要,4 发够覆盖最长的用例(熔断步不消费)。
   const face = fakeSummarizer([
@@ -134,9 +131,9 @@ function makeRefillHarness(config: BasicCompactionConfig = BASE_CONFIG) {
   ;(engine as unknown as { summarize: unknown }).summarize = face
 
   const dispatchPreStep = () =>
-    preStep({ agent, signal: SIGNAL }, async () => 'next-result')
+    preStep({ agent, signal: SIGNAL, modelSelection: { provider: 'p', model: 'm' } }, async () => 'next-result')
   const dispatchModelSwitch = () =>
-    request({ agent, signal: SIGNAL }, async () => ({ provider: 'p2', model: 'm2' }))
+    preStep({ agent, signal: SIGNAL, modelSelection: { provider: 'p2', model: 'm2' } }, async () => 'next-result')
   // 模拟"快速回满":压缩后追加 16K 大消息直到压力重新过阈值(+1_000 余量)。
   const refill = (): void => {
     while (meter.measure(session).totalTokens < SPEC.thresholdTokens + 1_000) {
@@ -276,8 +273,8 @@ describe('C7 rapid-refill 熔断', () => {
     expect(readState().rapidRefillCount).toBe(1)
     refill()
 
-    // 熔断态下切换模型:compactPressure(requireBelowThreshold=true)照常执行。
-    expect(await dispatchModelSwitch()).toEqual({ provider: 'p2', model: 'm2' })
+    // 熔断态下切换模型:官方 switchedHeader 路径(prior route 摘要)照常执行。
+    expect(await dispatchModelSwitch()).toBeTruthy()
     expect(face.calls.length).toBe(3)
     expect(harness.infos.some(info => info.includes('model switch'))).toBe(true)
     expect(readState().rapidRefillCount).toBe(1)

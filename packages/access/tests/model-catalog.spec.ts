@@ -14,6 +14,7 @@ import {
   filterModelCatalogForPreset,
   isModelAllowedForPreset,
   presetFromProjections,
+  readHostModelCatalog,
   visionIndexFromConfigEditor,
 } from '../src/model-catalog.ts'
 
@@ -187,6 +188,50 @@ describe('多模态能力分类与按预设过滤', () => {
     expect(isModelAllowedForPreset('standard', { id: 'gpt-5.4' })).toBe(true)
     expect(isModelAllowedForPreset('standard', { id: 'nano-banana-2' })).toBe(false)
     expect(isModelAllowedForPreset(undefined, { id: 'wan-2.7' })).toBe(false)
+  })
+})
+
+describe('readHostModelCatalog(rc.2 modelController.catalog 回退)', () => {
+  const rc2Catalog = { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'Flash' }] }] }
+
+  it('rc.2:sessionController 无 modelCatalog 时读 modelController.catalog()', async () => {
+    let called = 0
+    const reflect = {
+      get(name: string): unknown {
+        if (name === 'sessionController') return {}
+        if (name === 'modelController') {
+          return {
+            catalog: async () => {
+              called += 1
+              return rc2Catalog
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    expect(await readHostModelCatalog(reflect)).toEqual(rc2Catalog)
+    expect(called).toBe(1)
+  })
+
+  it('旧桩:sessionController.modelCatalog 存在时优先使用(rc.5 兼容)', async () => {
+    const legacy = { groups: [{ id: 'legacy', models: [] }] }
+    let rc2Called = 0
+    const reflect = {
+      get(name: string): unknown {
+        if (name === 'sessionController') return { modelCatalog: async () => legacy }
+        if (name === 'modelController') return { catalog: async () => { rc2Called += 1; return rc2Catalog } }
+        return undefined
+      },
+    }
+    expect(await readHostModelCatalog(reflect)).toEqual(legacy)
+    expect(rc2Called).toBe(0)
+  })
+
+  it('缺席/抛错 → undefined(调用方按空目录处理)', async () => {
+    expect(await readHostModelCatalog(undefined)).toBeUndefined()
+    expect(await readHostModelCatalog({ get: () => undefined })).toBeUndefined()
+    expect(await readHostModelCatalog({ get: () => ({ catalog: async () => { throw new Error('boom') } }) })).toBeUndefined()
   })
 })
 

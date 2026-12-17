@@ -37,7 +37,7 @@ function entry(id: string): PromptRegistryEntry {
 }
 
 describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patch.yml.template)', () => {
-  it('preset.standard.persona:块标量锚点 :525-526 在场,反引值含八段红线锚点(rc.5 凭据/内服/收束)', () => {
+  it('preset.standard.persona:块标量锚点 :529-530 在场,反引值含八段红线锚点(rc.5 凭据/内服/收束)', () => {
     const e = entry('preset.standard.persona')
     const read = readEntryValue(e, readRepoFile)
     expect(read.anchorsPresent).toBe(true)
@@ -55,7 +55,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
     expect(read.bytes).toBe(1108)
   })
 
-  it('preset.cordis.persona:块标量 >- 锚点 :332-333 在场,折叠反引=standard 同文+rc.5 定制句', () => {
+  it('preset.cordis.persona:块标量 >- 锚点 :336-337 在场,折叠反引=standard 同文+rc.5 定制句', () => {
     const cordis = readEntryValue(entry('preset.cordis.persona'), readRepoFile)
     const standard = readEntryValue(entry('preset.standard.persona'), readRepoFile)
     expect(cordis.anchorsPresent).toBe(true)
@@ -65,7 +65,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
     expect(cordis.text).toBe(`${standard.text}\nYou help the user customize DeepSeek Harness itself.`)
   })
 
-  it('agent-instructions×2:锚点 :353/:544 在场,反引值 65536 与 MAX_PERSONA_BYTES 交叉钉住', () => {
+  it('agent-instructions×2:锚点 :357/:548 在场,反引值 65536 与 MAX_PERSONA_BYTES 交叉钉住', () => {
     for (const id of ['preset.standard.agent-instructions', 'preset.cordis.agent-instructions']) {
       const read = readEntryValue(entry(id), readRepoFile)
       expect(read.anchorsPresent, id).toBe(true)
@@ -75,7 +75,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
       .toBe(String(MAX_PERSONA_BYTES))
   })
 
-  it('plan-mode.section×2:| 多段字面块锚点(:388-389 与 :589-590)在场,整段反引读回(clip 尾换行)', () => {
+  it('plan-mode.section×2:| 多段字面块锚点(:392-393 与 :593-594)在场,整段反引读回(clip 尾换行)', () => {
     for (const id of ['preset.standard.plan-mode.section', 'preset.cordis.plan-mode.section']) {
       const e = entry(id)
       const read = readEntryValue(e, readRepoFile)
@@ -98,7 +98,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
 
   it('结构定位:preset 行内经 pluginPath 嵌套(planning 组 → plan-mode)命中唯一键行', () => {
     const lines = readRepoFile(WEB_PATCH).split('\n')
-    for (const [rowId, expectedLine] of [['preset-standard', 589], ['preset-cordis', 388]] as const) {
+    for (const [rowId, expectedLine] of [['preset-standard', 593], ['preset-cordis', 392]] as const) {
       const located = locateYamlConfigKey(
         { file: WEB_PATCH, rowId, pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
         lines,

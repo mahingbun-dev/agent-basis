@@ -6,12 +6,11 @@
  * - SMTP transport:nodemailer 10.x `Transporter` = `Mail<SentMessageInfo>`,
  *   `sendMail(data: SendMailOptions): Promise<SentMessageInfo>`
  *   (dist/cjs/mailer/index.d.ts:164,198;SentMessageInfo.messageId: string)。
- * - 绑定数据面:@deepseek-ai/dsh-storage-domain 0.2.2-alpha.2 导出
- *   `KvTable<K, V>`(lib/types/domain.d.ts:37;get/put/delete/deleteMany/update/
- *   entries/keys/size)—— 12 号 §7.8 绑定关系由 storage-domain 承载。
- * - 会话接口:DSH acp 的 `session/prompt`(packages/acp/acp/src/index.ts:361)
- *   与远程应答 `client.session.requestPermission`(index.ts:171)是编程驱动面;
- *   acp 类型未发布进 catalog,SessionPort 保持本地最小形态,**需运行时联调**。
+ * - 绑定数据面:@deepseek-ai/dsh-storage-domain 0.3.0-rc.2 导出
+ *   `KvTable<K, V>`(get/put/delete/deleteMany/update/entries/keys/size)——
+ *   12 号 §7.8 绑定关系由 storage-domain 承载。
+ * - 会话接口:DSH acp 的 `session/prompt` 与远程应答 `client.session.requestPermission`
+ *   是编程驱动面;acp 类型未发布进 catalog,SessionPort 保持本地最小形态,**需运行时联调**。
  */
 import type { Transporter } from 'nodemailer'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'

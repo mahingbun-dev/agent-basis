@@ -23,9 +23,9 @@ import {
   filterModelCatalogForPreset,
   isModelAllowedForPreset,
   presetFromProjections,
+  readHostModelCatalog,
   visionIndexFromConfigEditor,
 } from './model-catalog.ts'
-import type { CatalogValueShape } from './model-catalog.ts'
 import { decayBias } from './thinking-score.ts'
 // ── 知识库管理端点:调用者身份与服务面结构子集(仅类型;运行期零依赖)──
 import type { KnowledgeAdminCaller, KnowledgeAdminFaceLike } from './knowledge-admin-face.ts'
@@ -95,6 +95,39 @@ type ServiceHandle = Record<string, (...args: never[]) => unknown>
 /** 反射取宿主控制器(audit-bridge 模式:strict=false 机会语义,缺席返回 undefined)。 */
 function serviceOf(deps: Pick<TenantDeps, 'reflect'>, key: string): ServiceHandle | undefined {
   return deps.reflect.get(key, false) as ServiceHandle | undefined
+}
+
+interface InvocationLike {
+  readonly principal?: { readonly kind?: string; readonly userId?: number }
+  readonly peer?: { readonly principal?: { readonly kind?: string; readonly userId?: number } }
+}
+
+type ExtendableReflect = AuditReflect & {
+  readonly ctx?: { extend?(meta: Record<string, unknown>): { get?(name: string): unknown } }
+}
+
+/**
+ * WP3.1(2026-12-17):以登录用户身份取宿主服务(traceable proxy)。
+ * 守卫 fetch 路由进程内直调网关服务时,官方 unary 通道的 owner Peer 身份不适用;
+ * 经 Cordis `ctx.extend({invocation:{peer:{principal:{kind:'eterna-user',userId}}}})`
+ * 构造调用点上下文,服务内 `this.ctx.invocation.peer.principal` 读到真实登录者
+ * (adminAllowed/viewerIdOf/预设定向门同源)。宿主反射无 ctx(单测桩)回退 raw 服务。
+ */
+function serviceAs(deps: Pick<TenantDeps, 'reflect'>, key: string, userId: number): ServiceHandle | undefined {
+  const reflect = deps.reflect as ExtendableReflect
+  const ctx = reflect.ctx
+  if (ctx !== undefined && typeof ctx.extend === 'function') {
+    try {
+      const child = ctx.extend({
+        invocation: { peer: { principal: { kind: 'eterna-user', userId } } },
+      })
+      const service = typeof child.get === 'function' ? child.get(key) : undefined
+      if (service !== undefined) return service as ServiceHandle
+    } catch {
+      // 回退 raw 服务:调用方守卫仍按 cookie 角色先行裁决(不在保底路径放行写面)。
+    }
+  }
+  return serviceOf(deps, key)
 }
 
 interface GuardContext {
@@ -317,7 +350,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 会话悬停归档/置顶按钮与右键菜单项点击后全部「工作区不存在或不属于你」。
   // 故按族分检:workspace 系校验 workspaceId 归属;session 系校验 sessionId 归属
   // (账本 sessionOwner,与 mux 策略同一事实源)。
-  const workspaceOwned = ['delete', 'rename', 'insertBefore', 'insertSessionBefore'] as const
+  const workspaceOwned = ['delete', 'rename', 'insertBefore', 'insertSessionBefore', 'archiveAllSessions'] as const
   for (const name of workspaceOwned) {
     register(`/api/workspace/${name}`, async (rpcId, args, ctx) => {
       const request = args.request as { workspaceId?: string; sessionId?: string } | undefined
@@ -364,6 +397,12 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (!withinRoot(path, root)) return deniedFrame(rpcId, `只能浏览你的目录 ${root}`)
     const value = await callService(dpc, 'list', path)
     return okFrame(rpcId, value)
+  })
+  // WP3.1:原生宿主目录选择器(pick)在多账号产品面不可达——它绕开用户目录钳制,
+  // 直接唤起宿主侧原生对话框;产品 UI 使用 list/createDirectory(已钳制)。
+  register('/api/directoryPicker/pick', (rpcId, _args, ctx) => {
+    tenantAudit(deps, 'picker.pick.denied', ctx.account, {})
+    return deniedFrame(rpcId, '多账号模式下不支持宿主原生目录选择，请使用目录列表')
   })
   register('/api/directoryPicker/createDirectory', async (rpcId, args, ctx) => {
     const dpc = serviceOf(deps, 'directoryPickerController')
@@ -559,7 +598,9 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (reqSessionId !== undefined && deps.store.sessionOwner(reqSessionId) !== ctx.userId) {
       return deniedFrame(rpcId, '会话不存在或不属于你')
     }
-    const value = await callService(sc, 'modelCatalog', {}, signal) as CatalogValueShape | undefined
+    // rc.2:模型目录改由 settings-controller 的 modelController.catalog() 提供
+    // (sessionController 已无 modelCatalog);兼容旧桩走 readHostModelCatalog。
+    const value = await readHostModelCatalog(deps.reflect, signal)
     let visionIndex: Map<string, Set<string>> = new Map()
     const configEditor = serviceOf(deps, 'configEditor') as { configuration?: () => unknown } | undefined
     try {
@@ -862,7 +903,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // (admin=全局视野;普通账号=本人记忆/知识库/会话),同时堵住「登录后直调
   // /api/eternaPanel/snapshot 拿全局数据」的后端旁路。数据组装在 panel 包
   // (provide 'eterna-panel-accounts'),本守卫只做身份与归属解析(T2 语义)。
-  register('/api/eternaPanel/snapshot', (rpcId, _args, ctx) => {
+  register('/api/eternaPanel/snapshot', async (rpcId, _args, ctx) => {
     const face = serviceOf(deps, 'eterna-panel-accounts') as unknown as {
       snapshotForUser?(identity: {
         readonly account: string
@@ -876,7 +917,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     const user = deps.store.getUserById(ctx.userId)
     if (user === undefined) return failureFrame(rpcId, new Error('登录账号不可解析'))
     const admin = user.role === 'admin'
-    return okFrame(rpcId, face.snapshotForUser({
+    // WP2.7:panel 官方 sessionQuery 数据源为异步;await 兼容同步假体。
+    return okFrame(rpcId, await face.snapshotForUser({
       account: user.account,
       admin,
       ownedSessionIds: admin ? [] : deps.store.sessionsOfOwner(ctx.userId),
@@ -1136,6 +1178,175 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     })
   }
 
+  // ── WP3.1(2026-12-17)产品网关租户守卫:unary HTTP 官方 owner Peer 下网关跳过 ──
+  // remote-access decide;以下产品网关此前无 guard fetch 路由,任意登录账号可直调。
+  // 守卫按 exact path 抢占 gateway interceptor:先 cookie 身份+角色/会话归属裁决,
+  // 再经 serviceAs(合成 invocation.peer.principal)直调网关方法,服务内 adminAllowed/
+  // viewerIdOf 拿到真实调用者。响应保持各客户端既有契约(ok/code/message)。
+  const isAdminUser = (ctx: GuardContext): boolean => deps.store.getUserById(ctx.userId)?.role === 'admin'
+  const memoryForbidden = (rpcId: string): Response =>
+    okFrame(rpcId, { ok: false, code: 'forbidden', message: '需要管理员权限' })
+  const sessionOwnedOrDenied = (rpcId: string, sessionId: string, ctx: GuardContext): Response | undefined => {
+    if (sessionId === '') return undefined
+    if (deps.store.sessionOwner(sessionId) === ctx.userId) return undefined
+    tenantAudit(deps, 'memory.session.denied', ctx.account, { sessionId })
+    return okFrame(rpcId, { ok: false, code: 'forbidden', message: '会话不存在或不属于你' })
+  }
+  const payloadOf = (args: Record<string, unknown>): unknown => args.payload
+  const sessionIdInPayload = (payload: unknown): string => {
+    if (typeof payload !== 'object' || payload === null) return ''
+    const value = (payload as { sessionId?: unknown }).sessionId
+    return typeof value === 'string' ? value : ''
+  }
+  const MEMORY_ADMIN_ENDPOINTS: ReadonlyArray<readonly [string, string, boolean]> = [
+    ['state', 'state', false],
+    ['updateConfig', 'updateConfig', true],
+    ['distillReport', 'distillReport', false],
+    ['distillEnable', 'distillEnable', true],
+    ['distillRun', 'distillRun', false],
+    ['distillCandidates', 'distillCandidates', false],
+    ['distillCandidateRelease', 'distillCandidateRelease', true],
+    ['distillCandidateReject', 'distillCandidateReject', true],
+  ]
+  for (const [endpoint, method, hasPayload] of MEMORY_ADMIN_ENDPOINTS) {
+    register(`/api/eternaMemory/${endpoint}`, async (rpcId, args, ctx) => {
+      if (!isAdminUser(ctx)) {
+        tenantAudit(deps, `memory.${endpoint}.denied`, ctx.account, {})
+        return memoryForbidden(rpcId)
+      }
+      const gateway = serviceAs(deps, 'eternaMemory', ctx.userId)
+      if (gateway === undefined || typeof gateway[method] !== 'function') {
+        return failureFrame(rpcId, new Error('记忆网关未挂载(eterna-memory 插件未启用)'))
+      }
+      const value = await callService(gateway, method, ...(hasPayload ? [payloadOf(args)] : []))
+      return okFrame(rpcId, value)
+    })
+  }
+  const MEMORY_USER_ENDPOINTS: ReadonlyArray<readonly [string, string, boolean]> = [
+    ['distillView', 'distillView', false],
+    ['setDistillParticipate', 'setDistillParticipate', true],
+  ]
+  for (const [endpoint, method, hasPayload] of MEMORY_USER_ENDPOINTS) {
+    register(`/api/eternaMemory/${endpoint}`, async (rpcId, args, ctx) => {
+      const gateway = serviceAs(deps, 'eternaMemory', ctx.userId)
+      if (gateway === undefined || typeof gateway[method] !== 'function') {
+        return failureFrame(rpcId, new Error('记忆网关未挂载(eterna-memory 插件未启用)'))
+      }
+      const value = await callService(gateway, method, ...(hasPayload ? [payloadOf(args)] : []))
+      return okFrame(rpcId, value)
+    })
+  }
+  for (const endpoint of ['domains', 'sessionDomain', 'selectDomain'] as const) {
+    register(`/api/eternaMemory/${endpoint}`, async (rpcId, args, ctx) => {
+      const payload = payloadOf(args)
+      const sessionId = sessionIdInPayload(payload)
+      if (endpoint !== 'domains' && sessionId === '') {
+        return okFrame(rpcId, { ok: false, code: 'invalid', message: 'sessionId 必须是非空字符串' })
+      }
+      const denied = sessionOwnedOrDenied(rpcId, sessionId, ctx)
+      if (denied !== undefined) return denied
+      const gateway = serviceAs(deps, 'eternaMemory', ctx.userId)
+      if (gateway === undefined || typeof gateway[endpoint] !== 'function') {
+        return failureFrame(rpcId, new Error('记忆网关未挂载(eterna-memory 插件未启用)'))
+      }
+      const value = await callService(gateway, endpoint, payload)
+      return okFrame(rpcId, value)
+    })
+  }
+
+  // 压缩观测端点:admin-only(全局配置/跨会话统计)。
+  const COMPACTION_ENDPOINTS: ReadonlyArray<readonly [string, string, boolean]> = [
+    ['state', 'state', false],
+    ['recentCheckpoints', 'recentCheckpoints', true],
+    ['updateConfig', 'updateConfig', true],
+  ]
+  for (const [endpoint, method, hasPayload] of COMPACTION_ENDPOINTS) {
+    register(`/api/eternaCompaction/${endpoint}`, async (rpcId, args, ctx) => {
+      if (!isAdminUser(ctx)) {
+        tenantAudit(deps, `compaction.${endpoint}.denied`, ctx.account, {})
+        return okFrame(rpcId, { ok: false, code: 'forbidden', message: '需要管理员权限' })
+      }
+      const gateway = serviceAs(deps, 'eternaCompaction', ctx.userId)
+      if (gateway === undefined || typeof gateway[method] !== 'function') {
+        return failureFrame(rpcId, new Error('压缩网关未挂载(eterna-compaction 插件未启用)'))
+      }
+      const value = await callService(gateway, method, ...(hasPayload ? [payloadOf(args)] : []))
+      return okFrame(rpcId, value)
+    })
+  }
+
+  // 用量统计:登录即可(网关按 principal 角色裁剪:admin 全局/普通用户仅本人)。
+  register('/api/eternaUsageStats/stats', async (rpcId, _args, ctx) => {
+    const gateway = serviceAs(deps, 'eternaUsageStats', ctx.userId)
+    if (gateway === undefined) return failureFrame(rpcId, new Error('用量统计网关未挂载(eterna-usage-stats 插件未启用)'))
+    return okFrame(rpcId, await callService(gateway, 'stats'))
+  })
+
+  // LLM 体检:health 会真实探测并自动写回配置、probe 消耗配额——admin-only。
+  const LLM_DOCTOR_ENDPOINTS: ReadonlyArray<readonly [string, string, 'none' | 'input']> = [
+    ['health', 'report', 'none'],
+    ['probe', 'probeModel', 'input'],
+    ['probe-capability', 'probeCapabilityPath', 'input'],
+  ]
+  for (const [endpoint, method, argKind] of LLM_DOCTOR_ENDPOINTS) {
+    register(`/api/llmDoctor/${endpoint}`, async (rpcId, args, ctx) => {
+      if (!isAdminUser(ctx)) {
+        tenantAudit(deps, `llmDoctor.${endpoint}.denied`, ctx.account, {})
+        return deniedFrame(rpcId, '需要管理员权限')
+      }
+      const gateway = serviceAs(deps, 'llmDoctor', ctx.userId)
+      if (gateway === undefined || typeof gateway[method] !== 'function') {
+        return failureFrame(rpcId, new Error('体检网关未挂载(eterna-llm-doctor 插件未启用)'))
+      }
+      const input = (args as { input?: unknown }).input
+      const value = await callService(gateway, method, ...(argKind === 'input' ? [input] : []))
+      return okFrame(rpcId, value)
+    })
+  }
+
+  // 凭据面:describe 全员可读(脱敏徽标);set/unset 改共享 secrets,admin-only。
+  register('/api/credentials/describe', async (rpcId, args) => {
+    const cc = serviceOf(deps, 'credentialsController')
+    if (cc === undefined) return failureFrame(rpcId, new Error('credentialsController not ready'))
+    const refs = (args as { refs?: unknown }).refs
+    return okFrame(rpcId, await callService(cc, 'describe', refs))
+  })
+  register('/api/credentials/set', async (rpcId, args, ctx) => {
+    if (!isAdminUser(ctx)) {
+      tenantAudit(deps, 'credentials.set.denied', ctx.account, { ref: firstString(args, 'ref') ?? null })
+      return deniedFrame(rpcId, '凭据配置仅管理员可修改')
+    }
+    const cc = serviceOf(deps, 'credentialsController')
+    if (cc === undefined) return failureFrame(rpcId, new Error('credentialsController not ready'))
+    const value = await callService(cc, 'set', args.ref, args.value)
+    tenantAudit(deps, 'credentials.set', ctx.account, { ref: firstString(args, 'ref') ?? null })
+    return okFrame(rpcId, value)
+  })
+  register('/api/credentials/unset', async (rpcId, args, ctx) => {
+    if (!isAdminUser(ctx)) {
+      tenantAudit(deps, 'credentials.unset.denied', ctx.account, { ref: firstString(args, 'ref') ?? null })
+      return deniedFrame(rpcId, '凭据配置仅管理员可修改')
+    }
+    const cc = serviceOf(deps, 'credentialsController')
+    if (cc === undefined) return failureFrame(rpcId, new Error('credentialsController not ready'))
+    const value = await callService(cc, 'unset', args.ref)
+    tenantAudit(deps, 'credentials.unset', ctx.account, { ref: firstString(args, 'ref') ?? null })
+    return okFrame(rpcId, value)
+  })
+
+  // 原生设置文档编辑器:在宿主侧唤起编辑器,仅 admin。
+  register('/api/settings/openSettingsDocument', async (rpcId, _args, ctx, signal) => {
+    if (!isAdminUser(ctx)) {
+      tenantAudit(deps, 'settings.openSettingsDocument.denied', ctx.account, {})
+      return deniedFrame(rpcId, '打开宿主配置文件仅管理员可用')
+    }
+    const sc = serviceOf(deps, 'settingsController')
+    if (sc === undefined) return failureFrame(rpcId, new Error('settingsController not ready'))
+    const value = await callService(sc, 'openSettingsDocument', signal)
+    tenantAudit(deps, 'settings.openSettingsDocument', ctx.account, {})
+    return okFrame(rpcId, value)
+  })
+
   // ── P2-T1.7a(2026-11-11,D1 拍板):网关配置角色门——admin 可写,普通用户只读 ──
   // llm-pi-ai 承载行的设置命名空间=settingsNs=行 id('llm-pi-ai');供应商 key 与
   // baseURL 是组织资产,普通用户可写=可把全组织模型流量劫到任意端点。
@@ -1193,7 +1404,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // describe 无参数(typert descriptor parameters:[]),HTTP fetch 路由直调实例;
   // 同写面:精确 path 注册优先于 gateway interceptor,响应仍是标准 server-response 帧。
   register('/api/settings/describe', async (rpcId, _args, ctx) => {
-    const sc = serviceOf(deps, 'settingsController')
+    const sc = serviceAs(deps, 'settingsController', ctx.userId)
     if (sc === undefined) return failureFrame(rpcId, new Error('settingsController not ready'))
     const value = await callService(sc, 'describe')
     const user = deps.store.getUserById(ctx.userId)
@@ -1212,7 +1423,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       const payloadKey = method === 'update' ? 'patch' : method === 'replace' ? 'section' : 'ops'
       const request0 = args.request as Record<string, unknown> | undefined
       const ns = firstString(request0, 'ns') ?? firstString(args, 'ns')
-      const sc = serviceOf(deps, 'settingsController')
+      const sc = serviceAs(deps, 'settingsController', ctx.userId)
       if (sc === undefined) return failureFrame(rpcId, new Error('settingsController not ready'))
       // 直调展开为位置参数 settingsController.<method>(ns, payload, expectedRevision)
       // (typert.host 签名);expectedRevision 原样透传,保住写冲突栅栏(此前硬编码
@@ -1222,6 +1433,13 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       const callArgs: unknown[] = request0 !== undefined
         ? [request0.ns, request0[payloadKey], revisionOf(request0)]
         : [args.ns, args[payloadKey], revisionOf(args)]
+      // WP3.1:默认预设设置面(PRESET_SETTINGS_NS)的跨租户校验必须在守卫路由层
+      // 也执行——HTTP 直调走本路由,若只依赖实例 wrap 的调用点 invocation 会被
+      // 进程内直调绕过。
+      if (ns !== undefined && PRESET_SETTINGS_NS.has(ns) && containsForeignPersonalPreset(callArgs, ctx.userId)) {
+        tenantAudit(deps, 'gateway.preset-default.denied', ctx.account, { ns, method })
+        return deniedFrame(rpcId, '默认预设不能指向其他用户的个人预设')
+      }
       if (ns === undefined || !GATEWAY_SETTINGS_NS.has(ns)) {
         // 非系统层命名空间(用户个人设置)原样代理,不做角色判断
         const value = await callService(sc, method, ...callArgs)
@@ -1238,9 +1456,16 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   }
   const settingsController = serviceOf(deps, 'settingsController') as Record<string, unknown> | undefined
   if (settingsController !== undefined) {
-    const invocationOf = (): { principal?: { kind?: string; userId?: number } } => {
-      const raw = (settingsController as { ctx?: { invocation?: { principal?: { kind?: string; userId?: number } } } }).ctx
-      return raw?.invocation ?? {}
+    // WP3.1:身份面双形态 + 调用点优先(同 terminal.ts/preset-guard.ts):
+    // - rc.2/rc.5 网关 GatewayInvocation 身份在 invocation.peer.principal(旧读法恒 undefined
+    //   = 实例 wrap 对真实网关调用静默放行);
+    // - 服务实例 ctx 是定义侧上下文;网关以 receiverContext 为 this 调用时必须读 this.ctx。
+    const invocationOf = (holder: unknown): { principal?: { kind?: string; userId?: number } } => {
+      const fromCallSite = (holder as { ctx?: { invocation?: InvocationLike } } | undefined)?.ctx?.invocation
+      const raw = fromCallSite
+        ?? (settingsController as { ctx?: { invocation?: InvocationLike } }).ctx?.invocation
+      const principal = raw?.peer?.principal ?? raw?.principal
+      return principal === undefined ? {} : { principal }
     }
     // 写面 ns 读取**两种形态**都认:
     // - 位置参数 settingsController.<method>(ns, payload, revision)(typert.host 直调;
@@ -1262,12 +1487,12 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     for (const method of ['mutate', 'update', 'replace'] as const) {
       const original = settingsController[method]
       if (typeof original !== 'function') continue
-      const bound = (original as (...args: unknown[]) => unknown).bind(settingsController)
-      settingsController[method] = (...callArgs: unknown[]): unknown => {
+      const fn = original as (this: unknown, ...args: unknown[]) => unknown
+      const wrapped = function (this: unknown, ...callArgs: unknown[]): unknown {
         const ns0 = settingsNsOf(callArgs)
         // 个人预设默认值门(先于网关门):只拦他人 user: 预设,不拦产品预设。
         if (ns0 !== undefined && PRESET_SETTINGS_NS.has(ns0)) {
-          const presetPrincipal = invocationOf().principal
+          const presetPrincipal = invocationOf(this).principal
           if (presetPrincipal?.kind === 'eterna-user' && typeof presetPrincipal.userId === 'number'
             && containsForeignPersonalPreset(callArgs, presetPrincipal.userId)) {
             tenantAudit(deps, 'gateway.preset-default.denied', String(presetPrincipal.userId), { ns: ns0, method })
@@ -1276,10 +1501,10 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
             throw error
           }
         }
-        if (ns0 === undefined || !GATEWAY_SETTINGS_NS.has(ns0)) return bound(...callArgs)
+        if (ns0 === undefined || !GATEWAY_SETTINGS_NS.has(ns0)) return Reflect.apply(fn, this ?? settingsController, callArgs)
         // 角色门只管 eterna-user principal(mux 换血用户);owner/本地流放行
-        const principal = invocationOf().principal
-        if (principal?.kind !== 'eterna-user' || typeof principal.userId !== 'number') return bound(...callArgs)
+        const principal = invocationOf(this).principal
+        if (principal?.kind !== 'eterna-user' || typeof principal.userId !== 'number') return Reflect.apply(fn, this ?? settingsController, callArgs)
         const user = deps.store.getUserById(principal.userId)
         if (user?.role !== 'admin') {
           tenantAudit(deps, 'gateway.settings.denied', user?.account ?? String(principal.userId), { ns: ns0, method })
@@ -1287,17 +1512,18 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
           error.code = 'tenant/denied'
           throw error
         }
-        return bound(...callArgs)
+        return Reflect.apply(fn, this ?? settingsController, callArgs)
       }
+      settingsController[method] = wrapped
     }
     // 读面第三道门的实例侧(覆盖 mux/进程内 describe 调用面,与 HTTP 路由同语义):
     // eterna-user 非 admin 拿到过滤后的 namespaces;owner/本地流原样放行。
     const describeOriginal = settingsController.describe
     if (typeof describeOriginal === 'function') {
-      const boundDescribe = (describeOriginal as (...args: unknown[]) => unknown).bind(settingsController)
-      settingsController.describe = (...callArgs: unknown[]): unknown => {
-        const value = boundDescribe(...callArgs)
-        const principal = invocationOf().principal
+      const describeFn = describeOriginal as (this: unknown, ...args: unknown[]) => unknown
+      settingsController.describe = function (this: unknown, ...callArgs: unknown[]): unknown {
+        const value = Reflect.apply(describeFn, this ?? settingsController, callArgs)
+        const principal = invocationOf(this).principal
         if (principal?.kind !== 'eterna-user' || typeof principal.userId !== 'number') return value
         const user = deps.store.getUserById(principal.userId)
         return filterSettingsDescribe(value, user?.role === 'admin')

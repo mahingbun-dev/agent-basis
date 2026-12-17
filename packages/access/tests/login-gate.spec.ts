@@ -34,6 +34,7 @@ function makeReq(overrides: Record<string, unknown> = {}): IncomingMessage {
 class FakeHost {
   readonly listeners: LoginGateListener[] = []
   readonly admit = vi.fn<(request: IncomingMessage) => LoginGateAdmission>(() => ({ peer: { id: 'official' } }))
+  hasProductSession?: (request: IncomingMessage) => boolean
   disposed = 0
 
   onRequest(listener: LoginGateListener): () => void {
@@ -85,6 +86,35 @@ describe('installLoginGate(rc.2 webserver/request)', () => {
     expect(result.nextCalls).toBe(1)
     expect(res.writeHead).not.toHaveBeenCalled()
     expect(res.end).not.toHaveBeenCalled()
+  })
+
+  it('WP3.1 官方 peer 但无产品会话 → 302 /login(登出残留 dsh-auth cookie 不进产品壳);有产品会话放行', async () => {
+    const host = new FakeHost()
+    host.hasProductSession = vi.fn(() => false)
+    installLoginGate(host)
+    const res = makeRes()
+    const result = await host.dispatch(makeReq(), res)
+    expect(result.nextCalls).toBe(0)
+    expect(res.writeHead).toHaveBeenCalledWith(302, {
+      location: LOGIN_GATE_LOCATION,
+      'cache-control': 'no-store',
+    })
+    expect(host.hasProductSession).toHaveBeenCalled()
+
+    const okHost = new FakeHost()
+    okHost.hasProductSession = () => true
+    installLoginGate(okHost)
+    const okRes = makeRes()
+    expect((await okHost.dispatch(makeReq(), okRes)).nextCalls).toBe(1)
+    expect(okRes.writeHead).not.toHaveBeenCalled()
+
+    // 产品会话校验异常 fail-closed → 302 /login
+    const throwingHost = new FakeHost()
+    throwingHost.hasProductSession = () => { throw new Error('store exploded') }
+    installLoginGate(throwingHost)
+    const throwRes = makeRes()
+    expect((await throwingHost.dispatch(makeReq(), throwRes)).nextCalls).toBe(0)
+    expect(throwRes.writeHead).toHaveBeenCalledWith(302, expect.objectContaining({ location: LOGIN_GATE_LOCATION }))
   })
 
   it('`/?token=` 交官方 token 兑换监听:不调用 admit、不拦截', async () => {

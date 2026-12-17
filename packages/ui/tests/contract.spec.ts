@@ -33,26 +33,34 @@ const BRIDGE_MODE_CSS = `${tokensSource.slice(tokensSource.indexOf('const SHARED
  */
 const FRONTEND_PKG = '@deepseek-ai+dsh-web-frontend@'
 const THEME_PKG = '@deepseek-ai+dsh-client-ui-theme@'
+const PRIMITIVES_PKG = '@deepseek-ai+dsh-client-ui-primitives@'
 
-/** 断言两个上游包都在（缺失时显式失败，不许静默降级成"表变小但通过"）。 */
-function upstreamPackages(): { frontend: string; theme: string } {
+/** 断言三个上游包都在（缺失时显式失败，不许静默降级成"表变小但通过"）。 */
+function upstreamPackages(): { frontend: string; theme: string; primitives: string } {
   const entries = readdirSync(pnpmDir)
   const frontend = entries.find(name => name.startsWith(FRONTEND_PKG))
   const theme = entries.find(name => name.startsWith(THEME_PKG))
-  if (frontend === undefined || theme === undefined) {
+  const primitives = entries.find(name => name.startsWith(PRIMITIVES_PKG))
+  if (frontend === undefined || theme === undefined || primitives === undefined) {
     throw new Error(`pnpm 目录里缺少上游包（${pnpmDir}，共 ${entries.length} 个条目；`
-      + `frontend=${frontend === undefined ? '缺失' : 'ok'}, theme=${theme === undefined ? '缺失' : 'ok'}）`)
+      + `frontend=${frontend === undefined ? '缺失' : 'ok'}, theme=${theme === undefined ? '缺失' : 'ok'}, `
+      + `primitives=${primitives === undefined ? '缺失' : 'ok'}）`)
   }
-  return { frontend, theme }
+  return { frontend, theme, primitives }
 }
 
 function frontendAssets(frontend: string): string {
   return join(pnpmDir, frontend, 'node_modules/@deepseek-ai/dsh-web-frontend/dist/assets')
 }
 
-/** 上游真实存在的 `--dsw-alias-*` 名字（去掉前缀）：宿主 CSS 引用 ∪ 主题插件定义。 */
+/**
+ * 上游真实存在的 `--dsw-alias-*` 名字（去掉前缀）：宿主 CSS 引用 ∪ 主题插件定义
+ * ∪ rc.2 基础组件（ui-primitives）client bundle 的样式引用（如 bg-layer-4 /
+ * label-error 由上游组件 CSS Modules 使用，主题定义表未列出——与
+ * scripts/lint-ui-tokens.mjs 的 upstreamTokens() 三来源同口径）。
+ */
 function upstreamAliases(): Set<string> {
-  const { frontend, theme } = upstreamPackages()
+  const { frontend, theme, primitives } = upstreamPackages()
   const names = new Set<string>()
 
   const assets = frontendAssets(frontend)
@@ -66,6 +74,10 @@ function upstreamAliases(): Set<string> {
   const themeSource = readFileSync(
     join(pnpmDir, theme, 'node_modules/@deepseek-ai/dsh-client-ui-theme/lib/client.js'), 'utf8')
   for (const match of themeSource.matchAll(/--dsw-alias-([a-z0-9-]+)\s*:/gu)) names.add(match[1]!)
+
+  const primitivesSource = readFileSync(
+    join(pnpmDir, primitives, 'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js'), 'utf8')
+  for (const match of primitivesSource.matchAll(/--dsw-alias-([a-z0-9-]+)/gu)) names.add(match[1]!)
 
   return names
 }

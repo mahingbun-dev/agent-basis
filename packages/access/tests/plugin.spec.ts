@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
-import { provisionTenantWorkspace } from '../src/plugin.ts'
+import { provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
 import { UserStore } from '../src/store.ts'
 
 describe('登录开通 provisionTenantWorkspace', () => {
@@ -95,5 +95,38 @@ describe('登录开通 provisionTenantWorkspace', () => {
     await expect(provisionTenantWorkspace(deps, { id: user.id, account: user.account })).resolves.toBeUndefined()
     expect(errorSpy).toHaveBeenCalledOnce()
     expect(auditEvents.at(-1)?.detail).toMatchObject({ action: 'workspace.provision', error: 'db locked' })
+  })
+})
+
+
+describe('writeReplyHeaders(Set-Cookie 多值聚合)', () => {
+  it('同响应多个 Set-Cookie(产品登出 + 官方 dsh-auth 清零)全部保留', () => {
+    const seen: Array<[string, string | string[]]> = []
+    writeReplyHeaders(
+      { setHeader: (name: string, value: string | string[]) => { seen.push([name, value]) } },
+      [
+        ['location', '/login'],
+        ['set-cookie', 'eterna_session=; Path=/; Max-Age=0'],
+        ['set-cookie', 'dsh-auth-AAAA=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax'],
+        ['set-cookie', 'dsh-auth-BBBB=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax'],
+      ],
+    )
+    expect(seen).toEqual([
+      ['location', '/login'],
+      ['set-cookie', [
+        'eterna_session=; Path=/; Max-Age=0',
+        'dsh-auth-AAAA=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax',
+        'dsh-auth-BBBB=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax',
+      ]],
+    ])
+  })
+
+  it('无 Set-Cookie 时按普通头写回', () => {
+    const seen: Array<[string, string | string[]]> = []
+    writeReplyHeaders(
+      { setHeader: (name: string, value: string | string[]) => { seen.push([name, value]) } },
+      [['content-type', 'application/json'], ['cache-control', 'no-store']],
+    )
+    expect(seen).toEqual([['content-type', 'application/json'], ['cache-control', 'no-store']])
   })
 })

@@ -117,7 +117,7 @@ const firstPnpm = (prefix) => {
   const dirName = prefix.slice('@deepseek-ai+'.length).replace(/@.*$/, '')
   return join(pnpmDir, hit[0], 'node_modules/@deepseek-ai', dirName)
 }
-for (const pkg of ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access']) {
+for (const pkg of ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'access']) {
   symlinkSync(join(REPO, `packages/${pkg}`), join(PROFILE, 'node_modules/@eterna', pkg), 'dir')
 }
 symlinkSync(join(REPO, 'packages/brand'), join(PROFILE, 'node_modules/@eterna/creation-skills'), 'dir')

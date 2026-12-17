@@ -21,8 +21,8 @@
  *            「钉版」但会向消费方声明一个已不成立的兼容下限(LoggerLevel 数值序
  *            4.0.6→4.1.0 已反转,见 API-009)。
  *   ENV-002  全仓版本残留:扫 stale 集合版本。排除历史文档(docs/、plans/、*.md)、
- *            锁文件(pnpm-lock.yaml)与本地 gitignored 运行态目录(.basis-home*、
- *            .eterna-home*、.eterna-super-home*、.eterna-gate-home*);代码/配置里的
+ *            锁文件(pnpm-lock.yaml)与本地 gitignored 运行态/临时目录(.basis-home*、
+ *            .eterna-home*、.eterna-super-home*、.eterna-gate-home*、tmp/);代码/配置里的
  *            **非注释**命中为硬门禁;注释里的命中记为 informational(历史叙述,不阻断)。
  *            另设窄豁免清单(路径+token+理由,失效即 FAIL),仅覆盖产品版本夹具/
  *            兼容测试标题/历史发布与原型资产。
@@ -196,8 +196,10 @@ function stripComment(line, file) {
 // `.secrets/` 与 `.env*` 一律不进扫描面:脚本头部承诺「不读 .secrets/.env」,
 // 这里必须在 walk 层强制,而不是只靠版本 token 的偶然不命中——证据 JSON 会
 // 原样落盘命中行文本,凭据行一旦命中 token 就会被带进 artifacts。
-// 本地 gitignored 运行态目录(.gitignore: /.basis-home*//.eterna-home*//.eterna-gate-home*/
-// /.eterna-super-home*)不参与扫描,也不删除本机数据。
+// 本地 gitignored 运行态/临时目录(.gitignore: /.basis-home*//.eterna-home*//.eterna-gate-home*/
+// /.eterna-super-home*//tmp/)不参与扫描,也不删除本机数据。tmp/ 是各 WP 的本地
+// 夹具/证据/回滚演练脚本目录(刻意引用 rc.5 读者包做对比),不属于仓库交付物;
+// 仅跳过仓库根 `tmp/`(相对路径精确匹配),嵌套同名目录仍须扫描,不按目录名放行。
 const SKIP_DIRS = new Set([
   'node_modules', '.git', 'artifacts', 'coverage',
   '.basis-home', '.eterna-home', '.eterna-super-home', '.eterna-gate-home',
@@ -220,6 +222,7 @@ function walk(dir, out = []) {
     if (entry.isSymbolicLink()) continue
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue
+      if (relative(repoRoot, abs) === 'tmp') continue
       if (SKIP_DIR_PREFIX.some(prefix => entry.name.startsWith(prefix))) continue
       walk(abs, out)
       continue
@@ -869,6 +872,16 @@ const LEVEL_COMPARISON_ALLOWLIST = [
     path: 'packages/tasks/src/store/store.ts',
     pattern: 'level > 0 ? this.committed[level - 1]',
     reason: 'SQLite SAVEPOINT 嵌套深度(同文件 level = this.depth++),与日志严重级无关;非 LoggerLevel 消费方',
+  },
+  {
+    path: 'packages/access/src/client/plugin-detail.tsx',
+    pattern: 'first.level === 1',
+    reason: '插件详情 Markdown 标题层级(parseBlocks 的 heading.level),与日志严重级无关;非 LoggerLevel 消费方',
+  },
+  {
+    path: 'packages/access/src/client/plugin-detail.tsx',
+    pattern: 'level === 1 ?',
+    reason: 'Markdown 标题级数 → h3/h4/h5 映射,与日志严重级无关;非 LoggerLevel 消费方',
   },
 ]
 

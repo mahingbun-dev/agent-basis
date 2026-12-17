@@ -8,7 +8,12 @@ await rm(dist, { recursive: true, force: true })
 await mkdir(dist, { recursive: true })
 
 await build({
-  entryPoints: [new URL("./src/cli.ts", root).pathname, new URL("./src/mcp.ts", root).pathname],
+  entryPoints: [
+    new URL("./src/cli.ts", root).pathname,
+    new URL("./src/mcp.ts", root).pathname,
+    // WP2.6：默认关闭的 browserUse provider 注册评估适配层（不挂默认组合，仅显式 opt-in）
+    new URL("./src/browser-use-provider.ts", root).pathname,
+  ],
   bundle: true,
   outdir: dist.pathname,
   outExtension: { ".js": ".mjs" },

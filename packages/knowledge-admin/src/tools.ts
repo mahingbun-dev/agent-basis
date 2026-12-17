@@ -18,7 +18,7 @@
  *
  * ## 形态
  * 本地 `KnowledgeAdminToolSpec`(纯 JSON in/out,可直接单测)+ `toDshToolDefinition` 适配为
- * `@deepseek-ai/dsh-tools` 0.2.2-alpha.2 的 ToolDefinition(seam 类型编译期钉住)。
+ * `@deepseek-ai/dsh-tools` 0.3.0-rc.2 的 ToolDefinition(seam 类型编译期钉住)。
  */
 import type { JsonSchemaNode, ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { KnowledgeAdminCaller, KnowledgeResult } from './types.ts'

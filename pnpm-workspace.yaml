@@ -1,5 +1,5 @@
 packages:
-  # L1 基座插件(governance / memory / interact / evals / knowledge / observe / evolve / channels / cache-guard / extra / prompt-studio / audit)
+  # L1 基座插件(governance / memory / interact / evals / knowledge / observe / evolve / channels / cache-guard[已冻结·D8/WP2.11,保留不删,不纳入升级门禁] / extra / prompt-studio / audit)
   - packages/*
   # 跨行业工具与 CLI(packctl / evals CLI 等)及约定载体包
   - tools/*
@@ -31,9 +31,14 @@ catalog:
   '@deepseek-ai/dsh-agent': 0.3.0-rc.2
   # extra(T13):reviewer preset 产物的行形态与 persona/子代理委派 seam 类型
   # compaction(2026-11-12 fork 的上下文压缩家族)补齐同族钉版:seam 契约包、
-  # 值工具与命令 seam 类型;schemastery 与 llm-openai 同线,供配置 schema 使用。
+  # 值工具与命令 seam 类型;schemastery 供配置 schema 使用。
   '@deepseek-ai/dsh-commands': 0.3.0-rc.2
   '@deepseek-ai/dsh-compaction': 0.3.0-rc.2
+  # WP2.1 official compaction composition (adapter extends basic; profile rows use command/pruner/image-offload)
+  '@deepseek-ai/dsh-compaction-basic': 0.3.0-rc.2
+  '@deepseek-ai/dsh-command-compact': 0.3.0-rc.2
+  '@deepseek-ai/dsh-compaction-tool-result-pruner': 0.3.0-rc.2
+  '@deepseek-ai/dsh-compaction-image-offload': 0.3.0-rc.2
   '@deepseek-ai/dsh-token-meter': 0.3.0-rc.2
   '@deepseek-ai/dsh-util-values': 0.3.0-rc.2
   '@deepseek-ai/schemastery': 3.20.0

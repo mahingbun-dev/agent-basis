@@ -57,6 +57,41 @@ export interface PackPluginRow {
   disabled?: boolean
 }
 
+/** 个人预设允许引用的官方 MCP 客户端(仅免凭据场景;模板/OAuth 见
+ *  {@link personalMcpConfigIssue})。 */
+export const PACK_MCP_CLIENT_PLUGIN = '@deepseek-ai/dsh-mcp-client'
+
+/**
+ * 个人预设 MCP 行的租户安全约束(rc.2,2026-12-16):
+ * - rc.2 `dsh-mcp-client` 的 `expandTemplates: true` 会从**宿主全局** credentials
+ *   provider 解析 `${credential:REF}`;profile 凭据库跨账号共享(含部署 LLM key 与
+ *   继承环境变量),普通用户的个人预设若启用即获得跨账号凭据外带面;
+ * - `oauth` 同样依赖全局 credentials records,且个人预设没有授权流程;
+ * - 个人层已有按账号加密存储的「个人 MCP」(mcp-personal),凭据型服务器应走那里。
+ * 返回 undefined=通过;字符串=拒绝原因(装载前 fail-closed)。
+ */
+export function personalMcpConfigIssue(config: Record<string, unknown>): string | undefined {
+  if (config.expandTemplates !== undefined && config.expandTemplates !== false) {
+    return '个人预设的 MCP 行不支持 expandTemplates(会解析宿主全局凭据，跨账号越权);需要凭据请改用「个人 MCP」服务器'
+  }
+  if (config.oauth !== undefined) {
+    return '个人预设的 MCP 行不支持 oauth(凭据记录由宿主全局共享);需要凭据请改用「个人 MCP」服务器'
+  }
+  if (containsTemplateSyntax(config)) {
+    return '个人预设的 MCP 行不允许 ${...} 模板(rc.2 会从宿主全局凭据库解析，跨账号越权);需要凭据请改用「个人 MCP」服务器'
+  }
+  return undefined
+}
+
+function containsTemplateSyntax(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('${')
+  if (Array.isArray(value)) return value.some(containsTemplateSyntax)
+  if (typeof value === 'object' && value !== null) {
+    return Object.values(value as Record<string, unknown>).some(containsTemplateSyntax)
+  }
+  return false
+}
+
 /** 校验并归一化后的预设。 */
 export interface NormalizedPackPreset {
   readonly slug: string
@@ -87,6 +122,10 @@ function readRow(raw: unknown, path: string): PackPluginRow | string {
     if (typeof config !== 'object' || config === null || Array.isArray(config)) return `${path}.config 必须是对象`
     if (Buffer.byteLength(JSON.stringify(config), 'utf8') > PACK_MAX_ROW_BYTES) {
       return `${path}.config 超过 ${PACK_MAX_ROW_BYTES} 字节`
+    }
+    if (name === PACK_MCP_CLIENT_PLUGIN) {
+      const issue = personalMcpConfigIssue(config as Record<string, unknown>)
+      if (issue !== undefined) return `${path}.config ${issue}`
     }
   }
   const row: PackPluginRow = { name }

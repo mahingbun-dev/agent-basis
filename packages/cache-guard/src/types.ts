@@ -1,7 +1,7 @@
 /**
  * cache-guard 共享词汇 + DSH seam 的本地最小形态(结构兼容层)。
  *
- * 来源与依据(deepseek-harness,0.2.2-alpha.2,只读):
+ * 来源与依据(deepseek-harness,0.3.0-rc.2,只读):
  * - session 事件包:packages/core/session/src/types.ts:497-518 `{ type, seq, time, data }`;
  *   data 形态见 SessionEventMap(types.ts:258-436):
  *   - 'request/header' { header: { config: { provider, model, … } }, reason, startsSeries? }(types.ts:395-403)

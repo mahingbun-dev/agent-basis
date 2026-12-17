@@ -72,6 +72,7 @@ import { BlockAssembler, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, FinishReason, RequestMessage, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { MemoryAuditCard, MemoryAuditLedger, MemoryAuditPendingItem } from './audit.ts'
+import { officialEventsToJsonLines, resolveSessionSource } from './session-source.ts'
 import { buildMemoryApprovalCard, buildSessionDigest, MEMORY_REVIEW_GRADE } from './approval.ts'
 import type { ConsolidationLogger, ConsolidationSnapshot, ConsolidationTask } from './consolidation.ts'
 import { coerceDomainKey } from './entity-store.ts'
@@ -1002,15 +1003,33 @@ export interface ExtractionTaskOptions {
  */
 export function createExtractionTask(options: ExtractionTaskOptions): ConsolidationTask {
   return async (snapshot, signal) => {
-    if (snapshot.logPath === null) {
+    // WP2.7 数据源:logPath=null 时若 ctx.sessionQuery 在场(且未显式 legacy)
+    // 经官方 readSession 读取事件流;logPath 提供时仍按冻结路径旧直读(校验/
+    // 测试与显式 legacy 回退)。两者后续共用同一文本投影与落库链路。
+    const source = resolveSessionSource(options.ctx)
+    const officialQuery = snapshot.logPath === null && source.mode === 'official' ? source.query : undefined
+    if (snapshot.logPath === null && officialQuery === undefined) {
       return { kind: 'nothing-to-save', detail: '会话日志缺席,无从提取(已处理,不重试)' }
     }
     await flushSessionLog(options.ctx, snapshot.sessionId)
     let logText: string
-    try {
-      logText = decodeZstdLog(readFileSync(snapshot.logPath).subarray(0, MAX_SESSION_LOG_BYTES))
-    } catch (error) {
-      throw new Error(`[memory] 会话日志读取失败(${snapshot.logPath}):${error instanceof Error ? error.message : String(error)}`)
+    if (snapshot.logPath === null) {
+      if (officialQuery === undefined) {
+        return { kind: 'nothing-to-save', detail: '会话日志缺席,无从提取(已处理,不重试)' }
+      }
+      try {
+        const official = await officialQuery.readSession(snapshot.sessionId)
+        const events = Array.isArray(official.events) ? official.events : []
+        logText = officialEventsToJsonLines(official.session, events)
+      } catch (error) {
+        throw new Error(`[memory] 会话日志读取失败(session ${snapshot.sessionId}):${error instanceof Error ? error.message : String(error)}`)
+      }
+    } else {
+      try {
+        logText = decodeZstdLog(readFileSync(snapshot.logPath).subarray(0, MAX_SESSION_LOG_BYTES))
+      } catch (error) {
+        throw new Error(`[memory] 会话日志读取失败(${snapshot.logPath}):${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     // C10(22 号 §5-C10):日志含压缩 checkpoint → 本次提取的提案一律按二手摘要
     // 来源落库(source='compaction' → 写入口强制 pending,full-auto 档也不放宽,

@@ -14,7 +14,7 @@
  * 影响分发裁决 → 摘要模型按角色分档配置。当前绑定 = 22a 结论档:22a §4 拍板 Q1 结论 A
  * 「维持会话模型,summarizationProvider/Model 不落值」——orchestrator 压缩组的
  * compaction-basic 行落 `summarizationProvider: ''`/`summarizationModel: ''` 空串对
- * (空 = 会话模型;basic/config.ts 校验二者必须成对置空或成对置值)。具体档名与成本口径
+ * (空 = 会话模型;官方 config 校验二者必须成对置空或成对置值)。具体档名与成本口径
  * 见 35 号 §12-9 开放问题(分档键暂留占位,拍板后回填);分档配置改动必全量重跑压缩
  * golden:`node packages/compaction/scripts/run-golden.mjs --judge`(G2-A17,报告入库)。
  * worker 组不落分档键(28 号 §9 配置面表:分档键落位在 orchestrator 组)。

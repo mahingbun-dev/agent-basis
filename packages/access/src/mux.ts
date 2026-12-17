@@ -57,8 +57,11 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
+import { isAbsolute, join } from 'node:path'
+import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
+import { withinRoot } from './within-root.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -68,6 +71,11 @@ export interface EternaUserPrincipal {
 
 /** mux 通道路径(=上游 REMOTE_STREAM_MUX_PATH,dsh-api-gateway lib/index.js:534)。 */
 export const MUX_PATH = '/api/remote.mux'
+
+/** 上游会话文件桥路径(rc.2 session-controller media-references:GET/HEAD
+ *  `/api/file?path=<绝对路径>`;供 Markdown 图片与文档预览读取工作区文件)。
+ *  上游按认证连接直读 ctx.fs 且不校验路径归属,故由本文件做租户归属守卫。 */
+export const FILE_ROUTE_PATH = '/api/file'
 
 /** 市场面路径前缀(请求级收口的**作用域**;读/写方法分类见
  *  MARKET_MEMBER_METHODS / MARKET_ADMIN_METHODS)。
@@ -219,6 +227,31 @@ export function isMcpManagerPath(pathname: string): boolean {
   return pathname.startsWith(MCP_MANAGER_PATH_PREFIX)
 }
 
+/** 产品 API 路径(`/api` 前缀,WP3.1):所有 required 的 API 请求都必须同时携带
+ *  有效产品 eterna_session(官方 dsh-auth cookie 只证明宿主 owner 凭据,不证明
+ *  已登录某个产品账号)。JS 侧准入由 wrapped/authorize 强制 401。 */
+export function isProductApiPath(pathname: string): boolean {
+  return pathname === '/api' || pathname.startsWith('/api/')
+}
+
+/** agentPresets 一元 RPC 路径前缀(默认预设/个人预设读取与切换)。 */
+export const AGENT_PRESETS_PATH_PREFIX = '/api/agentPresets/'
+
+/** 路径是否属 agentPresets 一元 RPC。 */
+export function isAgentPresetsPath(pathname: string): boolean {
+  return pathname.startsWith(AGENT_PRESETS_PATH_PREFIX)
+}
+
+/** 裸知识库管理 SRC 网关面(`/api/eternaKnowledgeAdmin/*`):产品守卫路由
+ *  (`/api/knowledgeAdmin/*`)才是唯一合法入口;裸网关面仅 owner/本地内部使用,
+ *  多账号 Web 面在准入层直接 403 封闭。 */
+export const KNOWLEDGE_ADMIN_BARE_PREFIX = '/api/eternaKnowledgeAdmin/'
+
+/** 路径是否属裸知识库管理网关面。 */
+export function isBareKnowledgeAdminPath(pathname: string): boolean {
+  return pathname.startsWith(KNOWLEDGE_ADMIN_BARE_PREFIX)
+}
+
 /** 文件面一元动作(5 个;changes 是会话级流,已在 SESSION_STREAM_ACTIONS)。
  *  资源=会话(workspaceFileScope lookup),故授**会话绑定**:本人会话放行、
  *  他人会话 deny;global 绑定永不命中会话资源(同 TERMINAL_UNARY_ACTIONS 纪律)。 */
@@ -231,11 +264,11 @@ export const WORKSPACE_FILE_UNARY_ACTIONS: readonly string[] = [
 ]
 
 /**
- * 终端一元动作(6 个;stream 三件套 attach/retain/watch 走 mux,不在此列)。
+ * 终端一元动作(7 个;stream 三件套 attach/retain/watch 走 mux,不在此列;rc.2 增 handBack)。
  *
  * 为什么必须授在**会话绑定**上而不是全局:rc.5 网关 prepareInvocation 对非 owner
  * Peer 先按 callResources 解析资源再 decide(dsh-api-gateway lib/index.js:1204-1215),
- * terminal 六方法的资源全部逐会话——首参 `agent` 是 lookup(typert.host.js 描述符
+ * terminal 七方法的资源全部逐会话——首参 `agent` 是 lookup(typert.host.js 描述符
  * `source:'lookup', lookup:'agent'`;agent 注册 resource:'session',core/agent
  * lib/index.js:452),`list` 是具名 sessionId 参数(session-controller lib/index.js:3495
  * resolveSessionResource 按参数名直读)。remote-access evaluate 对资源做
@@ -253,6 +286,7 @@ export const TERMINAL_UNARY_ACTIONS: readonly string[] = [
   'terminal/create',
   'terminal/close',
   'terminal/rename',
+  'terminal/handBack',
 ]
 
 /** 从 admit 请求的 url 面取 pathname。双形态兼容:node IncomingMessage 的 req.url
@@ -262,6 +296,149 @@ export function requestPathname(rawUrl: string): string {
   const trim = (value: string): string => value.split('?')[0] ?? ''
   if (rawUrl.startsWith('/')) return trim(rawUrl)
   try { return new URL(rawUrl).pathname } catch { return trim(rawUrl) }
+}
+
+/** 路径是否属上游会话文件桥 `/api/file`(exact;文件路径在 query `path`)。 */
+export function isFileRoutePath(pathname: string): boolean {
+  return pathname === FILE_ROUTE_PATH
+}
+
+/** 从请求 URL(URL 对象 / 完整 URL / 纯路径)取 `/api/file` 的 `path` 查询参数。 */
+export function fileRoutePathOf(rawUrl: unknown): string | undefined {
+  let parsed: URL
+  try {
+    if (rawUrl instanceof URL) parsed = rawUrl
+    else if (typeof rawUrl === 'string') parsed = new URL(rawUrl, 'http://eterna.invalid')
+    else return undefined
+  } catch {
+    return undefined
+  }
+  const value = parsed.searchParams.get('path')
+  return value === null || value === '' ? undefined : value
+}
+
+/** `/api/file` 路径守卫(WP3.3):上游 rc.2 media-references 对已认证连接按绝对
+ *  路径直读(ctx.fs),不校验归属——双 cookie 产品账号可读宿主任意文件(WP3.1 §7.1
+ *  实测 `/etc/hosts` 302→200)。此处把读面限制在登录用户自己的租户根与本人登记的
+ *  工作区根内(`withinRoot` 双侧 realpath,防 `..`/symlink 逃逸),其余 403。
+ *  返回 undefined=放行;400=缺/非法 path;403=越界或用户缺席(fail-closed)。 */
+export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: unknown): 400 | 403 | undefined {
+  const target = fileRoutePathOf(rawUrl)
+  if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
+  const user = deps.store.getUserById(userId)
+  if (user === undefined) return 403
+  if (deps.tenantRoot !== undefined && deps.tenantRoot !== ''
+    && withinRoot(target, join(deps.tenantRoot, user.account))) return undefined
+  for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
+    const workspacePath = deps.store.workspacePath(workspaceId)
+    if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {
+      return undefined
+    }
+  }
+  return 403
+}
+
+/** 上游 owner-trust 精确 fetch 路由(WP3.5 追加收口):`connection.fetch.register`
+ *  的精确路由命中时,上游 `createSharedFetchHandler` 只检查 `peer.principal.kind ===
+ *  'owner'` 并绕过网关 decide(rpc-host.ts:143-158)。产品登录桥让每个真实浏览器
+ *  正常持有 eterna_session + 官方 dsh-auth-* 双 cookie,若只在 admit/authorize 做
+ *  「产品会话门」后返回官方 owner Peer,则任何登录用户凭他人 sessionId 即可读取
+ *  他人会话转录/日志 ZIP 或向他人会话写暂存附件。故这些路径必须在两个入口统一
+ *  按账本归属判定:本人(含子代理后代)放行,他人/不存在 404,缺 sessionId 400,
+ *  拒绝发生在 upstream handler 之前(零读取/零写入)。 */
+export const SESSION_OWNED_FETCH_ROUTES: readonly string[] = [
+  '/api/session.markdown',
+  '/api/session.export',
+  '/api/session/uploadFileBinary',
+  '/api/changes.summary',
+  '/api/changes.diff',
+  '/api/present.open',
+  '/api/changes.open',
+]
+
+/** 宿主桌面元数据路由(`/api/present.host`,无 sessionId):返回宿主 hostname 与
+ *  桌面能力。普通租户用户不需要宿主桌面拓扑,仅 admin 放行;非 admin 403。 */
+export const ADMIN_ONLY_FETCH_ROUTES: readonly string[] = [
+  '/api/present.host',
+]
+
+/** 未在默认产品 profile 挂载的上游 owner-trust 精确路由(D7 liveshare 禁用、
+ *  experimental-inspector 不在默认 bundles)。兜底显式拒绝(已登录 403 / 匿名 401),
+ *  即使未来某 profile 误启用也不会以 owner Peer 裸露。 */
+export const DISABLED_UPSTREAM_FETCH_ROUTES: readonly string[] = [
+  '/api/liveshare.ownerCredential',
+  '/api/liveshare.ownerLoginStart',
+  '/api/liveshare.ownerLoginStatus',
+  '/api/liveshare.ownerLoginCancel',
+  '/api/experimental-inspector/bootstrap',
+]
+
+/** 由产品已有专属门承接的上游 exact fetch 路由(不在 mux 重复判定,但纳入
+ *  防漂移白名单):market detail-file 走 MARKET_MEMBER_FETCH_PATHS 读白名单;
+ *  chat-import 两路由由 `connection/request` 上的租户桥按 cookie + workspace 归属
+ *  裁决(chat-import.ts)。 */
+export const DELEGATED_FETCH_ROUTES: readonly string[] = [
+  ...MARKET_MEMBER_FETCH_PATHS,
+  CHAT_IMPORT_ARCHIVE_PATH,
+  CHAT_IMPORT_ACCOUNT_PATH,
+]
+
+/** 全部在册上游 exact fetch 路由(防漂移测试断言与上游扫描差集=∅)。 */
+export const KNOWN_UPSTREAM_FETCH_ROUTES: readonly string[] = [
+  FILE_ROUTE_PATH,
+  ...SESSION_OWNED_FETCH_ROUTES,
+  ...ADMIN_ONLY_FETCH_ROUTES,
+  ...DISABLED_UPSTREAM_FETCH_ROUTES,
+  ...DELEGATED_FETCH_ROUTES,
+]
+
+/** 路径是否属精确 fetch 路由里的会话归属守卫面。 */
+export function isSessionOwnedFetchRoute(pathname: string): boolean {
+  return SESSION_OWNED_FETCH_ROUTES.includes(pathname)
+}
+
+/** 路径是否属仅 admin 的宿主元数据精确路由。 */
+export function isAdminOnlyFetchRoute(pathname: string): boolean {
+  return ADMIN_ONLY_FETCH_ROUTES.includes(pathname)
+}
+
+/** 路径是否属显式拒绝的上游未挂载精确路由。 */
+export function isDisabledUpstreamFetchRoute(pathname: string): boolean {
+  return DISABLED_UPSTREAM_FETCH_ROUTES.includes(pathname)
+}
+
+/** 从请求 URL(URL 对象 / 完整 URL / 纯路径)取唯一 query `sessionId`。
+ *  上游各 handler 解析口径不一致:`session.markdown`/`uploadFileBinary`/`changes.*`/
+ *  `present.open` 用 `searchParams.get` 取首值,而 `session.export` 用
+ *  `Object.fromEntries(searchParams)` 取末值;重复 `sessionId` 会让守卫与 handler
+ *  选中不同会话(已实证可绕过归属校验读他人导出)。故缺失、空串或出现任何重复
+ *  `sessionId` 都返回 undefined,由调用方 fail-closed 400。 */
+export function sessionIdOf(rawUrl: unknown): string | undefined {
+  let parsed: URL
+  try {
+    if (rawUrl instanceof URL) parsed = rawUrl
+    else if (typeof rawUrl === 'string') parsed = new URL(rawUrl, 'http://eterna.invalid')
+    else return undefined
+  } catch {
+    return undefined
+  }
+  const values = parsed.searchParams.getAll('sessionId')
+  if (values.length !== 1) return undefined
+  const value = values[0]
+  return value === undefined || value === '' ? undefined : value
+}
+
+/** 会话归属路由统一判定(WP3.5):缺/重复 sessionId 400;目标会话不属于当前用户
+ *  (含不存在)404。归属 = store.sessionOwner(直接账本 + 子代理父链回退);
+ *  admin 不豁免(与 mux 绑定零放宽、tenant 守卫同口径)。返回 undefined=放行。 */
+export function sessionRouteRejection(
+  deps: MuxPolicyDeps, userId: number, rawUrl: unknown,
+): 400 | 404 | undefined {
+  const sessionId = sessionIdOf(rawUrl)
+  if (sessionId === undefined) return 400
+  const owner = deps.store.sessionOwner(sessionId)
+  if (owner === undefined || owner !== userId) return 404
+  return undefined
 }
 
 /** open 时解析为 global 资源的流动作(策略 GLOBAL 绑定;新上游流方法归位错误时
@@ -336,6 +513,11 @@ export const GLOBAL_UNARY_ACTIONS: readonly string[] = [
   // ADMIN_ONLY_UNARY_ACTIONS)。写配置不走 RPC(settings 门收口),本组只开 UI 门。
   'mcpManager/restart',
   'mcpManager/probe',
+  // WP3.1(2026-12-17):agentPresets 一元 RPC 走 eterna-user Peer(同终端/文件面换血),
+  // 网关对非 owner 按动作 decide;list/read 资源=GLOBAL,授全员门(preset-guard 在服务
+  // 入口再按 principal.userId 过滤个人预设)。
+  'agentPresets/list',
+  'agentPresets/read',
 ]
 
 /** 管理员专属一元门(角色 UI 门收窄面)。
@@ -449,6 +631,10 @@ export const SESSION_UNARY_ACTIONS: readonly string[] = [
   // 该资源自身绑定(PR#57 实证),global 绑定不兜底——按两处 useAccess 的
   // 资源口径各自命中。
   'schedule/list',
+  // WP3.1:agentPresets/composed·select 的 agent lookup 解析为 session 资源,
+  // 必须授在会话绑定(本人会话放行,他人会话 decide 拒)。
+  'agentPresets/composed',
+  'agentPresets/select',
 ]
 
 /** 工作区资源级一元动作(只授在用户自己的工作区绑定上——上游右键菜单
@@ -528,8 +714,11 @@ export interface MuxPolicyDeps {
   /** WS-C(37 号 M-2):增 getUserById——bindings 回调内按 principal.userId 现查角色,
    *  不得在 installMuxIsolation 时缓存(G2-C5「角色变更对 mux 可见性即时生效」)。
    *  2026-11-24:增 sessionIdsAccessibleBy——流绑定须覆盖子代理子孙会话(见 bindingsFor)。 */
-  readonly store: Pick<UserStore, 'sessionsOfOwner' | 'sessionIdsAccessibleBy' | 'workspacesOfOwner' | 'getUserById'>
+  readonly store: Pick<UserStore, 'sessionsOfOwner' | 'sessionIdsAccessibleBy' | 'sessionOwner' | 'workspacesOfOwner' | 'workspacePath' | 'getUserById'>
   readonly session: SessionService
+  /** 租户根(plugin.ts: ETERNA_TENANT_ROOT 或 DSH_HOME/workspaces)。`/api/file`
+   *  归属口径之一=`<tenantRoot>/<account>`;缺省时仅按本人已登记的 workspacePath 放行。 */
+  readonly tenantRoot?: string
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -583,6 +772,10 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   if (cookie === undefined) return undefined
   const claims = deps.session.resolveUser(cookie)
   if (claims === undefined) return undefined
+  // WP3.1:无状态 HMAC cookie 必须逐请求对账账本——改密/重置(passwordVersion 递增)
+  // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
+  const user = deps.store.getUserById(claims.userId)
+  if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
   return claims.userId
 }
 
@@ -630,7 +823,7 @@ export function bindingsFor(deps: MuxPolicyDeps, userId: number): readonly Tenan
 /** rc.2 `webserver/authorize` 的同步准入决策结构子集(不 import 上游类型面)。 */
 export type MuxAuthorizeDecision =
   | { readonly kind: 'allow'; readonly peer?: unknown }
-  | { readonly kind: 'deny'; readonly status: 401 | 403 | 503 }
+  | { readonly kind: 'deny'; readonly status: 400 | 401 | 403 | 404 | 503 }
 
 export interface MuxIsolationInstall {
   /** 卸载:还原 admit/解除 per-user Peer/撤销策略。 */
@@ -768,11 +961,68 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { rejection: 503 }
       return { peer: peerOf(userId) }
     }
+    if (path !== '' && isAgentPresetsPath(path)) {
+      // WP3.1:agentPresets 同终端换血——owner peer 下 preset-guard 读不到 userId,
+      // 跨租户读取/切换个人预设;换血后由网关 decide(global/session 动作)与
+      // preset-guard(服务入口)双层裁决。策略面未就绪 fail-closed 503。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
+    }
     const isMux = typeof rawUrl === 'string' && rawUrl.includes(MUX_PATH)
-    if (!isMux || !muxActive || typeof createPeerFn !== 'function') return originalAdmit(request)
-    const userId = eternaUserOf(deps, request)
-    if (userId === undefined) return originalAdmit(request)
-    return { peer: peerOf(userId) }
+    if (isMux) {
+      // WP3.1 fail-closed:mux 不得退回官方 owner Peer(owner 跳过网关 decide=
+      // 全量跨租户流)。策略面未就绪 503;无有效产品会话 401。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
+    }
+    if (path !== '' && isFileRoutePath(path)) {
+      // WP3.3:上游 /api/file 按认证连接直读任意绝对路径;产品会话校验后仍须
+      // 把读面钳在本人租户根/本人工作区内,越界 403(不进入原 admit)。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      const denied = fileRouteRejection(deps, userId, rawUrl)
+      if (denied !== undefined) return { rejection: denied }
+      return originalAdmit(request)
+    }
+    if (path !== '' && isSessionOwnedFetchRoute(path)) {
+      // WP3.5:上游 owner-trust 精确 fetch 路由(session.markdown/export/upload、
+      // changes.*、present.open)绕过网关 decide;双 cookie 下须按账本归属判定,
+      // 拒绝发生在 upstream handler 之前(零读取/零写入)。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      const denied = sessionRouteRejection(deps, userId, rawUrl)
+      if (denied !== undefined) return { rejection: denied }
+      return originalAdmit(request)
+    }
+    if (path !== '' && isAdminOnlyFetchRoute(path)) {
+      // WP3.5:/api/present.host 返回宿主 hostname/桌面能力,仅 admin 放行。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { rejection: 403 }
+      return originalAdmit(request)
+    }
+    if (path !== '' && isDisabledUpstreamFetchRoute(path)) {
+      // WP3.5:未挂载上游 owner-trust 路由兜底拒绝(匿名 401、已登录 403)。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      return { rejection: 403 }
+    }
+    if (path !== '' && isProductApiPath(path)) {
+      // WP3.1:所有产品 /api 请求(含 guard fetch 路由与其余上游 unary)都要求有效
+      // 产品会话;官方 owner cookie 单独不足以访问 API。守卫 fetch 路由仍须 owner
+      // Peer(上游 createSharedFetchHandler 硬性要求),故此处只做会话门后交原 admit。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (isBareKnowledgeAdminPath(path)) return { rejection: 403 }
+      return originalAdmit(request)
+    }
+    return originalAdmit(request)
   }
   ;(connection as { admit: unknown }).admit = wrapped
 
@@ -801,11 +1051,39 @@ export function installMuxIsolation(
       ? rawUrl.pathname
       : typeof rawUrl === 'string' ? requestPathname(rawUrl) : ''
     if (path === '') return undefined
-    const managed = path === MUX_PATH || isMarketPath(path) || isMcpManagerPath(path)
-      || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path)
+    const managed = path === MUX_PATH || isProductApiPath(path) || isMarketPath(path) || isMcpManagerPath(path)
+      || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
     if (!managed) return undefined
     const base = officialAdmission(request)
     if (base.kind === 'deny') return base
+    if (isFileRoutePath(path)) {
+      // WP3.3:与 wrapped 同口径——官方认证 + 产品会话后仍按路径归属收口。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      const denied = fileRouteRejection(deps, userId, rawUrl)
+      if (denied !== undefined) return { kind: 'deny', status: denied }
+      return base
+    }
+    if (isSessionOwnedFetchRoute(path)) {
+      // WP3.5:与 wrapped 同口径——上游 owner-trust 精确 fetch 路由按会话账本归属
+      // 收口(缺 sessionId 400、他人/不存在 404);admin 不豁免。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      const denied = sessionRouteRejection(deps, userId, rawUrl)
+      if (denied !== undefined) return { kind: 'deny', status: denied }
+      return base
+    }
+    if (isAdminOnlyFetchRoute(path)) {
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { kind: 'deny', status: 403 }
+      return base
+    }
+    if (isDisabledUpstreamFetchRoute(path)) {
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      return { kind: 'deny', status: 403 }
+    }
     if (isMarketPath(path)) {
       // 市场面:无产品会话 401(持官方 cookie 也拒);admin 全量;非 admin 只读白名单;
       // 放行时仍用官方认证 Peer(owner),与旧 admit 门后的 unary 身份语义一致。
@@ -822,19 +1100,29 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
       return { kind: 'allow', peer: peerOf(userId) }
     }
-    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path)) {
+    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)) {
       if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
       const userId = eternaUserOf(deps, request)
       if (userId === undefined) return { kind: 'deny', status: 401 }
       if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
       return { kind: 'allow', peer: peerOf(userId) }
     }
-    // mux(/api/remote.mux):官方认证已过;产品 cookie 合法且策略就绪 → per-user Peer,
-    // 否则维持官方 owner Peer(与旧 admit 的 cookie 缺失兜底一致,且不给越权换血)。
-    if (!muxActive || typeof createPeerFn !== 'function') return base
+    if (path === MUX_PATH) {
+      // WP3.1 fail-closed:官方认证已过仍必须策略面就绪(503)且产品会话有效(401);
+      // 绝不退回官方 owner Peer。
+      if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
+      return { kind: 'allow', peer: peerOf(userId) }
+    }
+    // WP3.1:其余 /api/* required 路径:官方认证已过 + 产品会话有效后放行官方
+    // 认证 Peer(owner);guard fetch 路由在 handler 内再做 cookie 身份与归属裁决。
+    // 裸知识库管理网关面一律 403(守卫路由 /api/knowledgeAdmin/* 独占)。
     const userId = eternaUserOf(deps, request)
-    if (userId === undefined) return base
-    return { kind: 'allow', peer: peerOf(userId) }
+    if (userId === undefined) return { kind: 'deny', status: 401 }
+    if (isBareKnowledgeAdminPath(path)) return { kind: 'deny', status: 403 }
+    return base
   }
 
   return {

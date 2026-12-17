@@ -1,7 +1,7 @@
 /**
  * 客户端 bundle 工件测试:闭包工厂形态(对齐 dsh 客户端包 lib/client.js)与
- * 模块装载冒烟(vm 内伪 window/require,导出面 apply/inject 可用、slot 注册
- * 走官方席位 conversation.input.left)。
+ * 模块装载冒烟(vm 内伪 window/require,导出面 apply/inject 可用、唯一注册
+ * 官方席位 conversation.input.left)。
  * 依赖 verify 链先跑 build:client(pnpm run verify 顺序保证)。
  */
 import { readFileSync } from 'node:fs'
@@ -33,6 +33,21 @@ describe('lib/client.js 工件形态', () => {
     expect(code).toContain('paperclip')
     expect(code).not.toContain('dsw-alias-paperclip')
   })
+
+  it('WP2.2 薄插件:无自研预览/上传核心与 DOM 观测残留', () => {
+    const code = readFileSync(bundlePath, 'utf8')
+    // 仅保留按钮两步正规组合(createDrafts + addAttachments),不再带自研预览链路。
+    expect(code).toContain('createDrafts')
+    expect(code).toContain('addAttachments')
+    expect(code).not.toContain('attachmentPath')
+    expect(code).not.toContain('data-eterna-previewable')
+    expect(code).not.toContain('data-eterna-draft-card')
+    expect(code).not.toContain('data-textpreview-failed')
+    expect(code).not.toContain('sidebarRight')
+    expect(code).not.toContain('shell.overlay')
+    expect(code).not.toContain('MutationObserver')
+    expect(code).not.toContain('@deepseek-ai/dsh-client-ui-primitives')
+  })
 })
 
 describe('模块装载冒烟(vm)', () => {
@@ -42,54 +57,48 @@ describe('模块装载冒烟(vm)', () => {
     const sandboxWindow: { __ModuleLoader__?: unknown } = {
       __ModuleLoader__: { load: (registration: never) => { registrations.push(registration) } },
     }
-    // 伪 document:apply 内的样式注入(injectDesignTokens/injectAttachStyles)
-    // 只需要 querySelector(首次装载恒 null)/createElement/head.append 三个面;
-    // 附件卡委托与观察器还要 addEventListener/removeEventListener/body。
+    // 伪 document:apply 内的样式注入(injectDesignTokens + injectAttachStyles)
+    // 只需要 querySelector(首次装载恒 null)/createElement/head.append 三个面。
     const documentStub = {
       querySelector: (): null => null,
-      querySelectorAll: (): [] => [],
       createElement: (): { id?: string; textContent: string; setAttribute: () => void; remove: () => void } =>
         ({ textContent: '', setAttribute: () => {}, remove: () => {} }),
       head: { append: (el: { id?: string }) => { void el } },
-      body: { nodeType: 1, setAttribute: () => {}, getAttribute: () => null },
-      addEventListener: () => {},
-      removeEventListener: () => {},
     }
     const requireStub = (specifier: string): unknown => {
       if (specifier === 'react' || specifier === 'react/jsx-runtime'
         || specifier === 'react-dom' || specifier === 'react-dom/client') {
         return nodeRequire(specifier)
       }
-      // 基线外部模块:ui-primitives 只被 notice.tsx 用来渲染 Toast,装载冒烟
-      // 不需要真组件,给一个恒返回 null 的占位即可(真实渲染在浏览器里验证)。
-      if (specifier === '@deepseek-ai/dsh-client-ui-primitives') return { Toast: () => null }
       throw new Error(`unexpected require: ${specifier}`)
     }
-    // MutationObserver 在 apply 里被构造(card-affordance),给它一个空实现。
-    const MutationObserverStub = class { observe(): void {}; disconnect(): void {} }
     vm.runInNewContext(code, {
       window: sandboxWindow,
       require: requireStub,
       document: documentStub,
-      MutationObserver: MutationObserverStub,
     })
     expect(registrations).toHaveLength(1)
     expect(registrations[0]?.id).toBe('@eterna/attachments')
     return registrations[0]!.factory(requireStub)
   }
 
-  it('导出面:inject 声明 + apply 可装载撤销', () => {
+  it('导出面:inject 声明 + apply 只注册输入区按钮并可撤销', () => {
     const exports = loadBundle()
-    expect(exports.inject).toEqual(['slots', 'locale', 'conversation', 'sidebarRight'])
+    expect(exports.inject).toEqual(['slots', 'locale', 'conversation'])
     expect(typeof exports.apply).toBe('function')
 
     // 伪服务面:locale 字典注册 + slots 注入/注册面捕获。
     const dictionaries: Record<string, unknown> = {}
     const injections: { slot: string; register: unknown }[] = []
     const registrations: { options: { name: string; id: string }; component: unknown }[] = []
+    let slotDisposed = false
+    let localeDisposed = false
     const ctx = {
       locale: {
-        register: (ns: string, dicts: Record<string, unknown>) => { dictionaries[ns] = dicts; return () => {} },
+        register: (ns: string, dicts: Record<string, unknown>) => {
+          dictionaries[ns] = dicts
+          return () => { localeDisposed = true }
+        },
         bind: (ns: string) => (key: string, params?: Record<string, unknown>) =>
           (params === undefined ? `${ns}:${key}` : `${ns}:${key}:${JSON.stringify(params)}`),
       },
@@ -97,7 +106,7 @@ describe('模块装载冒烟(vm)', () => {
         inject: (slot: string, contribute: () => unknown) => {
           const register = contribute()
           injections.push({ slot, register })
-          return () => {}
+          return () => { slotDisposed = true }
         },
         register: (options: { name: string; id: string }, component: unknown) => {
           registrations.push({ options, component })
@@ -105,21 +114,19 @@ describe('模块装载冒烟(vm)', () => {
         },
       },
       conversation: { createDrafts: () => [] },
-      sidebarRight: { openResource: () => {} },
     }
     const apply = exports.apply as (ctx: unknown) => () => void
     const dispose = apply(ctx)
     expect(typeof dispose).toBe('function')
     expect(dictionaries.eternaAttachments).toBeDefined()
-    // 两个席位:工具行按钮 + 提示宿主(shell.overlay)。
-    expect(injections.map(i => i.slot)).toEqual(['conversation.input.left', 'shell.overlay'])
-    // 注册面:官方席位 + list 槽必备 id + 组件为 AttachButton / 提示宿主。
-    expect(registrations).toHaveLength(2)
+    // 唯一席位:工具行按钮(不再挂 shell.overlay 提示宿主或任何预览委托)。
+    expect(injections.map(i => i.slot)).toEqual(['conversation.input.left'])
+    expect(registrations).toHaveLength(1)
     expect(registrations[0]?.options.name).toBe('conversation.input.left')
     expect(registrations[0]?.options.id).toBe('eterna-attachments-trigger')
     expect(typeof registrations[0]?.component).toBe('function')
-    expect(registrations[1]?.options.name).toBe('shell.overlay')
-    expect(registrations[1]?.options.id).toBe('eternaAttachments.notice')
-    expect(typeof registrations[1]?.component).toBe('function')
+    dispose()
+    expect(slotDisposed).toBe(true)
+    expect(localeDisposed).toBe(true)
   })
 })

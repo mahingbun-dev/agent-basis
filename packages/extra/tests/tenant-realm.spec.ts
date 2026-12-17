@@ -110,10 +110,12 @@ describe('buildTenantGroupRows(cordis:group 行树)', () => {
     expect(industryRow.group).toBe(true)
     expect(industryRow.id).toBe('ind-event-planning')
     const customerRows = industryRow.config as { id: string; name: string; config: unknown }[]
-    expect(customerRows.map(row => row.id)).toEqual(['cust-acme', 'cust-beta-corp'])
-    const acmeRows = customerRows[0]!.config as { name: string; config: { realm: string } }[]
+    expect(customerRows.map(row => row.id)).toEqual(['cust-event-planning-acme', 'cust-event-planning-beta-corp'])
+    const acmeRows = customerRows[0]!.config as { id: string; name: string; config: { realm: string } }[]
     expect(acmeRows[0]!.name).toBe('@eterna/memory')
     expect(acmeRows[0]!.config.realm).toBe('ind:event-planning:cust:acme')
+    expect(acmeRows[0]!.id).toBe('cust-event-planning-acme-memory')
+    expect(((customerRows[1]!.config as { id: string }[])[0]!.id)).toBe('cust-event-planning-beta-corp-memory')
     expect(((customerRows[1]!.config as { config: { realm: string } }[])[0]!.config.realm)).toBe('ind:event-planning:cust:beta-corp')
   })
 
@@ -122,7 +124,7 @@ describe('buildTenantGroupRows(cordis:group 行树)', () => {
     const back = parseYaml(yaml) as { name: string; group: boolean; config: { id: string }[] }[]
     expect(back[0]!.name).toBe('cordis:group')
     expect(back[0]!.group).toBe(true)
-    expect(back[0]!.config.map(row => row.id)).toEqual(['cust-acme', 'cust-beta-corp'])
+    expect(back[0]!.config.map(row => row.id)).toEqual(['cust-event-planning-acme', 'cust-event-planning-beta-corp'])
   })
 
   it('缺省不注入客户插件行(空骨架)', () => {

@@ -9,13 +9,17 @@
  * 5. matchedRule 命中规则:hitl.yaml 条目 id + 风险档 + 依据。
  * R3 附加:升级指定人 / 冷静期 / 二次确认。
  *
- * DSH 呈现形态:`cardToQuestionItems()` 把卡片渲染为官方 user-questions 载荷
+ * DSH 呈现形态:`cardToQuestionItems()` 把卡片渲染为官方 user-questions 项
  * (AskUserQuestionItem + intent 'approval' 分支:固定 reject/approve 动作、无自由文本、
- * 单选;见 deepseek-harness docs/subsystems/user-questions.md:25-64)。二次确认作为同卡第二问,
- * 与 ask.ts 的 ≤3 问上限天然组合。审批应答仍走内核 approval waterfall,本包不改协议。
+ * 单选;rc.2 要求 approval intent 必带 detail)。面向 UI 一次展示主问 + R3 二次确认两项;
+ * 直接投递 rc.2 `ctx.userQuestions.ask()` 必须使用 `cardToQuestionPayloads()`——
+ * approval intent 请求只能含一个 question(二次确认拆为后续独立请求);ask.ts 的
+ * mergeQuestionDrafts 同样把 approval intent 拆成单问卡。审批应答仍走内核 approval
+ * waterfall,本包不改协议。
  */
 import { InteractConfigError } from './errors.ts'
 import { stableStringify } from './types.ts'
+import type { AskUserQuestionPayload } from './ask.ts'
 import type { AskUserQuestionItem, AskUserQuestionOption } from '@deepseek-ai/dsh-user-questions'
 import type { RiskGrade } from './types.ts'
 
@@ -190,10 +194,12 @@ export interface CardQuestionOptions {
 }
 
 /**
- * 把卡片渲染为官方 user-questions 载荷:
- * 1 问(intent approval:固定 approve/reject 动作、单选、无自由文本);
- * R3 doubleConfirm 时追加第二问(冷静期后的复核确认),同卡 ≤3 问上限由 ask.ts 兜底。
- * 选项恰好覆盖 approve/reject(DSH 要求 action labels 必须恰覆盖 offered options)。
+ * 把卡片渲染为官方 user-questions 展示项:
+ * 1 问(intent approval:固定 approve/reject 动作、单选、无自由文本、必带 detail);
+ * R3 doubleConfirm 时追加第二问(冷静期后的复核确认)。
+ * 选项恰好覆盖 approve/reject(DSH 要求 action labels 恰覆盖 offered options)。
+ * 注意:rc.2 `ask()` 拒绝「approval intent + 多问」请求;投递请用
+ * `cardToQuestionPayloads()`(主问/二次确认各自单问载荷)。
  */
 export function cardToQuestionItems(card: ApprovalCard, options: CardQuestionOptions = {}): AskUserQuestionItem[] {
   const approve = options.approveLabel ?? '允许执行一次'
@@ -206,7 +212,8 @@ export function cardToQuestionItems(card: ApprovalCard, options: CardQuestionOpt
   const mainQuestion: AskUserQuestionItem = {
     id,
     question: `是否允许执行 ${card.whatWillHappen.name}?(${card.matchedRule.grade} · ${card.matchedRule.ruleId})`,
-    ...(card.renderedDetail !== '' && { detail: card.renderedDetail }),
+    // rc.2 approval intent 强制要求 detail 字段定义(范围说明;buildApprovalCard 恒产出 renderedDetail)。
+    detail: card.renderedDetail,
     header: card.matchedRule.grade === 'R3' ? 'R3 高危审批' : 'R2 确认',
     options: optionsList,
     intent: {
@@ -221,11 +228,20 @@ export function cardToQuestionItems(card: ApprovalCard, options: CardQuestionOpt
     items.push({
       id: `${id}:confirm`,
       question: '二次确认:已知悉影响面与回滚性,仍要执行该高危动作?',
+      detail: card.renderedDetail,
       header: 'R3 二次确认',
       options: [...optionsList],
     })
   }
   return items
+}
+
+/**
+ * 把卡片渲染为可直接喂 rc.2 `ctx.userQuestions.ask()` 的请求载荷列表:
+ * 每项恰含一个 question(approval intent 单问约束;R3 二次确认是主问之后的独立请求)。
+ */
+export function cardToQuestionPayloads(card: ApprovalCard, options: CardQuestionOptions = {}): AskUserQuestionPayload[] {
+  return cardToQuestionItems(card, options).map(item => ({ questions: [item] }))
 }
 
 function previewParams(params: unknown): string {
