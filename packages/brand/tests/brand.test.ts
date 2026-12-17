@@ -52,6 +52,29 @@ describe('服务端页面改写(index.html / manifest)', () => {
     expect(rebrandIndexHtml(upstream)).toBe(upstream)
   })
 
+  it('index.html:上游鲸鱼 favicon 链接替换为唯一品牌稳定路由', () => {
+    const upstream = [
+      '<head>',
+      '  <link rel="icon" type="image/svg+xml" href="./favicon-dark.svg" media="(prefers-color-scheme: dark)" />',
+      '  <link rel="icon" type="image/svg+xml" href="./favicon.svg" media="(prefers-color-scheme: light)" />',
+      '  <title>DeepSeek Harness</title>',
+      '</head>',
+    ].join('\n')
+    const out = rebrandIndexHtml(upstream)
+    expect(out).not.toContain('favicon-dark.svg')
+    expect(out).not.toContain('./favicon.svg')
+    expect(out.match(/rel="icon"/g)).toHaveLength(1)
+    expect(out).toContain('href="/eterna-brand/icon.svg"')
+    expect(rebrandIndexHtml(out)).toBe(out)
+  })
+
+  it('index.html:无 icon 声明时在 head 结束前补入品牌图标', () => {
+    const upstream = '<head><title>DeepSeek Harness</title></head>'
+    const out = rebrandIndexHtml(upstream)
+    expect(out).toContain('href="/eterna-brand/icon.svg"')
+    expect(out.indexOf('href="/eterna-brand/icon.svg"')).toBeLessThan(out.indexOf('</head>'))
+  })
+
   it('index.html:幂等(tapIndex 每次渲染都会跑)', () => {
     const once = rebrandIndexHtml('<title>DeepSeek Harness</title>')
     expect(rebrandIndexHtml(once)).toBe(once)
@@ -270,11 +293,16 @@ describe('manifest 路由注册(rc.2 路由级 auth 契约)', () => {
     return { dir, manifestPath, routes, taps, dispose }
   }
 
-  it('注册 exact /manifest.webmanifest + auth=anonymous,tapIndex 同装;disposer 全回收', () => {
+  it('注册 exact /manifest.webmanifest + /eterna-brand/icon.svg 且 auth=anonymous,tapIndex 同装;disposer 全回收', () => {
     const { dir, routes, taps, dispose } = setup()
     try {
-      expect(routes).toHaveLength(1)
-      expect(routes[0]).toMatchObject({ kind: 'exact', path: '/manifest.webmanifest', auth: 'anonymous' })
+      expect(routes.map(route => route.path).sort()).toEqual(['/eterna-brand/icon.svg', '/manifest.webmanifest'])
+      expect(routes.find(route => route.path === '/manifest.webmanifest')).toMatchObject({
+        kind: 'exact', path: '/manifest.webmanifest', auth: 'anonymous',
+      })
+      expect(routes.find(route => route.path === '/eterna-brand/icon.svg')).toMatchObject({
+        kind: 'exact', path: '/eterna-brand/icon.svg', auth: 'anonymous',
+      })
       expect(taps).toHaveLength(1)
       expect(taps[0]?.('<title>DeepSeek Harness</title>')).toContain('<title>EternaAgent</title>')
       dispose()
@@ -286,10 +314,33 @@ describe('manifest 路由注册(rc.2 路由级 auth 契约)', () => {
     }
   })
 
+  it('favicon resource:GET 200 品牌 SVG / HEAD 200 无体 / POST 405', async () => {
+    const { dir, routes, dispose } = setup()
+    try {
+      const resource = routes.find(route => route.path === '/eterna-brand/icon.svg')?.resource
+      expect(typeof resource).toBe('function')
+      const get = await resource?.(new Request('http://app.local/eterna-brand/icon.svg'))
+      expect(get?.status).toBe(200)
+      expect(get?.headers.get('content-type')).toBe('image/svg+xml; charset=utf-8')
+      expect(await get?.text()).toContain('#146ef5')
+      const head = await resource?.(new Request('http://app.local/eterna-brand/icon.svg', { method: 'HEAD' }))
+      expect(head?.status).toBe(200)
+      expect(head?.body).toBeNull()
+      for (const method of ['POST', 'PUT', 'DELETE']) {
+        const denied = await resource?.(new Request('http://app.local/eterna-brand/icon.svg', { method }))
+        expect(denied?.status).toBe(405)
+        expect(denied?.headers.get('allow')).toBe('GET, HEAD')
+      }
+    } finally {
+      dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('resource 四态:GET 200 品牌化 no-cache / HEAD 200 无体 / POST 405 Allow / 缺文件 404', async () => {
     const { dir, manifestPath, routes, dispose } = setup()
     try {
-      const resource = routes[0]?.resource
+      const resource = routes.find(route => route.path === '/manifest.webmanifest')?.resource
       expect(typeof resource).toBe('function')
       const get = await resource?.(new Request('http://app.local/manifest.webmanifest'), { id: 'peer' })
       expect(get?.status).toBe(200)

@@ -52,6 +52,7 @@ EternaAgent 部署为多账号门禁形态(eterna-access):unary `/api` 端点由
 | 包 | 路径 | 性质 | 登记理由 |
 | --- | --- | --- | --- |
 | `brand` | `/manifest.webmanifest` | PWA 清单(站点名/图标引用) | 上游 `dsh-host-frontend-static` 的 `serveStatic` 对非 index 文件无 transform 钩子,品牌化只能以同路径 `kind: 'exact'` 路由接替 |
+| `brand` | `/eterna-brand/icon.svg` | 品牌 favicon(恒灵 SVG) | 上游 `index.html` 首屏直出的 `favicon*.svg` 是 DeepSeek 鲸鱼图标且静态面不可改写;服务端在 `rebrandIndexHtml` 把 `<link rel="icon">` 指向本路径,刷新/标签恢复首屏即品牌图标,不依赖客户端 JS |
 
 豁免实现于 `tools/packctl/src/tenant.ts` 的 `PUBLIC_SURFACE_ROUTES`,匹配**精确到包 + 调用块内 `kind: 'exact'` + 该路径字面量**三项同时成立。不做通配、不做子串放宽——否则任何插件在注册行捎带一个已登记路径字符串即可绕过门禁。防漂移用例:`tools/packctl/tests/tenant.spec.ts` 的「公共面豁免不得被滥用」(错包/错路径/prefix/fallback 四类仍判违规)。
 

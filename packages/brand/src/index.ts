@@ -3,9 +3,10 @@
  *
  * 三类替换面(零上游改动):
  * 1. **服务端页面面**(本文件):`webServer.tapIndex` 在每次 index.html 渲染时
- *    改写 `<title>` 与 apple 短名;`/manifest.webmanifest` 由 fallback seat 的原
- *    静态服务返回上游原文,故以同路径 named route 接替(manifest 不经文档 DOM,
- *    客户端槽位与标题守卫都管不到它)。
+ *    改写 `<title>`、apple 短名与 favicon 链接(指向品牌图标稳定路由);
+ *    `/eterna-brand/icon.svg` 提供品牌 favicon;`/manifest.webmanifest` 由 fallback
+ *    seat 的原静态服务返回上游原文,故以同路径 named route 接替(manifest 不经
+ *    文档 DOM,客户端槽位与标题守卫都管不到它)。
  * 2. **模型侧提示词面**(本文件):`system-prompt/assemble` 瀑布把上游固定身份句
  *    `You are an AI agent powered by DeepSeek Harness.`、运行时上下文
  *    `Current DSH file policy:` / `DeepSeek Harness implementation checkout` /
@@ -27,6 +28,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { rebrandIndexHtml, rebrandManifest, rebrandText } from './index-html.ts'
+import { FAVICON_SVG } from './favicon.ts'
 
 export { rebrandIndexHtml, rebrandManifest, rebrandText } from './index-html.ts'
 
@@ -156,6 +158,20 @@ function createManifestResource(file: string): (request: Request) => Promise<Res
   return (request: Request): Promise<Response> => Promise.resolve(thenManifestResponse(file, request))
 }
 
+/** favicon named route:恒灵品牌 SVG(公开静态资源,不涉租户数据)。 */
+function faviconResponse(request: Request): Response {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } })
+  }
+  const headers = {
+    'content-type': 'image/svg+xml; charset=utf-8',
+    'cache-control': 'public, max-age=86400',
+  }
+  return request.method === 'HEAD'
+    ? new Response(null, { status: 200, headers })
+    : new Response(FAVICON_SVG, { status: 200, headers })
+}
+
 /** 同步响应构造(405/404/GET/HEAD 四态;与 createManifestResource 同契约)。 */
 function thenManifestResponse(file: string, request: Request): Response {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -197,6 +213,13 @@ export function defineBrandPlugin(config: BrandPluginConfig = {}) {
         const webServer = (inner.get?.('webServer') ?? inner.reflect?.get('webServer', false)) as BrandWebServerFace | undefined
         if (webServer === undefined) return
         disposers.push(webServer.tapIndex(html => rebrandIndexHtml(html)))
+        disposers.push(webServer.register({
+          kind: 'exact',
+          path: '/eterna-brand/icon.svg',
+          // 公开静态 favicon:rc.2 默认 required,必须匿名可取。
+          auth: 'anonymous',
+          resource: request => Promise.resolve(faviconResponse(request)),
+        }))
         const manifestFile = resolveManifestFile(config.manifestPath)
         if (manifestFile !== undefined) {
           disposers.push(webServer.register({

@@ -14,6 +14,7 @@
  *   (2026-11-09 技能 fork 曾把它们一并替换成 `$EternaAgent_HOME` 等,文档失效)。
  * - 幂等:重复应用结果不变(tapIndex 会在每次 index 渲染时执行)。
  */
+import { FAVICON_ROUTE_PATH } from './favicon.ts'
 
 /** 上游产品名(ui-layout productTitle / index.html / 插件描述共用的字面量)。 */
 export const UPSTREAM_PRODUCT = 'DeepSeek Harness'
@@ -88,7 +89,31 @@ export function rebrandIndexHtml(html: string): string {
     (_match, pre: string, value: string, post: string) =>
       `${pre}${value === UPSTREAM_SHORT_NAME ? BRAND_NAME : rebrandText(value)}${post}`,
   )
+  // 上游 index.html 首屏直接引用 ./favicon*.svg（DeepSeek 鲸鱼）：服务端就换成
+  // 恒灵品牌图标的稳定路由，刷新/标签恢复到首屏即品牌，不等客户端 JS boot。
+  out = replaceFaviconLinks(out)
   return out
+}
+
+/** 品牌 favicon link 标签（独立一行，保持上游缩进形态）。 */
+const BRAND_FAVICON_LINK = `<link rel="icon" type="image/svg+xml" href="${FAVICON_ROUTE_PATH}" />`
+const HAS_ICON_LINK = /<link\b[^>]*\brel=["']icon["'][^>]*>/i
+const UPSTREAM_ICON_LINK = /<link\b[^>]*\brel=["']icon["'][^>]*>\s*/gi
+
+/**
+ * 将上游全部 `rel="icon"` 链接替换为唯一一条品牌图标链接；无 icon 声明但存在
+ * `</head>` 时补注入。幂等：品牌链接自身也命中正则，替换结果与输入一致。
+ */
+function replaceFaviconLinks(html: string): string {
+  if (HAS_ICON_LINK.test(html)) {
+    let index = 0
+    return html.replace(UPSTREAM_ICON_LINK, () => {
+      index += 1
+      return index === 1 ? `${BRAND_FAVICON_LINK}\n  ` : ''
+    })
+  }
+  if (!/<\/head>/i.test(html)) return html
+  return html.replace(/<\/head>/i, `  ${BRAND_FAVICON_LINK}\n  </head>`)
 }
 
 /**
