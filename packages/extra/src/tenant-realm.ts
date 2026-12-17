@@ -10,8 +10,12 @@
  * - `ctx.isolate(name, label)`(@deepseek-ai/cordis Context.isolate):
  *   以 label 为键开独立服务作用域;同 label 相连、异 label 相隔离——
  *   客户级隔离的 realm key 即 label 的稳定来源(tenantRealmLabel);
- * - `cordis:group` 装载器行(vendor/group/README.md):嵌套插件行,
- *   子行 id 以 `:` 连接——配置模板用它表达 行业组 → 客户组 两层结构;
+ * - `cordis:group` 装载器行(vendor/group/README.md):配置模板用它表达
+ *   行业组 → 客户组 两层结构。**Cordis 4.2 实测**:嵌套组行与子插件行共享
+ *   同一 EntryTree store,id 不自动带组前缀(只有 include 子树的 Entry.id 才会
+ *   加 `<include-id>:` 前缀);同 id 后创建者会顶替/移动先创建者 → 跨行业/客户
+ *   的 id 必须树内唯一。buildTenantGroupRows 因此自动为客户组与子插件行加
+ *   `cust-<industry>-<customer>-` 前缀(见 tenant-realm-runtime.spec.ts);
  * - dsh agent-preset-registry 已验证该纪律:同 realm 的 provider/consumer
  *   必须同组(packages/preset/agent-preset-registry/src/mount.ts:213
  *   「Preset services require isolate realms」)。
@@ -154,10 +158,15 @@ export function loadTenantRealmConfig(text: string): TenantRealmDocument {
 }
 
 /**
- * 由配置生成 `cordis:group` 行树:行业组 → 客户组(嵌套 id 以 `:` 连接,
- * 对齐装载器约定);customerPluginRows 为每个客户组注入的插件行(如租户
- * 隔离的 @eterna/memory 行,带 realm key config)。产出可直接 stringify 进
- * profile patch。
+ * 由配置生成 `cordis:group` 行树:行业组 → 客户组;customerPluginRows 为每个
+ * 客户组注入的插件行(如租户隔离的 @eterna/memory 行,带 realm key config)。
+ * 产出可直接 stringify 进 profile patch。
+ *
+ * Cordis 4.2 装载器组行不产生独立 EntryTree,子行 id 不自动加组前缀且同 id
+ * 会顶替先前行 → 本函数统一生成树内唯一 id:
+ * - 行业组:`ind-<industry>`
+ * - 客户组:`cust-<industry>-<customer>`
+ * - 客户插件行:`cust-<industry>-<customer>-<row.id>`(缺 id 时保留缺省,由装载器生成随机 id)
  */
 export function buildTenantGroupRows(
   doc: TenantRealmDocument,
@@ -167,12 +176,18 @@ export function buildTenantGroupRows(
     id: `${INDUSTRY_PREFIX}-${industry.slug}`,
     name: 'cordis:group',
     group: true,
-    config: industry.customers.map(customer => ({
-      id: `${CUSTOMER_PREFIX}-${customer}`,
-      name: 'cordis:group',
-      group: true,
-      config: customerPluginRows({ level: 'customer', industry: industry.slug, customer }),
-    })),
+    config: industry.customers.map((customer) => {
+      const realm: CustomerRealm = { level: 'customer', industry: industry.slug, customer }
+      const groupId = `${CUSTOMER_PREFIX}-${industry.slug}-${customer}`
+      return {
+        id: groupId,
+        name: 'cordis:group',
+        group: true,
+        config: customerPluginRows(realm).map(row => (
+          row.id === undefined ? row : { ...row, id: `${groupId}-${row.id}` }
+        )),
+      }
+    }),
   }))
 }
 

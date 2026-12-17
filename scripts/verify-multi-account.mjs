@@ -39,7 +39,7 @@ const ADMIN = { account: 'ma-admin', password: 'Ma-Admin-2026' }
 const A = { account: 'alice-ma', password: 'Alice-Ma-2026' }
 const B = { account: 'bob-ma', password: 'Bob-Ma-2026' }
 
-const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'llm-openai', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen']
+const BASE_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'prompt-studio', 'access', 'usage-stats', 'compaction', 'attachments', 'memory', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen']
 const SUPER_PACKAGES = ['tasks', 'channels', 'interact', 'workbench', 'toolkit']
 
 const results = []

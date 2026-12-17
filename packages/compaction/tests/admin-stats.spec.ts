@@ -221,42 +221,42 @@ function makeGateway(): EternaCompactionGateway {
 }
 
 describe('state() 的熔断与摘要模型汇出', () => {
-  it('rapidRefillCount/lastRapidRefillAt 从 state 文件合并进 stats', () => {
+  it('rapidRefillCount/lastRapidRefillAt 从 state 文件合并进 stats', async () => {
     writeStateFile({ thresholdRatio: 0.8, retainRatio: 0.16, auto: true, rapidRefillCount: 3, lastRapidRefillAt: '2026-11-13T08:00:00.000Z' })
-    const view = makeGateway().state()
+    const view = await makeGateway().state()
     expect(view.ok).toBe(true)
     if (!view.ok) return
     expect(view.stats.rapidRefillCount).toBe(3)
     expect(view.stats.lastRapidRefillAt).toBe('2026-11-13T08:00:00.000Z')
   })
 
-  it('state 文件缺席/字段类型异常时熔断计数回退 0 与 null', () => {
-    const missing = makeGateway().state()
+  it('state 文件缺席/字段类型异常时熔断计数回退 0 与 null', async () => {
+    const missing = await makeGateway().state()
     if (!missing.ok) throw new Error('state() should succeed')
     expect(missing.stats.rapidRefillCount).toBe(0)
     expect(missing.stats.lastRapidRefillAt).toBeNull()
 
     writeStateFile({ rapidRefillCount: 'many', lastRapidRefillAt: 42 })
-    const garbage = makeGateway().state()
+    const garbage = await makeGateway().state()
     if (!garbage.ok) throw new Error('state() should succeed')
     expect(garbage.stats.rapidRefillCount).toBe(0)
     expect(garbage.stats.lastRapidRefillAt).toBeNull()
   })
 
-  it('summarization 目标:C8b 落值后展示,缺省为 null 对(跟随会话模型)', () => {
-    const absent = makeGateway().state()
+  it('summarization 目标:C8b 落值后展示,缺省为 null 对(跟随会话模型)', async () => {
+    const absent = await makeGateway().state()
     if (!absent.ok) throw new Error('state() should succeed')
     expect(absent.config.summarization).toEqual({ provider: null, model: null })
 
     writeStateFile({ summarizationProvider: 'deepseek', summarizationModel: 'mimo-v2.6-flash' })
-    const configured = makeGateway().state()
+    const configured = await makeGateway().state()
     if (!configured.ok) throw new Error('state() should succeed')
     expect(configured.config.summarization).toEqual({ provider: 'deepseek', model: 'mimo-v2.6-flash' })
   })
 
-  it('updateConfig 合并保存路径返回值带全量新统计字段', () => {
+  it('updateConfig 合并保存路径返回值带全量新统计字段', async () => {
     writeStateFile({ auto: true, thresholdRatio: 0.8, retainRatio: 0.16, rapidRefillCount: 1, lastRapidRefillAt: '2026-11-13T08:00:00.000Z' })
-    const view = makeGateway().updateConfig({ auto: false })
+    const view = await makeGateway().updateConfig({ auto: false })
     expect(view.ok).toBe(true)
     if (!view.ok) return
     expect(view.config.auto).toBe(false)

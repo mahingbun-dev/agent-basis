@@ -4,11 +4,11 @@
  * 字段命名对齐 ai-evo(设计文档 12 §8.3「golden case/终态/轨迹断言规范 = S 文件约定,
  * 字段对齐 ai-evo」):user_input / answer / tags / final_state / trajectory / budget。
  *
- * 会话事件形态对齐 DSH(deepseek-harness,0.2.2-alpha.2,只读):
+ * 会话事件形态对齐 DSH(deepseek-harness,0.3.0-rc.2,只读):
  * - SessionEvent 事件包 `{ type, seq, time, data }`:packages/core/session/src/types.ts:504-518;
  * - 事件词汇 64 种:packages/core/session/src/known-event-types.ts(turn/step/tool/approval…);
  * - approval/asked|decided 载荷:packages/interaction/user-approval/src/types.ts:44-58
- *   (已发布 @deepseek-ai/dsh-user-approval 0.2.2-alpha.2 同源);
+ *   (已发布 @deepseek-ai/dsh-user-approval 0.3.0-rc.2 同源);
  * - assistant/message.usage(TokenUsage):packages/llm/llm/src/types.ts:182-199。
  * 本包只声明评测实际消费的字段(fixture 与真实 session 的 JSON 都按此在运行期校验),
  * 由 tests/types.seam-pin.ts 在编译期断言官方类型可赋值进来。

@@ -35,8 +35,41 @@
 - id: llm-deepseek-account
   disabled: true
 
+# ── §5.4 默认行与多租户收口（WP1.4；D7/D9/D10/D13 拍板，2026-12-16）────────────
+# ACP 走 base + acp-app（web-app 的行不存在）；base 默认行处置与嵌入档同口径：
+#   - cli-account：禁用（官方 CLI 账号服务，ACP 无消费者）；
+#   - deepseek-auth：保留（base web-search-deepseek / web-deepseek-api 硬注入；仅
+#     API key 凭据解析；deepseek-account 已禁，无官方账号候选/入口）；
+#   - working-directory-context：保留（替代已移除的 working_directory）；
+#   - session-query-sqlite：显式 openAt:never（D13 默认关闭 FTS）；
+#   - agent-team：显式 defaultEnabled:false（rc.2 schema 默认关已确认）。
+- id: cli-account
+  disabled: true
+
+- id: deepseek-auth
+  disabled: false
+
+- id: working-directory-context
+  disabled: false
+
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+- id: agent-team
+  config:
+    maxTasks: 256
+    defaultEnabled: false
+
 - id: session-log-deepseek
   disabled: true
+
+# ── 文件工具面：禁 apply_patch（rc.2 applyPatch 默认跟随 edit=true）────────────
+# ACP 走 base 根级 tool-fs（acp-app 无 preset 层）；产品统一禁用 apply_patch 工具面。
+- id: tool-fs
+  config:
+    applyPatch: false
 
 # ── 品牌化系统提示（不挂 @eterna/brand；身份句在模板内直接写定）──────────────
 - id: system-prompt

@@ -149,14 +149,14 @@ describe('路由解析与可用性自检(纯函数)', () => {
     })
   })
 
-  it('OpenAI 兼容适配器形态(@eterna/llm-openai 平铺 config):wire 固定 openai-completions', () => {
+  it('OpenAI 兼容适配器形态(平铺 config):wire 固定 openai-completions', () => {
     const rows = [
-      { id: 'eterna-llm', override: { provider: 'eterna', baseURL: 'http://127.0.0.1:4000/v1', apiKeyEnv: 'LITELLM_API_KEY', models: [{ id: 'deepseek-flash' }] } },
+      { id: 'compat-llm', override: { provider: 'eterna', baseURL: 'http://127.0.0.1:4000/v1', apiKeyEnv: 'LITELLM_API_KEY', models: [{ id: 'deepseek-flash' }] } },
       { id: 'agent-default-model', override: { provider: 'eterna', model: 'deepseek-flash' } },
     ]
     const resolved = resolveAiRoute(rowsOf(fakeEditor(rows)))
     expect('route' in resolved && resolved.route).toMatchObject({
-      rowId: 'eterna-llm', api: 'openai-completions', baseURL: 'http://127.0.0.1:4000/v1',
+      rowId: 'compat-llm', api: 'openai-completions', baseURL: 'http://127.0.0.1:4000/v1',
     })
   })
 
@@ -186,12 +186,12 @@ describe('路由解析与可用性自检(纯函数)', () => {
     expect(keyless.keySource).toBe('keyless')
   })
 
-  /** t7 隔离档 patch 形态(eterna-llm 在 insert 块内 + agent-default-model 根级行)。 */
+  /** 隔离档 patch 形态(兼容适配器行在 insert 块内 + agent-default-model 根级行)。 */
   const T7_SHAPE_PATCH = [
-    '# fixture(t7 形态)',
+    '# fixture(insert 块形态)',
     '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
+    '    - id: compat-llm',
+    "      name: '@example/openai-compatible'",
     '      config:',
     "        baseURL: 'http://127.0.0.1:4000/v1'",
     '        apiKeyEnv: LITELLM_API_KEY',
@@ -209,20 +209,20 @@ describe('路由解析与可用性自检(纯函数)', () => {
   it('patch 兜底面:insert 块承载行 + 根级 agent-default-model 结构解析(configEditor 行清单不可见的形态)', () => {
     expect(readDefaultModelFromPatch(T7_SHAPE_PATCH)).toEqual({ provider: 'eterna', model: 'deepseek-flash' })
     expect(findCarrierInPatch(T7_SHAPE_PATCH, 'eterna', 'deepseek-flash')).toMatchObject({
-      rowId: 'eterna-llm', api: 'openai-completions',
+      rowId: 'compat-llm', api: 'openai-completions',
       baseURL: 'http://127.0.0.1:4000/v1', apiKeyEnv: 'LITELLM_API_KEY',
     })
     // 目录不匹配:catalog 有模型清单且不含目标 → 本承载行跳过(无可用承载 → undefined)。
     expect(findCarrierInPatch(T7_SHAPE_PATCH, 'eterna', 'not-in-catalog')).toBeUndefined()
     // 完全无 configEditor 面:双面解析仍成立(行清单空 + patch 兜底)。
     const resolved = resolveDefaultModelRoute({ rows: [], patchText: T7_SHAPE_PATCH })
-    expect('route' in resolved && resolved.route).toMatchObject({ rowId: 'eterna-llm', provider: 'eterna', model: 'deepseek-flash' })
+    expect('route' in resolved && resolved.route).toMatchObject({ rowId: 'compat-llm', provider: 'eterna', model: 'deepseek-flash' })
     const noDefault = resolveDefaultModelRoute({ rows: [], patchText: '# 无行\n' })
     expect('reason' in noDefault && noDefault.reason).toContain('agent-default-model')
     // 可用性:configEditor 缺席 + patch 在场 → 兜底面解析成功(key 缺席仍如实降级)。
     const available = checkAiAvailability(undefined, T7_SHAPE_PATCH, () => 'env')
     expect(available.available).toBe(true)
-    expect(available.route?.rowId).toBe('eterna-llm')
+    expect(available.route?.rowId).toBe('compat-llm')
     expect(available.keySource).toBe('env')
   })
 
@@ -491,13 +491,13 @@ describe('AI 端点全链(真实 cordis 根 Context + configEditor 桩 + 同构�
     await gateway.dispose()
   })
 
-  it('② patch 兜底面全链(t7 隔离档形态):configEditor 未提供 + insert 块承载行 → 路由经 live patch 解析,润色走通', async () => {
-    // fixture patch 换成 t7 形态(eterna-llm 在 insert 块内 + agent-default-model 根级行)。
+  it('② patch 兜底面全链(隔离档形态):configEditor 未提供 + insert 块承载行 → 路由经 live patch 解析,润色走通', async () => {
+    // fixture patch 换成 insert 块形态(兼容适配器行在 insert 块内 + agent-default-model 根级行)。
     writeFileSync(patchPath, [
-      '# fixture(t7 形态:LLM 行在 insert 块内,configEditor 行清单不可见)',
+      '# fixture(insert 块形态:LLM 行在 insert 块内,configEditor 行清单不可见)',
       '- insert:',
-      '    - id: eterna-llm',
-      "      name: '@eterna/llm-openai'",
+      '    - id: compat-llm',
+      "      name: '@example/openai-compatible'",
       '      config:',
       "        baseURL: 'http://127.0.0.1:4000/v1'",
       '        apiKeyEnv: LITELLM_API_KEY',

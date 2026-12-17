@@ -1,6 +1,6 @@
 /**
  * 浏览器半边的本地结构类型:仅声明本插件消费的服务面(slots / locale /
- * uiConversation),与 dsh 客户端壳的运行时形状鸭子一致。不导入跨包类型,
+ * conversation),与 dsh 客户端壳的运行时形状鸭子一致。不导入跨包类型,
  * 客户端 bundle 因此零运行时依赖(基线外部模块除外:react)。
  */
 
@@ -35,12 +35,6 @@ export interface LocaleFace {
   bind(ns: string): (key: string, params?: Record<string, string | number>) => string
 }
 
-/** 右栏导航服务消费面(ctx.sidebarRight,与 dsh-client-ui-sidebar-right 的 ISidebarRight 鸭子一致)。 */
-export interface SidebarRightFace {
-  /** 打开一个资源地址(`dsh-resource://…`);无类型认领时上游抛错。 */
-  openResource(address: string): void
-}
-
 /** 会话草稿附件描述符(createDrafts 的返回元素;id 即 inputActions.addAttachments 的入参)。 */
 export interface ComposerAttachmentFace {
   readonly id: string
@@ -50,7 +44,7 @@ export interface ComposerAttachmentFace {
 /**
  * conversation 服务消费面(dsh-client-ui-conversation 的 ConversationController
  * 结构子集,客户端 Context 注入名 'conversation'):createDrafts 是把浏览器 File
- * 注册为草稿附件的正规入口——图片/文件的后台上传、预览、失败重试由该服务与
+ * 注册为草稿附件的正规入口——图片/文件的后台上传、失败重试与预览由该服务与
  * 上游 ui-attachment 附件栏接管。注意区分同名前缀的 'uiConversation' 服务
  * (目标无关注册表,无会话动作)。
  */
@@ -80,6 +74,4 @@ export interface AttachmentsClientContext {
   readonly slots: SlotsFace
   readonly locale: LocaleFace
   readonly conversation: ConversationFace
-  /** 右栏导航(附件卡点开预览)。 */
-  readonly sidebarRight: SidebarRightFace
 }

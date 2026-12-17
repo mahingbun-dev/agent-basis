@@ -109,16 +109,16 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 # 摘要模型成对置空 = 跟随会话模型(22a §4 拍板 Q1 结论 A;
-                # basic/config.ts validateSummarizationPair 要求成对)。
+                # 官方 config 校验要求成对声明)。
                 config:
                   summarizationProvider: ''
                   summarizationModel: ''
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096

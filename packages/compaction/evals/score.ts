@@ -11,7 +11,7 @@
  * @module @eterna/compaction/evals/score
  */
 
-import { parseSummarySections, REQUIRED_SUMMARY_TITLES } from '../src/basic/summarizer.ts'
+import { parseSummarySections, REQUIRED_SUMMARY_TITLES } from '../src/engine/summarizer.ts'
 import type { FactsSchema } from './facts.ts'
 
 /** 首版基线门槛(22 号 §3-C4):userVerbatim 100%,三组 ≥90%,decisions ≥80%。 */

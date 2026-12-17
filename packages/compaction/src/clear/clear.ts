@@ -16,12 +16,12 @@
  */
 
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { assertNoActiveCompaction, inspectCompactionEntryState, systemHead } from '../basic/region.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -71,19 +71,74 @@ export interface ClearResult {
 export const CLEAR_CHECKPOINT_TEXT
   = '（上下文已清空：此前的对话内容已从当前上下文移除。如需引用之前的信息，请重新提供。）'
 
+/** Whether the surface node is the protected initial system message. */
+function isSystemHead(session: Session, headSeq: SessionSeq): boolean {
+  // Existing Session history read; migration deferred (same read pattern as official region).
+  // oxlint-disable-next-line typescript/no-deprecated
+  return session.eventAt(headSeq)?.type === 'system/message'
+}
+
+/** Latest open turn from the durable log, or null when no turn is open. */
+function openTurnOf(session: Session): number | null {
+  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+    // Existing Session history read; migration deferred.
+    // oxlint-disable-next-line typescript/no-deprecated, typescript/no-non-null-assertion
+    const event = session.eventAt(SessionSeq(seq))!
+    if (event.type === 'turn/start') return event.data.turn
+    if (event.type === 'turn/end') return null
+  }
+  return null
+}
+
+/**
+ * Durable compaction lock check mirroring the official rc.2 region semantics
+ * (`compaction/start` without a later `compaction/end`, unless a later
+ * `session/end-seed` supersedes it), mapped to the clear command's closed busy
+ * error so `/clear` reports a human-facing diagnostic.
+ */
+function assertClearNotLocked(session: Session): void {
+  let unmatchedSeq: number | undefined
+  let compactionStateKnown = false
+  let latestEndSeedSeq: number | undefined
+  for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+    // Existing Session history read; migration deferred.
+    // oxlint-disable-next-line typescript/no-deprecated, typescript/no-non-null-assertion
+    const event = session.eventAt(SessionSeq(seq))!
+    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
+      latestEndSeedSeq = event.seq
+    }
+    if (!compactionStateKnown) {
+      if (event.type === 'compaction/start') {
+        unmatchedSeq = event.seq
+        compactionStateKnown = true
+      } else if (event.type === 'compaction/end') {
+        compactionStateKnown = true
+      }
+    }
+    if (compactionStateKnown && latestEndSeedSeq !== undefined) break
+  }
+  if (unmatchedSeq !== undefined
+    && (latestEndSeedSeq === undefined || latestEndSeedSeq <= unmatchedSeq)) {
+    throw new ContextClearError(
+      'busy',
+      'context clear: compaction already in progress; the session compaction lock is already active',
+    )
+  }
+}
+
 /**
  * 同步清空事务（调用方须已保证 agent 空闲）：校验压缩锁与开 turn、按系统头
  * 定首切点、tool 配对边界校验、计价，然后单条 user/message replace 落盘。
  * 无可清空（空 surface / 仅系统头）返回 null 且零事件追加。
  */
 function clearSurface(deps: ClearDeps, session: Session, sourceCommandId?: CommandId): ClearResult | null {
-  assertNoActiveCompaction(session, 'context clear')
-  if (inspectCompactionEntryState(session).openTurn !== null) {
+  assertClearNotLocked(session)
+  if (openTurnOf(session) !== null) {
     throw new ContextClearError('busy', 'context clear: the session already has an open turn')
   }
   const nodes = session.surface.nodes
   const headSeq = nodes.length > 0 ? nodes[0] : undefined
-  const firstIdx = headSeq !== undefined && systemHead(session, headSeq) !== undefined ? 1 : 0
+  const firstIdx = headSeq !== undefined && isSystemHead(session, headSeq) ? 1 : 0
   if (nodes.length <= firstIdx) return null
   const startSeq = nodes[firstIdx]
   const endSeq = nodes[nodes.length - 1]

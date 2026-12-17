@@ -21,40 +21,45 @@ industries:
 # ---------------------------------------------------------------------------
 # 下述片段不属本模板的加载面(加载器只认 industries),是组合层把文档
 # 变成 profile 行树的参考形态(buildTenantGroupRows 的 customerPluginRows
-# 产物示例):cordis:group 两层嵌套,客户组内放租户作用域插件行。
+# 产物经自动前缀后的形态):cordis:group 两层嵌套,客户组内放租户作用域插件行。
 #
-# - id: ind-event-planning            # 行业组:行业共享物挂这里
+# 注意(Cordis 4.2 实测):嵌套组行与子插件行共享同一 EntryTree store,子行 id
+# 不自动带组前缀且同 id 会顶替先前行 → id 必须树内唯一。buildTenantGroupRows
+# 会为客户组与插件行加 `cust-<industry>-<customer>[-<row.id>]` 前缀。
+#
+# - id: ind-event-planning                  # 行业组:行业共享物挂这里
 #   name: cordis:group
 #   group: true
 #   config:
-#     - id: knowledge-industry         # 行业知识库(同行业客户共享,只读挂载)
+#     - id: knowledge-industry               # 行业知识库(同行业客户共享,只读挂载)
 #       name: '@eterna/knowledge'
 #       config:
 #         backend: wiki-local
 #         wikiRoot: packs/event-planning/wiki
-#     - id: cust-acme                  # 客户组:私有物挂这里
+#     - id: cust-event-planning-acme         # 客户组:私有物挂这里
 #       name: cordis:group
 #       group: true
 #       config:
-#         - id: memory                 # 客户私有实体记忆
+#         - id: cust-event-planning-acme-memory   # 客户私有实体记忆
 #           name: '@eterna/memory'
 #           config:
 #             realm: 'ind:event-planning:cust:acme'   # = formatRealm(...) 的 key
 #             sqlitePath: tenants/ind-event-planning/cust-acme/memory.db
-#         - id: storage                # 客户私有存储(分库)
+#         - id: cust-event-planning-acme-storage  # 客户私有存储(分库)
 #           name: '@deepseek-ai/dsh-storage'
 #           config:
 #             root: tenants/ind-event-planning/cust-acme/storage
-#     - id: cust-beta-corp
+#     - id: cust-event-planning-beta-corp
 #       name: cordis:group
 #       group: true
 #       config:
-#         - id: memory
+#         - id: cust-event-planning-beta-corp-memory
 #           name: '@eterna/memory'
 #           config:
 #             realm: 'ind:event-planning:cust:beta-corp'
 #             sqlitePath: tenants/ind-event-planning/cust-beta-corp/memory.db
 #
 # 纪律(docs/tenant-realm.md §6):audit sink 只挂 root;隔离服务 provide 与
-# inject 必须经 tenantRealmLabel(realm) 取同一 label 的 ctx.isolate。
+# inject 必须经 tenantRealmLabel(realm) 取同一 label 的 ctx.isolate(或在客户组
+# 行用 loader 原生 isolate 选项,见 docs §3)。
 # ---------------------------------------------------------------------------

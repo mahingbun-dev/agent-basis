@@ -137,10 +137,10 @@ if (existsSync(homePatch)) {
 
 /**
  * 物化一档 profile:bundles 元组 + cordis.yml + 源 patch 逐字拷贝 + @eterna symlink 集。
- * glue 恒挂(挂载行用);extraLinks 供 profile 自身 patch 引用的 @eterna 包——
- * eterna-embed 的网关路由行引用 '@eterna/llm-openai'(patch:74),缺 symlink 时该行
- * 装不上 → 模型路由无凭据 → 会话 LlmFailure(2026-11-09 门禁实证:挂载/卸载两跑同败)。
- * row-name 解析只看 profile 根 node_modules(smoke-embed 实证),symlink 终态同款。
+ * glue 恒挂(挂载行用);extraLinks 供 profile 自身 patch 引用的 @eterna 包。
+ * eterna-embed 的模型路由自 WP2.3 起由官方 llm-pi-ai 插件承载(随 dsh 依赖树解析),
+ * 不再需要模型适配器 symlink;row-name 解析只看 profile 根 node_modules,symlink
+ * 终态同款。
  */
 function materializeProfile(name, bundles, extraLinks = []) {
   const dir = profileDir(name)
@@ -165,11 +165,37 @@ function materializeProfile(name, bundles, extraLinks = []) {
 }
 
 /**
+ * 裸上游 web 档物化(base + web-app,不含产品 profiles/eterna-web 的任何 eterna-* 行):
+ * 供 d) 的「插件挂载 → 还原 → 无 eterna-* 残留」逆闭包证明。产品 eterna-web profile
+ * 现在默认挂载整套产品 eterna-* 行(含 eterna-governance/audit/egress);若在它之上
+ * 追加同名 insert 行,既重复 id 又无法用「卸载后无 eterna-*」判别临时挂载是否残留。
+ * 临时挂载前基线写 `[]`(rc.2 applyPatches 要求数组文档;注释-only 解析为 null 会装载
+ * 失败),挂载时整份写为单个 `- insert:` 块,还原写回 `[]` 字节。
+ */
+function materializeBareWebProfile(name) {
+  const dir = profileDir(name)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(join(dir, 'node_modules', '@eterna'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
+    name: `dsh-profile-${name}`, private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+  }, null, 2)}\n`)
+  writeFileSync(join(dir, 'cordis.yml'), '[]\n')
+  const patchPath = join(dir, 'cordis.patch.yml')
+  writeFileSync(patchPath, '[]\n')
+  symlinkSync(gluePkg, join(dir, 'node_modules', '@eterna', 'glue'), 'dir')
+  return patchPath
+}
+
+/**
  * patch 读写备份器:mount 在原始内容后追加 insert 块;restore 写回原始字节并断言
  * 逐字一致。只作用于物化副本,工作区 profiles 源目录的 patch 文件恒不被触碰。
+ * replaceEmptyArrayOnMount:基线为 `[]` 时挂载须替换(而非追加)为单个 insert 块,
+ * 避免 flow/block 序列混写。
  */
-function patchToggler(patchPath) {
+function patchToggler(patchPath, { replaceEmptyArrayOnMount = false } = {}) {
   const original = readFileSync(patchPath, 'utf8')
+  const mountBase = replaceEmptyArrayOnMount && original.trim() === '[]' ? '' : original
   const mountBlock = [
     '',
     '# ── T9 E2E 临时挂载(scripts/verify-governance-e2e.mjs;结束还原原字节)──',
@@ -179,7 +205,7 @@ function patchToggler(patchPath) {
   ].join('\n')
   return {
     mount() {
-      writeFileSync(patchPath, `${original}${mountBlock}`, 'utf8')
+      writeFileSync(patchPath, `${mountBase}${mountBlock}`, 'utf8')
     },
     restore() {
       writeFileSync(patchPath, original, 'utf8')
@@ -303,9 +329,7 @@ const textOf = (result) => typeof result?.result === 'string' ? result.result : 
 // ---------------------------------------------------------------------------
 // 4. embed 档:挂载跑(a/b/c + 插件在的行为证据)→ 还原 → 卸载跑(无残留对比)。
 
-const embedPatch = materializeProfile('eterna-embed', ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'], [
-  ['llm-openai', join(repoRoot, 'packages', 'llm-openai')],
-])
+const embedPatch = materializeProfile('eterna-embed', ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'])
 const embedToggle = patchToggler(embedPatch)
 const ws1 = mkdtempSync(join(tmpdir(), 'gov-e2e-embed-mounted-'))
 // 治理规则:显式 allow web_fetch(任务面),其余一律 fail-closed deny(default 只允许
@@ -420,10 +444,12 @@ try {
 }
 
 // ---------------------------------------------------------------------------
-// 5. web 档(model-free):挂载 boot → inventory 三行 active → 还原 → 无 eterna-* 残留。
+// 5. web 档(model-free):裸上游 web 基线上临时挂载 → inventory 三行 active → 还原 →
+//    无 eterna-* 残留(挂载/卸载逆闭包)。行为对比(a/b/c)由 embed 档挂载/卸载两跑覆盖;
+//    产品 web profile 默认 eterna-* 行由 check-profile-sync 与各包测试钉住。
 
-const webPatch = materializeProfile('eterna-web', ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'])
-const webToggle = patchToggler(webPatch)
+const webPatch = materializeBareWebProfile('eterna-web')
+const webToggle = patchToggler(webPatch, { replaceEmptyArrayOnMount: true })
 
 try {
   webToggle.mount()
@@ -476,7 +502,7 @@ try {
       const snapshot = probe.value
       const hostByEntry = new Map(snapshot.entries.map((entry) => [entry.entryId.replace(/^include:/, ''), entry]))
       const residue = [...hostByEntry.keys()].filter((id) => id.startsWith('eterna-'))
-      pass('d) web 档卸载 boot:无任何 eterna-* 条目(effect 逆闭包,无 @eterna 残留)', residue.length === 0,
+      pass('d) web 档卸载 boot(裸上游基线):无任何 eterna-* 条目(effect 逆闭包,无 @eterna 残留)', residue.length === 0,
         residue.length === 0 ? `${snapshot.entries.length} entries, none eterna-*` : residue.join(', '))
       const failed = snapshot.entries.filter((entry) => entry.fiberPhase === 'failed')
       pass('d) web 档卸载 boot:0 个 failed 条目', failed.length === 0,

@@ -14,11 +14,20 @@
  *   node scripts/verify-tenant-run-e2e.mjs \
  *     --base https://eternity-electricity.cn:3210 \
  *     --account Mr.Ma --password '…'
+ *   本地隔离实例（WP2.8 适配）：可用 0600 账号文件替代 argv 密码，
+ *   并用环境变量 DSH_BOOT_TOKEN 建立上游 dsh-auth 会话：
+ *   DSH_BOOT_TOKEN=<token> node scripts/verify-tenant-run-e2e.mjs \
+ *     --base http://127.0.0.1:<port> --accounts-file <0600.json> [--account-key admin]
  */
 import { createRequire } from 'node:module'
-const requirePlaywright = createRequire(import.meta.url)
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+// 与 verify-multi-account / verify-plugin-details 同口径：从 browser-relay 解析 playwright-core（pnpm 严格依赖下根 require 不可见）。
+const requirePlaywright = createRequire(join(repoRoot, 'packages', 'browser-relay', 'package.json'))
 const { chromium } = requirePlaywright('playwright-core')
-import { login } from './rc5-test-client.mjs'
+import { readFileSync } from 'node:fs'
+import { bootstrapDshSession, login } from './rc5-test-client.mjs'
 
 const args = new Map()
 for (let i = 2; i < process.argv.length; i++) {
@@ -28,10 +37,19 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 
 const base = args.get('base') ?? 'https://eternity-electricity.cn:3210'
-const account = args.get('account')
-const password = args.get('password')
+let account = args.get('account')
+let password = args.get('password')
+const accountsFile = args.get('accounts-file')
+if ((!account || !password) && accountsFile !== undefined) {
+  const loaded = JSON.parse(readFileSync(accountsFile, 'utf8'))
+  const row = loaded?.[args.get('account-key') ?? 'admin']
+  if (typeof row?.account === 'string' && typeof row?.password === 'string') {
+    account = row.account
+    password = row.password
+  }
+}
 if (!account || !password) {
-  console.error('usage: --account <name> --password <pw> [--base <url>]')
+  console.error('usage: --account <name> --password <pw> [--base <url>] (或 --accounts-file <0600.json>)')
   process.exit(2)
 }
 
@@ -61,7 +79,10 @@ try {
   // 登录（浏览器内走真实 /login，拿 cookie）
   const session = await login(base, account, password)
   if (session.status !== 200 && session.status !== 302) throw new Error(`login failed: ${session.status}`)
-  const cookies = session.cookie.split('; ').filter(Boolean).map(pair => {
+  // 本地隔离实例：环境变量 DSH_BOOT_TOKEN 存在时先换上游 dsh-auth cookie（不进 argv/日志）。
+  const bootToken = process.env.DSH_BOOT_TOKEN
+  const dshCookie = typeof bootToken === 'string' && bootToken !== '' ? await bootstrapDshSession(base, bootToken) : ''
+  const cookies = `${dshCookie}; ${session.cookie}`.split('; ').filter(Boolean).map(pair => {
     const [name, ...rest] = pair.split('=')
     return { name, value: rest.join('='), domain: new URL(base).hostname, path: '/' }
   })

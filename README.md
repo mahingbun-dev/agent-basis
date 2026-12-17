@@ -31,13 +31,12 @@ L1 base plugins (cross-industry)
   observe       failure-signal table · token/cost/cache-hit metrics · drift detection
   evolve        gated self-evolution: SKILL-ified deltas · evolution ledger · G0/G1/G2 gates
   channels      WeChat (three routes) / Feishu / DingTalk / email, bidirectional · one-time approval tokens
-  cache-guard   KV-cache prefix stability guard (DeepSeek cache price gap ~50×)
+  cache-guard   [frozen · D8] KV-cache prefix stability guard (retained, unmounted, excluded from upgrade gate)
   extra         egress domain whitelist · reviewer preset · multi-tenant realm isolation
   llm-doctor    LLM connectivity doctor: protocol-aware path probes + per-model real tests
   panel         web console for memory / governance / audit state
   prompt-studio system-prompt workspace with version store and run-state traces
-  brand         product branding layer (logo/title/favicon/locale overrides)
-  llm-openai    OpenAI-compatible adapter for embed-grade headless hosts
+  brand         product branding layer (official brand slots + host title/manifest/prompt/skills)
   access        account gate: admin-managed users, login bridging, per-user profile, tenant-guarded workspaces
 
 CLI: packctl (industry-pack scaffold & lint) · dsh-evals (eval runner: replay / acp adapters) · eterna-smoke
@@ -51,7 +50,7 @@ Prerequisites: Node ≥ 22 and pnpm ≥ 10 (`corepack enable`). No model credent
 
 ```bash
 pnpm install
-pnpm run verify        # 20 packages: oxlint + tsc strict + vitest → all green (1073 tests)
+pnpm run verify        # 36 workspace packages (33 packages + 3 tools): oxlint + tsc strict + vitest → all green
 
 # Scaffold a new industry pack, then lint it
 node tools/packctl/bin/packctl.mjs init <industry> --root packs

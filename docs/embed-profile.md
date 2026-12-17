@@ -1,24 +1,25 @@
 # Eterna 企业嵌入档（eterna-embed profile：headless 一次性任务/宿主嵌入）
 
-状态：已落地并真冒烟通过（`node scripts/smoke-embed.mjs`，exit 0，两次运行可重复）。
-日期：2026-11-07。权威依据：`plans/2026-11-06-dsh企业agent路线定案.md` T6 行
+状态：已落地并真冒烟通过（`node scripts/smoke-embed.mjs`，exit 0）。2026-12-16
+WP2.3 起 embed 模型路由切换为官方 `@deepseek-ai/dsh-llm-pi-ai` 自定义 provider
+`eterna`（D8 退役旧自研适配器），并完成请求/错误语义对拍与本地 mock 冒烟。
+初始日期：2026-11-07。权威依据：`plans/2026-11-06-dsh企业agent路线定案.md` T6 行
 （「基于 @deepseek-ai/dsh-headless 官方档（或 sdk-minimal）的组合 + JSON-RPC/
-一次性任务冒烟；真实会话 + tool_calls 完整一轮跑通（经 NAS liteLLM）」）+ §11
-裁切清单（§11.8 为准）。行 id 权威来源：装品 `@deepseek-ai/dsh-base` 0.2.2-rc.1
-与 `@deepseek-ai/dsh-headless` 0.2.2-rc.1 的 cordis.patch.yml（后者与本仓库
-deepseek-harness 检出**逐字一致**，diff 实测无漂移；前者行号引用见下表）。
+一次性任务冒烟；真实会话 + tool_calls 完整一轮跑通（经 NAS MiMo 网关）」）+ §11
+裁切清单（§11.8 为准）。行 id 权威来源：装品 `@deepseek-ai/dsh-base` 0.3.0-rc.2
+与 `@deepseek-ai/dsh-headless` 0.3.0-rc.2 的 cordis.patch.yml（行号见下表）。
 
 ## 组合形态
 
 ```
-@deepseek-ai/dsh-base        0.2.2-rc.1   bundle 层（基础树：llm/session/agent/agent-loop/
+@deepseek-ai/dsh-base        0.3.0-rc.2   bundle 层（基础树：llm/session/agent/agent-loop/
                                           tools/tool-executor-native/fs-sandbox/sandbox 族/
                                           approval/permission/jobs/skill 三件套/web 检索五件套/
                                           goal 四件套/subagent 家族/tool-bash/tool-fs/tool-todo …）
-@deepseek-ai/dsh-headless    0.2.2-rc.1   bundle 层（headless-startup/headless-runner、
+@deepseek-ai/dsh-headless    0.3.0-rc.2   bundle 层（headless-startup/headless-runner、
                                           system-prompt persona、sandbox-policy CLI 授权、
                                           禁 credentials/authorization/deepseek-account/hmr）
-profiles/eterna-embed/cordis.patch.yml     profile 用户层（最后写赢：企业裁切 + 网关路由）
+profiles/eterna-embed/cordis.patch.yml     profile 用户层（最后写赢：企业裁切 + 官方 pi-ai 自定义路由）
 ```
 
 - bundle 元组 = 官方 headless 模板（`@deepseek-ai/dsh-official-bundles`
@@ -26,15 +27,19 @@ profiles/eterna-embed/cordis.patch.yml     profile 用户层（最后写赢：�
 - 组合定义：`profiles/eterna-embed/cordis.patch.yml` + `profiles/eterna-embed/README.md`。
 - 物化与冒烟：`scripts/smoke-embed.mjs` 把组合层拷贝为
   `$EMBED_PROFILE_HOME/profiles/eterna-embed/cordis.patch.yml`（默认 home
-  `.eterna-home-embed/`，与 eterna-minimal/eterna-web 的 `.eterna-home` 隔离，t7 纪律），
-  并把 `@eterna/llm-openai` 以 **symlink 终态** 放进 profile 根 node_modules
-  （Loader 与 client-modules 只按 node_modules 解析，不读 profile 依赖表——
-  `scripts/t7-smoke.mjs` 头注实证；bundle 包本体从 dsh 安装锚解析，
-  `resolveBundleDir` 安装锚优先，故 profile **无需 pnpm install**）。
-- 凭据与网关：模型密钥只存在于启动环境——`LITELLM_API_KEY`（仓库自查源
-  `.secrets/litellm-master-key.txt`），由 `eterna-llm` 行 `apiKeyEnv` 指名读取；
-  网关地址 `ETERNA_LLM_BASE_URL`（自查源 `.secrets/litellm-base-url.txt`，
-  实测 `http://192.168.31.165:4000/v1`）。补丁文本不落地任何地址/密钥。
+  `.eterna-home-embed/`，与 eterna-web 的 `.eterna-home` 隔离，t7 纪律），
+  profile **无需额外 symlink / pnpm install**：官方 `llm-pi-ai` 插件随 dsh 自身依赖树
+  解析，bundle 包本体从 dsh 安装锚解析（`resolveBundleDir` 安装锚优先）。
+- 凭据与网关：模型密钥只存在于启动环境——`MIMO_API_KEY`（仓库自查源
+  `.secrets/mimo-api-key.txt`），由根级 `llm-pi-ai` 行 provider `eterna` 的
+  `apiKeyEnv` 指名读取（headless 禁凭据库，pi-ai 回退读取进程环境）；网关地址
+  `MIMO_BASE_URL`（自查源 `.secrets/mimo 直连 baseURL(固化).txt`，补丁层表达式
+  `baseURL: !!js process.env.MIMO_BASE_URL ?? ''`）。补丁文本不落地任何地址/密钥。
+- 请求字段兼容面：自定义非目录路由显式钉死 `compat.supportsStore:false`（不发
+  `store`）、`supportsDeveloperRole:false`（system 角色不变 developer）、
+  `maxTokensField:max_tokens`（沿用 DeepSeek 系 `max_tokens` 上限字段），对齐全旧路由
+  wire 形态。模型表复刻旧有效单模型表：`deepseek-flash`，`contextWindow: 128000`，
+  `maxTokens: 8192`。
 
 ## 与 Web 档（profiles/eterna-web）的裁切差异
 
@@ -46,41 +51,46 @@ profiles/eterna-embed/cordis.patch.yml     profile 用户层（最后写赢：�
 | --- | --- | --- | --- |
 | 1 | **web-app 层** | 有：约 120 行 UI/控制器 + 4 个预设 | 无该 bundle。web 层裁切项（product-analytics、desktop-product-telemetry、account-controller、ui-settings-account、ui-workflow-run、office-to-pdf、open-in-app/ui-open-in-app、shortcuts/ui-shortcuts、ui-brand-official、ui-message-feedback）在嵌入档**不存在，无需裁** |
 | 2 | **预设层（agent 平面）** | 需重述 preset-standard（偏差 2：shipped 预设在 delegation 组原样启用 workflow-ptc/tool-workflow）+ 禁 ptc/cordis 预设 | **不成立**：预设是 web-app 层产物，headless 组合无预设。基础工具（tool-bash/tool-fs/tool-fs-search/tool-todo/tool-skill/skill-filesystem/tool-goal/tool-web/agent-instructions/tool-jobs…）在 base 树**宿主行原生启用**，裁宿主行即净 |
-| 3 | **credentials** | **保留**（偏差 1：connection 是 requiredStartupEntryIds 必需行且硬 inject credentials，实测裁掉即启动失败） | **净裁**：嵌入档无 webserver/connection 行，headless 层官方禁 credentials/authorization/deepseek-account/hmr 四行（装品 dsh-headless cordis.patch.yml:35-46），实测真跑通过 |
+| 3 | **credentials** | **保留**（偏差 1：connection 是 requiredStartupEntryIds 必需行且硬 inject credentials，实测裁掉即启动失败） | **净裁**：嵌入档无 webserver/connection 行，headless 层官方禁 credentials/authorization/deepseek-account/hmr 四行（装品 dsh-headless cordis.patch.yml:39-51），实测真跑通过 |
 | 4 | **DeepSeek 直连路由** | 裁 llm-deepseek/llm-deepseek-account | 同左（本层新增）：嵌入档还多裁 `deepseek-account` 的生效路径（headless 已禁账号行） |
 | 5 | **web 检索五件套/goal 四件套/plan-mode/subagent/jobs/schedule/session-title-llm** | 需要显式「回加」（§11.7/§11.8） | **原生在册**：全部是 base 树行（web=base:467、tool-web=base:486、goal=base:327、tool-goal=base:444、subagent=base:363、subagent 工具家族=base:378-391、jobs=base:96、session-title-llm=base:67），无需回加动作；行为与 Web 档裁定一致（tool-web 的 DeepSeek Search 走 `DEEPSEEK_API_KEY` 环境变量，未设则模型请求省略 web_search——headless README「Credentials」节） |
-| 6 | **LLM 路由** | 不插 LLM 行（boot 只验装配，不调模型；模型经官方 `llm-pi-ai` 承载行在 Web 设置页配——满血编辑器配方与机制教训见 docs/eterna-web-profile.md「企业挂载集之 LLM 承载行」，2026-11-09 起） | **本层 insert `eterna-llm`**（@eterna/llm-openai → OpenAI 兼容 chat-completions）+ 覆写 `agent-default-model`（provider eterna / model deepseek-flash）——嵌入档的验收即真会话调模型 |
+| 6 | **LLM 路由** | 不插 LLM 行（boot 只验装配，不调模型；模型经官方 `llm-pi-ai` 承载行在 Web 设置页配——满血编辑器配方与机制教训见 docs/eterna-web-profile.md「企业挂载集之 LLM 承载行」，2026-11-09 起） | **本层根级覆写 `llm-pi-ai`**（自定义 provider `eterna` → `api: openai-completions`，env `MIMO_BASE_URL`/`MIMO_API_KEY`，compat 三钉 + `deepseek-flash` 单模型表）+ 覆写 `agent-default-model`（provider eterna / model deepseek-flash）——嵌入档的验收即真会话调模型；WP2.3 起不再 insert 旧自研 LLM 行 |
 | 7 | **审批/HITL 面** | interact 经 Web 审批卡片落 R3 | headless **无活审批通道**（headless README：「Headless has no live approval-response channel」）；高危动作的嵌入档收口 = `--approval-policy never`（需人审批的调用直接被拒）或收紧 permission preset |
-| 8 | **遥测** | 裁 otel/session-telemetry-otel + web 层两处 | 裁 otel（base:202）/session-telemetry-otel（base:218，外联 `dsh-otel-collector.deepseeksvc.com` base:225）——无 web 层，天然只有这两处 |
-| 9 | **ptc/workflow 家族** | 裁宿主行 + 重述预设 | 裁宿主行（ptc-runtime base:397、workflow-ptc base:400、tool-workflow base:405）+ 重申本就 disabled 三行（tool-executor-ptc base:504、fs-observation-policy base:292、tool-plugin-manager base:16）即净 |
+| 8 | **遥测** | 裁 otel/session-telemetry-otel + web 层两处 | 裁 otel（base:216）/session-telemetry-otel（base:232，外联 `dsh-otel-collector.deepseeksvc.com`）——无 web 层，天然只有这两处 |
+| 9 | **ptc/workflow 家族** | 裁宿主行 + 重述预设 | 裁宿主行（ptc-runtime base:427、workflow-ptc base:430、tool-workflow base:435）+ 重申本就 disabled 行（fs-observation-policy base:311、tool-plugin-manager base:16；`tool-executor-ptc` 在 rc.2 base 已无此行，补丁保留声明防回潮）即净 |
 
-### 嵌入档 profile 层裁切清单（全部装品 0.2.2-rc.1 实测存在）
+### 嵌入档 profile 层裁切清单（装品 0.3.0-rc.2 实测存在；行号按 rc.2）
 
 | 行 id | 装品行号 | 理由 |
 | --- | --- | --- |
-| `otel` | base:202 | 遥测红线（§11.2） |
-| `session-telemetry-otel` | base:218 | 外联 dsh-otel-collector.deepseeksvc.com（§11.2/§11.8） |
-| `llm-deepseek` | base:531 | DeepSeek API-key 路由，密钥走企业网关（§11.2） |
-| `llm-deepseek-account` | base:534 | DeepSeek 账号路由（§11.2） |
-| `ptc-runtime` | base:397 | 图纸无对应（§11.2/§11.8） |
-| `workflow-ptc` | base:400 | 同上 |
-| `tool-workflow` | base:405 | 同上 |
-| `tool-executor-ptc` | base:504 | 本就 disabled，重申裁切 |
-| `fs-observation-policy` | base:292 | 本就 disabled，重申裁切 |
+| `otel` | base:216 | 遥测红线（§11.2） |
+| `session-telemetry-otel` | base:232 | 外联 dsh-otel-collector.deepseeksvc.com（§11.2/§11.8） |
+| `llm-deepseek` | base:572 | DeepSeek API-key 路由，密钥走企业网关（§11.2） |
+| `llm-deepseek-account` | base:575 | DeepSeek 账号路由（§11.2） |
+| `ptc-runtime` | base:427 | 图纸无对应（§11.2/§11.8） |
+| `workflow-ptc` | base:430 | 同上 |
+| `tool-workflow` | base:435 | 同上 |
+| `tool-executor-ptc` | rc.2 base 已无此行 | 旧 rc.1 行；补丁保留 disabled 声明防回潮 |
+| `fs-observation-policy` | base:311 | 本就 disabled，重申裁切 |
 | `tool-plugin-manager` | base:16 | 本就 disabled，重申裁切 |
 
-覆写两行：`agent-default-model`（config 整份替换 → provider eterna /
-model deepseek-flash）、insert `eterna-llm`。`hmr`/`credentials`/`authorization`/
-`deepseek-account` 由 headless bundle 层裁（不重述，见上表 #3）。
+覆写路由两行：`agent-default-model`（config 整份替换 → provider eterna /
+model deepseek-flash）与根级 `llm-pi-ai`（config 整份替换 → provider eterna 自定义路由；
+base:139 休眠原行）。WP1.4/WP2.1 的默认行与 `tool-fs` 收口见 `profiles/eterna-embed/cordis.patch.yml`。
+`hmr`/`credentials`/`authorization`/`deepseek-account` 由 headless bundle 层裁（不重述，见上表 #3）。
 
 ### 组合验证证据
 
-- `--dump-config`（文本层）：上表 10 行全部 `disabled: true`；`credentials`
-  disabled（headless 层）；`eterna-llm` 在册（apiKeyEnv=LITELLM_API_KEY）；
-  `agent-default-model` = eterna/deepseek-flash；headless-startup/runner 在册。
-- 真会话（激活层）：`scripts/smoke-embed.mjs` 两跑 exit 0（见下「冒烟」）——
-  web 档文档的教训（dump-config 只证明补丁文本、不证明行激活）在嵌入档由
-  真跑兜住：runner 挂载成功 = 无必需行断链；一次轮完整闭合 = LLM/工具/沙箱链路活。
+- `--dump-config` / 组合预检（文本层）：上表列出的装品行全部 `disabled: true`；
+  `credentials` disabled（headless 层）；根级 `llm-pi-ai` 在册（provider eterna，
+  apiKeyEnv=MIMO_API_KEY，api=openai-completions，baseURL 为 `MIMO_BASE_URL` 表达式，
+  compat 三钉，模型表 deepseek-flash 128000/8192）；`agent-default-model` =
+  eterna/deepseek-flash；headless-startup/runner 在册；旧 `eterna-llm` insert 行已移除。
+- 真会话（激活层）：`scripts/smoke-embed.mjs`（WP2.3 本地 mock 网关）exit 0：
+  3 个模型请求、write 工具一轮闭合、落盘文件逐字匹配、`final.reason.kind=completed`
+  ——见下「冒烟」与计划 §8 WP2.3 执行记录。web 档文档的教训（dump-config 只证明补丁
+  文本、不证明行激活）在嵌入档由真跑兜住：runner 挂载成功 = 无必需行断链；一次轮
+  完整闭合 = LLM/工具/沙箱链路活。
 
 ## 一次性任务用法（headless CLI）
 
@@ -159,21 +169,23 @@ const result = await harness.run('任务文本')   // result.finishReason / fina
 await harness.close()
 ```
 
-仓库先例：`scripts/smoke.mjs` 就是 eterna-minimal（sdk-minimal 组合 +
-eterna-llm）的 JSON-RPC 冒烟，本次实测输出 `finishReason: completed | final: "在线"`。
+历史先例：`scripts/smoke.mjs` 曾用于 eterna-minimal（sdk-minimal 组合）的
+JSON-RPC 冒烟，实测输出 `finishReason: completed | final: "在线"`（该组合已随阶段 1
+退役，仅作口径记录）。
 
 **形态 B：官方 sdk-minimal 档 + 企业插件挂载位**（T6 计划的备选项）。适合
 「宿主要双向 RPC 但不要 headless 的 CLI 语义」的场合：profile bundles 换成
 `["@deepseek-ai/dsh-sdk-minimal"]`，其 insert 树即全量手选最小集；企业路由
-（eterna-llm insert + agent-default-model 覆写）与本档完全同款可搬。
+（根级 `llm-pi-ai` 自定义 provider eterna + agent-default-model 覆写）与本档完全同款可搬。
 
 ### finishReason 口径（诚实记录：与 T6 任务书字面「finishReason=stop」的差异）
 
-任务书写的是「finishReason=stop → exit 0」。实测（本次会话，DSH 0.2.2-rc.1）：
+任务书写的是「finishReason=stop → exit 0」。实测（DSH 0.3.0-rc.2 及历史 rc.1）：
 **wire 层的 `finish_reason=stop` 在所有官方面都不以字面 `stop` 暴露**——
 
-- LLM seam 内：`@eterna/llm-openai` 把 OpenAI `finish_reason` 映射为
-  `FinishReason{kind: stop|tool-calls|max-tokens}`（`packages/llm-openai/src/translate.ts:61-69`）；
+- LLM seam 内：官方 `@deepseek-ai/dsh-llm-pi-ai` 把 OpenAI `finish_reason` 映射为
+  `FinishReason{kind: stop|tool-calls|max-tokens}`（WP2.3 本地 mock 实跑确认
+  `finish_reason=stop` → turn reason kind `completed`）；
 - agent-loop 把每步收尾折算成 durable turn reason：`stop`/`tool-calls` →
   `{kind:'completed'}`（装品 dsh-agent-loop `lib/index.js:958,973`），
   `max-tokens` → `{kind:'max-tokens'}`（`lib/index.js:956`）；
@@ -209,7 +221,7 @@ exit 0 ⇔ 清洁收尾 + tool_calls 一轮闭合 + 落盘证据；输出行显�
 | egress 域名白名单 / reviewer preset | `@eterna/extra`（库包；egress wrapper 在 governance 的 egress-lite 之上包装 ToolDefinition.execute） | 需要宿主半包装器随 glue 类插件落地后 insert（reviewer preset 产物是 agent-preset 行 + persona 行模板，可整体 insert） | **挂**（2026-11-07 二次裁定：web 检索回加后出站面重新存在）；realm 多租户不挂 |
 | interact（HITL R0-R3） | `@eterna/interact`（库包；审批卡/提问合并/policy 产物） | 嵌入档**无活审批通道**（headless 限制）；落点改为运行项 `--approval-policy never` + permission preset 收紧；产品化嵌入宿主接 SDK 形态 A 后可经 JSON-RPC `user-question/ask` 应答 | Web 档挂卡片面；嵌入档首期**不挂宿主行**，收口走 approval-policy |
 | observe（T5 性能基线） | `@eterna/observe`（库包：session 事件流→指标聚合/信号存储） | 宿主半待 T4/T5 落地为 bundle 后挂；session 事件流两档同源，采集口径可平移 | 首期挂 Web 档；嵌入档待宿主半 |
-| cache-guard（KV-cache 守护） | `@eterna/cache-guard`（库包：前缀稳定性检查 + 命中率口径） | 同 observe | 同上 |
+| cache-guard（KV-cache 守护，**已冻结 · D8/WP2.11，2026-12-16**） | `@eterna/cache-guard`（库包：前缀稳定性检查 + 命中率口径；保留源码不删包） | 未挂载（冻结：不接入任何 profile/组合） | —（D8 冻结不删：未挂载/无运行时消费方，不纳入升级门禁；重新启用或退役须另行拍板，见 `packages/cache-guard/README.md`） |
 | panel（Web 面板）/ prompt-studio（T7） | `@eterna/panel` / `@eterna/prompt-studio`（bundle，eterna-panel 行等） | **不挂**：需要 typert/webserver 宿主层，嵌入档无 HTTP 面 | Web 档专属 |
 | channels（IM）/ evolve（自进化）/ approval-cli | 各独立插件 | **不挂**（§11.4：渠道与受控进化不在首期验收口径；Web 审批卡片已覆盖 approval-cli 场景，嵌入档由 approval-policy 收口） | 不挂 |
 
@@ -221,27 +233,36 @@ exit 0 ⇔ 清洁收尾 + tool_calls 一轮闭合 + 落盘证据；输出行显�
 ## 冒烟
 
 ```sh
-LITELLM_API_KEY=$(cat .secrets/litellm-master-key.txt) node scripts/smoke-embed.mjs
+MIMO_API_KEY=$(cat .secrets/mimo-api-key.txt) \
+MIMO_BASE_URL="$(cat '.secrets/mimo 直连 baseURL(固化).txt')" \
+node scripts/smoke-embed.mjs
 ```
+
+也可只导出 `MIMO_API_KEY`/`MIMO_BASE_URL`，脚本按 `.secrets/` 兜底自查；隔离测试用
+`EMBED_PROFILE_HOME=<独立干净目录>` 避免碰共享 home。
 
 - 语法门：`node --check scripts/smoke-embed.mjs`。
 - 断言（退出码 0/1，可重复执行——每次重建 profile 与工作区）：
-  1. profile 物化（补丁逐字一致 + @eterna/llm-openai symlink 终态）；
-  2. `dsh --profile eterna-embed --json "<写文件任务>"` 真会话（NAS liteLLM，
+  1. profile 物化（补丁逐字一致 + 根级 `llm-pi-ai` 官方自定义 provider eterna /
+     deepseek-flash 形态校验）；
+  2. `dsh --profile eterna-embed --json "<写文件任务>"` 真会话（NAS MiMo 直连网关，
      cwd=临时工作区）；
   3. NDJSON 流：session 开事件；≥1 条 tool_call 且每条 callId 都有
      status=completed 的 tool_result（**tool_calls 完整一轮**）；无 error 事件；
      `final.reason.kind` 清洁收尾（见「finishReason 口径」）；dsh exit 0；
   4. 落盘证据：任务文件存在且内容逐字匹配（工具真执行）+ 会话已持久化。
-- 2026-11-07 实测两跑：exit 0；run#1 tool_calls=2（write+bash，2 results
-  closed，finishReason=completed，文件逐字命中）；run#2 tool_calls=1（write），
-  finishReason=completed，exit 0。
+- 历史 2026-11-07 实测两跑（旧自研路由时代）：exit 0；run#1 tool_calls=2
+  （write+bash，2 results closed，finishReason=completed，文件逐字命中）；run#2
+  tool_calls=1（write），finishReason=completed，exit 0。
+- 2026-12-16 WP2.3 本地 mock 网关回归（官方 `llm-pi-ai` 路由）：exit 0；
+  tool_calls=1（write）、tool_result=completed、文件逐字命中、final kind=completed；
+  真实 NAS MiMo 网关未在隔离 worktree 直连（无 `.secrets`，见计划 §8 WP2.3 记录）。
 - 网关不可达/凭据缺失时脚本以清晰错误退出（不做任何伪造通过）。
 
 ## 上游刷新后的动作
 
 重读装品两份补丁（dsh-base、dsh-headless）diff → 核对上文裁切清单与 headless
 层四行 → 重跑 `node scripts/smoke-embed.mjs`。headless 层与仓库检出当前逐字
-一致（diff 实测）；base 层行号以装品 0.2.2-rc.1 为准（与 deepseek-harness
+一致（diff 实测）；base 层行号以装品 0.3.0-rc.2 为准（与 deepseek-harness
 检出的差异同 docs/eterna-web-profile.md「版本对齐注意」口径：检出超前，本层
 只对装品存在的行写覆写）。

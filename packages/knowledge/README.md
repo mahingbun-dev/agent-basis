@@ -33,7 +33,7 @@ knowledge_propose(doc) ──▶ 提案(pending,不落 pages/fts,检索不可见
 
 ## DSH seam(编译期钉住)
 
-`tests/types.seam-pin.ts` 用已发布 `@deepseek-ai/dsh-tools` 0.2.2-alpha.2 类型断言:四工具适配产物可赋给官方 `ToolDefinition`,且 `ctx.tools.register(def)` 返回 Cordis disposer。DSH 升级破坏 seam 形态时 `verify` 的 tsc 阶段即失败。运行时注册联调后置(见 blockers)。
+`tests/types.seam-pin.ts` 用已发布 `@deepseek-ai/dsh-tools` 0.3.0-rc.2 类型断言:四工具适配产物可赋给官方 `ToolDefinition`,且 `ctx.tools.register(def)` 返回 Cordis disposer。DSH 升级破坏 seam 形态时 `verify` 的 tsc 阶段即失败。运行时注册联调后置(见 blockers)。
 
 ## 使用
 

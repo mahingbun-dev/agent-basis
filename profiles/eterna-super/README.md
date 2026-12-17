@@ -21,6 +21,6 @@
 
 组合栈（从下到上）：
 
-1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.2.2-rc.1）
+1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.3.0-rc.2）
 2. `@deepseek-ai/dsh-web-app`（bundle 层 + 其 presets/*.patch.yml）
 3. 本 `cordis.patch.yml`（profile 用户层，最后写赢；super 挂载行随后续包落地在此追加）

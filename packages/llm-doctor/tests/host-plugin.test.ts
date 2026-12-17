@@ -167,6 +167,51 @@ describe('checkNow 自动适配流程', () => {
     expect(second.health.find(entry => entry.provider === 'opendesign')?.verdict).toBe('ok')
     expect(second.health.find(entry => entry.provider === 'opendesign')?.ok).toBe(true)
   })
+  it('WP1.10 四 provider 模板形状:路径体检覆盖两协议三 baseURL 形态,目录快照完整', async () => {
+    const override = {
+      providers: {
+        deepseek: {
+          api: 'openai-completions', baseURL: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY',
+          models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }],
+        },
+        mimo: {
+          api: 'openai-completions', baseURL: 'https://api.xiaomimimo.com/v1', apiKeyEnv: 'MIMO_API_KEY',
+          models: [{ id: 'mimo-v2.6-flash' }, { id: 'mimo-v2.6-pro' }, { id: 'mimo-v2.6-pro-ultraspeed' }],
+        },
+        glm: {
+          api: 'openai-completions', baseURL: 'https://open.bigmodel.cn/api/paas/v4', apiKeyEnv: 'BIGMODEL_API_KEY',
+          reasoning: 'high', models: [{ id: 'glm-5.3' }, { id: 'glm-5.3-flash' }],
+        },
+        opendesign: {
+          api: 'anthropic-messages', baseURL: 'https://amr-link.open-design.ai', apiKeyEnv: 'OPENDESIGN_API_KEY',
+          models: [{ id: 'claude-sonnet-5.5' }, { id: 'hy4-preview' }, { id: 'glm-5.3-flashx' }],
+        },
+      },
+    }
+    const probed: string[] = []
+    const fakeFetch: FetchLike = async (url) => {
+      probed.push(url)
+      return new Response('', { status: 405 })
+    }
+    const { face, edits } = fakeEditor([{ id: PI_AI_ENTRY_ID, override: structuredClone(override) }])
+    const gateway = new LlmDoctorGateway(ctxWithEditor(face))
+    gateway.fetchImpl = fakeFetch
+    const report = await gateway.report()
+    expect(edits).toHaveLength(0)
+    expect(probed).toEqual([
+      'https://api.deepseek.com/chat/completions',
+      'https://api.xiaomimimo.com/v1/chat/completions',
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+      'https://amr-link.open-design.ai/v1/messages',
+    ])
+    expect(report.health.map(entry => [entry.provider, entry.verdict])).toEqual([
+      ['deepseek', 'ok'], ['mimo', 'ok'], ['glm', 'ok'], ['opendesign', 'ok'],
+    ])
+    expect(report.routes.find(entry => entry.provider === 'opendesign')?.models).toEqual([
+      'claude-sonnet-5.5', 'hy4-preview', 'glm-5.3-flashx',
+    ])
+    expect(report.routes.find(entry => entry.provider === 'glm')?.models).toEqual(['glm-5.3', 'glm-5.3-flash'])
+  })
 })
 
 describe('probeModel 端点', () => {

@@ -26,21 +26,14 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  */
 const EXEMPT_DIRS = new Set([
   // 后端/CLI 包,无浏览器半边(纯 Host 侧逻辑,不产出 UI)。
-  'packages/agent-loop',
-  'packages/approval-cli',
   'packages/audit',
-  'packages/cache-guard',
+  'packages/cache-guard', // 已冻结(D8/WP2.11,2026-12-16):无浏览器半边;不纳入升级门禁
   'packages/evolve',
   'packages/governance',
   'packages/knowledge',
-  'packages/llm',
-  'packages/llm-openai',
   'packages/observe',
-  'packages/session',
-  'packages/system-prompt',
   'packages/tasks',
   'packages/toolkit',
-  'packages/tools',
   // 独立 relay 页(浏览器中继的本地状态页):自带完整令牌块(浅/深两套),
   // 不注入 DSH 壳,故其字面色值属合法令牌定义(同 extension-companion 的 options.html)。
   'packages/browser-relay',
@@ -77,7 +70,6 @@ const BREAKPOINT_LADDER = new Set([1100, 760, 640])
 
 const HEX_ALLOWED = new Set([
   'packages/ui/src/tokens.ts',
-  'packages/brand/src/client/index.ts',
   'packages/extension-companion/src/options.html',
   // 信息流 Canvas 的令牌兜位值(= tokens.ts Webflow 浅色缺省;30 号 §7-1② 画布
   // 不吃 CSS、getComputedStyle 不可求值形态回落兜位,38 号 §9 风险对策)。rgba()
@@ -117,11 +109,14 @@ function stripComments(code) {
 }
 
 /**
- * 上游 `--dsw-alias-*` 名字表 = 两个来源的并集（缺一不可）：
+ * 上游 `--dsw-alias-*` 名字表 = 三个来源的并集（缺一不可）：
  * 1. dsh-web-frontend 的 CSS：宿主**引用**的所有别名（含主题插件未定义、
  *    但宿主仍在用的少数名字，如 border-l2-darkmode-thin / label-error）；
  * 2. dsh-client-ui-theme 的 lib/client.js：108 个别名的**真正定义点**
- *    （`body` 与 `body[data-ds-dark-theme]` 两个块）。
+ *    （`body` 与 `body[data-ds-dark-theme]` 两个块）；
+ * 3. dsh-client-ui-primitives 的 lib/client.js：rc.2 起的组件样式引用
+ *    （如 `--dsw-alias-bg-layer-4` / `--dsw-alias-label-error` 由上游组件
+ *    CSS Modules 使用但主题定义表未列出，宿主侧仍是合法引用名）。
  * ★ 2026-11-19 教训：只扫 CSS 会把主题层定义、宿主 CSS 未引用的名字
  *   判成“上游不存在”（v4 桥接一次撞出 15 个假阳性）；只扫主题插件则
  *   会放过宿主在用的未定义名。故必须取并集。
@@ -161,6 +156,18 @@ function upstreamTokens() {
       foundAny = true
       for (const match of source.matchAll(/--dsw-alias-([a-z0-9-]+)\s*:/gu)) {
         tokens.add(`--dsw-alias-${match[1]}`)
+      }
+    } catch { /* 同上 */ }
+  }
+
+  // 来源 3：上游基础组件 client bundle 的样式引用(rc.2:组件 CSS Modules 打进 lib/client.js)
+  for (const primitives of entries.filter(name => name.startsWith('@deepseek-ai+dsh-client-ui-primitives@'))) {
+    const clientFile = join(pnpm, primitives, 'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js')
+    try {
+      const source = readFileSync(clientFile, 'utf8')
+      foundAny = true
+      for (const match of source.matchAll(/--dsw-alias-[a-z0-9-]+/gu)) {
+        tokens.add(match[0])
       }
     } catch { /* 同上 */ }
   }

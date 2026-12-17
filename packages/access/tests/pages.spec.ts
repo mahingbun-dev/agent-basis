@@ -50,6 +50,20 @@ describe('登录页与门禁角标', () => {
     expect(inert).not.toContain('选择工作区')
   })
 
+  it('落座兜底判定:活跃面板页不当作未落座(2026-12-16 WP1.8 回归)', () => {
+    // 面板页替换主区后 [data-composer-card] 缺席,旧 composerInert 恒真 → 登录后
+    // 1.2/3.5/7s 的 recoverSeat 点「新建会话」把用户刚打开的面板抢回对话;
+    // 9s 定时器还会整页 reload。活跃面板认上游 AppFrame [data-global-panel],并保留
+    // 侧栏 PanelRow aria-current="page" + aria-label 兜底(底部「会话」按钮无 aria-label,
+    // 未落座首屏两者都不会命中)。
+    const inert = BADGE_SCRIPT.slice(
+      BADGE_SCRIPT.indexOf('function composerInert'),
+      BADGE_SCRIPT.indexOf('function recoverSeat'),
+    )
+    expect(inert).toContain('[data-global-panel]')
+    expect(inert).toContain('button[aria-current="page"][aria-label]')
+  })
+
   it('injectBadge:注入 </body> 前;无 </body> 追加尾部', () => {
     const withBody = injectBadge('<html><body>app</body></html>')
     expect(withBody).toContain('<script>')

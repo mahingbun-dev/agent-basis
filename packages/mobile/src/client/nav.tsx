@@ -1,5 +1,5 @@
 /**
- * 底部导航(56 号 §2.1):注册在上游空闲席位 shell.bottom。
+ * 底部导航(56 号 §2.1;WP2.5 接官方 uiResponsive):注册在上游空闲席位 shell.bottom。
  *
  * 四个入口全部**驱动上游**,不自建导航栈:
  * - 会话 → ctx.layout.selectPanel(null)(rc.5 ILayout:回会话);
@@ -11,10 +11,20 @@
  * 高亮:静态落在「会话」(导航是启动器不是视图切换器;面板/参谋/设置都是浮层,
  * 无持久视图态可标)。面板信息(panelInfo)只有 activePanelId,不足以表达
  * 「当前在哪个浮层」——不假装精确,不标 aria-current 到浮层入口。
+ *
+ * 环境副作用(WP2.5):设备形态/帧宽/软键盘全部由本组件的 React 副作用驱动,
+ * 数据源是官方标准 props——`useMediaQuery`(官方 shell 断点 768/1024)与
+ * `useMobile`(官方 UA 设备类别,门控软键盘监听);不再在 apply() 里自建
+ * MutationObserver/帧宽阈值。组件始终挂载于 shell.bottom,渲染面与旧版一致。
  */
+import { useEffect } from 'react'
 import type { JSX } from 'react'
 import { Icon } from '@eterna/ui/icons'
-import type { MobileClientContext, MobileNavInjected } from './client-types.ts'
+import {
+  DESKTOP_QUERY, PHONE_QUERY,
+  applyDeviceState, clearKeyboard, observeKeyboard, resolveDeviceClass,
+} from './env.ts'
+import type { MobileClientContext, MobileNavInjected, MobileNavProps } from './client-types.ts'
 
 /** 底部导航注册名(shell.bottom 席位内唯一;重复注册由 slots 幂等语义兜底)。 */
 export const NAV_SLOT = 'shell.bottom'
@@ -61,10 +71,9 @@ export function createNavInjected(ctx: MobileClientContext, t: (key: string) => 
   }
 }
 
-/** 底部导航组件(shell.bottom 席位正文;props 由框架发放 inject face)。 */
-export function MobileNav(props: { readonly t?: MobileNavInjected['t']; readonly actions?: MobileNavInjected['actions'] }): JSX.Element | null {
+/** 导航正文(纯渲染;兼容无标准 props 的降级渲染)。 */
+function NavView(props: { readonly t: MobileNavInjected['t']; readonly actions: MobileNavInjected['actions'] }): JSX.Element {
   const { t, actions } = props
-  if (t === undefined || actions === undefined) return null
   return (
     <nav className='et-m-nav' aria-label={t('nav.label')}>
       {ITEMS.map((item, index) => (
@@ -86,4 +95,56 @@ export function MobileNav(props: { readonly t?: MobileNavInjected['t']; readonly
       ))}
     </nav>
   )
+}
+
+/**
+ * 官方 hooks 驱动的导航 + 环境副作用。
+ * 三个标准 props 均由官方包发布:ui-responsive 的 useMediaQuery/useMobile +
+ * ui-renderer 的 useDocumentViewport(官方 shell 均 active 时必然存在)。
+ */
+function ResponsiveNav(props: {
+  readonly t: MobileNavInjected['t']
+  readonly actions: MobileNavInjected['actions']
+  readonly useMediaQuery: (query: string) => boolean
+  readonly useMobile: () => boolean
+  readonly useDocumentViewport: () => { readonly width: number; readonly height: number }
+}): JSX.Element {
+  const phone = props.useMediaQuery(PHONE_QUERY)
+  const desktop = props.useMediaQuery(DESKTOP_QUERY)
+  const mobile = props.useMobile()
+  const viewport = props.useDocumentViewport()
+
+  // 设备形态/帧宽:官方断点答案 → data-eterna-device / --et-frame-width(替代旧
+  // MutationObserver + getBoundingClientRect 自写探测)。
+  useEffect(() => {
+    applyDeviceState(document, resolveDeviceClass({ phone, desktop }), viewport.width)
+  }, [phone, desktop, viewport.width])
+
+  // 软键盘:仅官方 useMobile() 判为手机/平板时监听 visualViewport;桌面 UA 清除
+  // 旧状态且不挂任何监听(官方 README:useMobile 用于自动聚焦/软键盘行为)。
+  useEffect(() => {
+    if (!mobile) { clearKeyboard(document); return }
+    return observeKeyboard(window, document)
+  }, [mobile])
+
+  return <NavView t={props.t} actions={props.actions} />
+}
+
+/** 底部导航组件(shell.bottom 席位正文;props 由框架发放标准 props + inject face)。 */
+export function MobileNav(props: MobileNavProps): JSX.Element | null {
+  const { t, actions, useMediaQuery, useMobile, useDocumentViewport } = props
+  if (t === undefined || actions === undefined) return null
+  if (typeof useMediaQuery === 'function' && typeof useMobile === 'function' && typeof useDocumentViewport === 'function') {
+    return (
+      <ResponsiveNav
+        t={t}
+        actions={actions}
+        useMediaQuery={useMediaQuery}
+        useMobile={useMobile}
+        useDocumentViewport={useDocumentViewport}
+      />
+    )
+  }
+  // 标准 props 缺席(非官方壳/极端合成测试):保留导航静态渲染,不伪造断点判定。
+  return <NavView t={t} actions={actions} />
 }

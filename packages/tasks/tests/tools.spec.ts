@@ -6,8 +6,8 @@
  * 本文件断言(35 号 A20 交付原文逐面):
  * - 清单快照:orchestrator 14 / worker 6,名称与 SA mainTools/executorTools 一一对应(表⑤-2);
  * - 角色分面:worker 面不在 orchestrator 数组(主会话无实现权工具,orchestrator_report/ack/
- *   thread_unrelated/thread_follow/trigger_handback 只属于 worker),注册 when 谓词把主会话面
- *   挡在 worker session 之外(表⑤-6;24 §8.3-4);
+ *   thread_unrelated/thread_follow/trigger_handback 只属于 worker),作用域工具源/作用域注册把
+ *   主会话面挡在 worker session 之外(表⑤-6;24 §8.3-4);
  * - schema strict:每个工具的 zod schema 拒未知键、有 .describe() 描述、默认值在 execute 生效
  *   (表⑤-3;24 §8.3-1);资源语法在 readTool 描述与 resource 参数描述里(表⑤-4;24 §8.3-2);
  * - AbortSignal:execute 签名接信号,适配层把宿主 exec.signal 原样传入(表⑤-5;24 §8.3-3);
@@ -86,60 +86,83 @@ describe('角色分面(34 §4-D;24 §8.3-4)', () => {
     expect(main.filter(name => name.startsWith('orchestrator_')).length).toBe(14)
   })
 
-  it('分面注册的 when 谓词:主会话面在 worker session(worker-<id>)不可见', async () => {
-    // 经 toDshTool 的 when(装配面传入)复核:worker session id 一律 false,主会话/其他 true。
+  it('作用域工具源:主会话面在 worker session(worker-<id>)不可见', async () => {
+    // 经 scope=Agent 的目录查询复核:worker session id 一律不可见,主会话/其他可见。
     const { ticketOfSession } = await import('../src/executor/dsh.ts')
-    const when = ({ agent }: { readonly agent: { readonly id: string } }): boolean => ticketOfSession(agent.id) === undefined
-    expect(when({ agent: { id: 'worker-t1' } })).toBe(false)
-    expect(when({ agent: { id: 'orchestrator-main' } })).toBe(true)
+    const visible = (agent: { readonly id: string }): boolean => ticketOfSession(agent.id) === undefined
+    expect(visible({ id: 'worker-t1' })).toBe(false)
+    expect(visible({ id: 'orchestrator-main' })).toBe(true)
   })
 
-  it('装配面的 when 白名单(35-A21 诊断清单②):主会话 id 在场时 orchestrator 面只在主会话可见', () => {
-    // 真实 defineTasksPlugin 注册路径:假 tools 服务捕获每次注册的 when 谓词。
-    const registered: Array<(({ agent }: { readonly agent: { readonly id: string } }) => boolean) | undefined> = []
-    const boot = (masterId?: string) => {
-      const root = mkdtempSync(join(tmpdir(), 'tasks-when-'))
-      try {
-        const ctx = new Context()
-        const plugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000,
-          ...(masterId !== undefined ? { masterId } : {}) })
-        ctx.reflect.provide('tools', { register: vi.fn((_definition: { name: string },
-          options?: { when?: ({ agent }: { readonly agent: { readonly id: string } }) => boolean }): () => void => {
-          registered.push(options?.when)
-          return () => {}
-        }) })
-        const dispose = plugin.apply(ctx)
-        dispose()
-      } finally { rmSync(root, { recursive: true, force: true }) }
+  it('装配面的作用域可见性(35-A21 诊断清单②):主会话 id 在场时 orchestrator 面只在主会话可见,execute 失败关闭', async () => {
+    // 真实 defineTasksPlugin 注册路径:假 tools 服务捕获 include 的作用域工具源。
+    type Scoped = {
+      get(name: string, scope?: unknown): { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> } | undefined
+      getAll(scope?: unknown): readonly { name: string }[]
+    }
+    const boot = (masterId?: string): { source: Scoped; cleanup: () => void } => {
+      const root = mkdtempSync(join(tmpdir(), 'tasks-scope-'))
+      const ctx = new Context()
+      const plugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000,
+        ...(masterId !== undefined ? { masterId } : {}) })
+      let registry: Scoped | undefined
+      ctx.reflect.provide('tools', { include: vi.fn((source: Scoped): () => void => {
+        registry = source
+        return () => {}
+      }) })
+      const dispose = plugin.apply(ctx)
+      if (registry === undefined) throw new Error('include 未调用')
+      return {
+        source: registry,
+        cleanup: () => { dispose(); rmSync(root, { recursive: true, force: true }) },
+      }
     }
     // 主会话白名单:orchestrator 13 个工具面只在主会话可见;orchestrator_read 双模共享
     // (2026-11-23 worker 接线:主会话与 worker session 双向放行,普通 web 会话不可见)。
     // worker 6 个工具面不经全局注册——由 executor 每 agent 安装(DshExecutor.installWorkerTools,
     // worker cwd 是工单子目录,全局/realm 层注册对它不可见),在此不计。
-    boot('orchestrator-main')
-    expect(registered).toHaveLength(14)
-    const readWhen = registered[0]!
-    expect(readWhen({ agent: { id: 'orchestrator-main' } })).toBe(true)
-    expect(readWhen({ agent: { id: 'worker-t1' } })).toBe(true)
-    expect(readWhen({ agent: { id: 'plain-chat-session' } })).toBe(false)
-    for (const when of registered.slice(1)) {
-      expect(when!({ agent: { id: 'orchestrator-main' } })).toBe(true)
-      expect(when!({ agent: { id: 'plain-chat-session' } })).toBe(false)
-      expect(when!({ agent: { id: 'worker-t1' } })).toBe(false)
+    const mainBoot = boot('orchestrator-main')
+    try {
+      const scoped = mainBoot.source
+      expect(scoped.getAll()).toHaveLength(14)
+      const read = scoped.get('orchestrator_read', { id: 'orchestrator-main' })
+      expect(read).toBeDefined()
+      expect(scoped.get('orchestrator_read', { id: 'worker-t1' })).toBe(read)
+      expect(scoped.get('orchestrator_read', { id: 'plain-chat-session' })).toBeUndefined()
+      for (const definition of scoped.getAll().slice(1)) {
+        expect(scoped.get(definition.name, { id: 'orchestrator-main' })).toBe(definition)
+        expect(scoped.get(definition.name, { id: 'plain-chat-session' })).toBeUndefined()
+        expect(scoped.get(definition.name, { id: 'worker-t1' })).toBeUndefined()
+      }
+      // 未限定 scope 保留目录名称;无 agent/非法 agent fail-closed;绕过作用域拿定义 execute 仍拒绝
+      expect(scoped.get('orchestrator_read')).toBe(read)
+      expect(scoped.getAll({})).toEqual([])
+      await expect(read!.execute({ resource: 'tickets' }, { agent: { id: 'plain-chat-session' } }))
+        .rejects.toThrow('当前会话不可用')
+      await expect(read!.execute({ resource: 'tickets' }, {}))
+        .rejects.toThrow('当前会话不可用')
+      expect(scoped.get('orchestrator_read', { session: { id: 'worker-t1' } })).toBe(read)
+    } finally {
+      mainBoot.cleanup()
     }
     // 主会话 id 缺席:orchestrator 13 面退回既有基线「非 worker 会话」;双模 read 全放行
     // (execute 按 agent 现分窄:worker 只读其工单子树)。
-    registered.length = 0
-    boot()
-    expect(registered).toHaveLength(14)
-    const readWhenU = registered[0]!
-    expect(readWhenU({ agent: { id: 'orchestrator-main' } })).toBe(true)
-    expect(readWhenU({ agent: { id: 'plain-chat-session' } })).toBe(true)
-    expect(readWhenU({ agent: { id: 'worker-t1' } })).toBe(true)
-    for (const when of registered.slice(1)) {
-      expect(when!({ agent: { id: 'orchestrator-main' } })).toBe(true)
-      expect(when!({ agent: { id: 'plain-chat-session' } })).toBe(true)
-      expect(when!({ agent: { id: 'worker-t1' } })).toBe(false)
+    const fallbackBoot = boot()
+    try {
+      const scopedU = fallbackBoot.source
+      expect(scopedU.getAll()).toHaveLength(14)
+      const readU = scopedU.get('orchestrator_read', { id: 'orchestrator-main' })
+      expect(readU).toBeDefined()
+      expect(scopedU.get('orchestrator_read', { id: 'plain-chat-session' })).toBe(readU)
+      expect(scopedU.get('orchestrator_read', { id: 'worker-t1' })).toBe(readU)
+      expect(scopedU.get('orchestrator_read', {})).toBeUndefined()
+      for (const definition of scopedU.getAll().slice(1)) {
+        expect(scopedU.get(definition.name, { id: 'orchestrator-main' })).toBe(definition)
+        expect(scopedU.get(definition.name, { id: 'plain-chat-session' })).toBe(definition)
+        expect(scopedU.get(definition.name, { id: 'worker-t1' })).toBeUndefined()
+      }
+    } finally {
+      fallbackBoot.cleanup()
     }
   })
 })
@@ -202,12 +225,12 @@ describe('worker 工具面动态绑定(2026-11-23 线上修复:工单 4e348403 �
 
 describe('worker 工具面每 agent 安装(DshExecutor.installWorkerTools;2026-11-23 线上修复)', () => {
   /** 假 agent:ctx.tools.register 捕获注册(与 dsh Agent.ctx 的结构子集同形)。 */
-  const fakeAgent = (id: string, captured?: Array<{ name: string; hasWhen: boolean }>) => ({
+  const fakeAgent = (id: string, captured?: Array<{ name: string; argCount: number }>) => ({
     id,
     ctx: {
       tools: {
-        register: (definition: { name: string }, options?: { when?: unknown }): () => void => {
-          captured?.push({ name: definition.name, hasWhen: options?.when !== undefined })
+        register: (...args: [{ name: string }, ...unknown[]]): () => void => {
+          captured?.push({ name: args[0].name, argCount: args.length })
           return () => {}
         },
       },
@@ -222,7 +245,7 @@ describe('worker 工具面每 agent 安装(DshExecutor.installWorkerTools;2026-1
       sessions: {} as never, closing: () => false, paused: () => false,
     })
   it('经 agent.ctx 每 agent 注册 8 工具(read 双模遮蔽全局同名);每 agent 幂等;ctx 缺席 fail-open', () => {
-    const captured: Array<{ name: string; hasWhen: boolean }> = []
+    const captured: Array<{ name: string; argCount: number }> = []
     const executor = fakeExecutor()
     const agent = fakeAgent('worker-t1', captured)
     executor.installWorkerTools(agent as never, 't1')
@@ -231,8 +254,8 @@ describe('worker 工具面每 agent 安装(DshExecutor.installWorkerTools;2026-1
       'orchestrator_thread_follow', 'orchestrator_trigger_handback', 'orchestrator_report',
       'orchestrator_review_submit', 'orchestrator_media_submit',
     ])
-    // 每 agent 作用域注册:分面由作用域天然承担,无需 when 谓词。
-    expect(captured.every(r => !r.hasWhen)).toBe(true)
+    // 每 agent 作用域注册:分面由作用域天然承担;rc.2 只传单个定义(无 {when}/空选项)
+    expect(captured.every(r => r.argCount === 1)).toBe(true)
     const before = captured.length
     executor.installWorkerTools(agent as never, 't1')
     expect(captured.length).toBe(before)

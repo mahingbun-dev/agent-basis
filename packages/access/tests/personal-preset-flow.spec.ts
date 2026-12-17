@@ -52,7 +52,7 @@ function writePack(dir: string): void {
 }
 
 function toolsFace(): TenantPluginToolsFace {
-  return { register: () => () => {} }
+  return { include: () => () => {} }
 }
 
 function presetsRecorder(): { face: TenantPluginPresetsFace; definitions: Array<Record<string, unknown> & { disposed?: boolean }> } {

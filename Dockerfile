@@ -1,18 +1,19 @@
 # Eterna Agent 容器镜像(多阶段):builder 装工作区+构建客户端 bundle;runtime 装
-# 全局 dsh 内核(registry 钉版 0.2.2-rc.5,与验收实例同版)+仓库本体。
+# 全局 dsh 内核(版本由运行阶段 ARG DSH_VERSION 控制,与验收实例同版)+仓库本体。
 # 运行内核来自 npm registry,对 deepseek-harness 源仓库零依赖(自包含部署)。
 #
 # 2026-11-20 rc.5(T37/T40/B9):
-# - 只装 `@deepseek-ai/dsh@0.2.2-rc.5`——dsh 自身依赖里已带同版 dsh-mcp-client /
+# - 只装 `@deepseek-ai/dsh@${DSH_VERSION}`(ARG 默认值见运行阶段)——dsh 自身依赖里
+#   已带同版 dsh-mcp-client /
 #   dsh-acp-app 等全部 @deepseek-ai 面(实测 npm 全局安装把它们放在
 #   `<dsh>/node_modules/@deepseek-ai/*`),不再单独 `npm i -g dsh-mcp-client`。
 #   entrypoint 第 4 步从 `$DSH_PKG/node_modules/@deepseek-ai/dsh-mcp-client` 建链,
 #   与内核 realpath 同版(构建期探针断言)。
-# - Node ≥24.9(root engines 与 dsh engines 同线):构建期断言,基镜像 tag 漂移就炸。
+# - Node ≥24.22.3(根 engines.node = ^24.22.3 || >=26.13.1):构建期断言,基镜像 tag
+#   漂移就炸。2026-12-16 本地实测 `node:24-bookworm-slim` = v24.23.0(满足下限),
+#   故保留浮动 tag + 构建期区间断言兜底。
 # - T41 office:字体 Noto CJK/Liberation/DejaVu + python-docx/openpyxl/python-pptx,
 #   构建期探针(`python3 -c 'import docx, openpyxl, pptx'` + `fc-list` 断言)。
-# - 构建末剥离 v1(B11;50 §3.3):core/、basis.yml、6 个 @basis 包在 install/构建后
-#   删除——不能用 .dockerignore,否则 workspace install 直接缺包。
 # - 构建期网络韧性(2026-11-20 构建事故修复,见下方 build 阶段注释):apt 默认
 #   Acquire::Retries=0 → 一次 TCP 超时整层 exit 100。改为「apt 逐文件重试 6 次 +
 #   外层 3 次重试 + BuildKit cache mount(apt/pip/npm/corepack 跨构建复用)」;
@@ -27,6 +28,9 @@ ARG DEBIAN_MIRROR=
 FROM node:24-bookworm-slim AS build
 # 把全局 ARG 带进本阶段作用域(ARG 在 FROM 前声明,阶段内须重新 ARG 才可见)。
 ARG DEBIAN_MIRROR
+# 可复现构建(WP4.2):配合 buildx `--output ...,rewrite-timestamp=true` 与
+# `--build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)` 使用;缺省 0。
+ARG SOURCE_DATE_EPOCH=0
 RUN corepack enable
 WORKDIR /repo
 COPY . .
@@ -35,17 +39,18 @@ COPY . .
 # 取模板会产出没有界面的插件(0.2.19 及更早均如此)。此处 fail-closed。
 RUN test -f packages/brand/skills/dsh-doc/templates/personal-ui/lib/client.js \
  || { echo "[build] FATAL 技能模板 UI 半边被 .dockerignore 排掉(personal-ui/lib/client.js 缺失)"; exit 1; }
-# Node ≥24.9 构建期断言(T40):基镜像 tag 漂移低于该线时直接失败,不产半坏镜像。
-RUN node -e 'const [maj, min] = process.versions.node.split(".").map(Number); if (maj < 24 || (maj === 24 && min < 9)) { console.error("[build] FATAL node " + process.versions.node + " < 24.9"); process.exit(1); } console.log("[build] node " + process.versions.node)'
+# Node 基线断言(T40,WP0.2 抬升):与根 package.json engines.node 同口径
+# (^24.22.3 || >=26.13.1),基镜像 tag 漂移/跳到未支持主线时直接失败,不产半坏镜像。
+RUN node -e 'const [maj, min, pat] = process.versions.node.split(".").map(Number); const ok = maj === 24 ? (min > 22 || (min === 22 && pat >= 3)) : maj >= 26 && (maj > 26 || min > 13 || (min === 13 && pat >= 1)); if (!ok) { console.error("[build] FATAL node " + process.versions.node + " 不满足 ^24.22.3 || >=26.13.1"); process.exit(1); } console.log("[build] node " + process.versions.node)'
 # 2026-11-20 rc.5(T40):rc.1 时代三步 workaround 全部删除——(a) 关闭 depsStatusCheck /
 # auto-install-peers 的 ENV、(b) install 后把 @deepseek-ai 产物的 peer 声明放宽为 "*"、
 # (c) 因 manifest 失配而改用 node 直跑构建脚本绕开 pnpm run 的全量重装。依据:rc.5
 # 依赖树里私有 optional 包 `@deepseek-ai/dsh-type-meta` 在 pnpm-lock.yaml 命中 0 次
-# (此前公网 404 断链的根因);仓库 catalog 与全局内核同为 0.2.2-rc.5,peer 自然满足。
+# (此前公网 404 断链的根因);仓库 catalog 与全局内核同版(由 ARG DSH_VERSION 控制),peer 自然满足。
 # 保留下来的只是「按包的显式构建命令」本身(与 pnpm 自检无关)。
 # zip：companion 扩展分发包打包需要（仅 build 阶段，runtime 不带）
 # build:client=dsh 客户端半边 bundle（access/panel/brand/knowledge-admin 等）；build=各包产物
-# （browser-relay relay+mcp dist、extension-companion dist+zip、llm-openai tsc、
+# （browser-relay relay+mcp dist、extension-companion dist+zip、
 #   knowledge-admin 额外 tsc 仅留排查用 dist/——包 exports["."] 指 ./src/index.ts，
 #   Node 24 type-stripping 直读，不需要 dist 也能装载；客户端半边由 build-client 产出 lib/client.js）
 # knowledge-admin host 产物(2026-11-19 融合后不再是装载条件):exports["."] 指
@@ -83,27 +88,23 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     retry pnpm install --frozen-lockfile; \
     sh -c 'for d in /repo/packages/*/; do if [ -f "$d/scripts/build-client.mjs" ]; then (cd "$d" && node scripts/build-client.mjs); fi; done'; \
     sh -c 'cd /repo/packages/browser-relay && node build.mjs && cd /repo/packages/extension-companion && node build.mjs'; \
-    sh -c 'cd /repo/packages/llm-openai && ./node_modules/.bin/tsc -p tsconfig.build.json'; \
-    sh -c 'cd /repo/packages/knowledge-admin && ./node_modules/.bin/tsc -p tsconfig.build.json'
-
-# 构建末剥离 v1(B11;50 §3.3/T40):v1 线源码与清单仍入仓、参与 workspace install
-# (T18–T23 的 CI 走源码树),但**运行镜像不带**。2026-11-26 增 packages/skills
-# (新增 v1 技能插件,依赖 @core/contracts,须与 core 同步剥离)。剥离点必须在
-# install/构建之后、final COPY 之前——放 .dockerignore 会让 `pnpm install --frozen-lockfile` 缺包。
-RUN rm -rf /repo/core /repo/basis.yml \
-      /repo/packages/system-prompt /repo/packages/session /repo/packages/tools \
-      /repo/packages/skills \
-      /repo/packages/llm /repo/packages/approval-cli /repo/packages/agent-loop \
- && test ! -e /repo/core \
- && test ! -e /repo/basis.yml \
- && for p in system-prompt session tools skills llm approval-cli agent-loop; do \
-      test ! -e "/repo/packages/$p" || { echo "[build] FATAL v1 包未剥离: $p"; exit 1; }; \
-    done \
- && echo "[build] v1 stripped: core/, basis.yml, 7 @basis packages"
+    sh -c 'cd /repo/packages/knowledge-admin && ./node_modules/.bin/tsc -p tsconfig.build.json'; \
+    STAMP=$(( ${SOURCE_DATE_EPOCH:-0} * 1000 )); \
+    sed -i -E "s/\"lastValidatedTimestamp\": [0-9]+/\"lastValidatedTimestamp\": ${STAMP}/" /repo/node_modules/.pnpm-workspace-state-v1.json; \
+    PRUNED_AT="$(LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH:-0}" '+%a, %d %b %Y %H:%M:%S GMT')"; \
+    sed -i -E "s/\"prunedAt\": \"[^\"]*\"/\"prunedAt\": \"${PRUNED_AT}\"/" /repo/node_modules/.modules.yaml; \
+    grep -q "\"prunedAt\": \"${PRUNED_AT}\"" /repo/node_modules/.modules.yaml || { echo "[build] FATAL .modules.yaml prunedAt 归一化失败"; exit 1; }; \
+    find /repo/packages/extension-companion/dist -exec touch -h -d @315532800 {} +; \
+    rm -f /repo/packages/extension-companion/eterna-companion.zip; \
+    (cd /repo/packages/extension-companion/dist && find . -type f -printf '%P\n' | LC_ALL=C sort | TZ=UTC zip -X -q ../eterna-companion.zip -@)
 
 FROM node:24-bookworm-slim
+# dsh 内核版本唯一事实源(运行阶段):下方全局安装与构建期版本探针共用此 ARG 默认值;
+# 版本跟随根 package.json devDependencies/catalog 目标族(WP1.13 切到 0.3.0-rc.2)。
 # 与 build 阶段同一换源逃生口(ARG 作用域按阶段隔离,须重新声明)。
+ARG DSH_VERSION=0.3.0-rc.2
 ARG DEBIAN_MIRROR
+ARG SOURCE_DATE_EPOCH=0
 # python3/make/g++:npm 全局装 dsh 时 koffi/node-pty 等原生依赖 node-gyp 需要
 # git(2026-11-19):插件市场 git 源安装(plugin-manager→pnpm→git)与一键发布
 # (submit_plugin_to_market)都依赖 git CLI——此前镜像缺 git,发现页装 git 源
@@ -154,14 +155,19 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       python3 make g++ curl git ca-certificates \
       fontconfig fonts-noto-cjk fonts-liberation fonts-dejavu-core \
       python3-pip python3-docx python3-openpyxl; \
-    retry pip3 install --break-system-packages --retries 10 --timeout 60 "python-pptx==1.0.2"; \
-    retry npm i -g --fetch-retries=5 --fetch-retry-maxtimeout=120000 @deepseek-ai/dsh@0.2.2-rc.5; \
+    retry pip3 install --no-compile --break-system-packages --retries 10 --timeout 60 "python-pptx==1.0.2"; \
+    retry npm i -g --fetch-retries=5 --fetch-retry-maxtimeout=120000 @deepseek-ai/dsh@${DSH_VERSION}; \
     corepack enable; \
-    retry corepack prepare pnpm@11.7.0 --activate
+    retry corepack prepare pnpm@11.7.0 --activate; \
+    STAMP_EPOCH="${SOURCE_DATE_EPOCH:-0}"; \
+    find /usr/share/fonts /usr/share/fontconfig -exec touch -h -d "@${STAMP_EPOCH}" {} + 2>/dev/null || true; \
+    fc-cache -f >/dev/null 2>&1 || true; \
+    rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/apt/eipp.log.xz /var/log/dpkg.log /var/log/alternatives.log /var/log/fontconfig.log /var/cache/ldconfig/aux-cache; \
+    rm -rf /tmp/node-compile-cache
 
 # ── 构建期探针(T37/T40/T41/T48 的镜像内断言前置)────────────────────────────
 # 全部 fail-closed:任一不满足即构建失败,不让带病镜像出闸。
-# - dsh --version 必须逐字 0.2.2-rc.5;
+# - dsh --version 必须逐字等于运行阶段 ARG DSH_VERSION;
 # - dsh-mcp-client 必须在 dsh 安装目录内且版本与内核一致(entrypoint 第 4 步按该
 #   路径建链;实测 npm -g 把依赖嵌在 `<dsh>/node_modules/@deepseek-ai/*`);
 # - dsh-acp-app 可达(ACP profile bundles=base+acp-app);
@@ -169,23 +175,25 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # - 字体/Python 三库可 import/fc-list。
 RUN set -eu; \
     DSH_PKG="$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")"; \
-    [ "$(dsh --version)" = "0.2.2-rc.5" ] || { echo "[build] FATAL dsh --version=$(dsh --version) != 0.2.2-rc.5"; exit 1; }; \
+    [ "$(dsh --version)" = "$DSH_VERSION" ] || { echo "[build] FATAL dsh --version=$(dsh --version) != $DSH_VERSION"; exit 1; }; \
     test -f "$DSH_PKG/node_modules/@deepseek-ai/dsh-mcp-client/package.json" || { echo "[build] FATAL dsh-mcp-client 不在 $DSH_PKG/node_modules/@deepseek-ai/"; exit 1; }; \
     test -d "$DSH_PKG/node_modules/@deepseek-ai/dsh-acp-app" || { echo "[build] FATAL dsh-acp-app 缺失(ACP profile 不可 boot)"; exit 1; }; \
     node -e 'const root = process.argv[1]; const kernel = require(root + "/package.json").version; const mcp = require(root + "/node_modules/@deepseek-ai/dsh-mcp-client/package.json").version; if (kernel !== mcp) { console.error("[build] FATAL mcp-client " + mcp + " != dsh " + kernel); process.exit(1); } console.log("[build] mcp-client " + mcp + " == dsh " + kernel)' "$DSH_PKG"; \
     command -v flock >/dev/null || { echo "[build] FATAL flock 缺失(entrypoint 渲染锁)"; exit 1; }; \
-    python3 -c 'import docx, openpyxl, pptx; print("[build] python-docx/openpyxl/python-pptx OK")'; \
+    PYTHONDONTWRITEBYTECODE=1 python3 -c 'import docx, openpyxl, pptx; print("[build] python-docx/openpyxl/python-pptx OK")'; \
     fc-list | grep -qi 'Noto Sans CJK' || { echo "[build] FATAL Noto Sans CJK 字体缺失"; exit 1; }; \
     fc-list | grep -qi 'Liberation' || { echo "[build] FATAL Liberation 字体缺失"; exit 1; }; \
     fc-list | grep -qi 'DejaVu' || { echo "[build] FATAL DejaVu 字体缺失"; exit 1; }; \
     echo "[build] probes OK: dsh $DSH_PKG"
 
 COPY --from=build /repo /repo
-# 剥离结果的运行层复核(v1 源/清单/6 包不得出现在最终镜像;T40/T48)。
-RUN test ! -e /repo/core && test ! -e /repo/basis.yml \
- && for p in system-prompt session tools llm approval-cli agent-loop; do test ! -e "/repo/packages/$p" || exit 1; done
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /data
+
+# 默认工作目录与 DSH_HOME 对齐：上游 ctx.audit 把治理审计写到 <cwd>/.eterna/，
+# 已有 compose 均显式 `working_dir: /data`；镜像自身也设一致缺省，避免裸 docker run
+# 时审计落到容器层 `/.eterna`（退出即丢）。
+WORKDIR /data
 
 ENV DSH_HOME=/data
 # rc.5 用户级 AGENTS.md/skills 根(上游默认 ~/.agents 会落容器层;48 §6.2)。

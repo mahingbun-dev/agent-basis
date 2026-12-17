@@ -195,6 +195,15 @@ function validateSkills(packDir: string, preset: PackPresetSpec, index: number, 
 
 const SECRET_HEADER = /authorization|token|secret|api[-_]?key/iu
 
+function containsTemplate(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('${')
+  if (Array.isArray(value)) return value.some(containsTemplate)
+  if (typeof value === 'object' && value !== null) {
+    return Object.values(value as Record<string, unknown>).some(containsTemplate)
+  }
+  return false
+}
+
 function validateMcpRow(row: PackPluginRow, index: number, presetIndex: number, issues: ValidationIssue[]): void {
   if (row.name !== '@deepseek-ai/dsh-mcp-client') return
   const path = `presets[${presetIndex}].plugins[${index}]`
@@ -202,6 +211,17 @@ function validateMcpRow(row: PackPluginRow, index: number, presetIndex: number, 
   if (config === undefined) {
     issues.push(issue('PACK007', path, 'MCP 行缺少 config'))
     return
+  }
+  // rc.2 mcp-client 的 expandTemplates/oauth 会解析宿主全局 credentials(跨账号共享):
+  // 个人预设不承载凭据型 MCP(与 access/src/pack-presets.ts 装载守卫同口径)。
+  if (config.expandTemplates !== undefined && config.expandTemplates !== false) {
+    issues.push(issue('PACK007', `${path}.config.expandTemplates`, '个人预设 MCP 行不支持 expandTemplates(会解析宿主全局凭据，跨账号越权)；需要凭据请改用「个人 MCP」服务器'))
+  }
+  if (config.oauth !== undefined) {
+    issues.push(issue('PACK007', `${path}.config.oauth`, '个人预设 MCP 行不支持 oauth(凭据记录由宿主全局共享)；需要凭据请改用「个人 MCP」服务器'))
+  }
+  if (containsTemplate(config)) {
+    issues.push(issue('PACK007', `${path}.config`, '个人预设 MCP 行不允许 ${...} 模板(不解析宿主全局凭据)；需要凭据请改用「个人 MCP」服务器'))
   }
   const serverName = config.serverName
   if (typeof serverName !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/u.test(serverName)) {
@@ -226,7 +246,7 @@ function validateMcpRow(row: PackPluginRow, index: number, presetIndex: number, 
         continue
       }
       if (SECRET_HEADER.test(key) && !value.includes('${')) {
-        issues.push(issue('PACK007', path, `MCP header ${key} 疑似明文凭据(请用 \${credential:REF} / \${secret:REF})`))
+        issues.push(issue('PACK007', path, `MCP header ${key} 疑似明文凭据(个人预设 MCP 行不承载凭据;请改用「个人 MCP」服务器)`))
       }
     }
   }

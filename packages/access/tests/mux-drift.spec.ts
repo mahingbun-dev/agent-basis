@@ -1,8 +1,8 @@
 /**
  * T2 防漂移 fixture(2026-11-11):上游 typert 全量 mode:'stream' 方法表 −
  * 策略动作清单(GLOBAL∪SESSION∪WORKSPACE)=∅。上游新增流端点而清单未跟时本测试红。
- * 直接读 node_modules 上游包(typert.remote-client.js),锁版 0.2.2-rc.5;rc.5 起
- * 扫描面为全部 dsh-* 包(remote 面不再只住 dsh-api-*)。
+ * 直接读 node_modules 上游包(typert.remote-client.js),版本跟随根 devDeps/catalog
+ * 目标版本(WP1.13 起不硬编码 rc.5);rc.5 起扫描面为全部 dsh-* 包(remote 面不再只住 dsh-api-*)。
  *
  * 2026-11-18 增资源 kind 防漂移(「右侧文件面板 no-allow」根因):名称覆盖之外,
  * 逐方法按网关 callResources 的解析口径(gateway access.ts:lookup 参数读
@@ -498,6 +498,28 @@ describe('T2 防漂移:流方法资源 kind 归位(2026-11-18「文件面板 no-
       'forgePanel/follow': 'session',
       'mcpManager/watch': 'global',
       'userQuestions/attachWait': 'session',
+      // rc.2 新增流方法(WP1.13 实核:按网关 callResources 解析口径分类并锁表)
+      'appCast/events': 'session',
+      'cuaAccess/sessionApps': 'session',
+      'forgePanel/changesLens': 'session',
+      'officePreview/open': 'session',
+      'readAloud/synthesize': 'session',
+      'connectorAccounts/watch': 'global',
+      'connectors/watchServers': 'global',
+      'deviceHub/presence': 'global',
+      'forgePanel/extensions': 'global',
+      'forgePanel/providerHosts': 'global',
+      'forgePanel/reviewChangeRequest': 'global',
+      'forgePanel/reviewCount': 'global',
+      'forgePanel/reviewLists': 'global',
+      'frameForwarding/events': 'global',
+      'officePreview/events': 'global',
+      'officePreview/retain': 'global',
+      'pluginEvents/follow': 'global',
+      'readAloud/follow': 'global',
+      'readAloud/sample': 'global',
+      'sessionAutoResume/watch': 'global',
+      'sessionStatus/follow': 'global',
     }
     // 上游新增流方法(表外)必须显式入表:缺失即红,防止静默按 global 放宽
     const undocumented = [...kinds.keys()].filter(action => !(action in expected))

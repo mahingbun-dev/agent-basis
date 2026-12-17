@@ -1,5 +1,6 @@
 /**
- * T39(54 §4.6 / 51 §3.12 CMD)命令面验收——`/compact` 半边:
+ * T39(54 §4.6 / 51 §3.12 CMD)命令面验收——官方 `/compact` 插件契约回归
+ * (WP2.1 起产品行直接挂 @deepseek-ai/dsh-command-compact,fork 副本已删):
  * - 注册身份:name='compact';definitionId 必须保持上游首方能力标识
  *   `@deepseek-ai/dsh-command-compact`(dsh-commands/src/builtin.ts 的 BUILTINS.compact),
  *   否则 / 菜单的本地化 label/icon(ui-commands presentation.ts builtinRowFace)与
@@ -11,14 +12,14 @@
  *   abort→cancelled。
  */
 import { Context, type Plugin } from '@deepseek-ai/cordis'
-import { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import { CommandId } from '@deepseek-ai/dsh-commands'
 import { builtinCommandName, resolveCommand } from '@deepseek-ai/dsh-commands/builtin'
 import CommandRuntime, { type CommandDescriptor } from '@deepseek-ai/dsh-commands'
 import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction/types'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { apply as applyCompactCommand } from '../src/command-plugin.ts'
+import { apply as applyCompactCommand } from '@deepseek-ai/dsh-command-compact'
 
 const SIGNAL = new AbortController().signal
 

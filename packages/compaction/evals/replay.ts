@@ -11,11 +11,43 @@
  * @module @eterna/compaction/evals/replay
  */
 
+import { Context } from '@deepseek-ai/cordis'
 import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionId } from '@deepseek-ai/dsh-session'
+import type {
+  Session,
+  SessionHeader,
+  SessionSeq as SessionSeqType,
+} from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import type {
+  ReadonlySessionData,
+  SessionData,
+  SessionDataCreateOptions,
+  SessionDataReadOptions,
+  SessionDataWriteOptions,
+} from '@deepseek-ai/dsh-session-data'
+import { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
 import type { Message } from '@deepseek-ai/dsh-llm'
-import type { SummarizationInput } from '../src/basic/summarizer.ts'
+import type { SummarizationInput } from '../src/engine/summarizer.ts'
+
+/** 回放用内存 sessionData provider:只提供 detached 构造所需的数据绑定。 */
+class ReplaySessionDataService extends SessionDataService {
+  protected override createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+    return Promise.resolve().then(() => new ArraySessionData(
+      checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'),
+      this,
+    ))
+  }
+
+  override open(_id: SessionId, _options: SessionDataWriteOptions): Promise<SessionData>
+  override open(_id: SessionId, _options: SessionDataReadOptions): Promise<ReadonlySessionData>
+  override open(_id: SessionId, _options: SessionDataWriteOptions | SessionDataReadOptions): Promise<never> {
+    return Promise.reject(new Error('ReplaySessionDataService: open is not supported'))
+  }
+}
+
+const replaySessionData = new ReplaySessionDataService(new Context())
 
 /** session.jsonl 的一行(格式校验后)。 */
 export interface SessionEventLine {
@@ -80,7 +112,8 @@ export function parseSessionJsonl(text: string, source = 'session.jsonl'): Sessi
 }
 
 /**
- * 把校验后的事件行重放进一个真实 detached Session,并投影出摘要输入。
+ * 把校验后的事件行重放进一个真实 detached Session(rc.2:`dsh-session-data`
+ * 的 `ArraySessionData` + `dsh-session-store` 的 `Session.fromData`),并投影出摘要输入。
  * `tool/result` 带 `error` 时要求 message.isError === true(与 dsh-session 一致;
  * golden 集是策展数据,写错就 fail-loud,不做静默修补)。
  * @param events - {@link parseSessionJsonl} 的输出。
@@ -95,7 +128,8 @@ export function replaySession(events: SessionEventLine[], id = 'golden-replay'):
   surfaceSeqs: readonly SessionSeqType[]
   shadowedTokens: number
 } {
-  const session = Session.create(SessionId(id))
+  const log = checkSessionLog(SessionId(id), undefined, undefined, undefined, 'snapshot')
+  const session = SessionClass.fromData(new ArraySessionData(log, replaySessionData), { mode: 'create' })
   for (const event of events) {
     // 消息承载型事件的文本块必须有 text 字段(缺失会让下游估价炸出难懂的错;
     // golden 是策展数据,在回放口 fail-loud)。

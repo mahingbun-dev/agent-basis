@@ -150,15 +150,21 @@ function SharedSection(): React.JSX.Element | null {
 
 /** 开关(原生 Switch 同构):button[role=switch]+圆点,形态由 CSS 承担。 */
 
-/** 编译期断言(rc.5):页签 props 必须携带必填 `update(target: PluginTabUpdate)`。
- *  契约影子若漏项/走形,此处先红;仅存在于类型层,不进 bundle。 */
+/** 编译期断言(rc.2):页签 props 必须携带必填 `update(target: PluginTabUpdate)` 与
+ *  `page`/`openPage`/`closePage`。契约影子若漏项/走形,此处先红;仅存在于类型层,不进 bundle。 */
 export type ManageTabCarriesUpdate =
   Parameters<typeof ManageTab>[0]['update'] extends (target: PluginTabUpdate) => void ? true : false
+export type ManageTabCarriesPageProps =
+  Parameters<typeof ManageTab>[0]['page'] extends string | undefined
+    ? Parameters<typeof ManageTab>[0]['openPage'] extends (page: string) => void
+      ? Parameters<typeof ManageTab>[0]['closePage'] extends () => void ? true : false
+      : false
+    : false
 
 /** 恒灵插件管理页签(Plugins 页 tabs,原生插件页卡片形态)。
- *  owner props 按 rc.5 `PluginTabProps` 全量声明(install/update/openPackage 必填;
- *  `update` 为 rc.5 新增项)。本页签自绘 @eterna 插件停用/删除链路,不消费页面的
- *  安装与 git 更新能力,owner props 只作契约对齐位。
+ *  owner props 按 rc.2 `PluginTabProps` 全量声明(install/update/openPackage 与
+ *  rc.2 新增 page/openPage/closePage 均必填)。本页签自绘 @eterna 插件停用/删除链路,
+ *  不消费页面的安装与 git 更新能力,owner props 只作契约对齐位。
  *
  *  T6.2(2026-11-24):本页签对全体角色注册,`readOnly` 由角色注入(非 admin=true)
  *  ——开关禁用、删除按钮不渲染、顶部文案改只读。服务端写端点仍 admin 强制,

@@ -61,5 +61,5 @@ pnpm --filter @eterna/extra run verify   # = oxlint + tsc --noEmit + vitest run
 ## 已知边界(诚实声明)
 
 - egress 包装器是**插件层防线**:包装点之后的底层实现若绕过 `execute`(如进程内直连 socket)不在拦截范围——沙箱级强制见 12 §4.4「强合规行业出现时再升级沙箱层」。
-- reviewer preset 的 `@deepseek-ai/dsh-tool-subagent` 行与 persona/preset 组合需真实 DSH host 装载验证(编译期已用已发布 0.2.2-alpha.2 类型钉住,运行时联调后置,见 PROGRESS blockers)。
+- reviewer preset 的 `@deepseek-ai/dsh-tool-subagent` 行与 persona/preset 组合需真实 DSH host 装载验证(编译期已用已发布 0.3.0-rc.2 类型钉住,运行时联调后置,见 PROGRESS blockers)。
 - tenant realm 的 isolate 是服务作用域隔离,**不是沙箱**(dsh-scope README 原话);跨进程隔离靠部署约定(每租户独立配置目录)。

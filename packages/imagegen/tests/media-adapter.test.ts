@@ -21,6 +21,7 @@ import {
   requiredMediaRouteForPreset,
   resolveCatalog,
 } from '../src/index.ts'
+import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmAdapter, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
@@ -143,6 +144,8 @@ describe('视频生成纯逻辑', () => {
     const video = await generateVideo({ prompt: '飞鸟掠过海面', model: 'wan-2.7', duration: 5, aspectRatio: '16:9' }, {
       fetch: async (url, init) => {
         expect(url).toBe('https://video.example/v1/videos/generations')
+        expect(init.headers['Authorization']).toBe('Bearer sk-test')
+        expect(init.headers['user-agent']).toBe(attributionHeaders()['user-agent'])
         expect(JSON.parse(init.body)).toEqual({
           model: 'wan-2.7',
           prompt: '飞鸟掠过海面',

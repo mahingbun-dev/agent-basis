@@ -19,7 +19,7 @@
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
-import { classifyModelCapability } from './model-catalog.ts'
+import { classifyModelCapability, readHostModelCatalog } from './model-catalog.ts'
 import { userRootFor } from './tenant.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
@@ -181,19 +181,12 @@ function readabilityEfforts(value: unknown): readonly string[] | undefined {
   return ids.length === 0 ? undefined : ids
 }
 
-/** 读目录值(宿主 sessionController.modelCatalog;缺席=空目录,保存时只做结构校验)。 */
+/** 读目录值(宿主 sessionController.modelCatalog / rc.2 modelController.catalog;
+ *  缺席=空目录,保存时只做结构校验)。 */
 async function catalogValue(deps: AccessDeps): Promise<readonly unknown[]> {
-  const reflect = deps.reflect
-  const sc = reflect?.get('sessionController', false) as { modelCatalog?: (args: unknown, signal?: AbortSignal) => Promise<unknown> } | undefined
-  if (sc === undefined || typeof sc.modelCatalog !== 'function') return []
-  try {
-    const value = await sc.modelCatalog({})
-    const groups = (value as { groups?: unknown } | undefined)?.groups
-    return Array.isArray(groups) ? (groups as readonly unknown[]) : []
-  } catch {
-    // 目录读取失败:退回空目录(保存时只做结构校验)——不让一次目录抖动阻断账号改配置。
-    return []
-  }
+  const value = await readHostModelCatalog(deps.reflect)
+  const groups = value?.groups
+  return Array.isArray(groups) ? (groups as readonly unknown[]) : []
 }
 
 /**

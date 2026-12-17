@@ -1,8 +1,15 @@
 {
   "name": "@eterna/cache-guard",
-  "description": "L1 缓存守护插件:KV-cache 前缀稳定性检查器(连续多轮 prompt 组装序列 → 分段对齐,检测动态时间戳/随机 ID/前缀变动/结构变动 → 告警列表 + 稳定性评分,评分=Σ共同前缀字符/Σ上轮字符,对失稳严格单调递减)+ 命中率指标输出接口(事件字段提取器注册表 cache-usage/request-route + 与 @eterna/observe aggregateSessionMetrics 同口径 cacheRead/(input+cacheRead+cacheWrite))。seam 对齐上游 request/header|request/context|assistant/message 事件与 llm TokenUsage(已发布 0.2.2-alpha.2)。",
+  "description": "【已冻结·D8，2026-12-16】保留源码不删包、未挂载/无运行时消费方、不纳入升级门禁（重新启用或退役须另行拍板）。L1 缓存守护插件:KV-cache 前缀稳定性检查器(连续多轮 prompt 组装序列 → 分段对齐,检测动态时间戳/随机 ID/前缀变动/结构变动 → 告警列表 + 稳定性评分,评分=Σ共同前缀字符/Σ上轮字符,对失稳严格单调递减)+ 命中率指标输出接口(事件字段提取器注册表 cache-usage/request-route + 与 @eterna/observe aggregateSessionMetrics 同口径 cacheRead/(input+cacheRead+cacheWrite))。seam 对齐上游 request/header|request/context|assistant/message 事件与 llm TokenUsage(已发布 0.3.0-rc.2)。",
   "version": "0.0.0",
   "private": true,
+  "eterna": {
+    "status": "frozen",
+    "decision": "D8",
+    "since": "2026-12-16",
+    "upgradeGate": "excluded",
+    "note": "WP2.11：全仓确认无 profile 挂载与运行时消费方（唯一引用为 packages/compaction/tests/e2e-compaction.spec.ts 测试面相对路径结构导入）；D8 先冻结不删——保留源码与 pnpm-lock.yaml importer，升级门禁 pnpm run verify:upgrade-gate 排除本包；重新启用或退役须另行拍板。"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

@@ -1,9 +1,10 @@
 /**
  * C1 测试基建:压缩纯逻辑单测的确定性 fake 面。
  *
- * - `makeSession` 系列:直接用真实 `@deepseek-ai/dsh-session` 的 detached
- *   Session(勘察 S'-1 结论:`Session.create(id)` 是公开可测构造面,append
- *   运行时无需注册, KNOWN_SESSION_EVENT_TYPES 只守持久化读路径),不用 stub。
+ * - `makeSession` 系列:用 rc.2 的 `dsh-session-data`(`ArraySessionData`) +
+ *   `dsh-session-store` 的 `Session.fromData(data, { mode: 'create' })` 构造
+ *   detached Session(测试内存 provider 注册 requestHeader/requestContext/
+ *   toolHistory 三个状态定义,与 Store 运行时读法同源),不用 stub。
  * - `createFakeMeter`:包装 `@deepseek-ai/dsh-token-meter/estimate` 纯函数,按
  *   surface 逐节点估价(测试负载全为文本,heuristic 与 route 两价一致)。
  * - `fakeSummarizer`:按脚本逐次出牌(字符串=成功摘要,Error=抛错),实现
@@ -17,8 +18,26 @@
  * @module tests/helpers/fakes
  */
 
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { EpochHeader, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import { checkSessionLog, SessionId } from '@deepseek-ai/dsh-session'
+import type {
+  EpochHeader,
+  Session,
+  SessionEvent,
+  SessionHeader,
+  SessionSeq as SessionSeqType,
+} from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import type {
+  ReadonlySessionData,
+  SessionData,
+  SessionDataCreateOptions,
+  SessionDataReadOptions,
+  SessionDataWriteOptions,
+} from '@deepseek-ai/dsh-session-data'
+import { requestContextStateDefinition, requestHeaderStateDefinition } from '@deepseek-ai/dsh-session-store/src/request-header.ts'
+import { toolHistoryStateDefinition } from '@deepseek-ai/dsh-session-store/src/tool-history.ts'
+import { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
@@ -30,11 +49,13 @@ import {
   createUserMessage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
-import { resolveConfig } from '../../src/basic/config.ts'
-import type { SummarizationInput, SummaryResult } from '../../src/basic/summarizer.ts'
-import type { BasicCompactionConfig, ResolvedConfig } from '../../src/basic/types.ts'
-import { BasicCompactionEngine } from '../../src/basic/index.ts'
+import type { ContentBlock, GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { AnsweredRoute } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
+import { resolveEternaConfig } from '../../src/engine/config.ts'
+import type { EternaCompactionConfig, ResolvedEternaConfig } from '../../src/engine/config.ts'
+import type { SummarizationInput, SummaryResult } from '../../src/engine/summarizer.ts'
+import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
+import { EternaCompactionEngine } from '../../src/engine/index.ts'
 
 /** 单文本块快捷构造。 */
 export function text(text: string): ContentBlock {
@@ -47,12 +68,52 @@ export function priceText(message: Message): number {
 }
 
 // ---------------------------------------------------------------------------
-// Session 构造(真实 dsh-session detached 实例)
+// Session 构造(rc.2 detached 实例:sessionData + Session.fromData)
 // ---------------------------------------------------------------------------
 
-/** 空白 detached Session。 */
-export function makeSession(id = 'compaction-test'): Session {
-  return Session.create(SessionId(id))
+/** 测试用内存 sessionData provider:每次 create 产出独立的 ArraySessionData。 */
+export class TestSessionDataService extends SessionDataService {
+  protected override createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+    return Promise.resolve().then(() => new ArraySessionData(
+      checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'),
+      this,
+    ))
+  }
+
+  override open(_id: SessionId, _options: SessionDataWriteOptions): Promise<SessionData>
+  override open(_id: SessionId, _options: SessionDataReadOptions): Promise<ReadonlySessionData>
+  override open(_id: SessionId, _options: SessionDataWriteOptions | SessionDataReadOptions): Promise<never> {
+    return Promise.reject(new Error('TestSessionDataService: open is not supported'))
+  }
+}
+
+let detachedService: TestSessionDataService | undefined
+
+/** 共享 detached 数据服务（状态定义各注册一次;cell 按 data view 隔离）。 */
+function detachedSessionData(): TestSessionDataService {
+  if (detachedService === undefined) {
+    const ctx = new Context()
+    detachedService = new TestSessionDataService(ctx)
+    void detachedService.register(requestHeaderStateDefinition)
+    void detachedService.register(requestContextStateDefinition)
+    void detachedService.register(toolHistoryStateDefinition)
+  }
+  return detachedService
+}
+
+/**
+ * detached Session（rc.2 构造面）:空数据或带 seed 的会话经 `Session.fromData`
+ * 构造；带非空 seed 时会话构造器按 rc.2 生命周期规则在日志尾追加
+ * `session/end-seed`。
+ */
+export function makeSession(
+  id = 'compaction-test',
+  seed?: readonly SessionEvent[],
+  header?: SessionHeader,
+): Session {
+  const log = checkSessionLog(SessionId(id), header, seed, undefined, 'snapshot')
+  const data = new ArraySessionData(log, detachedSessionData())
+  return SessionClass.fromData(data, { mode: 'create' })
 }
 
 /** 落一条 request/header(压缩压力与摘要路由的读取源)。 */
@@ -96,9 +157,10 @@ export function appendAssistantToolCall(
   step: number,
   callId: string,
   name = 'read',
+  args = '{}',
 ): SessionSeqType {
   const message = createAssistantMessage({
-    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: '{}' }],
+    content: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: args }],
     source: { provider: 'p', model: 'm' },
   })
   const event = session.append('assistant/message', { turn, step, message, stream: [] }, { surfaceOp: 'append' })
@@ -271,6 +333,10 @@ export interface FakeEngineContextHarness {
   setModelInfo(info: FakeModelInfo | undefined): void
   /** 配置 ctx.waterfall('compaction/summary-error') 的返回(true=有 recover 监听者接住)。 */
   setWaterfallResult(result: boolean): void
+  /** 配置 ctx.llm.stream 的脚本(真实 adapter summarize 路径的测试面)。 */
+  setLlmStream(stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>): void
+  /** 捕获到的 ctx.llm.stream 调用参数。 */
+  readonly llmStreamCalls: readonly GenerateOptions[]
 }
 
 /**
@@ -285,6 +351,8 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
   let pruner: FakePrunerFace | undefined
   let modelInfo: FakeModelInfo | undefined
   let waterfallResult = false
+  let llmStream: ((options: GenerateOptions) => AsyncIterable<StreamChunk>) | undefined
+  const llmStreamCalls: GenerateOptions[] = []
   const ctx = {
     on: (event: string, listener: (...args: never[]) => unknown) => {
       const set = listeners.get(event) ?? []
@@ -310,6 +378,11 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
           ...modelInfo.defaultMaxTokens === undefined ? {} : { defaultMaxTokens: modelInfo.defaultMaxTokens },
         }
       },
+      stream: (options: GenerateOptions): AsyncIterable<StreamChunk> => {
+        if (llmStream === undefined) throw new Error('fake llm: no stream configured')
+        llmStreamCalls.push(options)
+        return llmStream(options)
+      },
     },
     waterfall: (_event: string, _payload: unknown, _fallback: () => boolean) => waterfallResult,
     sessions: { flush: async () => {} },
@@ -322,6 +395,8 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
     setPruner: (value) => { pruner = value },
     setModelInfo: (value) => { modelInfo = value },
     setWaterfallResult: (value) => { waterfallResult = value },
+    setLlmStream: (stream) => { llmStream = stream },
+    llmStreamCalls,
   }
 }
 
@@ -329,19 +404,26 @@ export function makeFakeEngineContext(meter: FakeMeterFace = createFakeMeter()):
 // 引擎实例构造(Object.create 绕开构造器的文件/监听器副作用)
 // ---------------------------------------------------------------------------
 
-/** 引擎私有字段的写入面(2026-11-12 fork 的字段表,见 basic/index.ts:140-147)。 */
+/** 引擎私有字段的写入面(WP2.1:官方 BasicCompactionEngine + Eterna 适配层字段)。 */
 export interface EngineInternals {
-  baselineConfig: BasicCompactionConfig
+  baselineConfig: EternaCompactionConfig
+  attachmentsConfig: ResolvedEternaConfig
   config: ResolvedConfig
   appliedOverridesMtimeMs: number
   warnedPressureConfigTargets: Set<string>
   overflowRetries: WeakMap<Agent, number>
   overflowAgents: WeakMap<Session, Agent>
+  answeredRoute: Promise<{ stateOf(session: Session): AnsweredRoute }>
+  productAnsweredRoute: Promise<{ stateOf(session: Session): AnsweredRoute }>
+  refillStates: WeakMap<Agent, { stepsSinceCompaction: number; rapidStreak: number }>
+  rapidRefillCount: number
+  lastRapidRefillAt: string | null
+  routeBudgets: WeakMap<Session, number>
   ctx: unknown
 }
 
 /** 取引擎实例的私有字段面(测试只写不读原型方法之外的封装)。 */
-export function engineInternals(engine: BasicCompactionEngine): EngineInternals {
+export function engineInternals(engine: EternaCompactionEngine): EngineInternals {
   return engine as unknown as EngineInternals
 }
 
@@ -349,34 +431,43 @@ export function engineInternals(engine: BasicCompactionEngine): EngineInternals 
  * 不经构造器构造引擎实例:铺齐私有字段(config 解析与构造器同源),不落状态
  * 文件、不注册监听器、不读 overrides——需要哪个副作用由测试显式调用。
  */
-export function makeEngine(ctx: unknown, baselineConfig: BasicCompactionConfig = {}): BasicCompactionEngine {
-  const engine = Object.create(BasicCompactionEngine.prototype) as BasicCompactionEngine
+export function makeEngine(ctx: unknown, baselineConfig: EternaCompactionConfig = {}): EternaCompactionEngine {
+  const engine = Object.create(EternaCompactionEngine.prototype) as EternaCompactionEngine
   const internals = engineInternals(engine)
+  const product = resolveEternaConfig(baselineConfig)
   internals.baselineConfig = baselineConfig
-  internals.config = resolveConfig(baselineConfig)
+  internals.attachmentsConfig = product
+  internals.config = product.official
   internals.appliedOverridesMtimeMs = -1
   internals.warnedPressureConfigTargets = new Set()
   internals.overflowRetries = new WeakMap()
   internals.overflowAgents = new WeakMap()
+  const answeredRoute = Promise.resolve({ stateOf: () => null as AnsweredRoute })
+  internals.answeredRoute = answeredRoute
+  internals.productAnsweredRoute = answeredRoute
+  internals.refillStates = new WeakMap()
+  internals.rapidRefillCount = 0
+  internals.lastRapidRefillAt = null
+  internals.routeBudgets = new WeakMap()
   internals.ctx = ctx
   return engine
 }
 
-/** 显式注册引擎的五个常驻监听器(私有方法,经结构面调用)。 */
-export function registerAutomaticCompaction(engine: BasicCompactionEngine): void {
+/** 显式注册引擎的常驻监听器(官方基类私有方法,经结构面调用)。 */
+export function registerAutomaticCompaction(engine: EternaCompactionEngine): void {
   const internals = engine as unknown as { _registerAutomaticCompaction(): void }
   internals._registerAutomaticCompaction()
 }
 
-/** 调用引擎私有 `_applyOverridesFromFile`(hotreload 面入口)。 */
-export function applyOverridesFromFile(engine: BasicCompactionEngine, force = false): void {
-  const internals = engine as unknown as { _applyOverridesFromFile(force?: boolean): void }
-  internals._applyOverridesFromFile(force)
+/** 调用引擎私有 `refreshOverridesFromFile`(hotreload 面入口)。 */
+export function applyOverridesFromFile(engine: EternaCompactionEngine, force = false): void {
+  const internals = engine as unknown as { refreshOverridesFromFile(force?: boolean): void }
+  internals.refreshOverridesFromFile(force)
 }
 
 /** 调用引擎私有 `compactPressure`(convergence/压力循环入口)。 */
 export function callCompactPressure(
-  engine: BasicCompactionEngine,
+  engine: EternaCompactionEngine,
   agent: Agent,
   header: EpochHeader,
   signal: AbortSignal,

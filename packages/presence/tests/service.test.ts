@@ -140,6 +140,7 @@ function world(input: {
       enabled: true,
       defaultMode: 'queue',
       allowSubToForeignMain: false,
+      messageSource: 'legacy',
       claimTtlMs: 30 * 60_000,
       messageTtlMs: 24 * 3_600_000,
       overlapThreshold: 0.5,

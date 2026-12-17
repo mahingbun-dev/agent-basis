@@ -37,7 +37,7 @@ function entry(id: string): PromptRegistryEntry {
 }
 
 describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patch.yml.template)', () => {
-  it('preset.standard.persona:块标量锚点 :397-398 在场,反引值含八段红线锚点(rc.5 凭据/内服/收束)', () => {
+  it('preset.standard.persona:块标量锚点 :529-530 在场,反引值含八段红线锚点(rc.5 凭据/内服/收束)', () => {
     const e = entry('preset.standard.persona')
     const read = readEntryValue(e, readRepoFile)
     expect(read.anchorsPresent).toBe(true)
@@ -55,7 +55,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
     expect(read.bytes).toBe(1108)
   })
 
-  it('preset.cordis.persona:块标量 >- 锚点 :207-208 在场,折叠反引=standard 同文+rc.5 定制句', () => {
+  it('preset.cordis.persona:块标量 >- 锚点 :336-337 在场,折叠反引=standard 同文+rc.5 定制句', () => {
     const cordis = readEntryValue(entry('preset.cordis.persona'), readRepoFile)
     const standard = readEntryValue(entry('preset.standard.persona'), readRepoFile)
     expect(cordis.anchorsPresent).toBe(true)
@@ -65,7 +65,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
     expect(cordis.text).toBe(`${standard.text}\nYou help the user customize DeepSeek Harness itself.`)
   })
 
-  it('agent-instructions×2:锚点 :228/:416 在场,反引值 65536 与 MAX_PERSONA_BYTES 交叉钉住', () => {
+  it('agent-instructions×2:锚点 :357/:548 在场,反引值 65536 与 MAX_PERSONA_BYTES 交叉钉住', () => {
     for (const id of ['preset.standard.agent-instructions', 'preset.cordis.agent-instructions']) {
       const read = readEntryValue(entry(id), readRepoFile)
       expect(read.anchorsPresent, id).toBe(true)
@@ -75,7 +75,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
       .toBe(String(MAX_PERSONA_BYTES))
   })
 
-  it('plan-mode.section×2:| 多段字面块锚点(:262-263 与 :461-462)在场,整段反引读回(clip 尾换行)', () => {
+  it('plan-mode.section×2:| 多段字面块锚点(:392-393 与 :593-594)在场,整段反引读回(clip 尾换行)', () => {
     for (const id of ['preset.standard.plan-mode.section', 'preset.cordis.plan-mode.section']) {
       const e = entry(id)
       const read = readEntryValue(e, readRepoFile)
@@ -98,7 +98,7 @@ describe('T1.3 ①对账——patch 值型(preset 层,docker/profile/cordis.patc
 
   it('结构定位:preset 行内经 pluginPath 嵌套(planning 组 → plan-mode)命中唯一键行', () => {
     const lines = readRepoFile(WEB_PATCH).split('\n')
-    for (const [rowId, expectedLine] of [['preset-standard', 465], ['preset-cordis', 262]] as const) {
+    for (const [rowId, expectedLine] of [['preset-standard', 593], ['preset-cordis', 392]] as const) {
       const located = locateYamlConfigKey(
         { file: WEB_PATCH, rowId, pluginPath: ['planning', 'plan-mode'], configKey: 'section' },
         lines,
@@ -212,19 +212,19 @@ describe('T1.3 ②条目模型完整性(每条 {id,层,来源,定位,当前值,�
     expect(result.ok).toBe(true)
   })
 
-  it('description:24 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
+  it('description:22 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
     for (const e of PROMPT_REGISTRY_ENTRIES) {
       expect(e.description.trim().length, e.id).toBeGreaterThan(0)
       expect(/[\u4e00-\u9fff]/u.test(e.description), `${e.id}: description 应为中文说明`).toBe(true)
     }
   })
 
-  it('存量规模与分布:preset×9 / 领域×4 / 运行时×9 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona);patch 值型×15 / 运行时注入型×9', () => {
-    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(24)
+  it('存量规模与分布:preset×9 / 领域×4 / 运行时×7 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;WP0.1 删除 legacy 包后移除 v1 线两条运行时条目);patch 值型×15 / 运行时注入型×7', () => {
+    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(22)
     const byLayer = countBy(PROMPT_REGISTRY_ENTRIES, e => LAYER_LABELS[e.layer])
-    expect(byLayer).toEqual({ 'preset 层': 9, '领域层': 4, '运行时层': 9, '元提示词层': 2 })
+    expect(byLayer).toEqual({ 'preset 层': 9, '领域层': 4, '运行时层': 7, '元提示词层': 2 })
     const byKind = countBy(PROMPT_REGISTRY_ENTRIES, e => ENTRY_KIND_LABELS[e.kind])
-    expect(byKind).toEqual({ 'patch 值型': 15, '运行时注入型': 9 })
+    expect(byKind).toEqual({ 'patch 值型': 15, '运行时注入型': 7 })
   })
 
   it('每型至少 1 条被真文件钉住:全部条目锚点对真文件核对通过(分型不缺判据)', () => {
@@ -342,7 +342,7 @@ describe('T1.3 ④红线豁免语义(persona 类必检,非 persona 豁免)', () 
     'domain.industrial-analysis.persona-md',
   ]
 
-  it('required 集合 = persona 类 6 条;其余 11 条全部 exempt(防 T1.6 把红线错配到全部条目)', () => {
+  it('required 集合 = persona 类 6 条;其余 16 条全部 exempt(防 T1.6 把红线错配到全部条目)', () => {
     const required = PROMPT_REGISTRY_ENTRIES.filter(e => e.redLine === 'required').map(e => e.id).sort()
     expect(required).toEqual([...PERSONA_IDS].sort())
     const exempt = PROMPT_REGISTRY_ENTRIES.filter(e => e.redLine === 'exempt').map(e => e.id)

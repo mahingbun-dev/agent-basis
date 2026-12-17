@@ -24,7 +24,7 @@
  *   复用 generic 线 parseToolCallArguments 容错解析(29a R2 function calling 行)。
  *
  * 通道分工:本文件只做请求组装/流解析/结果翻译成规范化块(29 §1 ③ 适配器职责);
- * HTTP 传输由宿主 llm-openai 薄传输层承载(Q5 拍板分层),无客户端工具循环
+ * HTTP 传输由宿主官方 llm-pi-ai 薄传输层承载(Q5 拍板分层),无客户端工具循环
  * (web_search 是服务端内置工具,无客户端执行面;function 工具循环归 generic 线 K2.3)。
  */
 import type { WebSearchParams } from '../../contract/capabilities.ts'

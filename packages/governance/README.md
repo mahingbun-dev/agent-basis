@@ -46,7 +46,7 @@ lifecycle extension point 上 cancel)。
 ## seam 钉住(防 DSH pre-stable 破坏)
 
 - 依赖**已发布的** `@deepseek-ai/dsh-{agent,session,tools}` + `@deepseek-ai/cordis`
-  (0.2.2-alpha.2,与 deepseek-harness 完全同版,catalog 钉死),仅 `import type`。
+  (0.3.0-rc.2,与 deepseek-harness 完全同版,catalog 钉死),仅 `import type`。
 - `tests/types.seam-pin.ts`(tsc 消费,vitest 不运行)断言:
   ① `BudgetGuard.onTurnStopping` 可直接赋给 `Events['agent/turn-stopping']`;
   ② `RuleEngine.preExecuteDecision` 的返回可作 pre-execute 决策(`GovernancePreDecision` → 官方 `PreToolDecision`);

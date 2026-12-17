@@ -12,7 +12,7 @@
  *   stale 为本仓 fork 增件,上游 SA 只有两键);
  * - 上游 compaction 行不挂载:全文件无 '@deepseek-ai/dsh-compaction' 引用(B6:生产已
  *   替换、上游从未挂载;22b embed 探针「上游行 disabled: true」的 preset 层对应面——
- *   本包 preset 的 compaction-basic 行 name 即 '@eterna/compaction/basic-plugin',
+ *   本包 preset 的 compaction-basic 行 name 即 '@eterna/compaction/engine-plugin',
  *   上游行在本 preset 中不存在而非 disabled,两种形态都等价于「不挂载」);
  * - 压缩组参数与生产(eterna-web profile 同组)一致:stale(5/4096/0.7)、pruner
  *   (8192/4096/1024)两组同参;basic 参数按角色分置——worker 沿用默认参不覆写
@@ -79,27 +79,36 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
     }
   })
 
-  it('压缩组全部行 name 解析 @eterna/compaction/*,上游 dsh-compaction 不挂载(B6;28 §3)', () => {
+  it('压缩组官方组合(WP2.1):stale/engine-adapter 自研薄层 + 官方 command-compact/pruner,旧 fork 行名不再出现', () => {
+    const FORK_ROW_NAMES = new Set([
+      '@eterna/compaction/basic-plugin',
+      '@eterna/compaction/command-plugin',
+      '@eterna/compaction/pruner-plugin',
+    ])
     for (const id of [ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID, REVIEWER_WORKER_PRESET_ID]) {
+      const rowsById = new Map(compactionGroup(id).config.map(row => [String(row.id), row]))
+      expect(rowsById.get('stale-tool-result-pruner')!.name).toBe('@eterna/compaction/stale-plugin')
+      expect(rowsById.get('compaction-basic')!.name).toBe('@eterna/compaction/engine-plugin')
+      expect(rowsById.get('command-compact')!.name).toBe('@deepseek-ai/dsh-command-compact')
+      expect(rowsById.get('command-clear')!.name).toBe('@eterna/compaction/clear-plugin')
+      expect(rowsById.get('tool-result-pruner')!.name).toBe('@deepseek-ai/dsh-compaction-tool-result-pruner')
       for (const row of compactionGroup(id).config) {
-        expect(String(row.name), `${id}/${row.id} 行 name`).toMatch(/^@eterna\/compaction\//)
+        expect(FORK_ROW_NAMES.has(String(row.name)), `${id}/${row.id} 旧 fork 行名`).toBe(false)
       }
     }
-    // 上游 compaction-basic 从未挂载(28 号 §3 原文;22b 探针口径的 preset 层形态):
-    // 结构面判定——遍历解析树,任何行的 name 值都不得指向上游 compaction 包(行 name
-    // 是 DSH 装载解析的输入;注释提及不算挂载)。
-    const upstreamNames: string[] = []
+    // 官方基础引擎不单挂独立行:由 engine-plugin 适配层继承并挂载(避免重复 compaction service)。
+    const upstreamBasicRows: string[] = []
     const walk = (value: unknown): void => {
       if (Array.isArray(value)) { for (const item of value) walk(item); return }
       if (typeof value === 'object' && value !== null) {
         for (const [key, item] of Object.entries(value)) {
-          if (key === 'name' && typeof item === 'string' && item.startsWith('@deepseek-ai/dsh-compaction')) upstreamNames.push(item)
+          if (key === 'name' && item === '@deepseek-ai/dsh-compaction-basic') upstreamBasicRows.push(String(item))
           walk(item)
         }
       }
     }
     walk(rows)
-    expect(upstreamNames, `上游 compaction 包名的 name 值:${upstreamNames.join(', ') || '无'}`).toEqual([])
+    expect(upstreamBasicRows, '官方 dsh-compaction-basic 不应作为独立行重复挂载').toEqual([])
   })
 
   it('压缩组参数与生产同组一致(eterna-web profile 同参;stale/pruner 行;basic 分置见 role-models.spec,28 §2.2 + 53 D2)', () => {
@@ -158,10 +167,11 @@ describe('orchestrator/worker 双 preset 结构(34 §1 cordis.patch.yml 行)', (
     }
     walk(plugins)
     expect(found, `orchestrator 内的执行类包:${found.join(', ') || '无'}`).toEqual([])
-    // fs 读面保留但写面关闭(读工单产物经 orchestrator_read,写盘一份不留)。
+    // fs 读面保留但写面关闭(读工单产物经 orchestrator_read,写盘一份不留);
+    // rc.2 applyPatch 默认跟随 edit=true,须显式关闭 applyPatch 工具面。
     const fs = plugins.find(plugin => plugin.id === 'tool-fs') as { config?: Record<string, unknown> } | undefined
     expect(fs, 'tool-fs 读面保留').toBeDefined()
-    expect(fs!.config).toEqual({ write: false, edit: false })
+    expect(fs!.config).toEqual({ write: false, edit: false, applyPatch: false })
   })
 
   it('worker 仍保留 shell 组与 tool-jobs(执行权在 worker,收口只针对主会话)', () => {

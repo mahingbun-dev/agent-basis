@@ -3,15 +3,15 @@
  *
  * 目的(设计文档 08 §8 风险 1):DSH 处于 pre-stable,所有 L1 插件的适配面要在 CI 里
  * 用接口冒烟测试钉住。本文件用**已发布的 @deepseek-ai/dsh-*(与 deepseek-harness 同为
- * 0.2.2-alpha.2)类型**断言:观测包的最小接口与官方 seam 双向兼容——DSH 升级破坏
+ * 0.3.0-rc.2)类型**断言:观测包的最小接口与官方 seam 双向兼容——DSH 升级破坏
  * seam 形态时,`pnpm --filter @eterna/observe run verify` 的 tsc 阶段即失败。
  *
- * 依据(deepseek-harness,只读):
- * - packages/core/session/src/types.ts:497-518(SessionEvent 事件包)、258-436(SessionEventMap:
+ * 依据(deepseek-harness 0.3.0-rc.2,只读):
+ * - packages/core/session/src/types.ts:498-512(SessionEvent 事件包)、282-430(SessionEventMap:
  *   turn/start|end、step/start|end、request/header、request/context、assistant/message)
- * - packages/llm/llm/src/types.ts:167-196(TokenUsage,互斥桶)
- * - packages/llm/llm/src/call-config.ts:31(LlmCallConfig:provider/model)
- * - packages/feedback/message-feedback/src/types.ts:19-61(feedback/message-put|delete,
+ * - packages/llm/llm/src/types.ts(TokenUsage,互斥桶)
+ * - packages/llm/llm/src/call-config.ts(LlmCallConfig:provider/model)
+ * - packages/feedback/message-feedback/src/types.ts(feedback/message-put|delete,
  *   经 declare module '@deepseek-ai/dsh-session/types' 增强进 SessionEventMap)
  */
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'

@@ -2,7 +2,7 @@
  * Pressure-gated stale tool-result clearing (L2): deterministic, model-free
  * whole-node replacement of older turn-groups' successful text tool results
  * with a short placeholder. Sits between the character-budget head/tail pruner
- * (`@eterna/compaction/pruner-plugin`, L1 单条大小) and full summarization
+ * (`@deepseek-ai/dsh-compaction-tool-result-pruner`, L1 单条大小) and full summarization
  * (L3) on the layered compaction ladder（20 号 §6 P1-1）.
  *
  * 事件读法（2026-11-15 决策修订，原 S'-1 保守方案见 git 历史）：上游
@@ -13,11 +13,11 @@
  * （resume/fork 历史不可见，dsh-session index.d.ts:163-165）曾使恢复会话的
  * 历史 tool/result 永不进 L2——对长生命周期 agent 实效收窄过大，经决策改为
  * `rescanSurface()` 在 pre-step 压力评估时补扫一次（`eventAt` 存量豁免照
- * pruner/index.ts:137-143 先例；无 deprecated-free 替代读法：surface 只给
+ * @deepseek-ai/dsh-compaction-tool-result-pruner/src/index.ts:137-143 先例；无 deprecated-free 替代读法：surface 只给
  * seq，`deriveEventMessage` 需要事件对象）。豁免逻辑不变：失败证据、富块、
  * 最近 keepGroups 组一律不动——保守少剪的方向保持。
  *
- * 协议与 pruner 完全一致（pruner/index.ts:147-180）：per 候选先 append
+ * 协议与 pruner 完全一致（@deepseek-ai/dsh-compaction-tool-result-pruner/src/index.ts:147-180）：per 候选先 append
  * `compaction/prune` shadow-price 事件（shadowedTokenCount=原文价），再 append
  * `tool/result` 同 data 换占位 content + `surfaceOp:{op:'replace',startSeq,endSeq}`
  * + `sourceEventSeqs:[seq]`。单节点原子替换：无需 compaction/start|end 锁、无
@@ -108,7 +108,7 @@ export class StaleToolResultPruner extends Service {
     super(ctx, 'staleToolResultPruner')
     this.config = resolveStaleConfig(config)
     // Constructor-resident listeners: same precedent as the basic engine's
-    // five resident listeners (basic/index.ts:149-161).
+    // five resident listeners (@deepseek-ai/dsh-compaction-basic/src/index.ts).
     ctx.on('session/event', (session, event) => {
       this.trackToolResult(session, event)
     })
@@ -140,7 +140,7 @@ export class StaleToolResultPruner extends Service {
   /**
    * Resolve the routed model's context window and run one gated pass.
    *
-   * contextWindow comes from `ctx.llm.resolveModelInfo`（basic/index.ts:423
+   * contextWindow comes from `ctx.llm.resolveModelInfo`（@deepseek-ai/dsh-compaction-basic/src/index.ts
    * 先例）: the logged request header carries no context capacity
    * (`LlmCallConfig` lacks the field, dsh-llm call-config.d.ts:23-26), so the
    * spec's synchronous `requestHeader` alternative cannot supply it. No
@@ -163,7 +163,7 @@ export class StaleToolResultPruner extends Service {
    * 一次;WeakSet 记账,后续增量仍由 `session/event` 喂入)。resume/fork 的
    * seed 事件不经 `session/event` 发布(dsh-session index.d.ts:163-165),不补扫
    * 则恢复会话的历史 tool/result 永不进 L2(评审 P1-6:对长生命周期 agent
-   * 实效收窄过大,2026-11-15 决策解除)。读法循 pruner/index.ts:137-143 的
+   * 实效收窄过大,2026-11-15 决策解除)。读法循 @deepseek-ai/dsh-compaction-tool-result-pruner/src/index.ts:137-143 的
    * 存量豁免(surface 只给 seq,`deriveEventMessage` 需要事件对象,无
    * deprecated-free 替代);幂等——tracker 是 keyed Map,重 set 无害。
    */
@@ -177,7 +177,7 @@ export class StaleToolResultPruner extends Service {
     }
     for (const seq of [...session.surface.nodes]) {
       if (tracked.has(seq)) continue
-      // oxlint-disable-next-line typescript/no-deprecated -- 2026-11-15 P1-6 决策:历史失明解除,存量豁免照 pruner/index.ts:137-143 先例(无替代读法)。
+      // oxlint-disable-next-line typescript/no-deprecated -- 历史失明解除,存量豁免照官方 pruner src/index.ts:137-143 先例(无替代读法)。
       const event = session.eventAt(seq)
       if (event?.type === 'tool/result') tracked.set(seq, event)
     }
@@ -209,7 +209,7 @@ export class StaleToolResultPruner extends Service {
 
     const pruned: StalePrunedEntry[] = []
     for (const target of targets) {
-      // Shadow-price protocol (pruner/index.ts:157-171): the metering event
+      // Shadow-price protocol (@deepseek-ai/dsh-compaction-tool-result-pruner/src/index.ts:157-171): the metering event
       // and its replacement land synchronously adjacent, so pure consumers
       // subtract the shadowed node's price without per-node state.
       session.append('compaction/prune', {

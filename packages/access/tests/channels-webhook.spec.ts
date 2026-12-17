@@ -10,6 +10,7 @@ import { CHANNELS_WEBHOOK_PATH_PREFIX, registerChannelsWebhook } from '../src/ch
 interface RegisteredRoute {
   readonly kind: 'exact' | 'prefix'
   readonly path: string
+  readonly auth?: 'anonymous' | 'required'
   readonly handler: (req: unknown, res: unknown) => void | Promise<void>
 }
 
@@ -40,7 +41,9 @@ describe('channels webhook 公共面登记', () => {
     const webServer = new FakeWebServer()
     const dispose = registerChannelsWebhook(webServer, { get: () => undefined })
     expect(webServer.routes).toHaveLength(1)
-    expect(webServer.routes[0]).toMatchObject({ kind: 'prefix', path: CHANNELS_WEBHOOK_PATH_PREFIX })
+    expect(webServer.routes[0]).toMatchObject({
+      kind: 'prefix', path: CHANNELS_WEBHOOK_PATH_PREFIX, auth: 'anonymous',
+    })
     expect(CHANNELS_WEBHOOK_PATH_PREFIX).toBe('/channels/api')
     dispose()
     expect(webServer.routes).toHaveLength(0)

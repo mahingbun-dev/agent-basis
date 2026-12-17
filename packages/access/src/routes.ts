@@ -1329,6 +1329,20 @@ function parseLoginBody(body: Uint8Array | undefined): Record<string, unknown> {
   }
 }
 
+/** 上游 authentication-token 官方 cookie 名(dsh-auth-<base64url sha256 authority>,43 字符)。 */
+const OFFICIAL_AUTH_COOKIE_RE = /^dsh-auth-[A-Za-z0-9_-]{43}$/u
+
+/** 从 Cookie 头提取请求携带的官方认证 cookie 名(仅名字,不读值、不落日志)。 */
+function officialAuthCookieNames(cookieHeader: string | undefined): string[] {
+  if (cookieHeader === undefined || cookieHeader === '') return []
+  const names: string[] = []
+  for (const part of cookieHeader.split(';')) {
+    const name = part.trim().split('=')[0] ?? ''
+    if (OFFICIAL_AUTH_COOKIE_RE.test(name) && !names.includes(name)) names.push(name)
+  }
+  return names
+}
+
 function handleLogout(deps: AccessDeps, req: AccessRequest, method: string, ip: string): AccessReply {
   if (method !== 'POST') return methodNotAllowed()
   const user = requireUser(deps, req)
@@ -1341,7 +1355,15 @@ function handleLogout(deps: AccessDeps, req: AccessRequest, method: string, ip: 
       // 登出语义优先:资源回收失败留给 disposer/agent-disposed 兜底。
     }
   }
-  return redirectReply('/login', [['set-cookie', deps.session.clearCookieHeader()]])
+  // WP3.1:产品登出必须同时清除官方 dsh-auth cookie(此前只清 eterna_session,
+  // 官方 owner 凭据残留 → 索引页仍可进、上游 owner-trust 面仍可达)。无状态 HMAC
+  // cookie 本体无法服务端吊销,清除浏览器侧 cookie 是登出契约的唯一闭环;残留
+  // 副本的边界见 docs/design/65 §登出/凭据边界。
+  const headers: Array<[string, string]> = [['set-cookie', deps.session.clearCookieHeader()]]
+  for (const name of officialAuthCookieNames(req.cookie)) {
+    headers.push(['set-cookie', `${name}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`])
+  }
+  return redirectReply('/login', headers)
 }
 
 function handleNickname(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {

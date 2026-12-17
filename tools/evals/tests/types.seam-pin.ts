@@ -3,15 +3,15 @@
  *
  * 目的(设计文档 08 §8 风险 1):DSH pre-stable,所有适配面要在验证门里用接口
  * 冒烟钉住。本文件用**已发布的 @deepseek-ai/dsh-*(与 deepseek-harness 同为
- * 0.2.2-alpha.2)类型**断言评测包消费的事件形态与官方 seam 兼容——DSH 升级
+ * 0.3.0-rc.2)类型**断言评测包消费的事件形态与官方 seam 兼容——DSH 升级
  * 破坏形态时,`pnpm --filter @eterna/evals run verify` 的 tsc 阶段即失败。
  *
- * 依据(deepseek-harness,只读):
- * - SessionEvent 事件包:packages/core/session/src/types.ts:504-518
- * - PluginRecord(plugin: 前缀实验记录):packages/core/session/src/types.ts:546-566
- * - tool/call 载荷:packages/core/session/src/types.ts:373-377
- * - assistant/message.usage(TokenUsage):packages/llm/llm/src/types.ts:182-199
- * - approval/asked|decided:packages/interaction/user-approval/src/types.ts:44-58
+ * 依据(deepseek-harness 0.3.0-rc.2,只读):
+ * - SessionEvent 事件包:packages/core/session/src/types.ts:498-512
+ * - PluginRecord(plugin: 前缀实验记录):packages/core/session/src/types.ts
+ * - tool/call 载荷:packages/core/session/src/types.ts
+ * - assistant/message.usage(TokenUsage):packages/llm/llm/src/types.ts
+ * - approval/asked|decided:packages/interaction/user-approval/src/types.ts
  *   (经 @deepseek-ai/dsh-user-approval 的 `declare module '@deepseek-ai/dsh-session/types'` 增强进 SessionEventMap)
  */
 import type { PluginRecord, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-session'

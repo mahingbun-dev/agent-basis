@@ -19,18 +19,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
-import { SESSION_FORMAT_VERSION, Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionEventType, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionEventType, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import {
   ATTACHMENT_TOOL_NAMES,
   buildCompactionAttachments,
   DEFAULT_ATTACHMENT_BUDGET,
   renderAttachmentSection,
-} from '../src/basic/attachments.ts'
-import { resolveCompactSpec, resolveConfig, resolveTargetPolicy } from '../src/basic/config.ts'
-import { compactSurfaceRegion } from '../src/basic/region.ts'
+} from '../src/engine/attachments.ts'
+import { resolveEternaConfig, resolveEffectiveAttachments } from '../src/engine/config.ts'
 import {
   appendAssistantToolCall,
   appendRequestHeader,
@@ -38,21 +37,50 @@ import {
   appendTurnStart,
   appendUserMessage,
   createFakeMeter,
-  fakeSummarizer,
   makeEngine,
   makeFakeAgent,
   makeFakeEngineContext,
+  makeSession,
   MINIMAL_VALID_SUMMARY,
 } from './helpers/fakes.ts'
 
 const SIGNAL = new AbortController().signal
 
-/** 事务 options(region 私有类型的结构字面量,与收敛 spec 同款)。 */
-const TRANSACTION = { owner: 'current-turn', stability: 'whole-surface' } as const
+/** span 内 surface 消息投影(与官方 region SummarizationInput.messages 同源)。 */
+function spanMessages(session: Session, span: { start: SessionSeqType; end: SessionSeqType }): Message[] {
+  const nodes = session.surface.nodes
+  const startIdx = nodes.indexOf(span.start)
+  const endIdx = nodes.indexOf(span.end)
+  if (startIdx < 0 || endIdx < startIdx) return []
+  const messages: Message[] = []
+  for (const seq of nodes.slice(startIdx, endIdx + 1)) {
+    // oxlint-disable-next-line typescript/no-deprecated -- 测试面回放只读(S'-1 行内豁免)。
+    const event = session.eventAt(seq)
+    if (event === undefined) continue
+    const message = session.deriveEventMessage(event)
+    if (message !== null) messages.push(message)
+  }
+  return messages
+}
 
-/** 附件注入的 region 依赖槽(22 号 §5-C11:engine 按 config+cwd 组装)。 */
-function depsWithAttachments(workspaceRoot: string, budget = DEFAULT_ATTACHMENT_BUDGET) {
-  return { workspaceRoot, budget }
+/** 旧 span 签名适配为新 adapter 的 messages 扫描接缝。 */
+function spanAttachments(
+  session: Session,
+  span: { start: SessionSeqType; end: SessionSeqType },
+  workspaceRoot: string,
+  budget = DEFAULT_ATTACHMENT_BUDGET,
+) {
+  return buildCompactionAttachments(spanMessages(session, span), workspaceRoot, budget)
+}
+
+/** 固定文本摘要的假 LLM stream(走真实 adapter summarize → C3/C11 全链)。 */
+function textSummaryStream(body: string): () => AsyncIterable<StreamChunk> {
+  return () => (async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: body }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: body } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
 }
 
 /** 落一条 tool/call(log-only 事件,不上 surface)。 */
@@ -87,7 +115,7 @@ function appendToolCallPair(
   name: string,
   args: string,
 ): SessionSeqType {
-  appendAssistantToolCall(session, turn, step, callId, name)
+  appendAssistantToolCall(session, turn, step, callId, name, args)
   return appendToolCall(session, turn, step, callId, name, args)
 }
 
@@ -160,7 +188,7 @@ function ensureWorkspace(): void {
 
 /** 带 cwd 的 detached Session(header.cwd 是引擎接线的工作区根来源)。 */
 function makeSessionWithCwd(cwd: string, id = 'compaction-attachments'): Session {
-  return Session.create(SessionId(id), undefined, {
+  return makeSession(id, undefined, {
     version: SESSION_FORMAT_VERSION,
     id: SessionId(id),
     createdAt: 0,
@@ -206,7 +234,7 @@ describe('buildCompactionAttachments 清单提取', () => {
     appendToolCallPair(session, 1, 3, 'c3', 'read_file', JSON.stringify({ path: 'src/main.ts' }))
     appendToolResult(session, 1, 3, 'c3', 'third read')
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(
+    const files = await spanAttachments(
       session,
       { start: SessionSeq(start), end: SessionSeq(end) },
       root,
@@ -220,7 +248,7 @@ describe('buildCompactionAttachments 清单提取', () => {
 
   it('白名单外工具、无路径字段与坏 JSON 的 arguments 都不进清单', async () => {
     const { session, span } = makeSpanSession('x'.repeat(800), 'run_command', JSON.stringify({ command: 'ls' }))
-    const files = await buildCompactionAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
+    const files = await spanAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
     expect(files).toEqual([])
   })
 
@@ -236,7 +264,7 @@ describe('buildCompactionAttachments 清单提取', () => {
     appendToolCallPair(session, 1, 3, 'c3', 'read', JSON.stringify({ file_path: 'src/main.ts' }))
     appendToolResult(session, 1, 3, 'c3', 'file_path key')
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(
+    const files = await spanAttachments(
       session,
       { start: SessionSeq(start), end: SessionSeq(end) },
       root,
@@ -253,7 +281,7 @@ describe('buildCompactionAttachments 清单提取', () => {
     appendRequestHeader(session)
     const start = appendUserMessage(session, 'x'.repeat(800))
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(
+    const files = await spanAttachments(
       session,
       { start: SessionSeq(start), end: SessionSeq(end) },
       root,
@@ -283,7 +311,7 @@ describe('buildCompactionAttachments workspace 边界', () => {
 
   it('`../` 相对逃逸 → outside-workspace 只留路径', async () => {
     const { session, span } = makeSpanSession('x'.repeat(800), 'read_file', JSON.stringify({ path: '../outside.txt' }))
-    const files = await buildCompactionAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
+    const files = await spanAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
     expect(files).toHaveLength(1)
     expect(files[0]).toMatchObject({ path: '../outside.txt', truncated: false, error: 'outside-workspace' })
     expect(files[0]?.content).toBeUndefined()
@@ -292,7 +320,7 @@ describe('buildCompactionAttachments workspace 边界', () => {
   it('绝对路径逃逸(workspace 外)→ outside-workspace 只留路径', async () => {
     const escaped = join(outsideRoot, 'secret.txt')
     const { session, span } = makeSpanSession('x'.repeat(800), 'read_file', JSON.stringify({ path: escaped }))
-    const files = await buildCompactionAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
+    const files = await spanAttachments(session, span, root, DEFAULT_ATTACHMENT_BUDGET)
     expect(files).toHaveLength(1)
     expect(files[0]).toMatchObject({ path: escaped, truncated: false, error: 'outside-workspace' })
     expect(files[0]?.content).toBeUndefined()
@@ -309,7 +337,7 @@ describe('buildCompactionAttachments workspace 边界', () => {
     appendToolCallPair(session, 1, 2, 'c2', 'read_file', JSON.stringify({ path: '..dots.txt' }))
     appendToolResult(session, 1, 2, 'c2', 'dot-prefixed name')
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(
+    const files = await spanAttachments(
       session,
       { start: SessionSeq(start), end: SessionSeq(end) },
       root,
@@ -330,7 +358,7 @@ describe('buildCompactionAttachments workspace 边界', () => {
     appendToolCallPair(session, 1, 2, 'c2', 'read_file', JSON.stringify({ path: '.' }))
     appendToolResult(session, 1, 2, 'c2', 'directory')
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(
+    const files = await spanAttachments(
       session,
       { start: SessionSeq(start), end: SessionSeq(end) },
       root,
@@ -357,7 +385,7 @@ describe('buildCompactionAttachments 预算', () => {
     // 单文件预算只能装下头部十几行。
     const budget = { maxFiles: 5, perFileTokens: 60, totalTokens: 10_000 }
     const { session, span } = makeSpanSession('x'.repeat(800), 'read_file', JSON.stringify({ path: 'src/many-lines.txt' }))
-    const files = await buildCompactionAttachments(session, span, root, budget)
+    const files = await spanAttachments(session, span, root, budget)
     expect(files).toHaveLength(1)
     const file = files[0]
     expect(file?.truncated).toBe(true)
@@ -382,7 +410,7 @@ describe('buildCompactionAttachments 预算', () => {
     appendToolCallPair(session, 1, 3, 'c3', 'read_file', JSON.stringify({ path: 'src/newer.txt' }))
     appendToolResult(session, 1, 3, 'c3', 'r3')
     const end = appendUserMessage(session, 'x'.repeat(800))
-    const files = await buildCompactionAttachments(session, { start: SessionSeq(start), end: SessionSeq(end) }, root, {
+    const files = await spanAttachments(session, { start: SessionSeq(start), end: SessionSeq(end) }, root, {
       maxFiles: 2,
       perFileTokens: 5000,
       totalTokens: 50_000,
@@ -404,7 +432,7 @@ describe('buildCompactionAttachments 预算', () => {
     const end = appendUserMessage(session, 'x'.repeat(800))
     // 每块("### path" 头行 + 正文)约 13 token,总预算 20 只装得下第一块
     // (26 > 20 丢弃第二块);首块恒保留(防退化配置空手而归)。
-    const files = await buildCompactionAttachments(session, { start: SessionSeq(start), end: SessionSeq(end) }, root, {
+    const files = await spanAttachments(session, { start: SessionSeq(start), end: SessionSeq(end) }, root, {
       maxFiles: 5,
       perFileTokens: 5000,
       totalTokens: 20,
@@ -414,37 +442,26 @@ describe('buildCompactionAttachments 预算', () => {
 })
 
 // ---------------------------------------------------------------------------
-// region 注入(附件并入同一条 user/message,replace 事务字段不变)
+// 适配层注入(附件并入 summary blocks,官方 region 单事务 replace 不变)
 // ---------------------------------------------------------------------------
 
-/** 直接依赖表(fake meter + 脚本 summarizer + recover false + 可选附件槽)。 */
-function makeDeps(
-  face: ReturnType<typeof fakeSummarizer>,
-  attachments?: ReturnType<typeof depsWithAttachments>,
-): Parameters<typeof compactSurfaceRegion>[0] {
-  return {
-    meter: createFakeMeter(),
-    summarize: face,
-    recover: () => false,
-    ...(attachments === undefined ? {} : { attachments }),
-  } as unknown as Parameters<typeof compactSurfaceRegion>[0]
+/** 真实 adapter summarize 路径的引擎 harness(假 LLM stream 返回结构合法摘要)。 */
+function makeAttachmentEngine(attachments: boolean) {
+  const harness = makeFakeEngineContext(createFakeMeter())
+  harness.setLlmStream(textSummaryStream(MINIMAL_VALID_SUMMARY))
+  const engine = makeEngine(harness.ctx, { attachments })
+  return { harness, engine }
 }
 
-describe('region 注入', () => {
+describe('适配层注入(C11)', () => {
   ensureWorkspace()
 
   it('附件非空:checkpoint 文本含附件块,surfaceOp/sourceEventSeqs replace 事务字段不变', async () => {
     const { session, span } = makeSpanSession()
-    const face = fakeSummarizer([MINIMAL_VALID_SUMMARY])
-    const result = await compactSurfaceRegion(
-      makeDeps(face, depsWithAttachments(root)),
-      session,
-      span.start,
-      span.end,
-      makeFakeAgent(session),
-      TRANSACTION,
-      SIGNAL,
-    )
+    const { engine, harness } = makeAttachmentEngine(true)
+    const agent = makeFakeAgent(session, 'p', 'm')
+    const result = await engine.compactRegion(span.start, span.end, agent, SIGNAL)
+    expect(harness.llmStreamCalls).toHaveLength(1)
     // span 内 surface 节点:两条 user + assistant(tool-call 块) + tool/result。
     expect(result.shadowedSeqs).toHaveLength(4)
     // 日志尾:[..., compaction/summary, user/message(checkpoint), compaction/end]。
@@ -463,18 +480,10 @@ describe('region 注入', () => {
     expect(session.surface.nodes).toHaveLength(1)
   })
 
-  it('开关缺席(deps 无 attachments 槽)→ checkpoint 无附件块,行为与 C10 前一致', async () => {
+  it('开关缺席(config.attachments 缺省 false)→ checkpoint 无附件块', async () => {
     const { session, span } = makeSpanSession()
-    const face = fakeSummarizer([MINIMAL_VALID_SUMMARY])
-    await compactSurfaceRegion(
-      makeDeps(face),
-      session,
-      span.start,
-      span.end,
-      makeFakeAgent(session),
-      TRANSACTION,
-      SIGNAL,
-    )
+    const { engine } = makeAttachmentEngine(false)
+    await engine.compactRegion(span.start, span.end, makeFakeAgent(session, 'p', 'm'), SIGNAL)
     const text = messageText(requireEvent(session, 'user/message', 2))
     expect(text).not.toContain('Attached Recent Files')
     expect(text).not.toContain('const answer = 42')
@@ -483,8 +492,8 @@ describe('region 注入', () => {
 
   it('附件撑爆 shrink 价 → 从最旧端逐个再截断,最新文件保住、摘要本身不失败', async () => {
     // 两条 2000 字符 user(遮蔽价 ~2×(500+8)≈1016);older-huge(5000 字符 ≈1254
-    // token 块价)+ newer-small(~16 token)。含全部附件的 framed 价(~1490)≥遮蔽价
-    // → 丢最旧(older-huge)后 framed(~226)<遮蔽价 → 通过。
+    // token 块价)+ newer-small(~16 token)。含全部附件的 framed 价 ≥ 遮蔽价
+    // → 丢最旧(older-huge)后 framed < 遮蔽价 → 通过。
     const session = makeSessionWithCwd(root)
     appendTurnStart(session)
     appendRequestHeader(session)
@@ -494,14 +503,11 @@ describe('region 注入', () => {
     appendToolCallPair(session, 1, 2, 'c2', 'read_file', JSON.stringify({ path: 'src/newer-small.txt' }))
     appendToolResult(session, 1, 2, 'c2', 'r2')
     const end = appendUserMessage(session, 'x'.repeat(2000))
-    const face = fakeSummarizer([MINIMAL_VALID_SUMMARY])
-    const result = await compactSurfaceRegion(
-      makeDeps(face, depsWithAttachments(root, { maxFiles: 5, perFileTokens: 50_000, totalTokens: 500_000 })),
-      session,
+    const { engine } = makeAttachmentEngine(true)
+    const result = await engine.compactRegion(
       SessionSeq(start),
       SessionSeq(end),
-      makeFakeAgent(session),
-      TRANSACTION,
+      makeFakeAgent(session, 'p', 'm'),
       SIGNAL,
     )
     expect(result.endSeq).toBeGreaterThan(0)
@@ -513,26 +519,18 @@ describe('region 注入', () => {
     expect(text).not.toContain('aaaa')
   })
 
-  it('附件耗尽仍不收敛 → 摘要本身 shrink 失败原样抛出(附件不掩盖真错误)', async () => {
-    // 遮蔽价固定(2×800 字符 user ~400 token),摘要本身 framed ~350;再挂一个
-    // 巨大附件(totalTokens/perFile 无限)→ 含附件超遮蔽价 → 丢到 0 仍是被附件
-    // 前置校验拒绝?否:丢完附件后 framed(无附件) < 遮蔽价,应成功。
-    // 构造"摘要本身超遮蔽价"需摘要文本巨大——本用例改验:附件全丢后恢复通过,
-    // compaction/end 无 error(即"再截断"总能保住合法摘要路径)。
+  it('附件全丢后摘要仍可通过 shrink(附件不掩盖合法摘要路径)', async () => {
     const { session, span } = makeSpanSession('x'.repeat(800), 'read_file', JSON.stringify({ path: 'src/big.txt' }))
-    const face = fakeSummarizer([MINIMAL_VALID_SUMMARY])
-    const result = await compactSurfaceRegion(
-      makeDeps(face, depsWithAttachments(root, { maxFiles: 5, perFileTokens: 1_000_000, totalTokens: 10_000_000 })),
-      session,
+    const { engine } = makeAttachmentEngine(true)
+    const result = await engine.compactRegion(
       span.start,
       span.end,
-      makeFakeAgent(session),
-      TRANSACTION,
+      makeFakeAgent(session, 'p', 'm'),
       SIGNAL,
     )
     expect(requireEvent(session, 'compaction/end').data.error).toBeUndefined()
     const text = messageText(requireEvent(session, 'user/message', 2))
-    // big.txt(4000 字符 ~1000 token)撑爆 400 token 遮蔽价 → 全部丢弃 → 无附件块。
+    // big.txt(4000 字符 ~1000 token)撑爆 ~400 token 遮蔽价 → 全部丢弃 → 无附件块。
     expect(text).not.toContain('Attached Recent Files')
     expect(text).not.toContain('yyyy')
     expect(result.shadowedTokenCount).toBeGreaterThan(0)
@@ -547,8 +545,7 @@ describe('引擎接线', () => {
   ensureWorkspace()
 
   it('attachments=true + header.cwd → engine.compactRegion 的 checkpoint 带附件块', async () => {
-    const harness = makeFakeEngineContext(createFakeMeter())
-    const engine = makeEngine(harness.ctx, { attachments: true })
+    const { engine, harness } = makeAttachmentEngine(true)
     const session = makeSessionWithCwd(root)
     appendTurnStart(session)
     appendRequestHeader(session)
@@ -557,16 +554,15 @@ describe('引擎接线', () => {
     appendToolResult(session, 1, 1, 'c1', 'r1')
     const end = appendUserMessage(session, 'x'.repeat(800))
     const agent = makeFakeAgent(session)
-    ;(engine as unknown as { summarize: unknown }).summarize = fakeSummarizer([MINIMAL_VALID_SUMMARY])
     await engine.compactRegion(SessionSeq(start), SessionSeq(end), agent, SIGNAL)
+    expect(harness.llmStreamCalls).toHaveLength(1)
     const text = messageText(requireEvent(session, 'user/message', 2))
     expect(text).toContain('## Attached Recent Files (re-read after compaction)')
     expect(text).toContain('const answer = 42')
   })
 
   it('attachments 缺省 false → 同会话 checkpoint 无附件块', async () => {
-    const harness = makeFakeEngineContext(createFakeMeter())
-    const engine = makeEngine(harness.ctx, {})
+    const { engine } = makeAttachmentEngine(false)
     const session = makeSessionWithCwd(root)
     appendTurnStart(session)
     appendRequestHeader(session)
@@ -575,7 +571,6 @@ describe('引擎接线', () => {
     appendToolResult(session, 1, 1, 'c1', 'r1')
     const end = appendUserMessage(session, 'x'.repeat(800))
     const agent = makeFakeAgent(session)
-    ;(engine as unknown as { summarize: unknown }).summarize = fakeSummarizer([MINIMAL_VALID_SUMMARY])
     await engine.compactRegion(SessionSeq(start), SessionSeq(end), agent, SIGNAL)
     const text = messageText(requireEvent(session, 'user/message', 2))
     expect(text).not.toContain('Attached Recent Files')
@@ -583,33 +578,30 @@ describe('引擎接线', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 配置面(attachments 键)
+// 配置面(attachments 键,产品包装层)
 // ---------------------------------------------------------------------------
 
 describe('config attachments 键', () => {
   it('默认 false;显式布尔生效;非布尔拒绝', () => {
-    expect(resolveConfig().attachments).toBe(false)
-    expect(resolveConfig({ attachments: true }).attachments).toBe(true)
-    expect(resolveConfig({ attachments: false }).attachments).toBe(false)
-    expect(() => resolveConfig({ attachments: 1 } as unknown as Parameters<typeof resolveConfig>[0]))
+    expect(resolveEternaConfig().attachments).toBe(false)
+    expect(resolveEternaConfig({ attachments: true }).attachments).toBe(true)
+    expect(resolveEternaConfig({ attachments: false }).attachments).toBe(false)
+    expect(() => resolveEternaConfig({ attachments: 1 } as unknown as Parameters<typeof resolveEternaConfig>[0]))
       .toThrow(/attachments/)
   })
 
-  it('纳入 modelPolicies 精确覆盖与回退,resolveCompactSpec 透传', () => {
-    const config = resolveConfig({
+  it('纳入 modelPolicies 精确覆盖与回退(产品 resolveEffectiveAttachments)', () => {
+    const config = resolveEternaConfig({
       attachments: true,
       modelPolicies: [{ provider: 'prov', model: 'fast', attachments: false }],
     })
-    const overridden = resolveTargetPolicy(config, { provider: 'prov', model: 'fast' })
-    const inherited = resolveTargetPolicy(config, { provider: 'prov', model: 'slow' })
-    expect(overridden.attachments).toBe(false)
-    expect(inherited.attachments).toBe(true)
-    const spec = resolveCompactSpec(overridden, 100_000, 4_096)
-    expect(spec.attachments).toBe(false)
+    expect(resolveEffectiveAttachments(config, { provider: 'prov', model: 'fast' })).toBe(false)
+    expect(resolveEffectiveAttachments(config, { provider: 'prov', model: 'slow' })).toBe(true)
+    expect(resolveEffectiveAttachments(config, undefined)).toBe(true)
   })
 
   it('attachments 现在是合法键,未知键仍拒绝', () => {
-    expect(() => resolveConfig({ bogus: true } as unknown as Parameters<typeof resolveConfig>[0]))
+    expect(() => resolveEternaConfig({ bogus: true } as unknown as Parameters<typeof resolveEternaConfig>[0]))
       .toThrow(/unknown key/)
   })
 })

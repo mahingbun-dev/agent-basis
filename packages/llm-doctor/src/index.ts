@@ -221,6 +221,23 @@ export class LlmDoctorGateway extends TypertRemoteService {
   }
 
   /**
+   * WP3.1 管理面放行判定(与 memory/compaction/panel 同口径):
+   * - principal 缺失(owner/本地流/内部直调)或非 eterna-user → 放行;
+   * - eterna-user principal(HTTP 守卫路由合成 / mux 换血流)→ 查 access store 必须是 admin。
+   * 双形态:rc.2/rc.5 网关身份在 invocation.peer.principal;旧形态 principal 直挂兜底。
+   */
+  private adminAllowed(): boolean {
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
+    if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return true
+    const reflect = this.ctx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }
+    const store = reflect.reflect?.get('eternaAccessStore', false) as { getUserById(id: number): { role?: string } | undefined } | undefined
+    return store?.getUserById(principal.userId)?.role === 'admin'
+  }
+
+  /**
    * 一条路由 apiKeyEnv 的实际密钥(2026-11-18「新供应商测试恒 401」根因修复)。
    *
    * 旧实现只读 process.env,而设置页新增供应商时密钥落在 credentials 仓储
@@ -359,11 +376,13 @@ export class LlmDoctorGateway extends TypertRemoteService {
    * 并发调用由 {@link checkNow} 复用同一轮。
    */
   async report(): Promise<DoctorHealthReport> {
+    if (!this.adminAllowed()) throw new Error('需要管理员权限')
     return this.checkNow()
   }
 
   /** SRC 端点:llmDoctor/probe——逐模型连通性测试(真发极小补全)。 */
   async probeModel(input?: ProbeInput): Promise<PingResult> {
+    if (!this.adminAllowed()) return { ok: false, latencyMs: 0, error: '需要管理员权限' }
     const provider = typeof input?.provider === 'string' ? input.provider : ''
     const model = typeof input?.model === 'string' ? input.model : ''
     if (provider === '' || model === '') {
@@ -390,6 +409,12 @@ export class LlmDoctorGateway extends TypertRemoteService {
    * 本端点只被动响应调用,不自动触发)。
    */
   async probeCapabilityPath(input?: ProbeCapabilityEndpointInput): Promise<CapabilityProbeResult> {
+    if (!this.adminAllowed()) {
+      return {
+        capability: '', route: 'unavailable', adapter: 'none', verdict: 'unprobed', latencyMs: 0,
+        detail: '需要管理员权限',
+      }
+    }
     const path = input?.path
     if (path === undefined || typeof path.capability !== 'string' || path.capability === '') {
       return {

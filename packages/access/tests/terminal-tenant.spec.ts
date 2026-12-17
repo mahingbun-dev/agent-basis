@@ -77,6 +77,7 @@ describe('T4:终端租户校验', () => {
       create: vi.fn(() => { calls.push('create'); return {} }),
       close: vi.fn(() => { calls.push('close'); return {} }),
       rename: vi.fn(() => { calls.push('rename'); return {} }),
+      handBack: vi.fn(() => { calls.push('handBack'); return {} }),
       attach: vi.fn(() => { calls.push('attach'); return {} }),
       retain: vi.fn(() => { calls.push('retain'); return {} }),
       watch: vi.fn(() => { calls.push('watch'); return {} }),
@@ -84,7 +85,7 @@ describe('T4:终端租户校验', () => {
     return { svc, calls }
   }
 
-  it('eterna-user 访问归属会话 → 放行;他人会话 → terminal/tenant-denied(9 方法)', () => {
+  it('eterna-user 访问归属会话 → 放行;他人会话 → terminal/tenant-denied(10 方法)', () => {
     const { svc, calls } = fakeService({ kind: 'eterna-user', userId: aliceId })
     const dispose = installTerminalTenant(deps, svc)
     expect(dispose).toBeDefined()

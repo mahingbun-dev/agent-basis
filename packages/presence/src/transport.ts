@@ -22,7 +22,7 @@
  * 消失,那就等于告诉用户"发过了"却无从补投。落库 + pending 状态 + 启动补投,
  * 才能保证一条返回成功的投递最终一定被看到或被明确标为过期。
  */
-import type { DeliveryMode, MessageState, PresenceMessage, PresenceRole } from './types.ts'
+import type { DeliveryMode, MessageState, PresenceMessage, PresenceMessageSource, PresenceRole } from './types.ts'
 import {
   agentMessage,
   asHostAgent,
@@ -37,6 +37,8 @@ import type { PresenceStore } from './store/store.ts'
 export interface DeliveryAttempt {
   readonly message: PresenceMessage
   readonly fromRole: PresenceRole
+  /** 正文前缀形态(缺省 legacy;保留 fromRole/幂等语义不变)。 */
+  readonly messageSource?: PresenceMessageSource
 }
 
 /** 通道选择结论。 */
@@ -152,7 +154,12 @@ export async function deliver(
         sender = asResolvedAgent(resolved)
       }
       if (sender === undefined) throw new Error('调用方 Agent 不可用(同树投递需要活的发送方)')
-      const content = [{ type: 'text' as const, text: renderBody(message, attempt.fromRole) }]
+      // official-prefix 模式下上游 subagents.sendMessage 会自行用
+      // createAgentMessage 包 `Agent <senderName> sent a message: ` 前缀
+      // (rc.2 manager.ts:587),这里只交原始正文,避免双前缀;legacy 保持原中文前缀。
+      const content = attempt.messageSource === 'official-prefix'
+        ? [{ type: 'text' as const, text: message.text }]
+        : [{ type: 'text' as const, text: renderBody(message, attempt.fromRole) }]
       const signal = new AbortController().signal
       await subagents.sendMessage(sender, message.toSessionId, content, { signal })
       return settle(store, message, 'subagents', at)
@@ -161,7 +168,7 @@ export async function deliver(
     if (choice.kind === 'live-agent') {
       const agent = resolveLiveAgent(ports, message.toSessionId)
       if (agent === undefined) throw new Error('目标 Agent 在选通道后消失(竞态)')
-      sendToAgent(agent, message, attempt.fromRole)
+      sendToAgent(agent, message, attempt.fromRole, attempt.messageSource)
       return settle(store, message, 'live-agent', at)
     }
 
@@ -173,7 +180,7 @@ export async function deliver(
     // asHostAgent(resolved) 恒 undefined,冷主会话目标从未真正送达(第 6 号真缺陷)。
     const agent = asResolvedAgent(resolved)
     if (agent === undefined) throw new Error('冷会话恢复未产出可用 Agent')
-    sendToAgent(agent, message, attempt.fromRole)
+    sendToAgent(agent, message, attempt.fromRole, attempt.messageSource)
     return settle(store, message, 'cold-resume', at)
   } catch (error) {
     const reason = `投递失败:${errorText(error)}`
@@ -206,12 +213,18 @@ function resolveLiveAgent(ports: PresencePorts, sessionId: string): HostAgent | 
 }
 
 /** 按投递档送进 Agent 入箱。 */
-function sendToAgent(agent: HostAgent, message: PresenceMessage, fromRole: PresenceRole): void {
+function sendToAgent(
+  agent: HostAgent,
+  message: PresenceMessage,
+  fromRole: PresenceRole,
+  messageSource?: PresenceMessageSource,
+): void {
   const body = agentMessage({
     id: message.id,
     fromSessionId: message.fromSessionId,
     fromRole,
     text: message.text,
+    ...messageSource === undefined ? {} : { messageSource },
   })
   if (message.mode === 'inject') {
     if (agent.inject === undefined) throw new Error('该 Agent 不支持 inject')
@@ -266,6 +279,8 @@ export async function replayPending(
     readonly factsOf: (sessionId: string) => { readonly facts: SessionFacts; readonly sameTree: boolean; readonly continuable: boolean }
     readonly messageTtlMs: number
     readonly limit?: number
+    /** 正文前缀形态(缺省 legacy;补投沿用当前部署配置)。 */
+    readonly messageSource?: PresenceMessageSource
   },
 ): Promise<ReplaySummary> {
   const now = ports.now()
@@ -288,7 +303,11 @@ export async function replayPending(
     const target = options.factsOf(message.toSessionId)
     // 补投不带发送方角色信息(库里没存):用目标视角的中性描述。
     const caller = resolveLiveAgent(ports, message.fromSessionId)
-    const outcome = await deliver(store, ports, caller, { message, fromRole: 'main' }, target)
+    const outcome = await deliver(store, ports, caller, {
+      message,
+      fromRole: 'main',
+      ...options.messageSource === undefined ? {} : { messageSource: options.messageSource },
+    }, target)
     if (outcome.delivered) delivered += 1
     else stillPending += 1
   }

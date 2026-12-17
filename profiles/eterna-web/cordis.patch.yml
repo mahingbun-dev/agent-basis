@@ -2,9 +2,9 @@
 #
 # 装载形态：DSH profile `$DSH_HOME/profiles/eterna-web`，其 package.json 声明
 # dsh.profile.bundles = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app",
-# "@deepseek-ai/dsh-deepseek-chat-import", "@deepseek-ai/dsh-experimental-session-search",
+# "@deepseek-ai/dsh-experimental-session-search",
 # "@deepseek-ai/dsh-experimental-plugin-market-bundle",
-# "@deepseek-ai/dsh-experimental-terminal-bundle"]（rc.5 默认集；开发档与容器模板同源，
+# "@deepseek-ai/dsh-experimental-terminal-bundle"]（rc.2 bundle 集；deepseek-chat-import 已退役、WP1.7 已从 docker/profile/package.json 移除，旧 profile 由 profile-upgrade-check --apply-removals 剔除 / app-boot dropRetiredBundles 兜底；开发档与容器模板同源，
 # 生产渲染源=docker/profile/cordis.patch.yml.template），
 # 本文件作为该 profile 的 cordis.patch.yml（用户层，最后写赢）。裁切=按 id 覆写
 # 既有行并置 disabled: true（补丁语义：裸 id 行只覆写既有行且整份替换 config，
@@ -13,13 +13,13 @@
 # "- insert:" 新增块（mcp-browser / eterna-prompt-studio），见各自段注。
 #
 # 权威依据：plans/2026-11-06-dsh企业agent路线定案.md §11（§11.7 图纸复核、
-# §11.8 二次裁定为准）。行 id 核对自 deepseek-harness 两个 bundle patch 的
-# 装品版本（@deepseek-ai/dsh-base 0.2.2-rc.5、@deepseek-ai/dsh-web-app 0.2.2-rc.5，
-# 即实际 boot 的补丁文本；仓库检出略超前，差异见 docs/eterna-web-profile.md）。
-# rc.5 增量（本开发档）：删 rc.5 已无的 account-controller/office-to-pdf 覆写；
-# 补 mcp-manager.servers、terminal panel 覆写、ui-account-notifications/
-# workspace-dependencies 禁用；两预设补 tool-subagent-control interrupt:false、
-# tool-office、skill-filesystem customSkillDirs（与容器模板 rc.5 行集对齐）。
+# §11.8 二次裁定为准）。行 id / preset 核对自 deepseek-harness 0.3.0-rc.2 的
+# bundle patch 与 web-app/presets/*（@deepseek-ai/dsh-base、@deepseek-ai/dsh-web-app；
+# WP1.3 逐行重放；仓库检出差异见 docs/eterna-web-profile.md）。
+# rc.2 对齐（WP1.3）：行集与 5 preset 重放自 rc.2（base/web-app/presets/*）；
+# preset-cordis order 4→5；preset-chat/preset-minimal 显式禁用；preset-standard
+# 补 tool-cordis / tool-document；tool-fs 统一显式 applyPatch:false；persona 红线
+# 补齐 3 条至 6 条；session-log-deepseek 与容器模板同形（与容器模板 rc.2 行集对齐）。WP1.6 旧行迁移清零（tool-office→tool-document、tool-executor-ptc→tool-registry-ptc、ui-settings-plugins 删除；见 scripts/check-profile-sync.mjs）。
 #
 # 两条已知偏差（对 §11.2/§11.8 的字面清单）：
 # 1. `credentials` 行保留不裁：client-connection（web 传输层，必需行
@@ -30,11 +30,12 @@
 #    无模型密钥写入路径（账号/凭据解析行均已裁）。
 # 2. agent 平面行在预设（preset）内装载，仅裁宿主行不够：shipped
 #    standard 预设的 delegation 组原样启用 workflow-ptc/tool-workflow，
-#    ptc 预设启用 tool-executor-ptc（真 boot 的 pluginInventory 已实测）。
+#    ptc 预设启用 tool-registry-ptc（真 boot 的 pluginInventory 已实测）。
 #    故本层按官方机制重述 preset-standard 的整份 config（Web 编辑器同款：
 #    "Edits saved from the Web editor override this row's config.plugins by id
-#    from the profile patch"），并整体禁用 preset-ptc；preset-cordis（创造模式）
-#    于 2026-11-09 用户裁定回加（重要：Agent 可编写插件/创建模式），整份重述见下。
+#    from the profile patch"），并整体禁用 preset-ptc、显式禁用 rc.2 新增的 preset-chat/
+#    preset-minimal（D7 同口径）；preset-cordis（创造模式，rc.2 order 5）于 2026-11-09
+#    用户裁定回加（重要：Agent 可编写插件/创建模式），整份重述见下。
 #
 # 回加方式：删除对应行的覆写块（或把 disabled 改回），见
 # docs/eterna-web-profile.md「如何回加」。
@@ -82,10 +83,126 @@
 - id: workspace-dependencies
   disabled: true
 
+# ── §5.4 默认行与多租户收口（WP1.4；D7/D9/D10/D13 拍板，2026-12-16）────────────
+# rc.2 自动带入的默认行逐行决策并显式覆写（断言在 scripts/check-profile-sync.mjs
+# policyChecks；决策表见 docs/design/64 §8「WP1.4 执行记录」）：
+# 禁用（多账号/隔离红线）：
+#   - remote-connection / device-hub / ui-device-info：官方 owner 配对/远程连接与
+#     设备私有标识入口，与 EternaAccess 多账号冲突（第二登录入口/设备识别面）；
+#   - cli-account / mcp-account：官方 CLI 账号与 connector OAuth 账号服务；
+#   - schedule / ui-schedule：官方全局任务存储无 creator/tenant（产品 tasks 定时桥保留，
+#     桥接隔离见 WP2.9）；
+#   - session-reference：listCandidates 遍历全 Host 会话无租户过滤（多账号禁用；
+#     同账号作用域方案见 WP2.9/WP3.4）；
+#   - tool-session-control：rc.2 默认 disabled，显式钉死；裸 session_send_message
+#     无租户/角色限制（presence 保留授权层，不启用裸工具）；
+#   - action-cards + client-ui-action-cards + creation/plugin recommendations 服务端与
+#     客户端行：rc.2 默认挂载会写 action-cards/decision 新事件并影响回滚（联动 WP1.12）；
+#   - ui-cua / cua-runtime：D10 仅路线评估；web-app cua.patch 自动挂载，darwin/win32 上
+#     ui-cua 默认启用，显式禁用（整组禁用，cuaEnabled 依赖随之收起）；
+#   - liveshare / timeline 不在默认 bundles；若被引入须先隔离，不默认开放。
+# 保留/隔离（显式 disabled:false，防上游重排后静默漂移）：
+#   - authentication-token：仅登录桥（launch-token cookie / 路由 auth 由 WP1.5 核验），
+#     不叠加第二登录入口；
+#   - deepseek-auth：仅 DeepSeek API 请求凭据解析（web-search-deepseek /
+#     web-deepseek-api 硬注入）；官方 deepseek-account / llm-deepseek* /
+#     ui-settings-account 已禁，账号候选恒缺席，无 UI/登录入口；
+#   - working-directory-context：保留（替代已移除的 working_directory，联动 WP1.11）；
+#   - deepseek-chat-import：保留归档导入行（access/chat-import.ts 租户门覆盖 archive）；
+#     deepseek-account 已禁 ⇒ limits().account=false；rc.2 /account 路由由同一租户门
+#     显式关闭（未登录 401、已登录 403 account-disabled；即使未来启用账号服务也不放行，
+#     启用前须先补 body.workspaceId 归属校验，WP1.7）；
+#   - mcp-manager：保留官方 manager，系统层 servers 基线空且 admin-only 隔离（access），
+#     个人层走 access/mcp-personal。
+# 钉死默认值：
+#   - session-query-sqlite / optional-session-query-sqlite（session-search bundle 覆盖
+#     openAt: first-search）：显式 openAt:never，不启用 FTS（D13；开启须按账号隔离，
+#     阶段 3 WP3.2 验证）；
+#   - agent-team：rc.2 schema defaultEnabled 默认 false 已确认，显式钉死；
+#     tool-agent-team/ui-agent-team 仅在会话 Team 模式开启后生效（WP3.4 强验）。
+- id: remote-connection
+  disabled: true
+
+- id: device-hub
+  disabled: true
+
+- id: ui-device-info
+  disabled: true
+
+- id: cli-account
+  disabled: true
+
+- id: mcp-account
+  disabled: true
+
+- id: schedule
+  disabled: true
+
+- id: ui-schedule
+  disabled: true
+
+- id: action-cards
+  disabled: true
+
+- id: client-ui-action-cards
+  disabled: true
+
+- id: creation-recommendations
+  disabled: true
+
+- id: client-ui-creation-recommendations
+  disabled: true
+
+- id: plugin-recommendations
+  disabled: true
+
+- id: client-ui-plugin-recommendations
+  disabled: true
+
+- id: session-reference
+  disabled: true
+
+- id: tool-session-control
+  disabled: true
+
+- id: ui-cua
+  disabled: true
+
+- id: cua-runtime
+  disabled: true
+
+- id: authentication-token
+  disabled: false
+
+- id: deepseek-auth
+  disabled: false
+
+- id: working-directory-context
+  disabled: false
+
+- id: deepseek-chat-import
+  disabled: false
+
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+- id: optional-session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+- id: agent-team
+  config:
+    maxTasks: 256
+    defaultEnabled: false
+
 # ── MCP 系统层（rc.5 mcp-manager；B14）──────────────────────────────────────
 # 行由 web-app bundle 提供（name/inject 沿用上游）；本层只写系统层 config.servers
 # 基线（默认空），admin 经设置弹窗写回本行，非 admin 在 settings/describe 过滤。
 - id: mcp-manager
+  disabled: false
   config:
     servers: {}
 
@@ -103,7 +220,7 @@
 # workflow-ptc 硬依赖 ptcRuntime 服务（static inject 含 ptcRuntime，且强制
 # TypeScript 运行时）——ptc-runtime/workflow-ptc/tool-workflow 三行宿主回加；
 # 默认标准会话仍经 preset-standard 内 disabled 不可见，仅创造模式启用。
-# tool-executor-ptc 维持裁切（仅 ptc 会话使用，创造模式不声明）。
+# tool-registry-ptc 维持裁切（rc.2 行名；仅 ptc 会话使用，创造模式不声明）。
 # ptc-runtime 包名 @deepseek-ai/dsh-ptc-runtime-node=Node TS 运行时。──────────
 - id: ptc-runtime
   disabled: false
@@ -114,7 +231,7 @@
 - id: tool-workflow
   disabled: false
 
-- id: tool-executor-ptc
+- id: tool-registry-ptc
   disabled: true
 
 - id: fs-observation-policy
@@ -130,6 +247,8 @@
 #    客户端行成对裁,上传能力与设置开关一并消失——契合「数据不出内网」红线）─────
 - id: session-log-deepseek
   disabled: true
+  config:
+    enabled: false
 
 - id: ui-settings-session-log
   disabled: true
@@ -153,6 +272,10 @@
 - id: ui-shortcuts
   disabled: true
 
+# 官方品牌行维持禁用（WP2.4）：客户端品牌由 @eterna/brand 占用官方槽位
+# sidebar.brand.mark/name 与 conversation.hero.frame/brand.mark；官方行虽以
+# DSH_CLIENT_BUILD_PROFILE 门控侧栏图形，但首页鲸鱼层仍会与产品 hero 装饰叠加
+# （且 single 槽同占会抛重复注册），故不启用。
 - id: ui-brand-official
   disabled: true
 
@@ -160,14 +283,30 @@
   disabled: true
 
 # ── 预设层（agent 平面；见文件头「已知偏差 2」）─────────────────────────────
-# ptc 预设：存在意义即 ptc/workflow 会话（tool-executor-ptc 等），整体禁用。
+# ptc 预设：存在意义即 ptc/workflow 会话（tool-registry-ptc 等），整体禁用。
 - id: preset-ptc
   disabled: true
 
+# rc.2 新增 preset-chat（官方品牌 persona「该助手为DeepSeek…」）与 preset-minimal
+# （persistent-shell，无产品红线/双档审批约束）：不进用户可选列表，显式禁用
+# （D7「与 WP1.3 同口径」；WP1.4 沿用同一决策）。
+- id: preset-chat
+  disabled: true
+
+- id: preset-minimal
+  disabled: true
+
 # cordis 预设（创造模式）：2026-11-09 用户裁定回加（很重要）——Agent 可编写
-# 插件、组合工具与提示词创建模式，workflow 创建能力为其本体。整份 config 重述
-# 装品 presets/cordis.patch.yml，仅两处变化：tool-plugin-manager/tool-plugin-market
-# → disabled: true（企业红线：三方准入不开放）。
+# 插件、组合工具与提示词创建模式，workflow 创建能力为其本体。整份 config 按
+# rc.2 presets/cordis.patch.yml 逐行重放（order: 5），产品定制如下：
+#   - persona 以 6 条全局红线夹在模型身份行与品牌身份句（“You help the user
+#     customize DeepSeek Harness itself.”）之间；
+#   - tool-fs 补 applyPatch:false（rc.2 默认跟随 edit=true；产品统一禁 apply_patch）；
+#   - compaction 组补 stale-tool-result-pruner / command-clear 品牌化行；
+#   - tool-ask-user → timed 模式（2026-11-17 提问桥止血，commit 6e28b92）；
+#   - skill-filesystem customSkillDirs 改指 @eterna/creation-skills；
+#   - tool-skill 保留 rc.2 默认 excludedSkills 配置；
+#   - tool-plugin-manager / tool-plugin-market → disabled: true（企业红线）。
 # ⚠️ 硬依赖：skill-filesystem 的 customSkillDirs 表达式以 createRequire(baseUrl)
 # 解析 @eterna/creation-skills（=packages/brand，profile node_modules 需 symlink；
 # 品牌化技能 fork 见 packages/brand/skills/），否则 boot 即 MODULE_NOT_FOUND。
@@ -175,7 +314,7 @@
 - id: preset-cordis
   config:
     id: cordis
-    order: 4
+    order: 5
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -190,6 +329,12 @@
             - 资金红线:对外付款、合同签署与供应商定标一律升级给人确认,agent 不得代付、代签、代定标。
 
             - 比选红线:供应商比选必须中立,候选全列、口径统一、引用报价来源,不偏向任何指定供应商。
+
+            - 凭据红线:禁止读取任何凭据与令牌(relay-token、companion-tokens.json、.env、secret.key、users.db 等),禁止把令牌/密码写进命令、脚本、日志或任何输出;涉及凭据的运维由人在宿主侧执行。
+
+            - 内服红线:禁止绕过工具管线直连内部服务(如本机 relay 端口 9310、web 8080);工具失败时向用户报告并等待指示,不得自行绕过、不得连续盲试同一调用。
+
+            - 收束纪律:目标事实一经达成(页面已打开/检索已有结果/文件已写入),立即向用户交付结论并结束回合;禁止继续考古实现细节、重复验证或展开无关探测。
 
             You help the user customize DeepSeek Harness itself.
       - id: agent-instructions
@@ -207,6 +352,7 @@
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
         config:
+          # rc.2 applyPatch 默认跟随 edit=true；产品统一禁用 apply_patch 工具面（WP1.3）。
           applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
@@ -240,7 +386,7 @@
 
                 Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
-                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
       - id: compaction
         name: cordis:group
         group: true
@@ -259,19 +405,19 @@
               minSavingsTokens: 4096
               thresholdRatio: 0.7
           - id: compaction-basic
-            name: '@eterna/compaction/basic-plugin'
+            name: '@eterna/compaction/engine-plugin'
             # 压缩策略沿用上游默认(thresholdRatio 0.8 / retainRatio 0.16 / 重试 1),
-            # 不覆写即取 basic/config.ts 的 DEFAULT_*;此处留空 config 而非省略整行,
+            # 不覆写即取官方 @deepseek-ai/dsh-compaction-basic config 的 DEFAULT_*;此处留空 config 而非省略整行,
             # 便于后续按部署调参时直接加键。
             config: {}
           - id: command-compact
-            name: '@eterna/compaction/command-plugin'
+            name: '@deepseek-ai/dsh-command-compact'
           # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；与
           # command-compact 同进退：同一组内挂载，acp 模板无 compact 不挂。
           - id: command-clear
             name: '@eterna/compaction/clear-plugin'
           - id: tool-result-pruner
-            name: '@eterna/compaction/pruner-plugin'
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
             config:
               thresholdChars: 8192
               headChars: 4096
@@ -333,11 +479,10 @@
             - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@eterna/creation-skills/package.json')), 'skills')
       - id: tool-skill
         name: '@deepseek-ai/dsh-tool-skill'
+        config:
+          excludedSkills: [official-plugins, personalized-pages]
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      # rc.5 新增 office 工具行（B15）：Office 读写走 office-kit 宿主行。
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: true
@@ -346,9 +491,15 @@
         disabled: true
 
 # standard 预设（默认预设）：整份 config 重述（补丁语义：config 整份替换），
-# 与装品 presets/standard.patch.yml 逐行一致，仅三处变化：
+# 按 rc.2 presets/standard.patch.yml 逐行重放，产品定制如下：
+#   - persona 保留 6 条全局红线（模型身份行与 rc.2 一致）；
+#   - tool-fs 补 applyPatch:false（rc.2 默认跟随 edit=true；产品统一禁 apply_patch）；
 #   - delegation 组内 workflow-ptc / tool-workflow → disabled: true（§11.2/§11.8）；
-#   - tool-plugin-manager → disabled: true（§11.8「本就 disabled」维持裁定）。
+#   - tool-plugin-manager → disabled: true（§11.8「本就 disabled」维持裁定）；
+#   - tool-ask-user → timed 模式（2026-11-17 提问桥止血，commit 6e28b92）；
+#   - compaction 组补 stale-tool-result-pruner / command-clear 品牌化行；
+#   - skill-filesystem customSkillDirs 改指 @eterna/creation-skills（H5）；
+#   - rc.2 新增行补齐：tool-cordis、tool-document（替代 rc.5 旧文档工具行）。
 - id: preset-standard
   config:
     id: standard
@@ -367,6 +518,12 @@
             - 资金红线:对外付款、合同签署与供应商定标一律升级给人确认,agent 不得代付、代签、代定标。
 
             - 比选红线:供应商比选必须中立,候选全列、口径统一、引用报价来源,不偏向任何指定供应商。
+
+            - 凭据红线:禁止读取任何凭据与令牌(relay-token、companion-tokens.json、.env、secret.key、users.db 等),禁止把令牌/密码写进命令、脚本、日志或任何输出;涉及凭据的运维由人在宿主侧执行。
+
+            - 内服红线:禁止绕过工具管线直连内部服务(如本机 relay 端口 9310、web 8080);工具失败时向用户报告并等待指示,不得自行绕过、不得连续盲试同一调用。
+
+            - 收束纪律:目标事实一经达成(页面已打开/检索已有结果/文件已写入),立即向用户交付结论并结束回合;禁止继续考古实现细节、重复验证或展开无关探测。
       - id: agent-instructions
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
@@ -382,7 +539,7 @@
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
         config:
-          # Set false to drop the apply_patch tool beside edit.
+          # rc.2 applyPatch 默认跟随 edit=true；产品统一禁用 apply_patch 工具面（WP1.3）。
           applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
@@ -419,13 +576,13 @@
 
                 Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
 
-                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed only to keep the request shape stable. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
 
                 Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
 
                 Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
 
-                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
       - id: compaction
         name: cordis:group
         group: true
@@ -444,19 +601,19 @@
               minSavingsTokens: 4096
               thresholdRatio: 0.7
           - id: compaction-basic
-            name: '@eterna/compaction/basic-plugin'
+            name: '@eterna/compaction/engine-plugin'
             # 压缩策略沿用上游默认(thresholdRatio 0.8 / retainRatio 0.16 / 重试 1),
-            # 不覆写即取 basic/config.ts 的 DEFAULT_*;此处留空 config 而非省略整行,
+            # 不覆写即取官方 @deepseek-ai/dsh-compaction-basic config 的 DEFAULT_*;此处留空 config 而非省略整行,
             # 便于后续按部署调参时直接加键。
             config: {}
           - id: command-compact
-            name: '@eterna/compaction/command-plugin'
+            name: '@deepseek-ai/dsh-command-compact'
           # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；与
           # command-compact 同进退：同一组内挂载，acp 模板无 compact 不挂。
           - id: command-clear
             name: '@eterna/compaction/clear-plugin'
           - id: tool-result-pruner
-            name: '@eterna/compaction/pruner-plugin'
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
             config:
               thresholdChars: 8192
               headChars: 4096
@@ -507,11 +664,14 @@
         config:
           fetch: true
           searchTimeoutMs: 60000
+      - id: tool-cordis
+        name: '@deepseek-ai/dsh-tool-cordis'
       - id: present
         name: '@deepseek-ai/dsh-tool-present'
-      # rc.5 新增 office 工具行（B15）：Office 读写走 office-kit 宿主行。
-      - id: tool-office
-        name: '@deepseek-ai/dsh-tool-office'
+      # rc.2 standard 新增文档工具行（替代 rc.5 旧文档工具行）：走 web-app 的
+      # office-kit 宿主行；整份重述不补即静默丢 rc.2 默认。
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
         disabled: true
@@ -587,6 +747,8 @@
       name: '@eterna/knowledge-admin'
     - id: eterna-llm-doctor
       name: '@eterna/llm-doctor'
+    # 品牌层（WP2.4）：Host tapIndex/manifest/system-prompt/creation-skills +
+    # 客户端官方槽位（sidebar.brand.* / conversation.hero.*）+ D14 自注入样式。
     - id: eterna-brand
       name: '@eterna/brand'
     - id: eterna-access
@@ -597,13 +759,13 @@
       name: '@eterna/usage-stats'
     - id: eterna-panel
       name: '@eterna/panel'
-    # 附件入口双面插件(2026-11-12):浏览器半边在输入框工具行(conversation.input.left)
-    # 贡献常驻「附件」按钮,经 uiConversation.createDrafts 注册草稿附件(上传/预览/
-    # 重试全在上游 file-upload/ui-attachment,本包不自建管线);Host 半边 idle 载具
-    # 仅为客户端双面包提供宿主 Loader 条目。前置:profile node_modules symlink
-    # @eterna/attachments(verify-eterna-web.mjs 物化/entrypoint 第 3 步统一做)。
-    # 停用=工具行按钮消失,上游「+」菜单"文件"命令/粘贴/拖拽不受影响
-    # (其可见性由 mux 策略 fileUploads/upload 动作单独开闸)。
+    # 附件入口薄插件(WP2.2):浏览器半边只在输入框工具行(conversation.input.left)贡献
+    # 常驻「附件」按钮,经 conversation.createDrafts 注册草稿附件并由 inputActions.addAttachments
+    # 挂进输入草稿(上传/草稿栏/图片预览全在上游 file-upload/ui-attachment);Host 半边 idle
+    # 载具仅为客户端双面包提供宿主 Loader 条目。前置:symlink @eterna/attachments
+    # (verify-eterna-web.mjs 物化/entrypoint 第 3 步统一做)。停用=工具行按钮消失,上游
+    # 「+」菜单"文件"命令/粘贴/拖拽不受影响(其可见性由 mux 策略 fileUploads/upload
+    # 动作单独开闸)。
     - id: eterna-attachments
       name: '@eterna/attachments'
     # 上下文压缩宿主载具行(2026-11-12):client-modules 只收集宿主 Loader 条目的
@@ -638,11 +800,13 @@
     # 全不出现，access 的 /access/api/adviser/* 恒 503 fail-closed）。
     - id: eterna-adviser
       name: '@eterna/adviser'
-    # ── 移动端适配层挂载（2026-11-30，56 号）────────────────────────────────
+    # ── 移动端适配层挂载（2026-11-30，56 号；WP2.5 接官方 uiResponsive）──────────
     # @eterna/mobile 双面插件（Host 半边 tapIndex:viewport/theme-color；浏览器半边
-    # shell.bottom 底部导航 + 设备形态/安全区/键盘让位/返回仲裁）。前置：profile
-    # node_modules symlink @eterna/mobile（verify-eterna-*.mjs 物化）；缺链即整行
-    # 静默 disable（导航/探测全不出现，桌面照旧）。
+    # shell.bottom 底部导航 + 设备形态/安全区/键盘让位/返回仲裁）。环境探测改由官方
+    # uiResponsive 标准 props 驱动（useMediaQuery 官方 shell 断点 / useMobile 门控软键盘 /
+    # useDocumentViewport 帧宽），依赖上游 web-app bundle 的 ui-responsive 行保持启用；
+    # 前置：profile node_modules symlink @eterna/mobile（verify-eterna-*.mjs 物化）；
+    # 缺链即整行静默 disable（导航/探测全不出现，桌面照旧）。
     - id: eterna-mobile
       name: '@eterna/mobile'
 
@@ -741,14 +905,14 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config:
                   summarizationProvider: ''
                   summarizationModel: ''
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096
@@ -829,12 +993,12 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config: {}
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096

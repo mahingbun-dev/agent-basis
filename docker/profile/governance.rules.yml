@@ -19,7 +19,8 @@
 #   jobs/tool-jobs;schedule_* ← schedule/tool-schedule;skill ← skill/tool-skill;
 #   create/get/update_goal ← goal/tool-goal;subagent/subagent_fork/list_subagent_models ←
 #   subagent/tool-subagent(eterna patch 显式 toolName);workflow ← workflow/tool-workflow
-#   (toolName 缺省);cordis_inspect_* ← cordis/tool-cordis;list_agents ←
+#   (toolName 缺省);cordis_inspect ← cordis/tool-cordis(WP1.4/rc.2:仅注册单工具
+#   cordis_inspect,旧 cordis_inspect_list/query 已改名);list_agents ←
 #   subagent/tool-subagent-control/src/list-agents.ts(2026-11-10 补遗);memory_* ←
 #   @eterna/memory src/tools.ts MEMORY_TOOL_NAMES(glue memory 插件注册,2026-11-13
 #   补遗:未列名导致每次写记忆触发人审,事故会话中该审批被取消废掉 turn 收尾)。
@@ -28,7 +29,7 @@
 #   knowledge_* ← @eterna/glue knowledge 插件;list_mcp_resources/list_mcp_resource_
 #   templates/read_mcp_resource ← 上游 mcp 资源面;team_task_*/send_message/spawn_
 #   teammate/wait_agent/interrupt_agent ← 上游 team 协作族;create_worktree ← 上游
-#   workspace 工作树。working_directory 仍刻意不列(见文末注)。
+#   workspace 工作树。working_directory 已在 rc.2 移除(见文末注)。
 # apply_patch 刻意不列:eterna-web 两预设均 applyPatch:false,列名即放行违反对账纪律;
 #   回加该工具时须同步回加本文件(默认 ask 会先兜住)。
 # 运维杠杆:$DSH_HOME/access/governance.rules.yml 存在时优先生效(免重建改规则),
@@ -71,7 +72,7 @@ rules:
     reason: 技能调用与目标管理不触碰治理红线
   - id: allow-delegation
     effect: allow
-    tools: ['subagent', 'subagent_fork', 'list_subagent_models', 'media_subagent', 'workflow', 'cordis_inspect_list', 'cordis_inspect_query']
+    tools: ['subagent', 'subagent_fork', 'list_subagent_models', 'media_subagent', 'workflow', 'cordis_inspect']
     reason: 委派/编排面(standard 预设下 workflow 系已 disabled,glob 落空无害;media_subagent 为 superagent worker 按需委派文生图/视频生成子代理)
   - id: allow-multimodal-gen
     effect: allow
@@ -113,8 +114,8 @@ rules:
     effect: allow
     tools: ['board_capture', 'board_list', 'board_update', 'board_move', 'board_schedule', 'board_event_create', 'board_boards', 'board_share']
     reason: 任务看板面(@eterna/board 八工具,2026-11-30):读写范围由 BoardService 单点 ACL 判定——个人库只在本账号工作区,共享看板非成员一律 not-found、只读成员写操作 403、邀请需 owner;工具只落用户的任务与日程,不触达凭据/文件/网络。未列名时落 default,而「完全权限」预设 = approval never 会把 ask 确定性自动拒——与 2026-11-10「完全权限全拒」事故同类,故必须显式 allow
-  # working_directory 刻意不列:cwd 即沙箱写边界,运行期改 cwd 属边界相关操作,维持 default: ask
-  # (fail-closed);待 P1-T3「沙箱写边界钉死=账号目录+pre-execute 钳制」落地后再评估放行。
-  # ——2026-11-10 I2 事故(cherry 会话)中该工具被全拒属空规则副作用,非刻意收紧。
-  # ——2026-11-13 提示:ask 在 web 前端不可见不可决(无审批卡),未决前该工具调用会挂死
-  #   至用户点停止;审批可见性(宿主侧审批桥+卡片)落地前维持此裁定不动。
+  # rc.2 已移除 working_directory 工具:当前目录由 working-directory-context 运行时上下文提供,
+  # 会话目录仅 Host 操作可改,本文件不再列该名(旧名不进入任何 allow 规则)。
+  # 越界路径由 @eterna/access pre-execute 钳制(P1-T3:bash/pwsh workdir、write/edit
+  # file_path、terminal_open cwd)与沙箱边界兜底,规则面维持 default: allow(2026-11-19 拍板)。
+  # ——2026-11-10 I2 事故该工具被全拒属空规则副作用;2026-11-13 审批可见性补遗后仍无此工具。

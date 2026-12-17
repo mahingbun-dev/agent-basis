@@ -20,7 +20,6 @@ const TEMPLATE = {
       bundles: [
         '@deepseek-ai/dsh-base',
         '@deepseek-ai/dsh-web-app',
-        '@deepseek-ai/dsh-deepseek-chat-import',
         '@deepseek-ai/dsh-experimental-session-search',
         '@deepseek-ai/dsh-experimental-plugin-market-bundle',
         '@deepseek-ai/dsh-experimental-terminal-bundle',
@@ -53,6 +52,26 @@ test('旧清单 → 新默认集：只追加缺失项并按模板顺序落位', 
   assert.deepEqual(readBundles(w.profilePath), TEMPLATE.dsh.profile.bundles)
   assert.match(result.backup ?? '', /package\.json\.bak-/)
   assert.equal(readdirSync(w.dir).some(name => /package\.json\.bak-/.test(name)), true)
+})
+
+test('rc.2 退役 bundle：旧清单含 chat-import 且模板已移除时零追加，旧项留待 profile-upgrade-check 清理', () => {
+  const w = workspace()
+  const legacy = [
+    '@deepseek-ai/dsh-base',
+    '@deepseek-ai/dsh-web-app',
+    '@deepseek-ai/dsh-deepseek-chat-import',
+    '@deepseek-ai/dsh-experimental-session-search',
+    '@deepseek-ai/dsh-experimental-plugin-market-bundle',
+    '@deepseek-ai/dsh-experimental-terminal-bundle',
+  ]
+  writeProfile(w.profilePath, legacy)
+  const result = migrateProfileBundles({ profilePath: w.profilePath, templatePath: w.templatePath, markerPath: w.markerPath })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.appended, [])
+  assert.deepEqual(result.kept, TEMPLATE.dsh.profile.bundles)
+  assert.equal(TEMPLATE.dsh.profile.bundles.includes('@deepseek-ai/dsh-deepseek-chat-import'), false)
+  assert.equal(readBundles(w.profilePath).includes('@deepseek-ai/dsh-deepseek-chat-import'), true)
+  assert.equal(existsSync(join(w.dir, '.upgrade-profile-bundles-backup.json')), false)
 })
 
 test('opt-out：marker 已记录且用户从清单移除的默认项不回加', () => {

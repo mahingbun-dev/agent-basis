@@ -1,34 +1,45 @@
 /**
- * T30 chat-import 租户桥(2026-11-20;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6)。
+ * T30 chat-import 租户桥(2026-11-20;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6;WP1.7 rc.2 对齐)。
  *
- * 上游事实(rc.5,实核):
- * - `@deepseek-ai/dsh-deepseek-chat-import` 以 exact Fetch 路由登记
- *   `POST /api/deepseek-chat-import/archive`(lib/index.js:1402 UPLOAD_PATH、
- *   :1683 `ctx.connection.fetch.register({path, methods:['POST'],
- *   requestBody:'streaming'})`),响应体是 `application/x-ndjson` 的进度行 +
- *   唯一一条 outcome 行(lib/index.js:1400-1410、:1470-1490):
- *   `{"type":"outcome","outcome":{"ok":true,"value":{…,"sessionIds":[…]}}}` /
+ * 上游事实(rc.2,实核 @deepseek-harness 0.3.0-rc.2):
+ * - bundle 退役:官方 RETIRED_BUNDLES 含 `@deepseek-ai/dsh-deepseek-chat-import`
+ *   (packages/util/official-bundles/src/bundles.ts:43-54),web-app 仍默认挂载该插件行
+ *   (packages/bundle/web-app/cordis.patch.yml:562-565),产品 profile 清单已移除该 bundle;
+ * - 路由(packages/account/deepseek-chat-import/src/{protocol.ts:4,13,index.ts:121-139}):
+ *   `POST /api/deepseek-chat-import/archive`(requestBody:'streaming',响应
+ *   `application/x-ndjson` 进度行 + 唯一 outcome 行) 与
+ *   `POST /api/deepseek-chat-import/account`(requestBody:'buffered',JSON body
+ *   `{workspaceId, client}`,经 deepseek-account 服务下载导出包后走同一导入管线);
+ *   响应行形状:`{"type":"outcome","outcome":{"ok":true,"value":{…,"sessionIds":[…]}}}` /
  *   `{"type":"outcome","outcome":{"ok":false,"error":{"reason","message"}}}`;
- * - 成功后 `sessionIds` = 本次写入的会话 id 列表(lib/index.js:1090-1102);
- * - 资格判定只有 `principalOf(ctx.invocation) !== undefined`(lib/index.js:1712
- *   `limits()`),而 unary HTTP 恒 owner Peer → 对本品每个登录用户都"通过",
- *   等于没有租户校验(H10);workspaceRegistry 是全局注册表,猜到他人
- *   workspaceId 即可把会话写进他人工作区(47 §2.11 第 2 条);
+ * - 成功后 `sessionIds` = 本次写入的会话 id 列表(src/importer.ts / index.ts:105-118);
+ * - 资格判定只有 `principalOf(ctx.invocation)`(index.ts:156-166 `limits()`),而
+ *   unary HTTP 恒 owner Peer → 对本品每个登录用户都"通过",等于没有租户校验(H10);
+ *   workspaceRegistry 是全局注册表,猜到他人 workspaceId 即可把会话写进他人工作区
+ *   (47 §2.11 第 2 条);
  * - 导入直接写 sessionPersistence,绕过 /api/session/create 的
  *   store.recordSession → 导入会话在 access 账本里无主(47 §2.11 第 3 条)。
  *
+ * 产品决策(WP1.7 / D7):
+ * - `deepseek-account` 在所有 web/super 配置显式 disabled:true(不暴露官方账号服务);
+ * - /account 路由由本门**显式关闭**:未登录 401 / 已登录 403(account-disabled),
+ *   不 next()、不读 body。即使未来启用 deepseek-account 也不留无租户门的入口;
+ *   若确需启用 account 导入,必须先在此校验 body.workspaceId 归属并按同一记账/对账
+ *   路径收口(rc.2 account body 的 workspaceId 在 JSON body,不在 query)。
+ *
  * 接入缝(为什么不是 admit 包装):design 47 B16 写的是"在 admit 返回的 Response
- * 上包 TransformStream",但 rc.5 的 `connection.admit(req)` 只返回
- * `{peer}` / `{rejection}`(dsh-client-connection lib/index.js:742-750),Response
- * 在 bridge 内部由 fetch 路由创建(:82-96),admit 层拿不到 body。本车道又被
- * 明令不改 mux.ts(admit 包装所在处)。因此本模块接上游**声明过的** waterfall
- * 扩展点 `connection/request`
- * (dsh-client-connection lib/types/index.d.ts:21-31:"Admit or wrap an
- * authenticated shared API request, including body transfer";发起处
- * lib/index.js:1055,在 admit 通过后、bridge 之前):
+ * 上包 TransformStream",但 rc.2 的 `connection.admit(req)` 只返回
+ * `{peer}` / `{rejection}`(packages/client/connection/src/rpc-host.ts:74-96),Response
+ * 在 bridge 内部由 fetch 路由创建(http-bridge.ts:37-105),admit 层拿不到 body。
+ * 本车道又被明令不改 mux.ts(admit 包装所在处)。因此本模块接上游**声明过的**
+ * waterfall 扩展点 `connection/request`
+ * (packages/client/connection/src/index.ts:60-69:"Admit or wrap an
+ * authenticated shared API request, including body transfer";发起处 :131,在
+ * webserver auth 通过后、bridge 之前):
  *   1. 请求级租户门——命中 POST /api/deepseek-chat-import/archive 时先按 eterna
  *      cookie 判定:无会话 401、workspaceId 缺失 400、workspace 非本人 403,
- *      拒绝即不 next()(等于拦在导入体读取之前,不读上传内容、不落日志);
+ *      拒绝即不 next()(等于拦在导入体读取之前,不读上传内容、不落日志);命中
+ *      /api/deepseek-chat-import/account 时显式拒绝(未登录 401、已登录 403);
  *   2. 流式记账——放行后给 Node 响应的 write/end 套一层 pass-through
  *      `TransformStream`(不缓冲整包,逐 chunk 透传 + 逐行解析),解析最终 outcome
  *      行的 `outcome.value.sessionIds`,逐条幂等 `store.recordSession`;
@@ -45,8 +56,11 @@
  */
 import type { AccessAuditEvent } from './audit.ts'
 
-/** 上游上传路由(绝对路径,含 /api 前缀;lib/index.js:1396-1399 UPLOAD_PATH)。 */
+/** 上游上传路由(绝对路径,含 /api 前缀;rc.2 src/protocol.ts:4 UPLOAD_PATH)。 */
 export const CHAT_IMPORT_ARCHIVE_PATH = '/api/deepseek-chat-import/archive'
+
+/** 上游账号导入路由(绝对路径;rc.2 src/protocol.ts:13 ACCOUNT_PATH;产品显式关闭)。 */
+export const CHAT_IMPORT_ACCOUNT_PATH = '/api/deepseek-chat-import/account'
 
 /** 单行上限 64KB(50 §5.3);超限整行丢弃但流继续。 */
 export const CHAT_IMPORT_MAX_LINE_BYTES = 64 * 1024
@@ -309,7 +323,23 @@ export function createChatImportGate(deps: ChatImportGateDeps): ChatImportGate {
 
   const listener: ChatImportGateListener = async (request, response, next) => {
     const rawUrl = typeof request.url === 'string' ? request.url : ''
-    if (chatImportPathnameOf(rawUrl) !== CHAT_IMPORT_ARCHIVE_PATH) return next()
+    const pathname = chatImportPathnameOf(rawUrl)
+    // rc.2 account 导入路由(WP1.7):产品 deepseek-account 已禁,这里显式关闭整条路径
+    // (任意方法都拦,不留未来开启 deepseek-account 后的无租户门入口)。先验产品登录态
+    // 再拒:未登录 401、已登录 403 account-disabled;不 next()、不读 JSON body。
+    if (pathname === CHAT_IMPORT_ACCOUNT_PATH) {
+      const cookie = headerOf(request, 'cookie')
+      const userId = userIdOfCookie(deps, cookie)
+      if (userId === undefined) {
+        audit(deps, 'denied', { reason: 'unauthenticated' })
+        reject(request, response, 401, 'unauthorized')
+        return
+      }
+      audit(deps, 'denied', { reason: 'account-disabled', userId })
+      reject(request, response, 403, 'account import disabled')
+      return
+    }
+    if (pathname !== CHAT_IMPORT_ARCHIVE_PATH) return next()
     // 只有 POST 能导入(上游 methods:['POST']);其它方法原样交回上游(恒 404/405),
     // 不在本门制造与上游不一致的状态码。
     if ((typeof request.method === 'string' ? request.method : 'GET').toUpperCase() !== 'POST') return next()

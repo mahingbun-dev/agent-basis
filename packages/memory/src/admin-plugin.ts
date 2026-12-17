@@ -466,8 +466,11 @@ export class EternaMemoryGateway extends TypertRemoteService {
 
   /** 管理面放行判定(compaction admin-plugin adminAllowed 同款;eterna-user 流通道须 admin)。 */
   private adminAllowed(): boolean {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return true
     const reflect = this.ctx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }
     const store = reflect.reflect?.get('eternaAccessStore', false) as { getUserById(id: number): { role?: string } | undefined } | undefined
@@ -641,8 +644,10 @@ export class EternaMemoryGateway extends TypertRemoteService {
 
   /** 当前 eterna-user 的 userId(owner peer/unary 流无 userId → undefined)。 */
   private viewerIdOf(): number | undefined {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: unknown } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: unknown }; peer?: { principal?: { kind?: string; userId?: unknown } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     return principal !== undefined && principal.kind === 'eterna-user' && typeof principal.userId === 'number'
       ? principal.userId
       : undefined

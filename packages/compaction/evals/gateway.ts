@@ -13,8 +13,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { summarizeWithLlm } from '../src/basic/summarizer.ts'
-import type { SummarizationInput, SummaryResult } from '../src/basic/summarizer.ts'
+import { summarizeWithLlm } from '../src/engine/summarizer.ts'
+import type { SummarizationInput, SummaryResult } from '../src/engine/summarizer.ts'
 import type { CaseSummarizer } from './runner.ts'
 
 /** 网关直连配置(baseUrl 不含密钥;key 由调用方注入,不落报告)。 */
@@ -186,6 +186,6 @@ export function createGatewaySummarizer(config: GatewayConfig): {
         summarizationProvider: 'litellm',
         summarizationModel: config.model,
         maxTokens: config.maxTokens,
-      }, input, agent, signal),
+      }, input, agent, { provider: 'litellm', model: config.model }, signal),
   }
 }

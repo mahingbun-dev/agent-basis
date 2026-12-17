@@ -17,7 +17,7 @@
  *
  * Cordis 纪律:effect 配逆(registerBackend/reviewProposal/deprecate 均返回 undo/disposer);
  * coeffect 全声明(fs/fetch/时钟/门禁/凭据解析器构造注入);provide 可交换(KNOWLEDGE_SERVICE_ID 唯一 ID 注册表)。
- * DSH seam 用已发布 @deepseek-ai/dsh-tools 0.2.2-alpha.2 类型编译期钉住(tests/types.seam-pin.ts)。
+ * DSH seam 用已发布 @deepseek-ai/dsh-tools 0.3.0-rc.2 类型编译期钉住(tests/types.seam-pin.ts)。
  */
 export { KnowledgeError, KnowledgeFormatError, KnowledgeNotFoundError, KnowledgeStateError, isRecord } from './errors.ts'
 export {

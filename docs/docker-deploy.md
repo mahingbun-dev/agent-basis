@@ -22,9 +22,7 @@
   `dsh-acp-app` 等 @deepseek-ai 依赖**随内核自带**（`<dsh>/node_modules/@deepseek-ai/*`），
   不再单独全局安装——两个全局包各自解析版本族会漂移，错版被 dsh 静默 disable
   （2026-11-09 实测教训的 rc.5 收敛形态）。构建期探针断言 `dsh --version` 与
-  mcp-client 版本一致、v1 源已剥离、字体/Python 可用。
-- v1 线（`core/`、`basis.yml`、6 个 `@basis/*`）**不进运行镜像**：build 阶段末尾剥离，
-  不能用 `.dockerignore`（否则 workspace install 缺包；50 §3.3）。
+  mcp-client 版本一致、字体/Python 可用。
 
 ## 与本地验收实例的关系
 

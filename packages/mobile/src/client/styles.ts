@@ -1,12 +1,14 @@
 /**
- * 移动端适配样式(56 号 §3 适配规格)。三条注入纪律:
+ * 移动端适配样式(56 号 §3 适配规格;WP2.5 接官方 uiResponsive 后规则不变)。三条注入纪律:
  * 1. 令牌:颜色一律 var(--et-*) / var(--dsw-*),零字面色值(lint-ui-tokens 纪律);
  *    injectDesignTokens({bridge:true}) 由 index.ts 统一调用(契约有测试)。
  * 2. 锚点:只允许上游稳定属性([data-*] 状态属性与 data-shortcut-modal),每条规则
  *    注明依据的 rc.5 属性名;哈希类一律不用(构建即碎)。上游升级由
  *    tests/anchors.test.ts 把关(锚消失即红)。
  * 3. 几何:不覆盖上游几何常量(768/1024/列宽)——显示条件跟随上游帧属性
- *    ([data-sidebar-drawer]),不写宽度媒体查询(与上游判定永远一致)。
+ *    ([data-sidebar-drawer]),不写宽度媒体查询(与上游判定永远一致);产品页面级
+ *    断点保持 v4 唯一集合 1100/760/640(仅下载页用)。设备形态/键盘属性由 nav.tsx
+ *    经官方 useMediaQuery/useMobile 发布(env.ts),CSS 只消费其数据状态。
  */
 import { injectDesignTokens } from '@eterna/ui'
 
@@ -35,7 +37,8 @@ html body { padding-top: env(safe-area-inset-top, 0px); }
    安全区部分:手机档(帧处于上游抽屉态)由底部导航自带 padding 承担;平板/桌面
    无导航,body 兜底(iPad home indicator)。判定用上游抽屉态属性,不写 768 视口
    断点——上游阈値即 <768,重复声明会在分屏/容器场景失准(56 号 §3)。
-   键盘部分:JS(env.ts)把遮挡高度写进 --et-kb-overlap;iOS 布局视口不随键盘收缩,
+   键盘部分:官方 useMobile() 判为手机/平板时,JS(nav.tsx→env.ts)才观察
+   visualViewport 并把遮挡高度写进 --et-kb-overlap;iOS 布局视口不随键盘收缩,
    需要 body 内距补齐;Android resizes-content 下 overlap≈0,无感。 */
 html body { padding-bottom: var(--et-kb-overlap, 0px); }
 html:not(:has([data-sidebar-drawer])) body {

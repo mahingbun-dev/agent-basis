@@ -2,11 +2,22 @@
 import { describe, expect, it } from 'vitest'
 import {
   InteractConfigError, MAX_QUESTIONS_PER_CARD, TurnQuestionMerger, mergeQuestionDrafts, validateDraft,
+  validateQuestionPayload,
 } from '../src/index.ts'
 import type { QuestionDraft, TurnFlushResult } from '../src/index.ts'
 
 function draft(id: string, question = `问题 ${id}`): QuestionDraft {
   return { id, question, options: [{ label: 'A' }, { label: 'B' }] }
+}
+
+function approvalDraft(id = 'approve:p1', question = '是否允许执行?'): QuestionDraft {
+  return {
+    id,
+    question,
+    detail: '将执行 vendor.pay_order,不可逆',
+    options: [{ label: '允许执行一次' }, { label: '拒绝' }],
+    intent: { kind: 'approval', approve: '允许执行一次', reject: '拒绝' },
+  }
 }
 
 describe('mergeQuestionDrafts 纯合并', () => {
@@ -55,6 +66,78 @@ describe('mergeQuestionDrafts 纯合并', () => {
     expect(() => { validateDraft({ id: 'x', question: 'q', options: [{ label: '' }] }) }).toThrow(/label/)
     expect(() => { validateDraft({ id: 'x', question: 'q', multiSelect: 'yes' }) }).toThrow(/multiSelect/)
     expect(() => mergeQuestionDrafts([[draft('ok'), { id: 'bad', question: '' }]])).toThrow(InteractConfigError)
+  })
+
+  it('rc.2 approval intent 草稿校验:detail/单选/选项恰覆盖动作 label(含 remember 四项)', () => {
+    expect(() => { validateDraft(approvalDraft()) }).not.toThrow()
+    const withRemember: QuestionDraft = {
+      id: 'approve:r1',
+      question: '是否允许?',
+      detail: '范围说明',
+      options: [{ label: '允许' }, { label: '拒绝' }, { label: '始终允许' }, { label: '始终拒绝' }],
+      intent: {
+        kind: 'approval',
+        approve: '允许',
+        reject: '拒绝',
+        remember: { approve: '始终允许', reject: '始终拒绝' },
+      },
+    }
+    expect(() => { validateDraft(withRemember) }).not.toThrow()
+    expect(() => { validateQuestionPayload({ questions: [withRemember] }) }).not.toThrow()
+  })
+
+  it('rc.2 intent 非法形态 fail-closed(缺 detail、多选、label 不匹配、数量不等、未知 kind、plan-review)', () => {
+    const base = approvalDraft() as unknown as Record<string, unknown>
+    const { detail: _detail, ...withoutDetail } = base
+    expect(() => { validateDraft(withoutDetail) }).toThrow(/detail/)
+    expect(() => { validateDraft({ ...base, multiSelect: true }) }).toThrow(/multiSelect/)
+    expect(() => { validateDraft({ ...base, options: [{ label: '允许执行一次' }, { label: '其他' }] }) }).toThrow(/未出现在 options/)
+    expect(() => { validateDraft({ ...base, options: [{ label: '允许执行一次' }, { label: '拒绝' }, { label: '多余' }] }) }).toThrow(/恰好 2 个 options/)
+    expect(() => {
+      validateDraft({
+        ...base,
+        options: [{ label: '允许执行一次' }, { label: '相同' }],
+        intent: { kind: 'approval', approve: '相同', reject: '相同' },
+      })
+    }).toThrow(/互不相同/)
+    expect(() => { validateDraft({ ...base, intent: { kind: 'other', approve: 'x' } }) }).toThrow(/approval\|plan-review/)
+    expect(() => { validateDraft({ ...base, intent: { kind: 'approval', approve: '允许执行一次', reject: '拒绝', subject: { name: '' } } }) }).toThrow(/subject\.name/)
+    const plan = {
+      id: 'plan-1',
+      question: '批准该计划?',
+      detail: '# 计划',
+      options: [{ label: '批准' }, { label: '拒绝' }],
+      intent: { kind: 'plan-review', approve: '批准' },
+    }
+    expect(() => { validateDraft(plan) }).not.toThrow()
+    const { detail: _planDetail, ...planWithoutDetail } = plan
+    expect(() => { validateDraft(planWithoutDetail) }).toThrow(/detail/)
+    expect(() => { validateDraft({ ...plan, intent: { kind: 'plan-review', approve: '不存在' } }) }).toThrow(/intent\.approve/)
+  })
+
+  it('approval intent 拆成单问卡:前后普通问题按 maxPerCard 继续合并,顺序保持', () => {
+    const result = mergeQuestionDrafts([[
+      draft('n1'), approvalDraft('approve:p1'), draft('n2'), draft('n3'), draft('n4'), approvalDraft('approve:p2'),
+    ]])
+    expect(result.cards.map(card => card.map(item => item.id))).toEqual([
+      ['n1'],
+      ['approve:p1'],
+      ['n2', 'n3', 'n4'],
+      ['approve:p2'],
+    ])
+    for (const card of result.cards) {
+      expect(() => { validateQuestionPayload({ questions: card }) }).not.toThrow()
+    }
+  })
+
+  it('rc.2 请求级约束:approval intent 混入多问或携带 wait 拒绝', () => {
+    expect(() => { validateQuestionPayload({ questions: [approvalDraft(), draft('q1')] }) }).toThrow(/只能包含一个 question/)
+    expect(() => {
+      validateQuestionPayload({
+        questions: [approvalDraft()],
+        wait: { callId: 'call-1', timed: true },
+      })
+    }).toThrow(/不得携带 wait/)
   })
 })
 
@@ -132,5 +215,18 @@ describe('TurnQuestionMerger 同 turn 状态归并', () => {
     expect(merger.flush(99)).toBeUndefined()
     const result = merger.flush(3)
     expect(result?.payloads.map(payload => payload.questions.length)).toEqual([2, 1])
+  })
+
+  it('approval intent 在 flush 载荷中自成一卡,可逐项直接喂 rc.2 ask()', () => {
+    const merger = new TurnQuestionMerger()
+    merger.add(9, [draft('g1'), approvalDraft('approve:r1')])
+    const result = merger.flush(9)
+    expect(result?.payloads.map(payload => payload.questions.map(item => item.id))).toEqual([
+      ['g1'],
+      ['approve:r1'],
+    ])
+    for (const payload of result?.payloads ?? []) {
+      expect(() => { validateQuestionPayload(payload) }).not.toThrow()
+    }
   })
 })

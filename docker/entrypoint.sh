@@ -322,7 +322,7 @@ render_profile() {
     # 这种"静默降级"最容易漏出部署,清单必须与 patch 模板逐包对齐。
     # imagegen(2026-11-30):多模态生成(文生图/视频生成双预设 + opendesign-media 适配器 +
     # image_generate/video_generate 工具 + 设置分区)。缺链即 insert 行与双预设静默失效。
-    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio llm-openai access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile imagegen"
+    ETERNA_PKGS="glue llm-doctor brand panel prompt-studio access usage-stats compaction attachments memory governance knowledge-admin adviser session-eval presence board domain-expert mobile imagegen"
   fi
   for pkg in $ETERNA_PKGS; do
     ln -sfn "$REPO/packages/$pkg" "$PROFILE_DIR/node_modules/@eterna/$pkg"
@@ -344,6 +344,15 @@ render_profile() {
       fi
     done
   fi
+  # 失效 @eterna 软链清理(2026-12-17 WP4.2 容器迁移实测):退役包(如已退役的
+  # @eterna/llm-openai)在旧卷 profile/node_modules/@eterna 留下指向新镜像不存在路径
+  # /repo/packages/<pkg> 的悬空 symlink。只删已断链([ -L ] && [ ! -e ]),不碰有效链。
+  for link in "$PROFILE_DIR/node_modules/@eterna"/*; do
+    if [ -L "$link" ] && [ ! -e "$link" ]; then
+      rm -f "$link"
+      log "[entrypoint] 清理失效 @eterna 软链: $(basename "$link")"
+    fi
+  done
 
   # ── 3.5 旧卷迁移(2026-11-19 知识底座融合)──────────────────────────────
   # 融合前 PR #121 曾把 @eterna/knowledge-admin 登记为 profile bundle,另有旧模板/
@@ -393,21 +402,53 @@ try {
 }
 KBADMIN_LEGACY_PATCH
 
-  # ── 4. @deepseek-ai 家族 → 全局拷贝 ─────────────────────────────────────
-  # preset 必须指 dsh 包内拷贝（版本与运行内核严格一致——指向别处会静默 disable）；
-  # mcp-client 自 rc.5 起是 dsh 的同版依赖(T37/T48):dsh 包内
-  # node_modules/@deepseek-ai/dsh-mcp-client,不再单独全局安装。运行时仍做一次
-  # 版本对账(realpath 与内核同版),错版会在 dsh 装载时静默 disable mcp-browser
-  # 行,日志里必须看得见。
+  # ── 4. @deepseek-ai 家族 → dsh 自带同版拷贝 ─────────────────────────────
+  # preset 必须指 dsh 自带拷贝（版本与运行内核严格一致——指向别处会静默 disable）；
+  # mcp-client 自 rc.5 起是 dsh 的同版直接依赖(T37/T48),不再单独全局安装。
+  # 布局不再写死:优先 npm -g 嵌套布局 <dsh>/node_modules/@deepseek-ai/<pkg>,
+  # 否则用 require.resolve 从 $DSH_PKG 解析(pnpm/hoist 布局下依赖可能是 dsh
+  # 目录的邻居,如 node_modules/.pnpm/<pkg>@<ver>_.../node_modules/@deepseek-ai/<pkg>)。
+  # 缺失/无法解析时清掉悬空链接并给出明确 WARNING,不静默留坏链。
+  # mcp-client 仍做一次版本对账(realpath 与内核同版),错版会在 dsh 装载时静默
+  # disable mcp-browser 行,日志里必须看得见。
   # DSH_PKG 在 2.4 段计算（profile 预检的安装锚点复用同一值）。
   if [ "$ETERNA_FORM" = "acp" ]; then
     log "[entrypoint] form=acp:不链 dsh-agent-preset/dsh-mcp-client(ACP 清单用 dsh 自带 bundle 解析)"
   else
-    ln -sfn "$DSH_PKG/node_modules/@deepseek-ai/dsh-agent-preset" \
-      "$PROFILE_DIR/node_modules/@deepseek-ai/dsh-agent-preset"
-    MCP_CLI="$DSH_PKG/node_modules/@deepseek-ai/dsh-mcp-client"
-    if [ -d "$MCP_CLI" ]; then
-      ln -sfn "$MCP_CLI" "$PROFILE_DIR/node_modules/@deepseek-ai/dsh-mcp-client"
+    resolve_dsh_subpkg() {
+      _subpkg_name="$1"
+      _nested="$DSH_PKG/node_modules/@deepseek-ai/$_subpkg_name"
+      if [ -d "$_nested" ] && [ -f "$_nested/package.json" ]; then
+        RESOLVED_SUBPKG="$_nested"
+        return 0
+      fi
+      RESOLVED_SUBPKG="$(node -e '
+        const path = require("node:path");
+        const { createRequire } = require("node:module");
+        try {
+          const req = createRequire(path.join(process.argv[1], "package.json"));
+          const dir = path.dirname(req.resolve(process.argv[2] + "/package.json"));
+          process.stdout.write(dir);
+        } catch {
+          process.exit(1);
+        }
+      ' "$DSH_PKG" "@deepseek-ai/$_subpkg_name" 2>/dev/null || true)"
+      [ -n "$RESOLVED_SUBPKG" ] && [ -d "$RESOLVED_SUBPKG" ] && [ -f "$RESOLVED_SUBPKG/package.json" ]
+    }
+
+    DSH_PRESET_DST="$PROFILE_DIR/node_modules/@deepseek-ai/dsh-agent-preset"
+    if resolve_dsh_subpkg dsh-agent-preset; then
+      ln -sfn "$RESOLVED_SUBPKG" "$DSH_PRESET_DST"
+      log "[entrypoint] dsh-agent-preset -> $RESOLVED_SUBPKG"
+    else
+      rm -f "$DSH_PRESET_DST"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-agent-preset（DSH_PKG=$DSH_PKG）——preset 解析将失效(镜像应自带同版依赖)"
+    fi
+
+    MCP_CLI_DST="$PROFILE_DIR/node_modules/@deepseek-ai/dsh-mcp-client"
+    if resolve_dsh_subpkg dsh-mcp-client; then
+      MCP_CLI="$RESOLVED_SUBPKG"
+      ln -sfn "$MCP_CLI" "$MCP_CLI_DST"
       MCP_VER="$(node -e 'try { console.log(require(process.argv[1] + "/package.json").version) } catch { console.log("unreadable") }' "$MCP_CLI")"
       DSH_VER="$(node -e 'try { console.log(require(process.argv[1] + "/package.json").version) } catch { console.log("unreadable") }' "$DSH_PKG")"
       if [ "$MCP_VER" = "$DSH_VER" ]; then
@@ -416,7 +457,8 @@ KBADMIN_LEGACY_PATCH
         log "[entrypoint] WARNING dsh-mcp-client($MCP_VER) 与 dsh($DSH_VER) 版本不一致——mcp-browser 挂载会被静默 disable"
       fi
     else
-      log "[entrypoint] WARNING dsh 包内缺少 @deepseek-ai/dsh-mcp-client（${MCP_CLI}）——mcp-browser 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
+      rm -f "$MCP_CLI_DST"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-mcp-client（DSH_PKG=$DSH_PKG）——mcp-browser 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
     fi
   fi
 }

@@ -19,6 +19,7 @@
  * - `VIDEO_GEN_PRESET_ID = 'eterna-video-gen'`(视频生成预设)
  * - `MEDIA_PROVIDER_ID = 'opendesign-media'`(自定义 LlmAdapter 供应商 id)
  */
+import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_CATALOG, resolveCatalog, type MediaCatalog, type MediaCatalogEntry } from './catalog.ts'
 import { ImageGenError, type DownloadLike, type FetchLike } from './generate.ts'
 
@@ -174,6 +175,8 @@ export async function generateVideo(
   const response = await deps.fetch(endpoint, {
     method: 'POST',
     headers: {
+      // rc.2 LlmAdapter 契约:每个 provider HTTP 请求必须携带 attributionHeaders()(产品归属 UA)。
+      ...attributionHeaders(),
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
     },

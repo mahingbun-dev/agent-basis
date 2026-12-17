@@ -65,7 +65,7 @@ const interact = createInteract({ hitlYaml, ask: { onFlush: r => sendAsk(r) } })
 ## seam 钉住(防 DSH pre-stable 破坏)
 
 - 依赖**已发布的** `@deepseek-ai/dsh-{user-questions,user-approval,permission-presets,sandbox}`
-  + `@deepseek-ai/cordis`(全部与 deepseek-harness 同为 0.2.2-alpha.2,catalog 钉死),仅 `import type`
+  + `@deepseek-ai/cordis`(全部与 deepseek-harness 同为 0.3.0-rc.2,catalog 钉死),仅 `import type`
   (除 `yaml`)。提问载荷、卡片渲染项、预设条目、结局词汇**直接采用官方类型**——DSH 升级破坏
   任一形态,`tsc --noEmit` 即失败。
 - `tests/types.seam-pin.ts`(tsc 消费,vitest 不运行)钉住:① 合并器 flush 产物可直接作

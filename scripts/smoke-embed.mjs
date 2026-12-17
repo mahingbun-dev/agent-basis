@@ -8,9 +8,9 @@
  *  1. profile 物化：$EMBED_PROFILE_HOME/profiles/eterna-embed（默认
  *     .eterna-home-embed/），bundle 元组 = 官方 headless 模板
  *     （@deepseek-ai/dsh-official-bundles PROFILE_TEMPLATES.headless），补丁层与
- *     profiles/eterna-embed/cordis.patch.yml 逐字一致；@eterna/llm-openai 以
- *     symlink 终态入 profile node_modules（t7-spike 实证：Loader 只按
- *     node_modules 解析，symlink 即终态）。
+ *     profiles/eterna-embed/cordis.patch.yml 逐字一致；模型路由由官方
+ *     @deepseek-ai/dsh-llm-pi-ai 根级行承载（自定义 provider eterna → deepseek-flash），
+ *     无需额外包 symlink（官方插件随 dsh 依赖树解析）。
  *  2. headless 真会话：`dsh --profile eterna-embed --json "<task>"` 以工作目录=
  *     冒烟工作区启动，任务强制一次文件写入（tool_calls 完整一轮）。
  *  3. --json NDJSON 流：开事件 session(sessionId)；≥1 条 tool_call 且每条
@@ -39,7 +39,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -49,7 +48,6 @@ import { tmpdir } from 'node:os'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const dshBin = join(repoRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 const sourcePatch = join(repoRoot, 'profiles', 'eterna-embed', 'cordis.patch.yml')
-const eternaLlmDir = join(repoRoot, 'packages', 'llm-openai')
 const home = resolve(process.env.EMBED_PROFILE_HOME ?? join(repoRoot, '.eterna-home-embed'))
 const profileName = 'eterna-embed'
 const profileDir = join(home, 'profiles', profileName)
@@ -68,7 +66,7 @@ const pass = (name, ok, detail = '') => {
 }
 
 // ---------------------------------------------------------------------------
-// 0. 前置检查（bin、源补丁、@eterna/llm-openai 构建产物）。
+// 0. 前置检查（bin、源补丁）。
 
 if (!existsSync(dshBin)) {
   console.error(`smoke-embed: dsh CLI not found at ${dshBin}; run pnpm install first`)
@@ -76,10 +74,6 @@ if (!existsSync(dshBin)) {
 }
 if (!existsSync(sourcePatch)) {
   console.error(`smoke-embed: missing ${sourcePatch}`)
-  process.exit(1)
-}
-if (!existsSync(join(eternaLlmDir, 'lib', 'index.js'))) {
-  console.error(`smoke-embed: @eterna/llm-openai is not built (${join(eternaLlmDir, 'lib', 'index.js')} missing); run pnpm build in packages/llm-openai`)
   process.exit(1)
 }
 
@@ -119,13 +113,15 @@ copyFileSync(sourcePatch, join(profileDir, 'cordis.patch.yml'))
 const copied = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')
 pass('profile patch copy is byte-identical to profiles/eterna-embed/cordis.patch.yml', copied === readFileSync(sourcePatch, 'utf8'))
 
-// @eterna/llm-openai symlink 终态（row-name 解析只看 profile 根 node_modules）。
-const nmEterna = join(profileDir, 'node_modules', '@eterna')
-mkdirSync(nmEterna, { recursive: true })
-const linkPath = join(nmEterna, 'llm-openai')
-try { rmSync(linkPath, { recursive: true, force: true }) } catch { /* not a symlink */ }
-symlinkSync(eternaLlmDir, linkPath, 'dir')
-pass('@eterna/llm-openai symlinked into profile node_modules', existsSync(join(linkPath, 'lib', 'index.js')), `${linkPath} -> ${eternaLlmDir}`)
+// 补丁层路由形态：官方 llm-pi-ai 根级行 + 自定义 provider eterna + 单模型表。
+pass('profile patch routes eterna through official llm-pi-ai provider',
+  /^- id: llm-pi-ai\s*$/m.test(copied)
+    && /^\s+apiKeyEnv: MIMO_API_KEY\s*$/m.test(copied)
+    && /^\s+api: openai-completions\s*$/m.test(copied)
+    && /^\s+- id: deepseek-flash\s*$/m.test(copied)
+    && /^\s+contextWindow: 128000\s*$/m.test(copied)
+    && /^\s+maxTokens: 8192\s*$/m.test(copied),
+  'root llm-pi-ai override → provider eterna → deepseek-flash')
 
 // 冒烟工作区（任务落盘面，与 home 分离）。
 const ws = mkdtempSync(join(tmpdir(), 'eterna-embed-smoke-'))

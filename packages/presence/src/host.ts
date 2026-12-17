@@ -18,7 +18,7 @@
  * 是让「换个宿主版本仍能装载」成立的做法。
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Claim, DeliveryMode, PresenceMessage, PresenceRole } from './types.ts'
+import type { Claim, DeliveryMode, PresenceMessage, PresenceMessageSource, PresenceRole } from './types.ts'
 
 /** 宿主 Agent 的最小可投递面(只认真正用到的方法)。 */
 export interface HostAgent {
@@ -205,22 +205,43 @@ export function agentMessage(input: {
   readonly fromSessionId: string
   readonly fromRole: PresenceRole
   readonly text: string
+  /** 前缀形态(缺省 legacy;来源字段在两种形态下都是官方 agent-message 形状)。 */
+  readonly messageSource?: PresenceMessageSource
+  /** 官方前缀里的发送方显示名;缺省 fromSessionId(不编造模型侧花名)。 */
+  readonly senderName?: string
 }): unknown {
+  const source = {
+    // 与上游 dsh-subagent 的 AgentMessageSource 同形:kind='agent-message',
+    // form='relay',senderSessionId。客户端已渲染 relay 行(非本包自造形态)。
+    kind: 'agent-message',
+    form: 'relay',
+    senderSessionId: input.fromSessionId,
+  }
+  if (input.messageSource === 'official-prefix') {
+    // 对齐 upstream createAgentMessage(rc.2 continuation-messages.ts:64):
+    // 首个 text 块为 `Agent <senderName> sent a message: `,正文在后续块里。
+    const senderName = input.senderName === undefined || input.senderName === ''
+      ? input.fromSessionId
+      : input.senderName
+    return {
+      id: input.id,
+      role: 'user',
+      content: [
+        { type: 'text', text: `Agent ${senderName} sent a message: ` },
+        { type: 'text', text: input.text },
+      ],
+      source,
+    }
+  }
   const who = input.fromRole === 'main' ? '另一个主会话' : '一个子会话'
-  // 前缀里带发送方 id 与消息 id,让接收方能用 `presence_reply` 精确回信——
-  // 上游 send_message 同样把 sender 写进正文("Agent <name> sent a message:")。
+  // legacy 前缀里带发送方 id 与消息 id,让接收方能用 `presence_reply` 精确回信——
+  // 上游 send_message 同样把 sender 写进正文("Agent <name> sent a message:").
   const prefix = `[会话协作] ${who}(${input.fromSessionId})发来消息(#${input.id}):`
   return {
     id: input.id,
     role: 'user',
     content: [{ type: 'text', text: `${prefix}\n${input.text}` }],
-    source: {
-      // 与上游 dsh-subagent 的 AgentMessageSource 同形:kind='agent-message',
-      // form='relay',senderSessionId。客户端已渲染 relay 行(非本包自造形态)。
-      kind: 'agent-message',
-      form: 'relay',
-      senderSessionId: input.fromSessionId,
-    },
+    source,
   }
 }
 

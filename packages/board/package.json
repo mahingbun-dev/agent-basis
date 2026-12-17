@@ -36,10 +36,10 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@types/react": "catalog:",
-    "@types/react-dom": "18.3.7",
+    "@types/react-dom": "catalog:",
     "esbuild": "catalog:",
     "react": "catalog:",
-    "react-dom": "18.3.1",
+    "react-dom": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

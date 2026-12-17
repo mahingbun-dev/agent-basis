@@ -21,7 +21,7 @@ import {
   type ChipsConfig, type ChipsSaveOutcome,
 } from './chips-store.ts'
 import {
-  buildSnapshot, buildSnapshotForIdentity, knowledgeSnapshotForAccount, normalizeSessionId,
+  buildSnapshotAsync, buildSnapshotForIdentityAsync, knowledgeSnapshotForAccount, normalizeSessionId,
   unavailableMemorySnapshot, type BuildSnapshotScope,
 } from './snapshot.ts'
 import type { EternaPanelSnapshot, KnowledgeSnapshot, MemoryReviewRecordView } from './types.ts'
@@ -147,8 +147,11 @@ export class EternaPanelGateway extends TypertRemoteService {
    * /本地部署)或路由面缺席 → undefined(调用方回落全局 service/路径)。
    */
   private accountContext(): { account: string; memory: MemoryServiceLike; dbPath: string } | undefined {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return undefined
     const accounts = this.ctx.get(ETERNA_MEMORY_ACCOUNTS_SERVICE_ID) as AccountsFaceLike | undefined
     if (accounts === undefined) return undefined
@@ -166,8 +169,11 @@ export class EternaPanelGateway extends TypertRemoteService {
    * (两面同由 glue provide;缺席时 account=undefined,调用方 fail-closed)。
    */
   private callerContext(): CallerContext {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') {
       return { kind: 'owner' }
     }
@@ -209,7 +215,7 @@ export class EternaPanelGateway extends TypertRemoteService {
    * 知识库=本人分库(知识库账号面)、会话历史=仅本人会话(access 归属账本);
    * admin 与 owner/本地流 → 全局视角(现行为不变)。
    */
-  snapshot(): Promise<EternaPanelSnapshot> {
+  async snapshot(): Promise<EternaPanelSnapshot> {
     const accountCtx = this.accountContext()
     const caller = this.callerContext()
     // 普通账号(非 admin eterna-user):记忆=本人库(账号库不可解析 → fail-closed
@@ -221,7 +227,7 @@ export class EternaPanelGateway extends TypertRemoteService {
         sessionFilter: this.ownedSessionFilter(caller.userId),
       }
       : {}
-    return Promise.resolve(buildSnapshot(this.ctx, undefined, undefined, accountCtx?.dbPath, scope))
+    return buildSnapshotAsync(this.ctx, undefined, undefined, accountCtx?.dbPath, scope)
   }
 
   /**
@@ -367,8 +373,11 @@ export class EternaPanelGateway extends TypertRemoteService {
 
   /** 管理面放行判定(compaction admin-plugin adminAllowed 同款;eterna-user 流通道须 admin)。 */
   private adminAllowed(): boolean {
-    const invocation = (this.ctx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.ctx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return true
     const reflect = this.ctx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }
     const store = reflect.reflect?.get('eternaAccessStore', false) as AccessStoreView | undefined
@@ -406,7 +415,7 @@ applyRemoteMarker(EternaPanelGateway.prototype, 'reviewForAccount', 'reviewForAc
 applyRemoteMarker(EternaPanelGateway.prototype, 'trackCorrection', 'trackCorrection')
 
 export type { EternaPanelSnapshot, MemoryReviewRecordView } from './types.ts'
-export { buildSnapshot } from './snapshot.ts'
+export { buildSnapshot, buildSnapshotAsync, buildSnapshotForIdentityAsync } from './snapshot.ts'
 export { GUIDE_PROMPTS } from './prompts.ts'
 export type { GuidePrompt } from './prompts.ts'
 
@@ -416,7 +425,8 @@ export default {
   apply(ctx: Context): () => void {
     const gateway = new EternaPanelGateway(ctx)
     // 账号路由面(2026-11-17):access 守卫拦截 /api/eternaPanel/snapshot 后按
-    // cookie 身份组装——admin 全局,普通账号本人记忆/知识库/会话。
+    // cookie 身份组装——admin 全局,普通账号本人记忆/知识库/会话。WP2.7:改为
+    // 异步官方 sessionQuery 数据源(access 守卫 await)。
     const disposeProvide = (ctx as unknown as {
       provide?: (name: string, value: unknown) => () => void
     }).provide?.(ETERNA_PANEL_ACCOUNTS_SERVICE_ID, {
@@ -424,7 +434,7 @@ export default {
         readonly account: string
         readonly admin: boolean
         readonly ownedSessionIds: readonly string[]
-      }): EternaPanelSnapshot => buildSnapshotForIdentity(ctx, identity),
+      }): Promise<EternaPanelSnapshot> => buildSnapshotForIdentityAsync(ctx, identity),
     })
     return () => {
       disposeProvide?.()

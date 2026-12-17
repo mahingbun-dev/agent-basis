@@ -2,7 +2,7 @@
  * 模型面四工具:knowledge_search / knowledge_read / knowledge_status / knowledge_propose(设计文档 11 §1/§2.1)。
  *
  * 形态:本地 KnowledgeToolSpec(纯 JSON in/out,框架无关,可直接单测)+ toDshToolDefinition 适配为
- * DSH 官方 ToolDefinition(seam 类型来自已发布 @deepseek-ai/dsh-tools 0.2.2-alpha.2,编译期钉住;
+ * DSH 官方 ToolDefinition(seam 类型来自已发布 @deepseek-ai/dsh-tools 0.3.0-rc.2,编译期钉住;
  * 注册形 ctx.tools.register(def) 见 tests/types.seam-pin.ts)。
  *
  * 出口规范:每条命中附统一引用 citation([《标题》](source_uri)(更新于…;状态))——过期信息在出口处自带警示。

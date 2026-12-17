@@ -1,6 +1,13 @@
 /**
  * @eterna/cache-guard —— L1 缓存守护插件(KV-cache 前缀稳定守护 + 命中率指标输出)。
  *
+ * ★冻结状态(D8/WP2.11,2026-12-16):本包已按 D8「先冻结不删」冻结——保留源码/测试与
+ * pnpm-lock.yaml importer(不删包、不删依赖),但未挂载到任何 profile/glue 组合、全仓无
+ * 运行时消费方;不纳入上游升级门禁工作量(升版时不承诺为其适配新 seam,升级门禁
+ * `pnpm run verify:upgrade-gate` 排除本包)。冻结期间仅在另行拍板后才可重新启用或退役;
+ * 本 WP 不改变任何导出与运行时行为。详见 packages/cache-guard/README.md 与
+ * docs/design/64-上游DSH-0.3.0-rc2迁移开发计划.md §8 WP2.11。
+ *
  * 承载依据:设计文档 12 §1.5「KV-cache 前缀稳定守护 → B 插件(cache-guard)」与
  * §6.4「缓存命中率报表(与 1.5 合并实现)」;设计 08 §3 插件 9
  * 「前缀稳定性守护(启动/运行时告警破坏 KV-cache 的行为)+ 命中率采集,

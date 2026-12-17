@@ -21,6 +21,7 @@
  *    由 access 的守卫路由(`/api/imagegen/state|updateConfig|discover`)调用
  *    ——路由面独占仍归 access(多租户铁律;本包不注册任何 HTTP 路由)。
  */
+import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
@@ -559,7 +560,7 @@ export function defineImageGenPlugin(config: ImageGenPluginConfig = {}) {
             // /v1/models 只认 Bearer GET(2026-11-30 实测);FetchLike 是 POST-only 结构面,
             // 故发现动作直用全局 fetch(与生成路径共用同一个网关 key)。
             const response = await globalThis.fetch(`${baseURL.replace(/\/+$/, '')}/v1/models`, {
-              headers: { Authorization: `Bearer ${key}` },
+              headers: { ...attributionHeaders(), Authorization: `Bearer ${key}` },
             })
             if (!response.ok) return { ok: false as const, message: `网关模型目录 HTTP ${response.status}` }
             const payload: unknown = await response.json()

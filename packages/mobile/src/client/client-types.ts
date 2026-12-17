@@ -39,6 +39,28 @@ export interface MobileClientContext {
   readonly locale: LocaleFace
   readonly layout?: LayoutFace
   readonly sidebarRight?: SidebarRightFace
+  /** 官方 ui-responsive 服务(无公开成员;inject 位用于等待 `useMediaQuery`/`useMobile` 发布)。 */
+  readonly uiResponsive?: unknown
+}
+
+/**
+ * 官方 `@deepseek-ai/dsh-client-ui-responsive` 提交的根标准 props(结构子集):
+ * 组件经 Slot renderer 自动收到,不需要也不应自行从包导入。
+ */
+export interface ResponsiveHooksFace {
+  readonly useMediaQuery?: (query: string) => boolean
+  readonly useMobile?: () => boolean
+}
+
+/** 官方 ui-renderer 提交的视口标准 prop(结构子集;`--et-frame-width` 来源)。 */
+export interface ViewportHookFace {
+  readonly useDocumentViewport?: () => { readonly width: number; readonly height: number }
+}
+
+/** 底部导航组件收到的 props(标准 props + 本包 inject face)。 */
+export interface MobileNavProps extends ResponsiveHooksFace, ViewportHookFace {
+  readonly t?: MobileNavInjected['t']
+  readonly actions?: MobileNavInjected['actions']
 }
 
 /** 注入给底部导航组件的 face(经 slots.register 的 inject 回调发放)。 */

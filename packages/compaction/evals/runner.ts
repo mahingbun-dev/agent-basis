@@ -14,9 +14,9 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { compactSurfaceRegion } from '../src/basic/region.ts'
-import { frameSummary, summaryToText } from '../src/basic/summarizer.ts'
-import type { SummarizationInput, SummaryResult } from '../src/basic/summarizer.ts'
+import { compactSurfaceRegion } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { frameSummary, summaryToText, validateSummaryStructure } from '../src/engine/summarizer.ts'
+import type { SummarizationInput, SummaryResult } from '../src/engine/summarizer.ts'
 import type { SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { validateFacts } from './facts.ts'
@@ -122,7 +122,11 @@ export async function runGoldenCase(
     meter,
     summarize: async (input: SummarizationInput, runAgent: Agent, signal?: AbortSignal): Promise<SummaryResult> => {
       summaryCalls += 1
-      return summarize(input, runAgent, signal)
+      const result = await summarize(input, runAgent, signal)
+      // Product C3 structural validation lives in the engine adapter's summarize
+      // hook; the eval runner mirrors that seam around the injected summarizer.
+      validateSummaryStructure(summaryToText(result.summary))
+      return result
     },
     recover: (error: unknown): boolean => {
       if (retryErrors.length < retries) {

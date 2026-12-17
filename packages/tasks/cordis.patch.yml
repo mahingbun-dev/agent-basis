@@ -14,17 +14,19 @@
 #   tests/preset.spec.ts);
 # - isolate 三键 compaction/toolResultPruner/staleToolResultPruner(28 号 §3;本仓
 #   stale 层为 fork 增件,上游 SA 只有 compaction/toolResultPruner 两键);
-# - 上游 `@deepseek-ai/dsh-compaction-basic` 不挂载(28 号 §3;B6:生产已替换、上游从未
-#   挂载)——本文件压缩组全部行 name 解析 '@eterna/compaction/*',preset.spec 断言
-#   无 '@deepseek-ai/dsh-compaction' 引用;
-# - 契约版本钉住(28 号 §4-1):basic-plugin 实现的是 @deepseek-ai/dsh 0.2.2-rc.1 的
-#   compaction 契约,DSH pre-stable 期契约可能变 → 纳入 docs/design/upgrade-gate.md
-#   门禁清单(28 号 §4-1 原文)。
+# - WP2.1 官方组合:compaction-basic 行 name = '@eterna/compaction/engine-plugin'
+#   (薄适配层 extends 官方 BasicCompactionEngine,负责 C2/C3/C7/C11 + admin 文件桥),
+#   command-compact/tool-result-pruner 行直接用官方 @deepseek-ai/dsh-command-compact 与
+#   @deepseek-ai/dsh-compaction-tool-result-pruner,不再挂载 fork 副本;官方
+#   dsh-compaction-basic 不另挂独立行(避免重复 compaction service),preset.spec 断言;
+# - 契约版本钉住(28 号 §4-1):engine-plugin 继承 @deepseek-ai/dsh 0.3.0-rc.2 官方
+#   compaction 契约(CompactionEngine/src 深导出),DSH pre-stable 期契约可能变 →
+#   纳入 docs/design/upgrade-gate.md 门禁清单。
 #
 # C5 摘要分档(24a 拍板记录·C5;28 号 §4-4;33 号 G2-A17):orchestrator 的
 # compaction-basic 行落 `summarizationProvider`/`summarizationModel` 分档配置键对。
 # 当前值 = 空串对(22a §4 拍板 Q1 结论 A:「维持会话模型,summarizationProvider/Model
-# 不落值」——空 = 会话模型;basic/config.ts 校验二者必须成对置空或成对置值);
+# 不落值」——空 = 会话模型;官方 config 校验二者必须成对置空或成对置值);
 # 「主 Session 用 22a 最优档」的具体档名与成本口径见 35 号 §12-9 开放问题(分档键暂留
 # 占位,拍板后回填),分档配置改动必全量重跑压缩 golden:`node
 # packages/compaction/scripts/run-golden.mjs --judge`(G2-A17,报告入库留档)。
@@ -91,6 +93,8 @@
                 disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -143,19 +147,19 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 # 沿用上游默认参(thresholdRatio 0.8 / retainRatio 0.16 / 重试 1),
                 # config 留空便于按部署调参(28 号 §2.2;eterna-web profile 同款注)。
                 # worker 不落摘要分档键(28 号 §9 配置面表:分档键落位在 orchestrator 组)。
                 config: {}
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；
               # 与 command-compact 同进退(preset.spec COMPACTION_ROW_ORDER 同步)。
               - id: command-clear
                 name: '@eterna/compaction/clear-plugin'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096
@@ -191,6 +195,7 @@
             config:
               write: false
               edit: false
+              applyPatch: false
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
@@ -211,10 +216,10 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 # ★C5 摘要分档键(33 号 G2-A17;24a C5;28 号 §4-4):空串对 = 会话模型
                 # (22a §4 拍板 Q1 结论 A「维持会话模型,summarizationProvider/Model 不落值」;
-                # 二者必须成对置空或成对置值,basic/config.ts validateSummarizationPair)。
+                # 二者必须成对置空或成对置值,官方 config 校验成对声明)。
                 # 具体档名与成本口径 = 35 号 §12-9 开放问题(分档键暂留占位,拍板后回填);
                 # 分档配置改动必全量重跑压缩 golden(G2-A17:run-golden.mjs --judge)。
                 # ★53 号 D2 orchestrator 特化参数(53 号 §3-D2/§4-P2):thresholdRatio
@@ -240,13 +245,13 @@
                   thresholdRatio: 0.7
                   attachments: true
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               # /clear 清空当前会话上下文(surface replace 全清，2026-11-23)；
               # 与 command-compact 同进退(preset.spec COMPACTION_ROW_ORDER 同步)。
               - id: command-clear
                 name: '@eterna/compaction/clear-plugin'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096
@@ -280,6 +285,7 @@
             config:
               write: false
               edit: false
+              applyPatch: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -305,16 +311,16 @@
                   minSavingsTokens: 4096
                   thresholdRatio: 0.7
               - id: compaction-basic
-                name: '@eterna/compaction/basic-plugin'
+                name: '@eterna/compaction/engine-plugin'
                 config:
                   summarizationProvider: ''
                   summarizationModel: ''
               - id: command-compact
-                name: '@eterna/compaction/command-plugin'
+                name: '@deepseek-ai/dsh-command-compact'
               - id: command-clear
                 name: '@eterna/compaction/clear-plugin'
               - id: tool-result-pruner
-                name: '@eterna/compaction/pruner-plugin'
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
                   thresholdChars: 8192
                   headChars: 4096

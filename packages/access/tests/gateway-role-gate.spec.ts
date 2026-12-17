@@ -173,6 +173,28 @@ describe('P2-T1.7a:网关配置角色门(实例 wrap)', () => {
       .toContain('mcp-manager')
   })
 
+
+  it('WP3.1 rc.2 双形态与调用点身份:peer.principal + 调用点 this.ctx.invocation 只在接收者上下文也能拦截', () => {
+    settingsController.ctx = {}
+    const receiver = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId } } } } }
+    const adminReceiver = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: adminId } } } } }
+    for (const method of ['mutate', 'update', 'replace']) {
+      expect(() => (settingsController[method] as (...a: unknown[]) => unknown).call(receiver, 'llm-pi-ai', [], 1)).toThrow('模型网关配置仅管理员可修改')
+      expect(() => (settingsController[method] as (...a: unknown[]) => unknown).call(receiver, 'mcp-manager', [], 1)).toThrow('仅管理员可修改')
+      const ok = (settingsController[method] as (...a: unknown[]) => unknown).call(adminReceiver, 'llm-pi-ai', [], 1) as { revision: number }
+      expect(ok.revision).toBeGreaterThan(0)
+    }
+    expect(settingsCalls).toHaveLength(3)
+    // describe:调用点 receiver 非 admin → 过滤;admin → 全量;实例 ctx 无 invocation 不误判
+    const filtered = settingsController.describe.call(receiver) as { namespaces: Array<{ ns: string }> }
+    expect(filtered.namespaces.map(n => n.ns)).toEqual(['llm-pi-ai', 'permission'])
+    const all = settingsController.describe.call(adminReceiver) as { namespaces: Array<{ ns: string }> }
+    expect(all.namespaces.map(n => n.ns)).toEqual(['llm-pi-ai', 'mcp-manager', 'permission'])
+    // 旧形态 peer 挂在实例 ctx 也生效(非 peer.principal 旧 principal 形式回归仍由既有用例覆盖)
+    settingsController.ctx = { invocation: { peer: { principal: { kind: 'eterna-user', userId } } } } as never
+    expect(() => settingsController.mutate('llm-pi-ai', [], 1)).toThrow('模型网关配置仅管理员可修改')
+  })
+
   it('B14:describe 形状漂移(上游改字段)→ 非 admin fail-closed 空清单,不原样透出', () => {
     describeValue = { writable: true, hasDocument: true, namespaces: 'drifted' }
     settingsController.ctx = { invocation: { principal: { kind: 'eterna-user', userId } } }
@@ -317,6 +339,44 @@ describe('P2-T1.7a:守卫 fetch 路由层(HTTP cookie 判角色)', () => {
     const denied = auditEvents.filter(e => e.detail?.action === 'gateway.settings.denied')
     expect(denied).toHaveLength(3)
     for (const event of denied) expect(event.detail).toMatchObject({ ns: 'mcp-manager' })
+  })
+
+  it('WP3.1:默认预设设置面 HTTP 守卫:指他人个人预设 → tenant/denied + 审计 + 零直调;本人/admin 自身放行', async () => {
+    const writeWith = async (account: 'root' | 'alice', value: string) => {
+      const uid = account === 'root' ? adminId : userId
+      const handler = routes.get('/api/settings/mutate')!
+      const response = await handler.fetch(new Request('http://app.local/api/settings/mutate', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: `eterna_session=${session.issue({ userId: uid, passwordVersion: store.getUserById(uid)?.passwordVersion ?? 1 })}`,
+        },
+        body: JSON.stringify({
+          type: 'client-request', rpcId: 'pd1', method: 'settings/mutate',
+          payload: { args: { request: { ns: 'agent-preset-registry', ops: [{ op: 'set', path: ['defaultPreset'], value }], expectedRevision: 7 } } },
+        }),
+      }))
+      return JSON.parse(await response.text()) as Record<string, unknown>
+    }
+    const foreign = await writeWith('alice', `user:${userId + 1}:hijack`)
+    expect((foreign.result as { error?: { code?: string; message?: string } }).error).toMatchObject({
+      code: 'tenant/denied',
+      message: '默认预设不能指向其他用户的个人预设',
+    })
+    expect(settingsCalls).toHaveLength(0)
+    expect(auditEvents.some(e => e.detail?.action === 'gateway.preset-default.denied' && e.account === 'alice')).toBe(true)
+
+    // admin 也不能把全局默认预设指向他人个人预设(全局默认跨用户泄漏面)
+    const foreignAdmin = await writeWith('root', `user:${userId}:hijack`)
+    expect((foreignAdmin.result as { error?: { code?: string } }).error).toMatchObject({ code: 'tenant/denied' })
+    expect(settingsCalls).toHaveLength(0)
+
+    // 本人个人预设/admin 自身个人预设放行
+    const own = await writeWith('alice', `user:${userId}:mine`)
+    expect((own.result as { ok?: boolean }).ok).toBe(true)
+    const adminOwn = await writeWith('root', `user:${adminId}:mine`)
+    expect((adminOwn.result as { ok?: boolean }).ok).toBe(true)
+    expect(settingsCalls).toHaveLength(2)
   })
 
   it('B14:admin 写 mcp-manager → 代理直调(三路);普通用户仍可写其他 ns', async () => {
@@ -583,7 +643,7 @@ describe('WS-C 待人项可见性三档(M-4 M3 段,G2-C3/G2-C5)', () => {
   /** 经捕获的答者登记一条待人审批(真桥 #pending;返回 JSON 特征字段 id)。 */
   function seedApproval(sessionId: string): string {
     const promise = approvalListener?.(
-      { toolName: 'working_directory', callId: `call-${sessionId}`, reason: '治理策略要求人工确认', agent: { session: { id: sessionId } } },
+      { toolName: 'bash', callId: `call-${sessionId}`, reason: '治理策略要求人工确认', agent: { session: { id: sessionId } } },
       () => 'unavailable',
     ) as Promise<unknown>
     expect(promise).toBeInstanceOf(Promise)

@@ -5,7 +5,7 @@
  * - R0 只读 / R1 可逆写 / R2 需确认 / R3 高危。
  *
  * 官方类型(user-questions / user-approval / permission-presets / sandbox)直接以
- * `import type` 从已发布 0.2.2-alpha.2 依赖引入(与 deepseek-harness 同版),不在本文件重复;
+ * `import type` 从已发布 0.3.0-rc.2 依赖引入(与 deepseek-harness 同版),不在本文件重复;
  * 本文件只放官方包没有、而本包需要的最小结构(ToolCallLike)与纯助手。
  * 编译期钉住见 tests/types.seam-pin.ts。
  */

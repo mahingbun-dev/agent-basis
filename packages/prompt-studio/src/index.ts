@@ -100,7 +100,11 @@ import { COMPOSED_NOTE, EFFECTIVE_NOTE, RUNTIME_ENTRY_NOTE, SNAPSHOT_VIEW_NOTE, 
 import {
   SESSION_CREATED_TRIGGER, SessionSnapshotStore, SNAPSHOT_UNIT_DESCRIPTOR, captureSessionSnapshotEntries,
 } from './session-snapshot.ts'
-import { TRACE_SESSION_LIMIT_DEFAULT, listTraceSessions, readSessionTrace } from './trace.ts'
+import {
+  TRACE_SESSION_LIMIT_DEFAULT, listTraceSessions, listTraceSessionsFromOfficial,
+  readSessionTrace, readSessionTraceFromOfficial,
+} from './trace.ts'
+import { resolveSessionSource } from './session-source.ts'
 import type {
   AiKeySource, AiPolishInput, AiPolishResult, AiProposalInput, AiProposalOrigin, AiProposalResult,
   PersonaState,
@@ -109,7 +113,7 @@ import type {
   PromptExportInput, PromptExportPack, PromptExportResult, PromptGetEntryResult, PromptGetInput,
   PromptGetResult, PromptImportInput, PromptImportResult, PromptRollbackInput, PromptRollbackResult,
   PromptSaveInput, PromptSaveResult, ProfileContextLike, SessionSnapshotInput, SessionSnapshotRecord,
-  SessionSnapshotResult, StudioContextLike, TraceInput, TraceReport,
+  SessionSnapshotResult, SessionTrace, StudioContextLike, TraceInput, TraceReport, TraceSessionCard,
   VersionsInput, VersionsResult, WriteApprovalView, WriteKind, WriteStatus,
 } from './types.ts'
 import type { PromptVersionRecord, VersionOverview } from './types.ts'
@@ -154,10 +158,44 @@ export const ENDPOINTS = {
 /** json backend 在 storage hub 上的生命周期服务键(官方 storageBackendServiceKey)。 */
 export const STORAGE_JSON_BACKEND_KEY = storageBackendServiceKey('json')
 
+/**
+ * 写回通道开关(WP2.9/D9):
+ * - `config-editor`(缺省):T2.1 官方 seam 写回(热生效、整行 config 持久化);
+ * - `legacy`:强制走 entry-patch 直写兜底(审计 channel=entry-patch + channelNote),
+ *   用于排障/回退官方 seam 通道;环境变量 `ETERNA_PROMPT_STUDIO_WRITEBACK` 优先于行配置。
+ */
+export type PromptStudioWriteback = 'legacy' | 'config-editor'
+
+export const PROMPT_STUDIO_WRITEBACK_ENV = 'ETERNA_PROMPT_STUDIO_WRITEBACK'
+
+function parseWriteback(raw: unknown, origin: string): PromptStudioWriteback | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') throw new Error(`promptStudio.writeback 配置非法(${origin}):仅支持 legacy|config-editor`)
+  const value = raw.trim().toLowerCase()
+  if (value === '') return undefined
+  if (value === 'legacy' || value === 'config-editor') return value
+  throw new Error(`promptStudio.writeback 配置非法(${origin}=${JSON.stringify(raw)}):仅支持 legacy|config-editor`)
+}
+
+/** 解析写回开关:环境变量优先于行配置;缺省 config-editor(保留 T2.1 官方 seam 写回)。 */
+export function resolveWriteback(
+  configured?: PromptStudioWriteback,
+  env: string | undefined = process.env[PROMPT_STUDIO_WRITEBACK_ENV],
+): PromptStudioWriteback {
+  return parseWriteback(env, PROMPT_STUDIO_WRITEBACK_ENV)
+    ?? parseWriteback(configured, 'promptStudio.writeback')
+    ?? 'config-editor'
+}
+
 /** 插件配置(bundle 行 config 可覆写;全部可省)。 */
 export interface PromptStudioPluginConfig {
   /** profile patch 层路径(默认 profileContext.patchPath)。 */
   readonly patchPath?: string
+  /**
+   * 写回通道(缺省 config-editor=官方 configEditor seam;legacy=强制 entry-patch 直写)。
+   * 环境变量 `ETERNA_PROMPT_STUDIO_WRITEBACK` 优先;非法值 fail-closed 抛错。
+   */
+  readonly writeback?: PromptStudioWriteback
   /** 会话日志根(默认 <DSH_HOME>/sessions)。 */
   readonly sessionsRoot?: string
   /** 兜底审计文件(默认 <DSH_HOME>/eterna-prompt-studio/audit.jsonl)。 */
@@ -335,6 +373,8 @@ export class LoopPromptGateway extends TypertRemoteService {
   /** 宿主上下文(T2.1:configEditor 服务经 cordis get 机会解析,公开字段=网关 shadow 约束)。 */
   readonly studioCtx: StudioContextLike
   readonly config: PromptStudioPluginConfig
+  /** 解析后的写回通道(部署级;环境变量优先;缺省 config-editor)。 */
+  readonly writeback: PromptStudioWriteback
   readonly audit: StudioAudit
   readonly gate: ApprovalGate
   readonly patch: PersonaPatchFile
@@ -426,11 +466,14 @@ export class LoopPromptGateway extends TypertRemoteService {
   aiReviewMaxOutputTokens = 2048
 
   constructor(ctx: StudioContextLike, config: PromptStudioPluginConfig = {}) {
+    // WP2.9/D9:构造前先解析写回开关(非法值 fail-closed,避免注册半初始化服务)。
+    const writeback = resolveWriteback(config.writeback)
     // Service 边界单点断言(基类构造器 protected,无法提取其参数类型):运行时传入的
     // 就是宿主真实 Context,本包业务面只消费 StudioContextLike 结构面(types.ts 注)。
     super(ctx as never, LOOP_PROMPT_SERVICE_ID)
     this.studioCtx = ctx
     this.config = config
+    this.writeback = writeback
     this.profileContext = ctx.get('profileContext') as ProfileContextLike | undefined
     const home = this.profileContext?.home ?? process.env.DSH_HOME ?? ''
     this.sessionsRoot = config.sessionsRoot ?? (home !== '' ? join(home, 'sessions') : '')
@@ -502,8 +545,11 @@ export class LoopPromptGateway extends TypertRemoteService {
    * fail-closed 拒绝(角色不可判定≠放行)。
    */
   adminAllowed(): boolean {
-    const invocation = (this.studioCtx as { invocation?: { principal?: { kind?: string; userId?: number } } } | undefined)?.invocation
-    const principal = invocation?.principal
+    // WP3.1:调用身份双形态——rc.2/rc.5 GatewayInvocation 身份在 peer.principal。
+    const invocation = (this.studioCtx as {
+      invocation?: { principal?: { kind?: string; userId?: number }; peer?: { principal?: { kind?: string; userId?: number } } }
+    } | undefined)?.invocation
+    const principal = invocation?.peer?.principal ?? invocation?.principal
     if (principal === undefined || principal.kind !== 'eterna-user' || typeof principal.userId !== 'number') return true
     const reflect = this.studioCtx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }
     const store = reflect.reflect?.get('eternaAccessStore', false) as { getUserById(id: number): { role?: string } | undefined } | undefined
@@ -530,6 +576,9 @@ export class LoopPromptGateway extends TypertRemoteService {
    * 解析异常。
    */
   resolveConfigEditorChannel(entry: PromptRegistryEntry, writePath: string): ConfigEditorChannelResolution {
+    if (this.writeback === 'legacy') {
+      return { fallback: 'promptStudio.writeback=legacy(部署配置强制 legacy 直写,跳过 configEditor 通道)' }
+    }
     const yaml = entry.yaml
     if (yaml === undefined) {
       return { fallback: '条目为整文件条目(persona.md 等),不在 profile patch,configEditor 不可达' }
@@ -1427,13 +1476,34 @@ export class LoopPromptGateway extends TypertRemoteService {
     }
   }
 
+  /**
+   * WP2.7 轨迹数据源选择:官方 ctx.sessionQuery 优先;服务缺席或显式
+   * ETERNA_SESSION_SOURCE=legacy 回退旧盘面日志直读(同口径投影)。
+   */
+  private async listRecentTraceSessions(limit: number): Promise<readonly TraceSessionCard[]> {
+    const source = resolveSessionSource(this.studioCtx)
+    if (source.mode === 'official' && source.query !== undefined) {
+      return listTraceSessionsFromOfficial(source.query, limit)
+    }
+    return listTraceSessions(this.sessionsRoot, limit)
+  }
+
+  private async readTraceSession(sessionId: string): Promise<SessionTrace | null> {
+    const source = resolveSessionSource(this.studioCtx)
+    if (source.mode === 'official' && source.query !== undefined) {
+      return readSessionTraceFromOfficial(source.query, sessionId)
+    }
+    return readSessionTrace(this.sessionsRoot, sessionId)
+  }
+
   /** 面板快照(端点 loopPrompt/snapshot;纯 JSON,无参数)。 */
   async snapshot(): Promise<LoopPromptSnapshot> {
     this.requireAdmin()
     const persona = this.readDefaultPersonaState()
     const pending = this.gate.peek()
     // 最近会话清单一次投影:sessions 数 = 清单长度,清单整体随 trace.recent 下发(T7.4)。
-    const traceRecent = listTraceSessions(this.sessionsRoot, TRACE_SESSION_LIMIT_DEFAULT)
+    // WP2.7:官方 sessionQuery 优先(服务缺席/legacy 回退盘面直读)。
+    const traceRecent = await this.listRecentTraceSessions(TRACE_SESSION_LIMIT_DEFAULT)
     // 版本库一次全量读(评审 2026-11-11:顶层概览 + 全部条目链概览(M-M1 T5 后 15 条)共用同一份
     // 记录,避免每次快照 ~16 次全表 loadAll——版本库只增不删,长期使用后全扫代价线性涨)。
     await this.ensureEntrySeeds()
@@ -1461,26 +1531,26 @@ export class LoopPromptGateway extends TypertRemoteService {
   }
 
   /** 循环轨迹(端点 loopPrompt/trace):无 sessionId → 最近会话列表;有 → 轮次树。投影=T7.4 管线(trace.ts)。 */
-  trace(input: TraceInput): Promise<TraceReport> {
+  async trace(input: TraceInput): Promise<TraceReport> {
     this.requireAdmin()
     const sessionId = input.sessionId
     if (sessionId !== undefined && sessionId !== '') {
-      const selected = readSessionTrace(this.sessionsRoot, sessionId)
-      return Promise.resolve({
+      const selected = await this.readTraceSession(sessionId)
+      return {
         generatedAt: new Date().toISOString(),
         sessionsRoot: this.sessionsRoot,
         pipeline: 'v0-disk-log',
         sessions: [],
         selected,
-      })
+      }
     }
-    return Promise.resolve({
+    return {
       generatedAt: new Date().toISOString(),
       sessionsRoot: this.sessionsRoot,
       pipeline: 'v0-disk-log',
-      sessions: listTraceSessions(this.sessionsRoot, input.limit ?? TRACE_SESSION_LIMIT_DEFAULT),
+      sessions: await this.listRecentTraceSessions(input.limit ?? TRACE_SESSION_LIMIT_DEFAULT),
       selected: null,
-    })
+    }
   }
 
   /**
@@ -2078,8 +2148,10 @@ export type {
 export function definePromptStudioPlugin(config: PromptStudioPluginConfig = {}) {
   return {
     name: 'eterna-prompt-studio',
-    apply(ctx: StudioContextLike): () => void {
-      const gateway = new LoopPromptGateway(ctx, config)
+    apply(ctx: StudioContextLike, rowConfig?: PromptStudioPluginConfig): () => void {
+      // 行配置(rc.2 插件 apply 第二参)覆写工厂缺省;env 在 resolveWriteback 内再优先。
+      const effective: PromptStudioPluginConfig = { ...config, ...(rowConfig ?? {}) }
+      const gateway = new LoopPromptGateway(ctx, effective)
       // T2.6 登记制读取面:provide promptRegistry 服务(memory/glue 的运行时 section
       // 经 ctx.get 机会读取;本插件未挂载/服务缺席时消费侧回落各自内置文本,不炸宿主)。
       const disposeProvide = ctx.provide(PROMPT_REGISTRY_SERVICE_ID, gateway.promptRegistryFace)

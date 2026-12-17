@@ -40,7 +40,7 @@ L1 受控自进化引擎(T10;设计文档 09《RSI 自进化机制设计》/ 10�
 
 ## DSH seam(编译期钉住,tests/types.seam-pin.ts)
 
-模型调用面消费 `ctx.llm`(已发布 `@deepseek-ai/dsh-llm` 0.2.2-alpha.2 类型):
+模型调用面消费 `ctx.llm`(已发布 `@deepseek-ai/dsh-llm` 0.3.0-rc.2 类型):
 `GenerateOptions`(provider/model/messages/system)+ `StreamChunk`(text-delta / finish
 `{kind:'stop'|'tool-calls'|…}`)。DSH 升级破坏 seam 形态时 `verify` 的 tsc 阶段即失败。
 

@@ -1,9 +1,12 @@
 /**
- * T30 chat-import 租户桥(2026-11-20;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6)。
+ * T30 chat-import 租户桥(2026-11-20;47 §2.11/B16 · 50 §3.6/§5.3 · 54 §4.6;
+ * WP1.7 rc.2 /account 显式关闭)。
  *
  * 断言四组事实(全部真实 UserStore/SessionService + 记录器替身):
  * 1. 请求级门:无会话 401、workspaceId 缺失 400、他人/未登记 workspace 403,
  *    拒绝不 next()、不读上传体、审计只含身份/结果(无标题/压缩包内容);
+ *    rc.2 `/api/deepseek-chat-import/account` 全方法显式关闭:未登录 401、
+ *    已登录 403 account-disabled(不 next、不触达上游账号服务);
  * 2. 流式记账:响应体原样透传,最终 outcome 行 `outcome.value.sessionIds`
  *    逐条 recordSession;progress 行/坏行/非 outcome 行不记账;
  * 3. 幂等与防窃取:已记账(含他人所有)的会话一律跳过,绝不改写归属;
@@ -16,6 +19,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import {
+  CHAT_IMPORT_ACCOUNT_PATH,
   CHAT_IMPORT_ARCHIVE_PATH,
   CHAT_IMPORT_MAX_LINE_BYTES,
   chatImportPathnameOf,
@@ -87,7 +91,7 @@ interface FakeRequest extends ChatImportRequest {
   readonly destroyed: number
 }
 
-function fakeRequest(options: { url: string; method?: string; cookie?: string }): FakeRequest {
+function fakeRequest(options: { url: string; method?: string; cookie?: string | undefined }): FakeRequest {
   const request = {
     url: options.url,
     method: options.method ?? 'POST',
@@ -228,6 +232,39 @@ describe('chat-import 租户桥(B16/T30)', () => {
         expect(response.status).toBe(0)
       }
       expect(audits).toHaveLength(0)
+    })
+
+    it('rc.2 /account 路由显式关闭:未登录/旧 cookie 401,已登录任意方法 403 account-disabled,不 next/不读 body', async () => {
+      const gate = gateOf()
+      const stale = cookieOf(aliceId)
+      store.setPassword(aliceId, 'password8', 'password9')
+      for (const cookie of [undefined, 'eterna_session=garbage', stale]) {
+        const request = fakeRequest({ url: CHAT_IMPORT_ACCOUNT_PATH, cookie })
+        const response = new FakeResponse()
+        let nextCalled = false
+        await gate.listener(request, response, async () => { nextCalled = true })
+        expect(nextCalled).toBe(false)
+        expect(response.status).toBe(401)
+        expect(response.text()).toBe('unauthorized')
+        expect(response.headers['cache-control']).toBe('no-store')
+        expect(request.destroyed).toBe(1)
+        expect(lastAudit().detail).toMatchObject({ action: 'denied', reason: 'unauthenticated' })
+      }
+      // 已登录(含 GET/POST):即使未来启用 deepseek-account,本门也先拒,不触达上游 account 路由。
+      const freshAlice = cookieOf(aliceId)
+      for (const method of ['POST', 'GET']) {
+        const request = fakeRequest({ url: CHAT_IMPORT_ACCOUNT_PATH, method, cookie: freshAlice })
+        const response = new FakeResponse()
+        let nextCalled = false
+        await gate.listener(request, response, async () => { nextCalled = true })
+        expect(nextCalled).toBe(false)
+        expect(response.status).toBe(403)
+        expect(response.text()).toBe('account import disabled')
+        expect(response.headers['cache-control']).toBe('no-store')
+        expect(request.destroyed).toBe(1)
+        expect(lastAudit().detail).toEqual({ action: 'denied', reason: 'account-disabled', userId: aliceId })
+      }
+      expect(store.sessionOwner('s-account')).toBeUndefined()
     })
 
     it('query 顺序/额外参数不影响判定(只认 workspaceId)', () => {

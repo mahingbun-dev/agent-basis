@@ -5,9 +5,9 @@
 # verify-eterna-super 断言 active),按「新包落地时登记」入 tier1 参与 TIER001 扫描;
 # 归属值随 D1 改判联动(31 号 §5,如有异议随时改)。
 # tier1 = packages/ 25 + tools/ 3(「tools」是目录分组名不是包,原表误列已除;
-# agent-loop/approval-cli/llm/session/system-prompt 五名在途未落地,按「tier2 允许登记
-# 未落地包」暂列 tier2,各自落地 PR 时按「新包落地时登记」移回 tier1;
-# bundle-core/ 无 package.json 不算包),逐名列出、不用通配——真值源必须显式。
+# 原在途未落地的 agent-loop/approval-cli/llm/session/system-prompt 五名已随 WP0.1
+# 作为 7 个 legacy 包一并删除,不再登记;bundle-core/ 无 package.json 不算包),
+# 逐名列出、不用通配——真值源必须显式。
 # session-eval 登记(2026-11-25):56 号 P0 确定性底座落地(packages/session-eval,
 # insert 行 + dsh.client + 只读服务面),同「新包落地时登记」纪律入 tier1 参与 TIER001 扫描。
 # adviser 登记(2026-11-24):同「新包落地时登记」纪律——54 号(参谋面板)双面包已落地
@@ -24,6 +24,9 @@
 # packages/domain-expert 已落地,入 tier1 参与 TIER001 扫描。
 # imagegen 登记(2026-11-30):多模态生成插件(文生图/视频生成双预设 + opendesign-media
 # 适配器 + 设置分区),packages/imagegen 已落地,入 tier1 参与 TIER001 扫描。
+# cache-guard 冻结(D8/WP2.11,2026-12-16):保留源码不删包/不清 lockfile,继续登记 tier1
+# (包仍存在,TIER001 照常扫描);未挂载/无运行时消费方,不纳入升级门禁,详见
+# packages/cache-guard/README.md 与 docs/design/64 §8 WP2.11。
 tier1:
   # ── packages/ 30 名(2026-11-19 toolkit +1;2026-11-24 adviser +1;2026-11-25 session-eval +1;2026-11-27 presence +1;2026-11-30 board +1 / domain-expert +1 / imagegen +1)──
   - access
@@ -33,7 +36,7 @@ tier1:
   - board
   - brand
   - browser-relay
-  - cache-guard
+  - cache-guard  # frozen(D8/WP2.11,2026-12-16):保留不删,未挂载,不纳入升级门禁
   - channels
   - compaction
   - domain-expert
@@ -46,7 +49,6 @@ tier1:
   - interact
   - knowledge
   - llm-doctor
-  - llm-openai
   - memory
   - observe
   - panel
@@ -63,8 +65,3 @@ tier1:
 tier2:
   - tasks
   - workbench
-  - agent-loop
-  - approval-cli
-  - llm
-  - session
-  - system-prompt

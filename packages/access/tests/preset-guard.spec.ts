@@ -119,6 +119,21 @@ describe('preset guard: resolve / readDocument / select', () => {
     await expect(face.select({ session: { id: 's7' } }, 'user:8:b')).rejects.toMatchObject({ code: 'tenant/denied' })
   })
 
+  it('跨租户/停用错误携带远程错误结构标记(网关透传语义 code,不再折成 gateway/internal)', async () => {
+    const face = faceOf({ kind: 'eterna-user', userId: 7 })
+    installPresetGuard(face, depsOf({ presetUnavailable: id => id === DOMAIN_EXPERT_PRESET_ID }))
+    await expect(face.readDocument('user:8:b')).rejects.toMatchObject({
+      code: 'tenant/denied',
+      isDSHRemoteError: true,
+      details: {},
+    })
+    await expect(face.readDocument(DOMAIN_EXPERT_PRESET_ID)).rejects.toMatchObject({
+      code: 'agent-preset/not-found',
+      isDSHRemoteError: true,
+      details: { agentPreset: DOMAIN_EXPERT_PRESET_ID, available: [] },
+    })
+  })
+
   it('本人预设与产品预设放行', async () => {
     const face = faceOf({ kind: 'eterna-user', userId: 7 })
     installPresetGuard(face, depsOf())
@@ -213,5 +228,38 @@ describe('preset guard: 停用回退(mount 面,存量会话恢复)', () => {
     const vidFallback = await face.mount({ session: { id: 's7' } }, VIDEO_GEN_PRESET_ID) as { id?: string }
     expect(imgFallback.id).toBe('standard')
     expect(vidFallback.id).toBe('standard')
+  })
+})
+
+describe('preset guard: rc.2 身份面(peer.principal + 调用点 this.ctx.invocation)', () => {
+  it('peer.principal 形态(网关 GatewayInvocation)→ roster 过滤与跨租户拒绝生效', async () => {
+    const face = faceOf(undefined)
+    face.ctx = { invocation: { peer: { principal: { kind: 'eterna-user', userId: 7 } } } } as never
+    installPresetGuard(face, depsOf())
+    const list = await face.list() as Array<{ id: string }>
+    expect(list.map(row => row.id)).toEqual(['standard', DOMAIN_EXPERT_PRESET_ID, 'user:7:a'])
+    await expect(face.readDocument('user:8:b')).rejects.toMatchObject({ code: 'tenant/denied' })
+    await expect(face.select({ session: { id: 's7' } }, 'user:8:b')).rejects.toMatchObject({ code: 'tenant/denied' })
+  })
+
+  it('调用点 this.ctx.invocation 优先于定义侧 face.ctx(实例 ctx 恒无 invocation)', async () => {
+    const face = faceOf(undefined)
+    expect(face.ctx.invocation.principal).toBeUndefined()
+    installPresetGuard(face, depsOf())
+    // 定义侧 face.ctx 无 principal:直接调用原方法应为内部调用(放行、不过滤)
+    expect((await face.list() as unknown[]).length).toBe(4)
+    // 网关以 receiverContext(内含 invocation)为 this 调用:必须按调用点 principal 裁决
+    const receiver = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: 7 } } } } }
+    const list = await face.list.call(receiver) as Array<{ id: string }>
+    expect(list.map(row => row.id)).toEqual(['standard', DOMAIN_EXPERT_PRESET_ID, 'user:7:a'])
+    await expect(
+      face.readDocument.call(receiver, 'user:8:b'),
+    ).rejects.toMatchObject({ code: 'tenant/denied' })
+    await expect(
+      (face.resolve as (this: unknown, id: string) => Promise<unknown>).call(receiver, 'user:8:b'),
+    ).rejects.toMatchObject({ code: 'tenant/denied' })
+    await expect(
+      (face.select as (this: unknown, agent: unknown, id: string) => Promise<unknown>).call(receiver, { session: { id: 's7' } }, 'user:8:b'),
+    ).rejects.toMatchObject({ code: 'tenant/denied' })
   })
 })

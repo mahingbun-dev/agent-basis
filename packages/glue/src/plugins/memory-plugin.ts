@@ -82,6 +82,7 @@ import {
   resolveDomain,
   resolveDshSessionsRoot,
   resolveEffectiveFlags,
+  resolveSessionSource,
   resolvePromptRegistry,
   SessionEndConsolidator,
   SessionGateFactsRegistry,
@@ -826,11 +827,15 @@ function wireConsolidation(
         && nowMs - lastScheduledAt < wiring.minIntervalMs
       ) return
       lastScheduledAt = nowMs
+      // WP2.7:官方 sessionQuery 在场时快照 logPath=null,由提取任务经
+      // ctx.sessionQuery.readSession 读事件(服务每次现读,避免装配顺序竞态);
+      // 仅在服务缺席或 ETERNA_SESSION_SOURCE=legacy 回退时冻结盘面日志路径。
+      const sessionSource = resolveSessionSource(ctx)
       const outcome = consolidator.consolidateOnSessionEnd({
         sessionId,
-        // 盘面日志定位在触发时冻结进快照(找不到为 null——turn 边界不保证已
-        // flush,T7 读盘前自行等 session/flush)
-        logPath: findSessionLogPath(resolveDshSessionsRoot(), sessionId),
+        logPath: sessionSource.mode === 'official'
+          ? null
+          : findSessionLogPath(resolveDshSessionsRoot(), sessionId),
         lastTurn: event.data.turn,
         endedAt: event.time,
         facts: registry.factsOf(sessionId),

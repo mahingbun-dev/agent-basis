@@ -25,7 +25,7 @@ evals/
 
 scripts/../run-golden.mjs:CLI 入口(`node packages/compaction/scripts/run-golden.mjs
 [--model <model>] [--case <id>] [--max-tokens <n>] [--out <path>] [--no-fail]`)。
-因 `src/basic/summarizer.ts` 含 TS 参数属性(node strip-only 擦除不能直载),CLI 用
+因 `evals/*.ts` 与 `src/engine/*` 含 TypeScript 源码导入(node strip-only 擦除不能直载),CLI 用
 本包 devDep 的 esbuild 把 script-entry.ts 打包成临时 mjs 再动态 import。
 
 ## golden 用例格式

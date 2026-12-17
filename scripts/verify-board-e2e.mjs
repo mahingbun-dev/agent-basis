@@ -49,13 +49,21 @@
  *     eterna-agent:board-e2e1
  *
  * 凭据只从 0600 账号文件读入内存，不打印。
+ *
+ * 本地隔离实例模式（WP3.4 修复：不再要求 docker 容器与旧版 cookie 契约）：
+ *   DSH_BOOT_TOKEN=<启动日志 token> node scripts/verify-board-e2e.mjs \
+ *     --local --base http://127.0.0.1:<port> \
+ *     --accounts-file <0600 账号文件> [--json <report.json>]
+ *   账号文件兼容两种形状：4 项数组 [admin, alice, bob, carol]，或对象
+ *   { admin, alice|user_a, bob|user_b, carol|user_c }。浏览器会话按双 cookie
+ *   （官方 dsh-auth + 产品 eterna_session）登录；access 全局限速 429 时退避重试。
  */
+import { existsSync, readFileSync } from 'node:fs'
 import {
   STATUS,
   Report,
   bootTokenFromContainer,
   bootstrapDshSession,
-  loadAccounts,
   login,
   parseArgs,
   request,
@@ -63,10 +71,21 @@ import {
 } from './rc5-test-client.mjs'
 
 const API = '/access/api/board/'
+const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms))
+
+/** access 全局窗口按 IP 限速：测试脚本高频请求遇 429 退避重试（不改变判定）。 */
+async function requestRetry(url, options) {
+  let response = await request(url, options)
+  for (let attempt = 0; attempt < 20 && response.status === 429; attempt += 1) {
+    await sleep(3000)
+    response = await request(url, options)
+  }
+  return response
+}
 
 /** POST 一个 board 端点。 */
 async function call(base, cookie, action, body = {}) {
-  const response = await request(`${base}${API}${action}`, {
+  const response = await requestRetry(`${base}${API}${action}`, {
     method: 'POST',
     cookie,
     body: JSON.stringify(body),
@@ -78,6 +97,42 @@ async function call(base, cookie, action, body = {}) {
     parsed = undefined
   }
   return { status: response.status, body: parsed }
+}
+
+async function requestRetryLogin(base, account, password) {
+  let session = await login(base, account, password)
+  for (let attempt = 0; attempt < 10 && session.status === 429; attempt += 1) {
+    await sleep(3000)
+    session = await login(base, account, password)
+  }
+  if (session.status !== 200 || session.cookie === '') {
+    throw new Error(`登录失败: ${account} status=${session.status}`)
+  }
+  return session
+}
+
+/** 账号文件（兼容数组与对象形状；至少 4 个账号：admin + 3 个普通账号）。 */
+function loadBoardAccounts(file) {
+  if (!existsSync(file)) throw new Error(`测试账号文件不存在: ${file}（0600）`)
+  const parsed = JSON.parse(readFileSync(file, 'utf8'))
+  let list
+  if (Array.isArray(parsed)) list = parsed
+  else if (Array.isArray(parsed?.accounts)) list = parsed.accounts
+  else {
+    list = [
+      parsed?.admin,
+      parsed?.alice ?? parsed?.user_a,
+      parsed?.bob ?? parsed?.user_b,
+      parsed?.carol ?? parsed?.user_c,
+    ]
+  }
+  if (list.length < 4) throw new Error('账号文件至少需要 4 个账号（admin + 3 个普通账号）')
+  for (const item of list.slice(0, 4)) {
+    if (typeof item?.account !== 'string' || typeof item?.password !== 'string') {
+      throw new Error('账号文件条目缺 account/password')
+    }
+  }
+  return list.slice(0, 4)
 }
 
 /** 北京日期(ymd;offsetDays 可为负)。 */
@@ -93,23 +148,30 @@ async function main() {
     container: 'eterna-board-e2e',
     'accounts-file': '',
     json: '',
+    local: false,
   })
   const base = String(args.base).replace(/\/$/, '')
-  const accounts = loadAccounts(String(args['accounts-file']))
-  if (accounts.length < 4) throw new Error('账号文件至少需要 4 个账号（admin + 3 个普通账号）')
+  const accounts = loadBoardAccounts(String(args['accounts-file']))
   const [admin, alice, bob, carol] = accounts
 
   const report = new Report({
     suite: 'board-e2e',
-    env: { base, container: String(args.container) },
+    env: { base, container: String(args.container), local: Boolean(args.local) },
     ...args.json === '' ? {} : { out: String(args.json) },
   })
 
-  await bootstrapDshSession(base, bootTokenFromContainer(String(args.container)))
+  // 本地隔离实例经 DSH_BOOT_TOKEN 传 boot token（不落 argv/日志）；容器模式仍读 docker logs。
+  const envToken = process.env.DSH_BOOT_TOKEN
+  const bootToken = typeof envToken === 'string' && envToken !== ''
+    ? envToken
+    : (args.local === true ? '' : bootTokenFromContainer(String(args.container)))
+  if (bootToken === '') throw new Error('本地模式缺少 DSH_BOOT_TOKEN 环境变量')
+  const dshCookie = await bootstrapDshSession(base, bootToken)
 
   const cookies = {}
   for (const account of [admin, alice, bob, carol]) {
-    cookies[account.account] = await login(base, account.account, account.password)
+    const session = await requestRetryLogin(base, account.account, account.password)
+    cookies[account.account] = `${dshCookie}; ${session.cookie}`
   }
   const A = cookies[alice.account]
   const B = cookies[bob.account]
@@ -223,7 +285,7 @@ async function main() {
     await call(base, A, 'task-save', { board: null, fields: { title: '今天到期', dueOn: today } })
     await call(base, A, 'snapshot', { board: null })
     await call(base, A, 'snapshot', { board: null })
-    const response = await request(`${base}/api/notifications`, { method: 'POST', cookie: A, body: '{}' })
+    const response = await requestRetry(`${base}/api/notifications`, { method: 'POST', cookie: A, body: '{}' })
     let items = []
     try {
       items = JSON.parse(response.text)?.result?.value?.items ?? []

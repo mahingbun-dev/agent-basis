@@ -10,10 +10,10 @@
 > 三红线锚点(两预设 persona 块标量化+红线段)重测行号;2026-11-14 随
 > M-M1–M-M3 记忆改造(memory 登记读取面/glue 挂载点移位)重测运行时层行号;
 > 2026-11-20 随上游 rc.5 合并(B13/H6)把 preset 层锚点改钉生产渲染源
-> `docker/profile/cordis.patch.yml.template`(entrypoint 逐字落卷),并增
-> `runtime.agent-loop`(v1 线 agent-loop 注入登记);同日 T17/R19 收口模板盲区:
+> `docker/profile/cordis.patch.yml.template`(entrypoint 逐字落卷);同日 T17/R19 收口模板盲区:
 > `prompt-scan` 扫描根纳入 `docker/profile`,`PROMPT_TEMPLATE_REGISTRATIONS`
 > 逐 key 登记 super 模板四键(同文镜像)与 ACP 模板一键(见「模板键登记」节)。
+> 2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目(现 22 条)。
 
 ## 分型判据(型别枚举闭合,与测试分型断言一一对应)
 
@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(24 条:preset 层 9 / 领域层 4 / 运行时层 9 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;rc.5 B13 增 runtime.agent-loop;54 号 P8 增 runtime.adviser.discipline;2026-11-26 增 runtime.basis.skills-catalog(basis CLI 技能目录);2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona)
+## 对账清单(22 条:preset 层 9 / 领域层 4 / 运行时层 7 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目)
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -53,9 +53,7 @@
 | runtime.memory.search-prefix | 运行时层 | 运行时注入型 | @eterna/memory | packages/memory/src/tools.ts:59,223,409 | exempt | runtime-rebuilt |
 | runtime.glue.memory-plugin | 运行时层 | 运行时注入型 | @eterna/glue | packages/glue/src/plugins/memory-plugin.ts:112,177 | exempt | runtime-rebuilt |
 | runtime.tasks.active-tickets | 运行时层 | 运行时注入型 | @eterna/tasks | packages/tasks/src/session/sections.ts:44,50 packages/tasks/src/plugin.ts:1469 packages/tasks/src/multi-plugin.ts:197 | exempt | runtime-rebuilt |
-| runtime.agent-loop | 运行时层 | 运行时注入型 | @core/agent-loop | packages/agent-loop/src/plugin.ts:15 packages/agent-loop/src/loop.ts:60,62 | exempt | runtime-rebuilt |
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
-| runtime.basis.skills-catalog | 运行时层 | 运行时注入型 | @basis/skills | packages/skills/src/plugin.ts:23,79,82 | exempt | runtime-rebuilt |
 | runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
 | runtime.board.discipline | 运行时层 | 运行时注入型 | @eterna/board | packages/board/src/section.ts:16,19,24 packages/board/src/plugin.ts:156 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
@@ -128,13 +126,6 @@
   `systemPrompt.section(multiAccountActiveTickets(hub))`(multi-plugin.ts:197):
   宿主只注册一次,文本按装配主体解析到该账号 runtime 的清单(不跨账号拼接),
   不是第二份提示词真值。
-- **runtime.agent-loop**(rc.5 B13 新增,v1 线):`@core/agent-loop` 插件
-  `inject: { …, systemPrompt: true }`(plugin.ts:15)消费宿主装配面,
-  `ctx.systemPrompt.assemble(...)` 的结果作为首条 `role: 'system'` 消息
-  送入模型(loop.ts:56/58)——本身不产出提示词文本,却是 prompt-scan
-  「`systemPrompt: true` 注入声明必须登记」铁律在 v1 线的唯一命中点;
-  v1 线独立于 DSH profile,不进生产 docker 组合。
-
 ### 元提示词层(T3.1 新增:工作室 AI 能力自管,计划书 §4「吃自己的狗粮」裁定)
 
 - **meta.studio.ai-polish / meta.studio.ai-review**:AI 润色/审核的元提示词
@@ -167,12 +158,14 @@
 
 - **required(6 条)**:全部 persona 类条目(两预设 persona、两包 personaPrefix
   与 persona.md)——写链路必检红线锚点,防「编辑把 safety rails 删掉」。
-- **exempt(13 条)**:plan-mode.section×2、agent-instructions×2、运行时 section×4
-  (memory index / tasks active-tickets / board discipline)、glue 装载点×1、召回前缀×1
-  (M-M1 T5 新增,非 persona 读取纪律行)、v1 agent-loop×1(rc.5 B13 新增,非 persona
-  装配消费点)、元提示词×2——非 persona
+- **exempt(16 条)**:preset 层非 persona 类 7 条(plan-mode.section×2、agent-instructions×2、
+  preset.domain-expert-builder.persona、preset.image-gen.persona、preset.video-gen.persona)、
+  运行时层 7 条(memory index-section / memory.search-prefix / glue 装载点 /
+  tasks active-tickets / adviser.discipline / presence.discipline / board.discipline)、
+  元提示词×2——非 persona
   条目不做红线检查,防止 T1.6 把 `RED_LINE_RULES` 错配到
-  全部条目。(原 time-context×2 随 2026-11-11 不登记裁定移出本清单。)
+  全部条目。(原 time-context×2 随 2026-11-11 不登记裁定移出本清单;原 v1 线两条
+  运行时条目随 WP0.1 删除 legacy 包移除。)
 - required 条目带规则集 id:`eterna.red-lines.standard` = `validator.ts`
   `RED_LINE_RULES`(锚点对齐 event-planning persona.md);industrial-analysis
   两条目绑定 `eterna.red-lines.industrial-analysis`(T1.6 落地规则本体)。

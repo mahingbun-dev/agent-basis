@@ -70,17 +70,26 @@ export function emptyRules(): RuleEngine {
 }
 
 /**
- * 宿主工具注册表探测(结构面直读 ctx.tools.get,不拖入 dsh-tools 类型面)。
+ * 宿主工具注册表探测(结构面直读,不拖入 dsh-tools 类型面)。
  * 返回 undefined = 探测面本身不可用(fail-open,调用侧保持原 ask);
- * false = 注册表确认查无此名;true = 已注册。get 缺省 scope = 全局视图,
- * eterna 部署的工具(内核五件套/glue/memory/mcp)全部注册在全局层。
+ * false = 注册表确认查无此名;true = 已注册。
+ *
+ * rc.2 语义:内核在 createExecution 捕获本调用可见的 `exec.definition`(作用域层 ∪
+ * 全局层,含 `include`/AgentToolRegistry 提供的个人/共享插件工具与参谋/任务作用域工具)。
+ * 无 scope 的 `ctx.tools.get(name)` 只看到全局视图,会把 scoped 工具误判为未知工具并
+ * 直接 deny —— 因此有 definition 即以它为准;只有旧宿主/测试假体缺该字段时才回落
+ * 全局 get 探测(2026-11-12 畸形工具名挂死事故的兜底仍保留)。
  */
-function knownToolProbe(ctx: Context, name: string): boolean | undefined {
+function knownToolProbe(
+  ctx: Context,
+  exec: { readonly name: string; readonly definition?: unknown },
+): boolean | undefined {
+  if (exec.definition !== undefined) return true
   try {
     const tools = (ctx as unknown as { tools?: { get?: (n: string) => unknown } }).tools
     const get = tools?.get?.bind(tools)
     if (typeof get !== 'function') return undefined
-    return get(name) !== undefined
+    return get(exec.name) !== undefined
   } catch {
     return undefined
   }
@@ -123,7 +132,7 @@ export function defineGovernancePlugin(config: GovernancePluginConfig = {}) {
           // 结果，模型可自查重试；deny 短路瀑布、先于 serviceAsk，不产生审批请求）。
           // 只转换 ask 路径：规则显式 allow/deny 不受影响；已注册但未列名（政策
           // 问题）仍走人审。fail-open：注册表面缺席/异常 → 保持原 ask 行为。
-          if (knownToolProbe(ctx, exec.name) === false) {
+          if (knownToolProbe(ctx, exec) === false) {
             const reason = `[governance] 未知工具「${exec.name}」：宿主未注册该工具（疑似模型输出了畸形工具名），请核对工具清单后重试`
             reportToAudit(ctx, {
               source: 'glue-governance',

@@ -28,7 +28,7 @@ function fakeCtx(): FakeCtx {
   }
 }
 
-function requestOf(sessionId: string | undefined, toolName = 'working_directory', extra: { signal?: AbortSignal } = {}): unknown {
+function requestOf(sessionId: string | undefined, toolName = 'bash', extra: { signal?: AbortSignal } = {}): unknown {
   return {
     toolName,
     callId: 'call_1',
@@ -129,7 +129,7 @@ describe('approval-bridge:超时与中止', () => {
     bridge.installAnswerer(listener => ctx.on('approval/request', listener))
     const listener = ctx.handlers.get('approval/request')?.[0]
     const controller = new AbortController()
-    const pending = listener?.(requestOf('s-7', 'working_directory', { signal: controller.signal }), () => 'unavailable') as Promise<string>
+    const pending = listener?.(requestOf('s-7', 'write', { signal: controller.signal }), () => 'unavailable') as Promise<string>
     controller.abort()
     await expect(pending).resolves.toBe('cancelled')
     expect(bridge.listFor(7)).toHaveLength(0)

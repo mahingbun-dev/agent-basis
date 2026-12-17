@@ -1,71 +1,146 @@
 /**
- * 登录门禁的索引页跳转(2026-11-17):未登录/浏览器 cookie 过期时,访问域名根
- * 自动跳 /login,而不是裸 401 文本页。
+ * 登录门禁的索引页跳转(rc.2 适配:原来的 `connection.authorizeIndex` 包装已不存在)。
  *
- * 背景(实测,非推测):
- * - dsh host-frontend-static 只把 index 请求交给 connection.authorizeIndex
- *   (dsh-host-frontend-static lib/index.js:115-129 的 Response 汇 shim);
- * - authorizeIndex 对「无 launch token 且无浏览器 cookie」一律 401 text/plain
- *   (dsh-client-connection lib/index.js:458-497)——index HTML 根本不发,所以
- *   tapIndex 注入的 BADGE_SCRIPT(pages.ts)门禁脚本没有机会运行;
- * - 原设计把「匿名 / → 302 /login」留给反代 nginx error_page 401 配方(登录插件
- *   计划 §4 T1.10),但配方未落库,直连端口/其他反代形态全部退化为裸 401。
+ * 背景(rc.2 实码核对,2026-12-16):
+ * - rc.2 `packages/host/webserver/src/index.ts` 先跑 `webserver/request` 瀑布
+ *   (`(req,res,next)=>Promise<void>`),再按路由/fallback 做 authorize;frontend-static
+ *   的 fallback 对 `/` 与 `/index.html` 要求 `required`,匿名请求得 401 文本
+ *   (`unauthorized`),index HTML 根本不发;
+ * - rc.2 `packages/host/authentication-token/src/index.ts` 在 `webserver/request`
+ *   监听里只接管 `/` 且带 `token` 查询参数的 launch token 兑换(303 `./` +
+ *   set-cookie;无效 token 401/503);其余请求 `next()`;
+ * - rc.2 `connection.admit(request)` 做来源信任(`isTrustedApiRequest`:Host/
+ *   trustedHosts/bind 地址 + Sec-Fetch-Site/Origin)与官方凭据认证,返回
+ *   `{peer}` 或 `{rejection:401|403|503}`。
  *
- * 修法:包装 connection.authorizeIndex(沿 mux.ts/sandbox.ts 的运行时包装先例,
- * 不碰上游源码)。只有 401 拒绝被改写成 302 /login:
- * - 有效 launch token 兑换的 303(`?token=` → set-cookie → `./`)原样放行;
- * - 已认证(true)原样放行;
- * - 302 到 /login 后:账本会话有效 → GET /login 的 bridgeHome 重新附当前进程
- *   launch token 桥回(浏览器 cookie 过期的自愈路径);会话无效 → 渲染登录页。
- * 不改变任何鉴权决策:该拒的仍然拒,只是把拒绝的「表现层」从文本页换成登录页。
+ * 修法:注册 `webserver/request` 中间件,只处理索引页 GET/HEAD:
+ * - `/` 带 `token` 查询参数 → `next()` 交官方监听器原样完成 token 兑换/报错;
+ * - 调 `connection.admit(request)`:
+ *   - `{peer}` → `next()`(已认证,后续路由/fallback 照常渲染 index);
+ *   - `{rejection:401}` → 302 `/login` + `cache-control: no-store`(不再裸 401 文本);
+ *   - `{rejection:403|503}` 或异常 → `next()`,保留上游 403/503 语义(来源拒绝
+ *     与认证服务不可用不能被伪装成「请登录」);
+ * - 非索引路径、非 GET/HEAD、socket 已断/响应已开始 → `next()`。
+ *
+ * 不改变任何鉴权决策:该拒的仍然拒,只把匿名索引请求的「表现层」换成登录页。
+ * `/login` 自身在 plugin.ts 显式 `auth:'anonymous'`,不会被 rc.2 默认 required 拦住。
  */
-
-/** authorizeIndex 的响应汇(上游 frontend-static 的 Response 采集 shim 同构子集)。 */
-export interface IndexAuthSink {
-  writeHead(status: number, headers?: unknown): void
-  end(body?: string): void
-}
-
-/** 本模块消费的 connection 结构子集(dsh-client-connection Connection.authorizeIndex)。 */
-export interface IndexAuthorizer {
-  authorizeIndex?: (request: unknown, sink: IndexAuthSink) => boolean
-}
+import type { IncomingMessage, ServerResponse } from 'node:http'
 
 /** 未认证索引请求的跳转目标。 */
 export const LOGIN_GATE_LOCATION = '/login'
 
-/**
- * 安装跳转门禁;返回还原闭包。上游未提供 authorizeIndex(版本漂移/服务缺席)时
- * 返回 undefined 且不做任何改动——保持既有行为(裸 401),不上抛、不阻断 apply。
- */
-export function installLoginGate(connection: IndexAuthorizer | undefined): (() => void) | undefined {
-  if (connection === undefined || typeof connection.authorizeIndex !== 'function') return undefined
-  const original = connection.authorizeIndex
-  const wrapped = function (this: unknown, request: unknown, sink: IndexAuthSink): boolean {
-    let status = 0
-    // 先原样转发写入(上游 shim 后写覆盖先写);仅在终态 401 时补一次 302。
-    const recording: IndexAuthSink = {
-      writeHead(nextStatus, headers) {
-        status = nextStatus
-        sink.writeHead(nextStatus, headers)
-      },
-      end(body) {
-        sink.end(body)
-      },
-    }
-    const authorized = original.call(this, request, recording)
-    if (authorized || status !== 401) return authorized
-    sink.writeHead(302, { location: LOGIN_GATE_LOCATION, 'cache-control': 'no-store' })
-    sink.end()
-    return false
-  }
+/** rc.2 `connection.admit` 的返回结构子集(不 import 上游类型面)。 */
+export type LoginGateAdmission =
+  | { readonly peer: unknown }
+  | { readonly rejection: 401 | 403 | 503 }
+
+/** rc.2 `webserver/request` 瀑布监听签名子集。 */
+export type LoginGateListener = (
+  request: IncomingMessage,
+  response: ServerResponse,
+  next: () => Promise<void>,
+) => Promise<void>
+
+/** 本模块消费的宿主结构子集:事件注册 + connection.admit。 */
+export interface LoginGateHost {
+  /** 注册 `webserver/request` 瀑布监听;返回 disposer(缺失返回 undefined 时降级不装)。 */
+  onRequest(listener: LoginGateListener): (() => void) | undefined
+  /** rc.2 `connection.admit(request)`:来源信任 + 官方凭据认证(容忍异常宿主返回空值)。 */
+  admit(request: IncomingMessage): LoginGateAdmission | null | undefined
+  /**
+   * WP3.1(2026-12-17):产品会话校验(eterna_session 签名 + pwv + 用户存在)。
+   * 官方 dsh-auth cookie 仅证明宿主 owner 凭据;未登录产品账号时索引页也应跳
+   * /login(否则会先渲染无 API 权限的空壳)。缺席=旧行为(只做官方门禁,兼容单测)。
+   */
+  hasProductSession?(request: IncomingMessage): boolean
+}
+
+/** 解析请求目标;非法 URL 按非索引处理(交上游 400/404)。 */
+function requestTarget(rawUrl: string | undefined): URL | undefined {
   try {
-    connection.authorizeIndex = wrapped
+    return new URL(rawUrl ?? '/', 'http://dsh.invalid')
   } catch {
-    // 上游对象不可写(冻结/原型受限):放弃包装,保留 401 原行为
     return undefined
   }
+}
+
+/** 索引页路径:与 rc.2 frontend-static fallback 的 required 面一致(`/` 与 `/index.html`)。 */
+function isIndexPath(url: URL): boolean {
+  return url.pathname === '/' || url.pathname === '/index.html'
+}
+
+/**
+ * 安装跳转门禁;返回还原闭包。宿主结构缺失(版本漂移/服务缺席)时返回 undefined
+ * 且不做任何改动——保持既有行为(裸 401 或上游路由),不上抛、不阻断 apply。
+ */
+export function installLoginGate(host: LoginGateHost | undefined): (() => void) | undefined {
+  if (host === undefined || typeof host.onRequest !== 'function' || typeof host.admit !== 'function') return undefined
+  const listener: LoginGateListener = async (request, response, next) => {
+    const url = requestTarget(request.url)
+    if (url === undefined || !isIndexPath(url)) {
+      await next()
+      return
+    }
+    // 官方 launch token 兑换由 authentication-token 的 webserver/request 监听全权处理。
+    if (url.pathname === '/' && url.searchParams.has('token')) {
+      await next()
+      return
+    }
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      await next()
+      return
+    }
+    if (response.destroyed || response.headersSent || request.socket.destroyed) return
+    let admission: LoginGateAdmission | null | undefined
+    try {
+      admission = host.admit(request)
+    } catch {
+      // admit 异常交上游/兜底处理,绝不把认证故障误判为「未登录」造成假跳转。
+      await next()
+      return
+    }
+    if (admission !== null && admission !== undefined) {
+      if ('peer' in admission) {
+        // WP3.1:官方凭据已认证但无有效产品会话(例如登出后旧 dsh-auth cookie 仍在)
+        // → 同样 302 /login,不放行产品壳;产品登录后再经官方 launch-token 桥接换新 cookie。
+        if (typeof host.hasProductSession === 'function') {
+          let productValid = false
+          try {
+            productValid = host.hasProductSession(request)
+          } catch {
+            productValid = false
+          }
+          if (!productValid) {
+            response.writeHead(302, { location: LOGIN_GATE_LOCATION, 'cache-control': 'no-store' })
+            response.end()
+            return
+          }
+        }
+        await next()
+        return
+      }
+      if ('rejection' in admission && admission.rejection === 401) {
+        response.writeHead(302, { location: LOGIN_GATE_LOCATION, 'cache-control': 'no-store' })
+        response.end()
+        return
+      }
+    }
+    // 403(来源拒绝)/503(认证服务不可用)/未知形态:保留上游语义。
+    await next()
+  }
+  let dispose: (() => void) | undefined
+  try {
+    dispose = host.onRequest(listener)
+  } catch {
+    return undefined
+  }
+  if (typeof dispose !== 'function') return undefined
+  const stop = dispose
+  let active = true
   return () => {
-    if (connection.authorizeIndex === wrapped) connection.authorizeIndex = original
+    if (!active) return
+    active = false
+    stop()
   }
 }

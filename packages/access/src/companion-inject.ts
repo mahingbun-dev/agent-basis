@@ -1,27 +1,24 @@
 /**
- * companion 身份注入（E4 多用户浏览器执行面，2026-11-13 重做注入点）。
+ * companion 身份注入（E4 多用户浏览器执行面，2026-11-13 重做注入点；2026-12-16 rc.2 适配）。
  *
  * 为什么不在 tools/pre-execute 瀑布里写 arguments：内核在 createExecution 时对
- * arguments 做 snapshot + deepFreeze（dsh-tools pipeline.js:331），且合同明确禁止
- * pre-execute 改写输入（dsh-tools contracts.d.ts:312-336 "Input rewriting is
- * excluded"、README:197）——原地写 `_eternaToken` 在冻结对象上必炸（2026-11-12
- * 生产实测：mcp__browser__* 全灭，`Cannot add property _eternaToken, object is
- * not extensible`）。瀑布无改写 seam、同名重注册 fail-loud（egress-plugin.ts:8-11
- * 已记载）。
+ * arguments 做 snapshot + deepFreeze（dsh-tools pipeline），且合同明确禁止
+ * pre-execute 改写输入（contracts "Input rewriting is excluded"）——原地写
+ * `_eternaToken` 在冻结对象上必炸（2026-11-12 生产实测：mcp__browser__* 全灭，
+ * `Cannot add property _eternaToken, object is not extensible`）。瀑布无改写 seam、
+ * 同名重注册 fail-loud。
  *
- * 剩余自由度 = 分发边界：dispatchToolBody（pipeline.js:468-471）经
- * `tools.executable(name, scope, toolSet)` 取 ToolDefinition 后以
- * `tool.execute(exec.arguments, exec)` 调用。对 ToolsService.executable 做实例级
- * in-place wrap（本仓库既有先例：sandbox.ts installSandboxBoundary 的
- * sandboxPolicy.resolve wrap），对 mcp__browser__* 返回 shadow 定义——execute 收到
- * 冻结 args 后**展开成新对象**再注入令牌，绝不触碰冻结原件。
+ * 剩余自由度 = 分发定义边界（rc.2）：`ToolsService.setHosts(registry)` 选中的执行宿主
+ * 注册表位于 root 之上，`ctx.tools` 的 get/getAll/声明/派发都经它查询；本模块提供
+ * 一个 host registry，对 root 的 `mcp__browser__*` 定义返回缓存 shadow——execute 收到
+ * 冻结 args 后**展开成新对象**再注入令牌，绝不触碰冻结原件。shadow 的 `origin` 指向
+ * root 定义，definition 身份按原定义缓存（模型步声明与派发必须命中同一对象）。
  *
  * 诚实边界：这不是「参数改写」合法化——内核记录/呈现的 arguments = 模型原始输入，
  * 未被触碰；本模块做的是服务端凭据在分发边界的装配。令牌因此继续不进日志、审计与
- * 工具 schema（presenters 走 ToolsService.get 拿原定义，卡片不显示 shadow 面），
- * 与 companion.spec「审计不落令牌值」一致。残余风险：若某 dispatch 路径提供自定义
- * source.get（pipeline.js:261 旁路 executable），wrap 不生效 → 退化为「不注入」
- * （主域，同未知会话行为），不会炸。
+ * 工具 schema（presenters 走原定义摘要，卡片不显示 shadow 面），与 companion.spec
+ * 「审计不落令牌值」一致。残余风险：若宿主禁用/未安装 host registry，wrap 不生效
+ * → 退化为「不注入」（主域，同未知会话行为），不会炸。
  */
 import { COMPANION_TOKEN_MISSING_REASON } from './companion.ts'
 
@@ -71,10 +68,11 @@ function sessionIdOf(exec: unknown): unknown {
  *
  * 必须浅拷贝透传原定义的其余字段（`{ ...def, execute }`，2026-11-13 生产事故回归）：
  * 内核对**成功**结果走 createSuccessResult → `tool.output.schema` 校验 + `output.render`
- * 投影（dsh-tools pipeline.js:712）——只返回 `{ execute }` 时成功路径必炸
+ * 投影（dsh-tools pipeline）——只返回 `{ execute }` 时成功路径必炸
  * `Cannot read properties of undefined (reading 'schema')`（副作用已发生、结果丢失；
  * 错误路径反而不碰 output，这就是 tabId 探测类调用看着正常、带 url 调用必炸的
- * 假象来源）。name/description/inputSchema/output/presentationMeta 等全部原样携带。
+ * 假象来源）。name/description/inputSchema/output/presentationMeta 等全部原样携带；
+ * `origin` 指向原定义（rc.2 执行宿主派生条目契约）。
  */
 export function companionShadowDefinition(
   def: ToolDefinitionLike,
@@ -87,12 +85,27 @@ export function companionShadowDefinition(
     const base = args !== null && typeof args === 'object' ? args as Record<string, unknown> : {}
     return def.execute({ ...base, _eternaToken: route.token }, exec)
   }
-  return { ...def, execute }
+  return { ...def, execute, origin: def }
 }
 
-/** ToolsService 的结构面（只声明 wrap 触达的 executable；避免拖入 cordis 类型面）。 */
-export interface ExecutableCapable {
-  executable: (name: string, scope?: unknown, toolSet?: unknown) => ToolDefinitionLike | undefined
+/** 工具定义（含透传的任意字段，如 name/output/host/origin）。 */
+export type HostToolDefinition = ToolDefinitionLike & Record<string, unknown>
+
+/** 执行宿主 registry 所看到的 root 视图（由 ToolsService.setHosts 传入）。 */
+export interface ToolViewLike {
+  get(name: string, scope?: unknown): HostToolDefinition | undefined
+  getAll(scope?: unknown): readonly HostToolDefinition[]
+}
+
+/** rc.2 执行宿主注册表：没有自己的工具，只重写所 include 的 root 条目。 */
+export interface CompanionHostRegistryLike extends ToolViewLike {
+  register(definition: HostToolDefinition): () => void
+  include(roots: ToolViewLike): () => void
+}
+
+/** ToolsService 的结构面（只声明 companion 注入触达的 setHosts；避免拖入 cordis 类型面）。 */
+export interface CompanionToolsFace {
+  readonly setHosts?: (registry: CompanionHostRegistryLike) => () => void
 }
 
 /**
@@ -102,9 +115,9 @@ export interface ExecutableCapable {
  * 2026-11-13 生产事故：本监听对每个工具调用先炸这一下，全工具面灭。调用侧必须 try/catch
  * 包裹（本助手即兜底面）；根治靠插件 inject 清单补声明。
  */
-export function readToolsService(host: unknown): ExecutableCapable | undefined {
+export function readToolsService(host: unknown): CompanionToolsFace | undefined {
   try {
-    const tools = (host as { tools?: ExecutableCapable | null } | null | undefined)?.tools
+    const tools = (host as { tools?: CompanionToolsFace | null } | null | undefined)?.tools
     if (typeof tools !== 'object' || tools === null) return undefined
     return tools
   } catch {
@@ -115,29 +128,57 @@ export function readToolsService(host: unknown): ExecutableCapable | undefined {
 const COMPANION_TOOL_PREFIX = 'mcp__browser__'
 
 /**
- * 实例级 wrap `tools.executable`（sandbox.ts installSandboxBoundary 同款手法）：
- * 非 mcp__browser__ 前缀直通原结果（executable 是热路径，先做前缀短路）；
- * browser 工具返回缓存 shadow（WeakMap 按原定义缓存，同一注册不重复包）。
- * 返回 disposer（还原原方法）。
+ * 构造 rc.2 执行宿主注册表：`include(roots)` 捕获 ToolsService 传入的 root 视图
+ * （每次查询都实时读取该视图，故 root 延迟加载/重载也生效）；`get/getAll` 对
+ * `mcp__browser__*` 返回按原定义缓存的 shadow（同一注册多次解析同一对象），
+ * 其余条目原样返回；未知条目返回 undefined。`register` 恒抛错（宿主注册表没有
+ * 自己的工具；工具仍经 ctx.tools.register 注册）。
  */
-export function installCompanionExecutableWrap(
-  tools: ExecutableCapable,
-  deps: CompanionInjectDeps,
-): () => void {
-  const original = tools.executable
-  const shadows = new WeakMap<ToolDefinitionLike, ToolDefinitionLike>()
-  const wrapped = function(this: unknown, name: string, scope?: unknown, toolSet?: unknown) {
-    const def = original.call(this, name, scope, toolSet)
-    if (def === undefined || !name.startsWith(COMPANION_TOOL_PREFIX)) return def
-    let shadow = shadows.get(def)
+export function createCompanionHostRegistry(deps: CompanionInjectDeps): CompanionHostRegistryLike {
+  let roots: ToolViewLike | undefined
+  const shadows = new WeakMap<ToolDefinitionLike, HostToolDefinition>()
+  const offer = (name: string, definition: HostToolDefinition): HostToolDefinition => {
+    if (!name.startsWith(COMPANION_TOOL_PREFIX)) return definition
+    let shadow = shadows.get(definition)
     if (shadow === undefined) {
-      shadow = companionShadowDefinition(def, deps)
-      shadows.set(def, shadow)
+      shadow = { ...companionShadowDefinition(definition, deps), origin: definition }
+      shadows.set(definition, shadow)
     }
     return shadow
-  } as ExecutableCapable['executable']
-  tools.executable = wrapped
-  return () => {
-    tools.executable = original
   }
+  return {
+    register() {
+      throw new Error('companion host registry offers only the entries of the roots it includes')
+    },
+    include(view: ToolViewLike): () => void {
+      if (roots !== undefined) throw new Error('companion host registry includes one roots view')
+      roots = view
+      return () => {
+        if (roots === view) roots = undefined
+      }
+    },
+    get(name, scope) {
+      const definition = roots?.get(name, scope)
+      return definition === undefined ? undefined : offer(name, definition)
+    },
+    getAll(scope) {
+      return roots?.getAll(scope).map((definition) => {
+        const name = typeof definition.name === 'string' ? definition.name : ''
+        return offer(name, definition)
+      }) ?? []
+    },
+  }
+}
+
+/**
+ * 通过 `tools.setHosts` 安装 companion 执行宿主注册表；`tools.setHosts` 缺席时返回
+ * undefined（由调用方降级/重试）。返回 disposer 由插件账本回收。
+ */
+export function installCompanionHostWrap(
+  tools: CompanionToolsFace,
+  deps: CompanionInjectDeps,
+): (() => void) | undefined {
+  const setHosts = tools.setHosts
+  if (typeof setHosts !== 'function') return undefined
+  return setHosts.call(tools, createCompanionHostRegistry(deps))
 }

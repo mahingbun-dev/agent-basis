@@ -6,12 +6,12 @@
  * llm-doctor(packages/llm-doctor/src/doctor.ts pingModel):经官方 configEditor 解析
  * 宿主当前默认模型路由(agent-default-model 行 → provider 行),再按该路由协议真发
  * 一次补全——**与 agent 会话完全相同的 wire 路径**(同端点路径/同请求形态/同
- * process.env 取 key 面,packages/llm-openai adapter.ts:94 先例)。
+ * process.env 取 key 面,与官方 llm-pi-ai 适配器同口径)。
  *
  * 本模块分层(全部纯函数/注入面,网关只做编排):
  * - 路由解析:resolveDefaultModelRoute(双面)——①configEditor 行清单(pi-ai 形态
  *   行 config.providers[provider]={api,baseURL,apiKeyEnv,models} 与 OpenAI 兼容
- *   适配器形态行 config 平铺 provider/baseURL/apiKeyEnv,如 @eterna/llm-openai);
+ *   适配器形态行 config 平铺 provider/baseURL/apiKeyEnv);
  *   ②live patch 文本兜底面(dsh-config-editor 只暴露根级非 insert 行,承载行写在
  *   insert 块内时行清单不可见——2026-11-11 t7 隔离档实测,见 findCarrierInPatch 注);
  * - 可用性自检:checkAiAvailability——**只判断 key 的 env/.env 在场性,绝不回显密钥值**
@@ -61,7 +61,7 @@ export type AiFetchLike = (url: string, init?: RequestInit) => Promise<Response>
 
 /** 解析出的默认模型路由(wire 面;与 agent 会话同路由)。 */
 export interface AiRoute {
-  /** 声明该 provider 的承载行 id(llm-pi-ai / eterna-llm 等;审计与诊断用)。 */
+  /** 声明该 provider 的承载行 id(llm-pi-ai / 兼容适配器行等;审计与诊断用)。 */
   readonly rowId: string
   readonly provider: string
   readonly model: string
@@ -126,7 +126,7 @@ function findCarrierInRows(
     if (baseURL === '') continue
     const catalogError = checkModelCatalog(row.entry.options.id, row.override['models'], model, provider)
     if (catalogError !== undefined) return { reason: catalogError }
-    // OpenAI 兼容适配器(@eterna/llm-openai 先例):wire 固定 chat/completions。
+    // OpenAI 兼容适配器形态:wire 固定 chat/completions。
     return {
       route: {
         rowId: row.entry.options.id,
@@ -147,7 +147,7 @@ function findCarrierInRows(
  * **为什么需要 patch 面(2026-11-11 t7 隔离档实测)**:dsh-config-editor 的
  * configuration()/edit 只覆盖**根级非 insert 行**(dsh-config-editor lib/index.js:97,100
  * 跳过 row.has("insert")——docs/eterna-web-profile.md 装载配方教训 1);承载行写在
- * `- insert:` 块内时(隔离档 eterna-llm 形态)configEditor 行清单不可见,但 agent 会话
+ * `- insert:` 块内时(兼容适配器形态)configEditor 行清单不可见,但 agent 会话
  * 经 Loader 组合树照常可用。fallback 面直接结构解析 live patch 文本(与写回落点同一
  * 文件),只认平铺 OpenAI 兼容适配器形态——pi-ai 形态(嵌套 providers 映射)在
  * 生产档是根级行,configEditor 面本就可见,不在本面重复实现(如实边界)。

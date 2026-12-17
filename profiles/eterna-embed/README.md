@@ -2,18 +2,18 @@
 
 `cordis.patch.yml`：叠在 `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-headless`
 两个 bundle 层之上的企业组合层（官方 headless 模板的 bundle 元组 + 企业裁切 +
-`@eterna/llm-openai` 网关路由 + `agent-default-model` 指向 eterna 路由）。
+官方 `llm-pi-ai` 自定义 provider `eterna` 路由 + `agent-default-model` 指向 eterna 路由）。
 
 - 组合差异/用法/插件挂载位：见 [`docs/embed-profile.md`](../../docs/embed-profile.md)。
 - 权威依据：`plans/2026-11-06-dsh企业agent路线定案.md` T6 行 + §11（§11.8 为准）。
 - 冒烟验证：`node scripts/smoke-embed.mjs`（脚本物化本组合到
   `$DSH_HOME/profiles/eterna-embed`，默认 home `.eterna-home-embed/`，可用
   `EMBED_PROFILE_HOME` 改指；一次性任务经 headless 真会话 + tool_calls 一轮 +
-  NAS liteLLM）。
+  NAS MiMo 直连网关，`MIMO_API_KEY`/`MIMO_BASE_URL` 由启动环境注入）。
 
 组合栈（从下到上）：
 
-1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.2.2-rc.1）
+1. `@deepseek-ai/dsh-base`（bundle 层，装品 0.3.0-rc.2）
 2. `@deepseek-ai/dsh-headless`（bundle 层：headless-startup/runner、
    禁 credentials/authorization/deepseek-account/hmr、system-prompt persona、
    sandbox-policy CLI 授权）

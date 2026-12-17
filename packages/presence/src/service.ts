@@ -45,10 +45,34 @@ import type {
   PresenceConfig,
   PresenceDenialCode,
   PresenceMessage,
+  PresenceMessageSource,
   PresenceVerdict,
   RosterEntry,
   TargetFacts,
 } from './types.ts'
+
+/** 环境变量:覆盖 `presence.messageSource`(部署/回归回退用)。 */
+export const PRESENCE_MESSAGE_SOURCE_ENV = 'ETERNA_PRESENCE_MESSAGE_SOURCE'
+
+/** 解析前缀开关(非法值 fail-closed 抛错,不静默回落)。 */
+function parseMessageSource(raw: unknown, origin: string): PresenceMessageSource | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') throw new Error(`presence.messageSource 配置非法(${origin}):仅支持 legacy|official-prefix`)
+  const value = raw.trim().toLowerCase()
+  if (value === '') return undefined
+  if (value === 'legacy' || value === 'official-prefix') return value
+  throw new Error(`presence.messageSource 配置非法(${origin}=${JSON.stringify(raw)}):仅支持 legacy|official-prefix`)
+}
+
+/** 环境变量优先于行配置;缺省 legacy(兼容旧前缀)。 */
+export function resolveMessageSource(
+  configured?: PresenceMessageSource,
+  env: string | undefined = process.env[PRESENCE_MESSAGE_SOURCE_ENV],
+): PresenceMessageSource {
+  return parseMessageSource(env, PRESENCE_MESSAGE_SOURCE_ENV)
+    ?? parseMessageSource(configured, 'presence.messageSource')
+    ?? 'legacy'
+}
 
 /** 服务操作失败(类型化 code,不解析文案)。 */
 export class PresenceFailure extends Error {
@@ -91,11 +115,15 @@ export interface PresenceServiceDeps {
 }
 
 /** 归一化配置(补齐缺省;部署只写关心的字段)。 */
-export function resolveConfig(config: PresenceConfig = {}): Required<PresenceConfig> {
+export function resolveConfig(
+  config: PresenceConfig = {},
+  env: string | undefined = process.env[PRESENCE_MESSAGE_SOURCE_ENV],
+): Required<PresenceConfig> {
   return {
     enabled: config.enabled !== false,
     defaultMode: config.defaultMode ?? 'queue',
     allowSubToForeignMain: config.allowSubToForeignMain === true,
+    messageSource: resolveMessageSource(config.messageSource, env),
     claimTtlMs: config.claimTtlMs ?? 30 * 60 * 1000,
     messageTtlMs: config.messageTtlMs ?? 24 * 60 * 60 * 1000,
     overlapThreshold: config.overlapThreshold ?? 0.5,
@@ -398,7 +426,11 @@ export class PresenceService {
       })
       const target = this.#deps.projectTarget(fromSessionId, toSessionId)
       // 不 await:声明不该等网络/恢复。失败由台账 pending + 补投兜底。
-      void deliver(store, this.#deps.ports, undefined, { message, fromRole: this.callerFacts(fromSessionId).role }, target)
+      void deliver(store, this.#deps.ports, undefined, {
+        message,
+        fromRole: this.callerFacts(fromSessionId).role,
+        messageSource: this.configFor(fromSessionId).messageSource,
+      }, target)
     } catch (error) {
       this.#deps.ports.log('warn', `[eterna-presence] 重叠告警通知失败:${errorText(error)}`)
     }
@@ -432,6 +464,8 @@ export class PresenceService {
     if (!verdict.ok) throw new PresenceFailure(verdict.code, verdict.message)
 
     const store = this.#storeFor(fromSessionId)
+    const fromRole = this.callerFacts(fromSessionId).role
+    const messageSource = this.configFor(fromSessionId).messageSource
     // 幂等:命中既有单则直接重试投递,不新建。
     if (input.clientRef !== undefined) {
       const existing = store.byClientRef(fromSessionId, input.clientRef)
@@ -440,7 +474,8 @@ export class PresenceService {
           const target = this.#deps.projectTarget(fromSessionId, existing.toSessionId)
           return deliver(store, this.#deps.ports, this.#liveCaller(fromSessionId), {
             message: existing,
-            fromRole: this.callerFacts(fromSessionId).role,
+            fromRole,
+            messageSource,
           }, target)
         }
         return { message: existing, channel: 'live-agent', delivered: true, note: '该消息已处理(幂等命中,未重复发送)' }
@@ -460,7 +495,8 @@ export class PresenceService {
     const target = this.#deps.projectTarget(fromSessionId, input.to)
     const outcome = await deliver(store, this.#deps.ports, this.#liveCaller(fromSessionId), {
       message,
-      fromRole: this.callerFacts(fromSessionId).role,
+      fromRole,
+      messageSource,
     }, target)
     this.#deps.audit?.({ kind: 'presence.send', detail: { from: fromSessionId, to: input.to, id: message.id, delivered: outcome.delivered } })
     return outcome
@@ -512,13 +548,15 @@ export class PresenceService {
   async replayAccount(account: string): Promise<ReplaySummary> {
     const store = this.#deps.router.get(account)
     if (store === undefined) return { attempted: 0, delivered: 0, expired: 0, stillPending: 0 }
+    const config = this.configForAccount(account)
     return replayPending(store, this.#deps.ports, {
       factsOf: sessionId => ({
         facts: this.#deps.factsOf(sessionId),
         sameTree: false,
         continuable: this.#deps.factsOf(sessionId).role === 'sub',
       }),
-      messageTtlMs: this.configForAccount(account).messageTtlMs,
+      messageTtlMs: config.messageTtlMs,
+      messageSource: config.messageSource,
     })
   }
 

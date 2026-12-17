@@ -1,7 +1,7 @@
 /**
  * @eterna/brand skills 守卫(T21 B2):
- * - 基线 = 上游 dsh-v0.2.2-rc.5 `packages/preset/agent-preset/skills/dsh-doc`(43 文件);
- * - 16 个上游 references 全部同步;品牌增量(personal-tools.md + personal-tool 模板)在位;
+ * - 基线 = 上游 dsh-0.3.0-rc.2 `packages/preset/agent-preset/skills/dsh-doc`(44 文件);
+ * - 17 个上游 references 全部同步;品牌增量(personal-tools.md + personal-tool 模板)在位;
  * - 品牌扫描:DeepSeek Harness 0 命中;裸 DSH 品牌词 0 命中
  *   (DSH_HOME/DSH_PROFILE* 等运行时标识符、__DSH_BOOT__ 与 @deepseek-ai/* 包名保留);
  * - 旧 4 个 skill 目录(alpha.3 基线)已被 dsh-doc 取代,不得残留重复入口。
@@ -15,13 +15,14 @@ import { describe, expect, it } from 'vitest'
 const skillsRoot = join(import.meta.dirname, '..', 'skills')
 const skillRoot = join(skillsRoot, 'dsh-doc')
 
-/** rc.5 dsh-doc 基线 43 文件(1 SKILL + 16 references + 26 templates)。 */
+/** rc.2 dsh-doc 基线 44 文件(1 SKILL + 17 references + 26 templates)。 */
 const UPSTREAM_FILES = [
   'SKILL.md',
   'references/artwork.md',
   'references/composition-reference.md',
   'references/compositions.md',
   'references/configuration.md',
+  'references/dsh-version.md',
   'references/host-plugin.md',
   'references/locate-docs.md',
   'references/mcp-bundle.md',
@@ -103,17 +104,17 @@ function walk(dir: string): string[] {
 
 const skillFiles = walk(skillRoot).map(path => relative(skillRoot, path).split('\\').join('/'))
 
-describe('brand skills: rc.5 dsh-doc 基线', () => {
-  it('43 个上游文件全部在位(路径逐一对齐)', () => {
-    expect(UPSTREAM_FILES).toHaveLength(43)
+describe('brand skills: rc.2 dsh-doc 基线', () => {
+  it('44 个上游文件全部在位(路径逐一对齐)', () => {
+    expect(UPSTREAM_FILES).toHaveLength(44)
     for (const file of UPSTREAM_FILES) {
       expect(existsSync(join(skillRoot, file)), `missing ${file}`).toBe(true)
     }
   })
 
-  it('16 个上游 references 同步,另有 1 份本部署增量', () => {
+  it('17 个上游 references 同步,另有 1 份本部署增量', () => {
     const upstreamRefs = UPSTREAM_FILES.filter(file => file.startsWith('references/'))
-    expect(upstreamRefs).toHaveLength(16)
+    expect(upstreamRefs).toHaveLength(17)
     const brandRefs = skillFiles.filter(file => file.startsWith('references/'))
     expect(brandRefs.sort()).toEqual([...upstreamRefs, 'references/personal-tools.md'].sort())
   })

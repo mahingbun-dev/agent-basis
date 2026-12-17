@@ -31,13 +31,12 @@ L1 基座插件(跨行业复用)
   observe       失败信号表 · token/成本/缓存命中率 · 漂移检测
   evolve        受控自进化:SKILL 条目化 delta · 进化账本 · G0/G1/G2 门禁
   channels      微信(三路径)/飞书/钉钉/邮箱 双向 · 一次性审批令牌(防重放)
-  cache-guard   KV-cache 前缀稳定性守护(DeepSeek 缓存价差 ~50×)
+  cache-guard   [已冻结 · D8] KV-cache 前缀稳定性守护(保留未挂载，不纳入升级门禁)
   extra         egress 域名白名单 · reviewer preset · 多租户 realm 隔离
   llm-doctor    LLM 连通性诊断:协议感知路径体检 + 逐模型真测
   panel         记忆/治理/审计状态的 Web 控制台
   prompt-studio system prompt 工作室(版本库 + 运行态轨迹)
-  brand         产品品牌层(logo/标题/favicon/locale 替换面)
-  llm-openai    OpenAI 兼容适配器(embed 档无头宿主)
+  brand         产品品牌层(官方品牌槽位 + Host 标题/Manifest/提示词/技能)
   access        账号门禁:管理员管用户、登录桥接、用户自助资料页、租户守卫工作区隔离
 
 CLI: packctl(领域包脚手架/体检) · dsh-evals(评测 runner:replay / acp 双适配) · eterna-smoke
@@ -51,7 +50,7 @@ CLI: packctl(领域包脚手架/体检) · dsh-evals(评测 runner:replay / acp 
 
 ```bash
 pnpm install
-pnpm run verify        # 20 包:oxlint + tsc strict + vitest → 全绿(1073 测试)
+pnpm run verify        # 36 个 workspace 包（33 packages + 3 tools）:oxlint + tsc strict + vitest → 全绿
 
 # 生成一个新行业的领域包骨架,并体检
 node tools/packctl/bin/packctl.mjs init <行业名> --root packs

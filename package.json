@@ -6,11 +6,12 @@
   "type": "module",
   "packageManager": "pnpm@11.7.0",
   "engines": {
-    "node": ">=24.9.0",
+    "node": "^24.22.3 || >=26.13.1",
     "pnpm": ">=10"
   },
   "scripts": {
-    "verify": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && pnpm -r --if-present run verify",
+    "verify": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && node scripts/check-profile-sync.mjs && pnpm -r --if-present run verify",
+    "verify:upgrade-gate": "node scripts/lint-css-structure.mjs && node scripts/lint-ui-tokens.mjs && node tools/packctl/bin/packctl.mjs tenant-scan && node tools/packctl/bin/packctl.mjs prompt-scan && node scripts/check-profile-sync.mjs && pnpm -r --if-present --filter '!@eterna/cache-guard' run verify",
     "lint": "oxlint .",
     "lint:ui": "node scripts/lint-ui-tokens.mjs",
     "lint:css": "node scripts/lint-css-structure.mjs",
@@ -25,7 +26,8 @@
     "oxlint-tsgolint": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-sdk-client": "0.2.2-rc.5"
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-sdk-client": "0.3.0-rc.2",
+    "@deepseek-ai/cordis-plugin-group": "catalog:"
   }
 }

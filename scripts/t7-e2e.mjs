@@ -60,8 +60,11 @@ import {
 } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTargetDshVersion } from './dsh-target-version.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 隔离 profile 的 dsh 依赖版本跟随根 devDeps 事实源(WP1.13);ETERNA_DSH_VERSION 可覆盖。
+const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot)
 const home = resolve(repoRoot, '.eterna-home-t7')
 const profile = resolve(home, 'profiles', 't7-studio')
 const profileName = 't7-studio'
@@ -135,10 +138,9 @@ function ensureProfile() {
     name: 'dsh-profile-t7-studio',
     private: true,
     dependencies: {
-      '@eterna/llm-openai': `file:${resolve(repoRoot, 'packages/llm-openai')}`,
-      '@deepseek-ai/dsh': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-base': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-web-app': '0.2.2-rc.5',
+      '@deepseek-ai/dsh': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-base': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-web-app': TARGET_DSH_VERSION,
     },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
     pnpm: { onlyBuiltDependencies: ['esbuild', '@deepseek-ai/dsh-subprocess-local', 'koffi', 'node-pty'] },
@@ -190,15 +192,23 @@ function buildPatch(marker) {
   if (prefixSeen !== 1) throw new Error(`expected exactly one prefix: line, got ${prefixSeen}`)
   const head = [
     '# T7.5 e2e patch layer(LLM 路由 + persona 基线标记 + eterna-prompt-studio 行;由 scripts/t7-e2e.mjs 生成)。',
-    '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
-    '      config:',
-    `        baseURL: '${mimoBaseUrl()}'`,
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      eterna:',
+    '        displayName: Eterna 网关（OpenAI 兼容）',
     '        apiKeyEnv: MIMO_API_KEY',
-    "        provider: 'eterna'",
+    '        api: openai-completions',
+    `        baseURL: '${mimoBaseUrl()}'`,
+    '        compat:',
+    '          supportsStore: false',
+    '          supportsDeveloperRole: false',
+    '          maxTokensField: max_tokens',
     '        models:',
     '          - id: deepseek-flash',
+    '            name: deepseek-flash',
+    '            contextWindow: 128000',
+    '            maxTokens: 8192',
     '',
     '- id: llm-deepseek',
     '  disabled: true',

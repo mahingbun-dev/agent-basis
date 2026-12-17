@@ -1,46 +1,55 @@
 #!/usr/bin/env node
 /**
- * rc.5 ENV/API 静态门禁(51 号 §1 ENV-002/003/004/006 的「可静态检查部分」;
+ * ENV/API 静态门禁(51 号 §1 ENV-002/003/004/006 的「可静态检查部分」;
  * 54 号 §6.3 登记 `scripts/verify-rc5-env.mjs`,任务 T47)。
+ * 注:文件名/报告内 RC5-ENV-004 段 id 暂保留以兼容既有调用点与报告消费方(WP0.2
+ * 参数化目标版本;后续可统一改名),输出中的目标版本均来自事实源而非文件名。
+ *
+ * 版本事实源(WP0.2 参数化):
+ *   - TARGET_VERSION 取自根 package.json devDependencies['@deepseek-ai/dsh'] 的精确版本
+ *     (缺失/非精确时回退 pnpm-workspace.yaml catalog);不读产品 VERSION。
+ *   - TARGET_CORDIS / TARGET_COSMOKIT 取自 pnpm-workspace.yaml catalog。
+ *   - stale 版本集合 = 历史钉版 + 上一目标(0.2.2-rc.5),动态排除当前 TARGET_VERSION;
+ *     当前目标不被误报,切换目标后旧精确/范围 spec 与代码字面量自动判 stale。
  *
  * 覆盖与口径:
- *   ENV-003  版本族:全仓 package.json(显式豁免 v1/ 与 vendor 的 core/)与
- *            pnpm-workspace.yaml catalog 统一 0.2.2-rc.5;cordis 4.1.0;
- *            cosmokit 1.9.0(51 号口径:根 devDeps + catalog + tools/packs/market,
- *            这里把 packages/* 的清单也纳入,免 v1/core 的豁免同任务口径)。
- *            硬门禁 = 任何 0.2.1 / 0.2.2-rc.1 /
- *            0.2.2-alpha.2|3 / 4.0.6 的**钉版**(精确、=、~、^);`>=` 形态的
- *            旧下限(仍允许 rc.5 解析)列为 stale-floor 命中(WARN,不阻断),因为
- *            它不再是「钉版」但会向消费方声明一个已不成立的兼容下限(LoggerLevel
- *            数值序 4.0.6→4.1.0 已反转,见 API-009)。
- *   ENV-002  全仓版本残留:按 51 号口径扫 0.2.2-alpha.2 / alpha.3 / rc.1,
- *            并补 0.2.1 / 4.0.6。排除历史文档(docs/、plans/、*.md)与锁文件
- *            (pnpm-lock.yaml)——51 号明文排除面。代码/配置里的**非注释**命中为
- *            硬门禁;注释里的命中记为 informational(历史叙述,不阻断),但全部
- *            列出以便收尾清理,不静默丢弃。
- *   ENV-006  Dockerfile:`npm i -g @deepseek-ai/dsh@` 必须精确 0.2.2-rc.5,
- *            有效行(RUN 体,去注释)不得出现 alpha.*;「只装 dsh,mcp-client 用
- *            宿主内嵌」(49 号 §4)另记一条 WARN,不单独阻断 ENV-006。
- *   ENV-004  静态代理:本仓 workspace 实装的 @deepseek-ai/dsh 版本 + Dockerfile
- *            钉版都为 rc.5 ⇒ 镜像构建产物会是 rc.5。
+ *   ENV-003  版本族:全仓 package.json 与 pnpm-workspace.yaml catalog 统一
+ *            TARGET_VERSION;cordis/cosmokit 取 catalog 期望值(51 号口径:根 devDeps +
+ *            catalog + tools/packs/market,这里把 packages/* 的清单也纳入)。
+ *            硬门禁 = stale 集合的**钉版**(精确、=、~、^);`>=` 形态的旧下限
+ *            (仍允许当前目标解析)列为 stale-floor 命中(WARN,不阻断),因为它不再是
+ *            「钉版」但会向消费方声明一个已不成立的兼容下限(LoggerLevel 数值序
+ *            4.0.6→4.1.0 已反转,见 API-009)。
+ *   ENV-002  全仓版本残留:扫 stale 集合版本。排除历史文档(docs/、plans/、*.md)、
+ *            锁文件(pnpm-lock.yaml)与本地 gitignored 运行态/临时目录(.basis-home*、
+ *            .eterna-home*、.eterna-super-home*、.eterna-gate-home*、tmp/);代码/配置里的
+ *            **非注释**命中为硬门禁;注释里的命中记为 informational(历史叙述,不阻断)。
+ *            另设窄豁免清单(路径+token+理由,失效即 FAIL),仅覆盖产品版本夹具/
+ *            兼容测试标题/历史发布与原型资产。
+ *   ENV-006  Dockerfile 版本接线(参数化):去注释后解析运行阶段唯一
+ *            `ARG DSH_VERSION=<default>`,安装行 `@deepseek-ai/dsh@${DSH_VERSION}`
+ *            与探针 `[ "$(dsh --version)" = "$DSH_VERSION" ]` 必须引用同一变量并解析为
+ *            TARGET_VERSION;不得回退为字面版本安装/探针;有效行不得出现 alpha.* 或
+ *            stale 版本;「只装 dsh,mcp-client 用宿主内嵌」(49 号 §4)另记一条 WARN。
+ *   ENV-004  静态代理:本仓 workspace 实装 @deepseek-ai/dsh 版本 + Dockerfile ARG
+ *            默认版本 + TARGET_VERSION 三者一致 ⇒ 镜像构建产物会是 TARGET_VERSION。
  *            **运行时半**(T48):加 `--runtime-image <tag>`(或 `--runtime-container
- *            <name>`)后,在镜像/容器内真跑断言:ENV-004 `dsh --version`=0.2.2-rc.5、
- *            ENV-005 `node -v`≥24.9 且根 package.json engines.node=≥24.9.0、
- *            symlink realpath 解析到 @deepseek-ai/dsh 且 mcp-client 同版(T37)、
- *            v1 剥离(运行层复核 core/、basis.yml、6 个 @basis 包)、OFF-004 字体
- *            三族、OFF-005 Python 三库、flock 存在、夹具不进镜像。不带参数时
- *            报告里仍显式标 runtime=not-run,不冒充通过。
+ *            <name>`)后,在镜像/容器内真跑断言:ENV-004 `dsh --version`=TARGET_VERSION、
+ *            ENV-005 `node -v` 满足根 engines.node(^24.22.3 || >=26.13.1)且
+ *            engines.node 与该基线逐字一致、symlink realpath 解析到 @deepseek-ai/dsh
+ *            且 mcp-client 同版(T37)、OFF-004 字体三族、OFF-005 Python 三库、flock
+ *            存在、夹具不进镜像。不带参数时报告里仍显式标 runtime=not-run,不冒充通过。
  *
  * `--api-static` 追加两项静态验证(51 号 API-008/009):
  *   API-008  `new LlmError(...)` 构造签名:rc.5 为 (message, code, options?),
  *            code ∈ BuiltinLlmFailureCode;旧的单参/对象形态 = 残留。同时统计
  *            `LlmError.fromFailure(...)` 的出点(provider 码透传走它)。
- *   API-009  LoggerLevel 常量与数值比较:vendor cordis(4.1.0)必须
+ *   API-009  日志级别数值比较:上游 cordis 4.1.0 的 LoggerLevel 语义为
  *            ERROR=0/WARN=1/INFO=2/DEBUG=3(4.0.6 为 INFO=1/WARN=2);
  *            全仓日志级别数值比较逐条复核,未登记的命中即失败(allowlist 带
  *            失效检测,防「新代码悄悄写死旧序」)。
  *
- * 用法:
+ * 用法(文件名保留以兼容既有调用点,输出中目标版本见内嵌值):
  *   node scripts/verify-rc5-env.mjs                 # ENV 四项
  *   node scripts/verify-rc5-env.mjs --api-static    # 追加 API-008/009 静态扫描
  *   node scripts/verify-rc5-env.mjs --runtime-image eterna-agent:rc5-test \
@@ -61,9 +70,30 @@ import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const TARGET_VERSION = '0.2.2-rc.5'
-const TARGET_CORDIS = '4.1.0'
-const TARGET_COSMOKIT = '1.9.0'
+const NODE_BASELINE_RANGE = '^24.22.3 || >=26.13.1'
+
+/** 精确版本(允许 rc/alpha 等预发布后缀,不含范围前缀)。 */
+function isExactVersion(spec) {
+  return typeof spec === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec)
+}
+
+/*
+ * 目标版本事实源:根 package.json devDependencies 的 @deepseek-ai/dsh 精确版
+ * (缺失/非精确时回退 pnpm-workspace.yaml catalog);不读取产品 VERSION。
+ * readJson / readCatalog 为函数声明(提升),调用时 repoRoot 已初始化。
+ */
+const rootManifestForTargets = readJson(join(repoRoot, 'package.json'))
+const catalogForTargets = readCatalog()
+const rootDshSpec = rootManifestForTargets.devDependencies?.['@deepseek-ai/dsh']
+const TARGET_VERSION = isExactVersion(rootDshSpec)
+  ? rootDshSpec
+  : catalogForTargets.entries.get('@deepseek-ai/dsh')
+if (!isExactVersion(TARGET_VERSION)) {
+  console.error('verify-rc5-env: 无法从根 package.json devDependencies["@deepseek-ai/dsh"] 或 pnpm-workspace.yaml catalog 解析精确目标版本')
+  process.exit(2)
+}
+const TARGET_CORDIS = catalogForTargets.entries.get('@deepseek-ai/cordis') ?? '(缺)'
+const TARGET_COSMOKIT = catalogForTargets.entries.get('@deepseek-ai/cosmokit') ?? '(缺)'
 
 /* ------------------------------------------------------------------ CLI */
 
@@ -98,13 +128,33 @@ const runtimeTarget = runtimeContainer !== undefined
 
 /* ------------------------------------------------------------- 文本工具 */
 
-/** 版本残留 token:51 号 ENV-002 的三个 + 本仓另有历史钉版的 0.2.1/4.0.6。 */
+/**
+ * 历史钉版 + 上一目标(0.2.2-rc.5);动态排除当前 TARGET_VERSION——
+ * 当前目标不误报自身,切到下一目标后旧目标精确/范围 spec 自动判 stale。
+ */
+const HISTORICAL_VERSION_TOKENS = [
+  { version: '0.2.1', id: 'dsh-0.2.1', leftBoundary: true },
+  { version: '0.2.2-alpha.2', id: 'dsh-alpha.2', leftBoundary: false },
+  { version: '0.2.2-alpha.3', id: 'dsh-alpha.3', leftBoundary: false },
+  { version: '0.2.2-rc.1', id: 'dsh-rc.1', leftBoundary: false },
+  { version: '0.2.2-rc.5', id: 'dsh-rc.5', leftBoundary: false },
+  { version: '4.0.6', id: 'cordis-4.0.6', leftBoundary: true },
+]
+const STALE_VERSION_DEFS = HISTORICAL_VERSION_TOKENS.filter(item => item.version !== TARGET_VERSION)
+const STALE_VERSIONS = STALE_VERSION_DEFS.map(item => item.version)
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 版本残留 token:stale 集合(51 号 ENV-002 三个 + 0.2.1/4.0.6/上一目标)。 */
 const TOKENS = [
-  { id: 'dsh-0.2.1', re: /(?<![0-9.])0\.2\.1(?![0-9])/g, gate: true },
-  { id: 'dsh-alpha.2', re: /0\.2\.2-alpha\.2(?![0-9])/g, gate: true },
-  { id: 'dsh-alpha.3', re: /0\.2\.2-alpha\.3(?![0-9])/g, gate: true },
-  { id: 'dsh-rc.1', re: /0\.2\.2-rc\.1(?![0-9])/g, gate: true },
-  { id: 'cordis-4.0.6', re: /(?<![0-9.])4\.0\.6(?![0-9])/g, gate: true },
+  ...STALE_VERSION_DEFS.map(item => ({
+    id: item.id,
+    version: item.version,
+    re: new RegExp(`${item.leftBoundary ? '(?<![0-9.])' : ''}${escapeRegExp(item.version)}(?![0-9])`, 'g'),
+    gate: true,
+  })),
   // 裸 `rc.1` 只作为 informational:历史叙述里大量出现(「rc.1 时代」),
   // 界定不清会淹没真命中;钉住形态 0.2.2-rc.1 已由上面覆盖。
   { id: 'bare-rc.1', re: /(?<![\w.-])rc\.1(?![0-9])/g, gate: false },
@@ -146,8 +196,18 @@ function stripComment(line, file) {
 // `.secrets/` 与 `.env*` 一律不进扫描面:脚本头部承诺「不读 .secrets/.env」,
 // 这里必须在 walk 层强制,而不是只靠版本 token 的偶然不命中——证据 JSON 会
 // 原样落盘命中行文本,凭据行一旦命中 token 就会被带进 artifacts。
-const SKIP_DIRS = new Set(['node_modules', '.git', 'artifacts', 'coverage', '.eterna-home', '.zcode', '.secrets'])
-const SKIP_DIR_PREFIX = ['.eterna-home-']
+// 本地 gitignored 运行态/临时目录(.gitignore: /.basis-home*//.eterna-home*//.eterna-gate-home*/
+// /.eterna-super-home*//tmp/)不参与扫描,也不删除本机数据。tmp/ 是各 WP 的本地
+// 夹具/证据/回滚演练脚本目录(刻意引用 rc.5 读者包做对比),不属于仓库交付物;
+// 仅跳过仓库根 `tmp/`(相对路径精确匹配),嵌套同名目录仍须扫描,不按目录名放行。
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', 'artifacts', 'coverage',
+  '.basis-home', '.eterna-home', '.eterna-super-home', '.eterna-gate-home',
+  '.zcode', '.secrets',
+])
+const SKIP_DIR_PREFIX = [
+  '.basis-home-', '.eterna-home-', '.eterna-super-home-', '.eterna-gate-home-', '.release-shots-home',
+]
 const SKIP_FILES = new Set(['pnpm-lock.yaml', 'package-lock.json'])
 const SKIP_FILE_RE = /^\.env($|\.)/
 const TEXT_EXT = new Set([
@@ -162,6 +222,7 @@ function walk(dir, out = []) {
     if (entry.isSymbolicLink()) continue
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue
+      if (relative(repoRoot, abs) === 'tmp') continue
       if (SKIP_DIR_PREFIX.some(prefix => entry.name.startsWith(prefix))) continue
       walk(abs, out)
       continue
@@ -219,12 +280,9 @@ function warn(entry, message) {
 
 const DSK_SCOPE_RE = /^@deepseek-ai\/dsh(-|$)/
 /**
- * 清单扫描面 = 全仓 package.json(本仓根 + packages/tools/packs/market/docker/profile/…),
- * 显式豁免 v1 与 core:core 是 vendor 内核(其依赖语义由 ENV-002 的版本残留面覆盖),
- * v1 是历史源码层——与任务口径「除 v1/core 外」一致。
+ * 清单扫描面 = 全仓 package.json(本仓根 + packages/tools/packs/market/docker/profile/…);
+ * 自持线已于 WP0.9(D4)整体退役,不再需要目录豁免。
  */
-const MANIFEST_EXEMPT_PREFIXES = ['core/', 'v1/']
-
 function readJson(abs) {
   return JSON.parse(readFileSync(abs, 'utf8'))
 }
@@ -249,38 +307,37 @@ function collectScopedManifests() {
   const files = []
   for (const abs of walk(repoRoot)) {
     if (basename(abs) !== 'package.json') continue
-    const rel = relative(repoRoot, abs)
-    if (MANIFEST_EXEMPT_PREFIXES.some(prefix => rel.startsWith(prefix))) continue
     files.push(abs)
   }
   return files.sort()
 }
 
-/** 依赖 spec 的残留分类:pin(硬门禁)/ floor(旧下限,WARN)/ ok。 */
+/** 依赖 spec 的残留分类:pin(硬门禁)/ floor(旧下限,WARN)/ exact / other。 */
 function classifySpec(spec) {
   const exact = /^(?:=|~|\^)?\s*(?:\d+\.\d+\.\d+[-\w.]*)$/.test(spec)
-  const staleExact = /^(?:=|~|\^)?\s*(0\.2\.1|0\.2\.2-(?:alpha\.[23]|rc\.1)|4\.0\.6)(?![\d])/.test(spec)
-  const staleFloor = /^>=?\s*(0\.2\.1|0\.2\.2-(?:alpha\.[23]|rc\.1)|4\.0\.6)(?![\d])/.test(spec)
+  const staleAlt = STALE_VERSIONS.map(escapeRegExp).join('|')
+  const staleExact = new RegExp(`^(?:=|~|\\^)?\\s*(?:${staleAlt})(?![\\d])`).test(spec)
+  const staleFloor = new RegExp(`^>=?\\s*(?:${staleAlt})(?![\\d])`).test(spec)
   if (staleExact) return 'pin'
   if (staleFloor) return 'floor'
   return exact ? 'exact' : 'other'
 }
 
 function checkEnv003() {
-  const entry = section('ENV-003', '版本族统一(全仓 package.json 免 v1/core + workspace catalog)',
-    '51 ENV-003:全部 0.2.2-rc.5;cordis 4.1.0;cosmokit 1.9.0。硬门禁=0.2.1/rc.1/4.0.6 的钉版。')
+  const entry = section('ENV-003', '版本族统一(全仓 package.json + workspace catalog)',
+    `版本族:全部 ${TARGET_VERSION};cordis ${TARGET_CORDIS};cosmokit ${TARGET_COSMOKIT}。硬门禁=stale 版本(${STALE_VERSIONS.join('/')})的钉版。`)
 
   const catalog = readCatalog()
   const dshEntries = [...catalog.entries].filter(([name]) => DSK_SCOPE_RE.test(name))
   const badCatalog = dshEntries.filter(([, version]) => version !== TARGET_VERSION)
-  assert(entry, 'catalog dsh 全族 = 0.2.2-rc.5',
+  assert(entry, `catalog dsh 全族 = ${TARGET_VERSION}`,
     badCatalog.length === 0,
     `${dshEntries.length} 个 @deepseek-ai/dsh-* catalog 条目,期望 ${TARGET_VERSION};偏离:${
       badCatalog.map(([name, version]) => `${name}=${version}`).join(', ') || '无'}`)
-  assert(entry, 'catalog @deepseek-ai/cordis = 4.1.0',
+  assert(entry, `catalog @deepseek-ai/cordis = ${TARGET_CORDIS}`,
     catalog.entries.get('@deepseek-ai/cordis') === TARGET_CORDIS,
     `实测 ${catalog.entries.get('@deepseek-ai/cordis') ?? '(缺)'}`)
-  assert(entry, 'catalog @deepseek-ai/cosmokit = 1.9.0',
+  assert(entry, `catalog @deepseek-ai/cosmokit = ${TARGET_COSMOKIT}`,
     catalog.entries.get('@deepseek-ai/cosmokit') === TARGET_COSMOKIT,
     `实测 ${catalog.entries.get('@deepseek-ai/cosmokit') ?? '(缺)'}`)
 
@@ -318,15 +375,15 @@ function checkEnv003() {
     }
   }
 
-  assert(entry, '清单中无 0.2.1/rc.1/4.0.6 钉版',
+  assert(entry, `清单中无 stale 钉版(${STALE_VERSIONS.join('/')})`,
     pins.length === 0,
     pins.length === 0 ? `扫描 ${manifests.length} 个清单 / ${dshSpecCount} 条 @deepseek-ai/dsh* spec` : pins.join('; '))
-  assert(entry, '清单 dsh* 精确版无偏离 rc.5',
+  assert(entry, `清单 dsh* 精确版无偏离 ${TARGET_VERSION}`,
     exactMismatch.length === 0,
-    exactMismatch.length === 0 ? '全部 catalog:/workspace:/精确 rc.5' : exactMismatch.join('; '))
+    exactMismatch.length === 0 ? `全部 catalog:/workspace:/精确 ${TARGET_VERSION}` : exactMismatch.join('; '))
 
   if (floors.length > 0) {
-    warn(entry, `${floors.length} 条旧下限(>=0.2.1/rc.1/4.0.6,仍允许 rc.5 解析)未收敛:${floors.join('; ')}`)
+    warn(entry, `${floors.length} 条旧下限(>=${STALE_VERSIONS.join('/')},仍允许 ${TARGET_VERSION} 解析)未收敛:${floors.join('; ')}`)
   }
   entry.scanned = { manifests: manifests.length, dshSpecs: dshSpecCount, catalogDsh: dshEntries.length }
   entry.scannedFiles = manifests.length + 1 // 清单 + pnpm-workspace.yaml
@@ -349,9 +406,47 @@ function findLine(rel, needle) {
 
 /* -------------------------------------------------- ENV-002 版本残留扫描 */
 
+/**
+ * ENV-002 窄豁免:仅限「产品版本号被误当 dsh 版本」的历史夹具/证据资产与
+ * 兼容形态测试标题(路径精确或受限前缀 + token 白名单 + 理由)。
+ * 每条豁免在扫描中必须命中,失效即 FAIL(与 API-009 登记簿同纪律)。
+ */
+const VERSION_RESIDUE_EXEMPTIONS = [
+  {
+    id: 'release-notes-fixture-version',
+    path: 'packages/access/tests/release-notes.spec.ts',
+    tokens: ['dsh-0.2.1'],
+    reason: '发布说明门禁单测夹具的 Eterna 产品版本 0.2.1,非 dsh 内核钉版',
+  },
+  {
+    id: 'adviser-activation-shape-titles',
+    path: 'packages/adviser/tests/activation-shape.test.ts',
+    tokens: ['dsh-rc.1', 'dsh-alpha.2'],
+    reason: '兼容形态测试标题引用历史 alpha.2/rc.1 上游形态,非运行时钉版',
+  },
+  {
+    id: 'release-0.2.1-evidence',
+    prefix: 'releases/0.2.1/',
+    tokens: ['dsh-0.2.1'],
+    reason: '历史发布门禁证据中的 Eterna 产品版本 0.2.1,不可改写证据',
+  },
+  {
+    id: 'prototype-0.2.1-assets',
+    prefix: '原型/',
+    tokens: ['dsh-0.2.1'],
+    reason: '历史原型资产中的 Eterna 产品版本 v0.2.1,非 dsh 内核钉版',
+  },
+]
+
+function findVersionResidueExemption(relPath, tokenId) {
+  return VERSION_RESIDUE_EXEMPTIONS.find(rule =>
+    rule.tokens.includes(tokenId) &&
+    (rule.path !== undefined ? relPath === rule.path : relPath.startsWith(rule.prefix)))
+}
+
 function checkEnv002() {
   const entry = section('ENV-002', '全仓版本残留(排除历史文档/锁文件)',
-    '51 ENV-002:0.2.2-alpha.2|alpha.3|rc.1 命中 0;本仓另扫 0.2.1/4.0.6。非注释命中为硬门禁,注释命中为信息面。')
+    `51 ENV-002(参数化):stale 集合 ${STALE_VERSIONS.join('|')} 非注释命中 0;排除本地 gitignored 运行态目录与窄豁免(见下方断言)。`)
   const files = walk(repoRoot)
   // 凭据面硬断言:证据 JSON 会落盘命中行原文,扫描面绝不能含 .secrets/ 或 .env*。
   const secretLike = files.filter(abs => {
@@ -366,6 +461,8 @@ function checkEnv002() {
   const docs = []
   const prose = []
   const weak = []
+  const exempt = []
+  const usedExemptions = new Set()
   let scanned = 0
   let selfSkipped = false
 
@@ -401,7 +498,11 @@ function checkEnv002() {
           gated: token.gate && !historical && inLive && !isManifestProse,
           text: line.trim().slice(0, 200),
         }
-        if (rec.kind === 'doc') docs.push(rec)
+        const exemption = rec.gated ? findVersionResidueExemption(rec.path, token.id) : undefined
+        if (exemption !== undefined) {
+          usedExemptions.add(`${exemption.id}:${token.id}`)
+          exempt.push({ ...rec, kind: 'exempt', gated: false, exemption: { id: exemption.id, reason: exemption.reason } })
+        } else if (rec.kind === 'doc') docs.push(rec)
         else if (rec.kind === 'prose') prose.push(rec)
         else if (rec.kind === 'comment') commentOnly.push(rec)
         else if (!token.gate) weak.push(rec) // 裸 rc.1:界定不清,只留痕不门禁
@@ -410,15 +511,23 @@ function checkEnv002() {
     }
   }
 
+  const expectedExemptionKeys = VERSION_RESIDUE_EXEMPTIONS.flatMap(rule => rule.tokens.map(tokenId => `${rule.id}:${tokenId}`))
+  const rottenExemptions = expectedExemptionKeys.filter(key => !usedExemptions.has(key))
   assert(entry, '代码/配置无非注释残留',
     gated.length === 0,
     gated.length === 0
-      ? `扫描 ${scanned} 个文件,非注释命中 0`
+      ? `扫描 ${scanned} 个文件,非注释命中 0(窄豁免 ${exempt.length} 处)`
       : `${gated.length} 处(清单见下/JSON)`)
+  assert(entry, '版本残留窄豁免全部命中(无失效条目)',
+    rottenExemptions.length === 0,
+    rottenExemptions.length === 0
+      ? `${VERSION_RESIDUE_EXEMPTIONS.length} 条规则命中 ${exempt.length} 处`
+      : `失效豁免:${rottenExemptions.join(', ')}`)
 
   entry.scannedFiles = scanned
   entry.selfScanned = !selfSkipped
   entry.gatedCount = gated.length
+  entry.exemptCount = exempt.length
   entry.commentCount = commentOnly.length
   entry.docCount = docs.length
   entry.proseCount = prose.length
@@ -431,6 +540,7 @@ function checkEnv002() {
     docs: cap(docs),
     manifestProse: cap(prose),
     weakBareTokens: cap(weak),
+    exempt: cap(exempt),
   }
   if (commentOnly.length + docs.length + prose.length + weak.length > 0) {
     const byDir = new Map()
@@ -446,68 +556,132 @@ function checkEnv002() {
 
 /* ------------------------------------------------------- ENV-006 Dockerfile */
 
-function checkEnv006() {
-  const entry = section('ENV-006', 'Dockerfile 内核钉版',
-    '51 ENV-006:grep @deepseek-ai/dsh@ → 精确 rc.5,无 alpha.3;49 §4:只装 dsh,mcp-client 用宿主内嵌。')
+/**
+ * 解析 Dockerfile(去注释)的内核版本接线,ENV-004/ENV-006 共用:
+ * - runtime stage = 最后一个 FROM 之后的有效行;
+ * - 全文件 ARG DSH_VERSION 定义恰好 1 处且位于运行阶段;
+ * - 安装行 `@deepseek-ai/dsh@<spec>` 与探针 `[ "$(dsh --version)" = <rhs> ]`;
+ * - 变量引用只接受 `$DSH_VERSION` / `${DSH_VERSION}` 并代入 ARG 默认值。
+ */
+function parseDockerfileKernelWiring(text, rel = 'Dockerfile') {
+  const rawLines = text.split('\n')
+  const stripped = rawLines.map(line => stripComment(line, rel))
+  const effective = stripped.join('\n')
+  const lastFrom = stripped.reduce((acc, line, index) => (/^\s*FROM\s+\S+/i.test(line) ? index : acc), -1)
+
+  const argDefs = []
+  const allArgDefs = []
+  for (let i = 0; i < stripped.length; i += 1) {
+    const match = stripped[i].match(/^\s*ARG\s+DSH_VERSION(?:=(\S+))?\s*$/)
+    if (match === null) continue
+    const def = { line: i + 1, value: match[1] ?? null, inRuntimeStage: i > lastFrom }
+    allArgDefs.push(def)
+    if (def.inRuntimeStage) argDefs.push(def)
+  }
+
+  const resolveVar = raw => {
+    const isVar = /^\$(?:\{DSH_VERSION\}|DSH_VERSION)$/.test(raw)
+    return { isVar, resolved: isVar ? (argDefs.length === 1 ? argDefs[0].value : null) : raw }
+  }
+
+  const installs = [...effective.matchAll(/@deepseek-ai\/dsh(-mcp-client)?@([^\s\\,;]+)/g)].map(match => ({
+    pkg: match[1] === undefined ? 'dsh' : 'dsh-mcp-client',
+    rawSpec: match[2],
+    ...resolveVar(match[2]),
+    line: lineOf(effective, match.index),
+  }))
+
+  const probes = [...effective.matchAll(/\[\s*"?\$\(\s*dsh\s+--version\s*\)"?\s*=\s*"?([^"\s\]]+)"?\s*\]/g)].map(match => ({
+    rawSpec: match[1],
+    ...resolveVar(match[1]),
+    line: lineOf(effective, match.index),
+  }))
+
+  return { rel, effective, lastFrom, argDefs, allArgDefs, installs, probes }
+}
+
+function readDockerfileKernelWiring() {
   const rel = 'Dockerfile'
-  const text = readFileSync(join(repoRoot, rel), 'utf8')
-  const effective = text.split('\n').map(line => stripComment(line, rel)).join('\n')
-  const installs = [...effective.matchAll(/@deepseek-ai\/dsh(-mcp-client)?@([^\s\\,;]+)/g)]
-    .map(match => ({ pkg: match[1] === undefined ? 'dsh' : 'dsh-mcp-client', version: match[2] }))
+  return parseDockerfileKernelWiring(readFileSync(join(repoRoot, rel), 'utf8'), rel)
+}
 
-  const dsh = installs.filter(item => item.pkg === 'dsh')
-  const mcp = installs.filter(item => item.pkg === 'dsh-mcp-client')
-  assert(entry, '全局内核精确 0.2.2-rc.5',
-    dsh.length === 1 && dsh[0].version === TARGET_VERSION,
-    dsh.length === 0 ? '未找到 @deepseek-ai/dsh@ 安装行' : dsh.map(item => `${item.pkg}@${item.version}`).join(', '))
+function checkEnv006() {
+  const entry = section('ENV-006', 'Dockerfile 内核版本接线(ARG DSH_VERSION)',
+    `51 ENV-006(参数化):运行阶段唯一 ARG DSH_VERSION,安装行与探针必须引用同一变量且解析为 ${TARGET_VERSION};有效行无 alpha.*/stale 版本;49 §4:只装 dsh,mcp-client 用宿主内嵌。`)
+  const wiring = readDockerfileKernelWiring()
+  const { argDefs, allArgDefs, installs } = wiring
+  const dshInstalls = installs.filter(item => item.pkg === 'dsh')
+  const mcpInstalls = installs.filter(item => item.pkg === 'dsh-mcp-client')
+
+  assert(entry, '运行阶段唯一 ARG DSH_VERSION=<default>',
+    allArgDefs.length === 1 && argDefs.length === 1,
+    `全文件 ${allArgDefs.length} 处 / 运行阶段 ${argDefs.length} 处${
+      allArgDefs.length === 0 ? '' : `(${allArgDefs.map(item => `L${item.line}${item.inRuntimeStage ? '' : ' 非运行阶段'}`).join(', ')})`}`)
+  assert(entry, `ARG DSH_VERSION 默认值 = ${TARGET_VERSION}`,
+    argDefs.length === 1 && argDefs[0].value === TARGET_VERSION,
+    argDefs.length === 1 ? `实测 ${argDefs[0].value}` : `无法解析(运行阶段 ARG 定义 ${argDefs.length} 处)`)
+
+  const installOk = dshInstalls.length === 1 && dshInstalls[0].isVar && dshInstalls[0].resolved === TARGET_VERSION
+  assert(entry, `全局内核安装唯一且经变量解析为 ${TARGET_VERSION}`,
+    installOk,
+    dshInstalls.length === 0
+      ? '未找到 @deepseek-ai/dsh@ 安装行'
+      : dshInstalls.map(item => `@deepseek-ai/dsh@${item.rawSpec}${item.isVar ? ` → ${item.resolved}` : '(字面量,禁止)'}`).join(', '))
+
+  const probeOk = wiring.probes.length === 1 && wiring.probes[0].isVar && wiring.probes[0].resolved === TARGET_VERSION
+  assert(entry, 'dsh --version 探针引用同一 $DSH_VERSION',
+    probeOk,
+    wiring.probes.length === 0
+      ? '未找到 `[ "$(dsh --version)" = "$DSH_VERSION" ]` 探针'
+      : wiring.probes.map(item => `L${item.line} rhs=${item.rawSpec}${item.isVar ? ` → ${item.resolved}` : '(字面量,禁止)'}`).join(', '))
+
   assert(entry, '有效行无 alpha.* 钉版',
-    !/0\.2\.2-alpha\.\d/.test(effective),
-    (effective.match(/0\.2\.2-alpha\.\d+/g) ?? ['无']).join(', '))
+    !/0\.2\.2-alpha\.\d/.test(wiring.effective),
+    (wiring.effective.match(/0\.2\.2-alpha\.\d+/g) ?? ['无']).join(', '))
+  const staleInEffective = STALE_VERSIONS.filter(version =>
+    new RegExp(`(?<![0-9.])${escapeRegExp(version)}(?![0-9])`).test(wiring.effective))
+  assert(entry, `有效行无 stale 版本(${STALE_VERSIONS.join('/')})`,
+    staleInEffective.length === 0,
+    staleInEffective.length === 0 ? '无' : staleInEffective.join(', '))
 
-  if (mcp.length > 0) {
-    warn(entry, `全局另装 ${mcp.map(item => `${item.pkg}@${item.version}`).join(', ')};49 §4 目标为「只装 dsh,mcp-client 用宿主内嵌」`)
+  if (mcpInstalls.length > 0) {
+    warn(entry, `全局另装 ${mcpInstalls.map(item => `@deepseek-ai/${item.pkg}@${item.rawSpec}`).join(', ')};49 §4 目标为「只装 dsh,mcp-client 用宿主内嵌」`)
   }
   for (const item of installs) {
     hit(entry, {
-      path: rel,
-      line: findLineInText(text, `@deepseek-ai/${item.pkg}@${item.version}`),
-      value: item.version,
+      path: wiring.rel,
+      line: item.line,
+      value: item.resolved ?? item.rawSpec,
       token: `npm-i-g-${item.pkg}`,
-      kind: item.version === TARGET_VERSION ? 'ok' : 'stale-pin',
-      text: `npm i -g @deepseek-ai/${item.pkg}@${item.version}`,
+      kind: item.isVar && item.resolved === TARGET_VERSION ? 'ok' : 'stale-pin',
+      text: `npm i -g @deepseek-ai/${item.pkg}@${item.rawSpec}`,
     })
   }
   entry.scannedFiles = 1
-  entry.files = [rel]
+  entry.files = [wiring.rel]
   return entry
-}
-
-function findLineInText(text, needle) {
-  const at = text.indexOf(needle)
-  return at === -1 ? 0 : lineOf(text, at)
 }
 
 /* -------------------------------------------------- ENV-004 静态代理 */
 
 function checkEnv004() {
-  const entry = section('ENV-004', '容器内 dsh --version = 0.2.2-rc.5(静态代理)',
-    '51 ENV-004 的运行时半需 P5 镜像;此处只验「本仓实装版本 + 镜像钉版」两处静态事实。')
+  const entry = section('ENV-004', `容器内 dsh --version = ${TARGET_VERSION}(静态代理)`,
+    '51 ENV-004 的运行时半需镜像;此处只验「workspace 实装版本 + Dockerfile ARG 默认版本 + 目标版本」三者一致。')
   entry.scope = 'static-only'
   entry.runtime = 'not-run'
   let installed = '(未安装)'
   try {
     installed = readJson(join(repoRoot, 'node_modules/@deepseek-ai/dsh/package.json')).version
   } catch { /* 记录为未安装 */ }
-  assert(entry, 'workspace 实装 @deepseek-ai/dsh = rc.5',
+  assert(entry, `workspace 实装 @deepseek-ai/dsh = ${TARGET_VERSION}`,
     installed === TARGET_VERSION,
     `实测 ${installed}`)
 
-  const dockerfile = readFileSync(join(repoRoot, 'Dockerfile'), 'utf8')
-  const effective = dockerfile.split('\n').map(line => stripComment(line, 'Dockerfile')).join('\n')
-  const pins = [...effective.matchAll(/@deepseek-ai\/dsh@([^\s\\,;]+)/g)].map(match => match[1])
-  assert(entry, '镜像钉版 = rc.5(静态)',
-    pins.length === 1 && pins[0] === TARGET_VERSION,
-    pins.length === 0 ? '无安装行' : pins.join(', '))
+  const wiring = readDockerfileKernelWiring()
+  const dockerDefault = wiring.argDefs.length === 1 ? wiring.argDefs[0].value : undefined
+  assert(entry, `Dockerfile ARG DSH_VERSION 默认值 = ${TARGET_VERSION}(静态)`,
+    wiring.argDefs.length === 1 && dockerDefault === TARGET_VERSION,
+    wiring.argDefs.length === 1 ? `实测 ${dockerDefault}` : `ARG 定义 ${wiring.argDefs.length} 处(期望恰好 1 处)`)
   entry.note = runtimeTarget === undefined
     ? `${entry.note} 运行时检查(容器内 dsh --version)未执行:加 --runtime-image/--runtime-container。`
     : `${entry.note} 运行时检查见 RC5-ENV-004(目标 ${runtimeTarget.kind}:${runtimeTarget.name})。`
@@ -617,7 +791,7 @@ function checkApi008() {
     const rel = relative(repoRoot, abs)
     if (!/\.(ts|tsx|mjs|js|cjs)$/.test(rel)) return false
     if (rel === 'scripts/verify-rc5-env.mjs') return false // 扫描器自述文本不参与扫描
-    if (rel.startsWith('packages/') || rel.startsWith('tools/') || rel.startsWith('core/') || rel.startsWith('scripts/')) {
+    if (rel.startsWith('packages/') || rel.startsWith('tools/') || rel.startsWith('scripts/')) {
       if (rel.includes('/lib/') || rel.includes('/dist/') || rel.endsWith('.d.ts')) return false
       if (/\.(test|spec)\.(ts|js|mjs)$/.test(rel)) return false // 测试里的假错误类不计入构造点
       return true
@@ -695,14 +869,19 @@ function checkApi008() {
  */
 const LEVEL_COMPARISON_ALLOWLIST = [
   {
-    path: 'core/cordis/src/logger.ts',
-    pattern: 'level >= 2 ? c256 : c16',
-    reason: 'vendor 自 cordis 4.1.0 的 Logger.code:按级别深度选 ANSI 调色板(c256/c16),纯配色不影响阈值判定;与实装 @deepseek-ai/cordis@4.1.0 lib/index.js:1007 逐字相同',
-  },
-  {
     path: 'packages/tasks/src/store/store.ts',
     pattern: 'level > 0 ? this.committed[level - 1]',
     reason: 'SQLite SAVEPOINT 嵌套深度(同文件 level = this.depth++),与日志严重级无关;非 LoggerLevel 消费方',
+  },
+  {
+    path: 'packages/access/src/client/plugin-detail.tsx',
+    pattern: 'first.level === 1',
+    reason: '插件详情 Markdown 标题层级(parseBlocks 的 heading.level),与日志严重级无关;非 LoggerLevel 消费方',
+  },
+  {
+    path: 'packages/access/src/client/plugin-detail.tsx',
+    pattern: 'level === 1 ?',
+    reason: 'Markdown 标题级数 → h3/h4/h5 映射,与日志严重级无关;非 LoggerLevel 消费方',
   },
 ]
 
@@ -717,45 +896,10 @@ const LEVEL_NUMERIC_COMPARISON_PATTERNS = [
   /\[\s*['"](?:info|INFO)['"]\s*,\s*['"](?:warn|WARN)['"]/,
 ]
 
-function readLoggerLevelLiteral(fileRel) {
-  const text = readFileSync(join(repoRoot, fileRel), 'utf8')
-  // 源码形态 `export const LoggerLevel = { ... }`;d.ts 形态
-  // `export declare const LoggerLevel: { readonly WARN: 1; ... }`。
-  const block = text.match(/LoggerLevel\s*[:=]\s*\{([\s\S]*?)\}/)
-  if (block === null) return null
-  const values = {}
-  for (const match of block[1].matchAll(/([A-Z]+)\s*:\s*(\d+)/g)) values[match[1]] = Number(match[2])
-  return { path: fileRel, values }
-}
-
 function checkApi009() {
   const entry = section('API-009', 'LoggerLevel 数值语义(4.1.0: WARN=1 / INFO=2)',
-    '51 API-009:级别显示正确(rc.5 数值语义)。静态半=常量值与全仓数值比较复核;真行为(E2E 触发 debug/info/warn)属 T49e。')
+    '51 API-009:级别显示正确(rc.5 数值语义)。静态半=全仓数值比较复核;真行为(E2E 触发 debug/info/warn)属 T49e。')
 
-  const src = readLoggerLevelLiteral('core/cordis/src/logger.ts')
-  const expected = { ERROR: 0, WARN: 1, INFO: 2, DEBUG: 3 }
-  const srcOk = src !== null && Object.entries(expected).every(([name, value]) => src.values[name] === value)
-  assert(entry, 'vendor LoggerLevel = {ERROR:0, WARN:1, INFO:2, DEBUG:3}', srcOk,
-    src === null ? '未在 core/cordis/src/logger.ts 找到 LoggerLevel 字面量' : JSON.stringify(src.values))
-
-  // 已构建产物若存在,必须同值(否则 dist 消费方会读旧序)。
-  let builtOk = true
-  let builtDetail = 'core/cordis/lib/types/logger.d.ts 不存在(未构建),跳过'
-  try {
-    const built = readLoggerLevelLiteral('core/cordis/lib/types/logger.d.ts')
-    builtOk = built !== null && Object.entries(expected).every(([name, value]) => built.values[name] === value)
-    builtDetail = built === null ? '未找到 LoggerLevel 声明' : JSON.stringify(built.values)
-  } catch { /* 文件不存在:跳过 */ }
-  assert(entry, '构建产物 LoggerLevel 同值', builtOk, builtDetail)
-
-  // 阈值比较必须用符号,且方向与上游一致(targetLevel < level ⇒ targetLevel 为最大verbose档)。
-  const loggerSrc = readFileSync(join(repoRoot, 'core/cordis/src/logger.ts'), 'utf8')
-  const usesSymbol = /exporter\.levels\?\.\[this\.name\]\s*\?\?\s*exporter\.levels\?\.default\s*\?\?\s*this\.level\s*\?\?\s*LoggerLevel\.INFO/.test(loggerSrc)
-  const filterDirection = /targetLevel\s*<\s*level\s*\)\s*continue/.test(loggerSrc)
-  assert(entry, '阈值缺省用 LoggerLevel.INFO 符号(非字面量 2)', usesSymbol, usesSymbol ? 'logger.ts:159 形态匹配' : '未匹配到符号形态')
-  assert(entry, '过滤方向 targetLevel < level(与上游 4.1.0 一致)', filterDirection, filterDirection ? 'logger.ts:160 形态匹配' : '未匹配到过滤形态')
-
-  // 上游对照(实装 4.1.0 包):同一表达式的字节级证据,供日志消费方复核。
   const files = walk(repoRoot).filter(abs => {
     const rel = relative(repoRoot, abs)
     if (!/\.(ts|tsx|mjs|js|cjs)$/.test(rel)) return false
@@ -805,17 +949,20 @@ function checkApi009() {
  * 有效时才有意义。这里用固定样例锁死正向/负向判定,防「规则写错 ⇒ 恒绿」。
  */
 function checkSelfTest() {
-  const entry = section('SELF', '扫描规则自检', '正向/负向样例锁死 classifySpec / stripComment / splitArgs / isConstantCode。')
+  const entry = section('SELF', '扫描规则自检', '正向/负向样例锁死 classifySpec / stripComment / splitArgs / isConstantCode / Dockerfile 版本接线 / Node 基线区间。')
   const cases = [
     ['classifySpec 精确旧版 = pin', () => classifySpec('0.2.2-rc.1') === 'pin'],
     ['classifySpec 波浪旧版 = pin', () => classifySpec('~4.0.6') === 'pin'],
     ['classifySpec 脱字符 alpha.2 = pin', () => classifySpec('^0.2.2-alpha.2') === 'pin'],
+    ['classifySpec 上一目标 0.2.2-rc.5 随目标切换分类', () => classifySpec('0.2.2-rc.5') === (TARGET_VERSION === '0.2.2-rc.5' ? 'exact' : 'pin')],
     ['classifySpec 旧下限 = floor', () => classifySpec('>=4.0.6-alpha.1') === 'floor'],
     ['classifySpec 目标版 = exact', () => classifySpec(TARGET_VERSION) === 'exact'],
     ['classifySpec catalog: = other', () => classifySpec('catalog:') === 'other'],
+    ['stale 集合动态排除当前目标', () => !STALE_VERSIONS.includes(TARGET_VERSION)],
+    ['stale 集合保留上一目标 0.2.2-rc.5 定义', () => HISTORICAL_VERSION_TOKENS.some(item => item.version === '0.2.2-rc.5')],
     ['stripComment 注释行归零', () => stripComment('# npm i -g @deepseek-ai/dsh@0.2.2-alpha.3', 'Dockerfile').trim() === ''],
     ['stripComment 有效行保留', () => stripComment('RUN npm i -g @deepseek-ai/dsh@0.2.2-alpha.3', 'Dockerfile').includes('alpha.3')],
-    ['stripComment 行尾注释剥离', () => !stripComment("pin: '0.2.2-rc.5' # 历史 rc.1", 'x.yml').includes('rc.1')],
+    ['stripComment 行尾注释剥离', () => !stripComment(`pin: '${TARGET_VERSION}' # 历史 rc.1`, 'x.yml').includes('rc.1')],
     ['stripComment 引号内 # 不算注释', () => stripComment("'a#b'", 'x.yml').includes('a#b')],
     ['splitArgs 尾随逗号不产空参', () => splitArgs("'a', 'b',").length === 2],
     ['splitArgs 嵌套对象', () => splitArgs("'m', 'CODE', { cause: (e) => e }").length === 3],
@@ -826,6 +973,34 @@ function checkSelfTest() {
     ['isTypedCodeCall 认同文件 typed helper', () => isTypedCodeCall('httpCode(status, fields)', typedCodeHelpers('function httpCode(status: number, fields: X): BuiltinLlmFailureCode { return `HTTP_${status}` }'))],
     ['isTypedCodeCall 认箭头形态', () => isTypedCodeCall('code(7)', typedCodeHelpers('const code = (n: number): BuiltinLlmFailureCode => `HTTP_${n}`'))],
     ['isTypedCodeCall 拒无返回标注 helper', () => isTypedCodeCall('other(1)', typedCodeHelpers('function other(x: number): string { return "" }')) === false],
+    ['satisfiesNodeRange 当前 24.23.0 通过', () => satisfiesNodeRange('v24.23.0', NODE_BASELINE_RANGE) === true],
+    ['satisfiesNodeRange 旧下限 24.9.0 拒绝', () => satisfiesNodeRange('v24.9.0', NODE_BASELINE_RANGE) === false],
+    ['satisfiesNodeRange 25.x 拒绝(不在 ^24.22.3 || >=26.13.1)', () => satisfiesNodeRange('v25.1.0', NODE_BASELINE_RANGE) === false],
+    ['satisfiesNodeRange 26.13.1 通过', () => satisfiesNodeRange('v26.13.1', NODE_BASELINE_RANGE) === true],
+    ['satisfiesNodeRange 26.13.0 拒绝', () => satisfiesNodeRange('v26.13.0', NODE_BASELINE_RANGE) === false],
+    ['parseDockerfileKernelWiring 解析变量安装/探针', () => {
+      const wiring = parseDockerfileKernelWiring(
+        `FROM node:24-bookworm-slim\nARG DSH_VERSION=${TARGET_VERSION}\nRUN npm i -g @deepseek-ai/dsh@\${DSH_VERSION}\nRUN [ "$(dsh --version)" = "$DSH_VERSION" ]`,
+        'Dockerfile',
+      )
+      return wiring.argDefs.length === 1 && wiring.argDefs[0].value === TARGET_VERSION &&
+        wiring.installs.length === 1 && wiring.installs[0].isVar && wiring.installs[0].resolved === TARGET_VERSION &&
+        wiring.probes.length === 1 && wiring.probes[0].isVar && wiring.probes[0].resolved === TARGET_VERSION
+    }],
+    ['parseDockerfileKernelWiring 拒绝字面量安装', () => {
+      const wiring = parseDockerfileKernelWiring(
+        `FROM node:24-bookworm-slim\nARG DSH_VERSION=${TARGET_VERSION}\nRUN npm i -g @deepseek-ai/dsh@${TARGET_VERSION}\nRUN [ "$(dsh --version)" = "$DSH_VERSION" ]`,
+        'Dockerfile',
+      )
+      return wiring.installs.length === 1 && wiring.installs[0].isVar === false
+    }],
+    ['parseDockerfileKernelWiring 拒非运行阶段 ARG', () => {
+      const wiring = parseDockerfileKernelWiring(
+        `ARG DSH_VERSION=${TARGET_VERSION}\nFROM node:24-bookworm-slim\nRUN [ "$(dsh --version)" = "$DSH_VERSION" ]`,
+        'Dockerfile',
+      )
+      return wiring.allArgDefs.length === 1 && wiring.argDefs.length === 0
+    }],
   ]
   const failed = cases.filter(([, run]) => {
     try { return run() !== true } catch { return true }
@@ -836,8 +1011,6 @@ function checkSelfTest() {
 }
 
 /* ------------------------------------- ENV-004/005 运行时（镜像/容器断言） */
-
-const BASIS_PACKAGES = ['system-prompt', 'session', 'tools', 'llm', 'approval-cli', 'agent-loop']
 
 /** 在镜像(docker run --rm --network none)或现有容器(docker exec)里跑只读 shell 探针。 */
 function runtimeExec(script, timeout = 60_000) {
@@ -868,18 +1041,36 @@ function semverAtLeast(actual, minimum) {
   return true
 }
 
+/**
+ * 根 engines.node 基线区间判定(当前口径 ^24.22.3 || >=26.13.1)。
+ * 仅实现本仓用到的 ^X.Y.Z(同 major 且 >= 下限) 与 >=X.Y.Z 子句;其它范围返回 false,
+ * 避免「解析不了就放行」的静默假绿(由 SELF 样例锁死)。
+ */
+function satisfiesNodeRange(actual, range) {
+  const parsed = parseSemver(actual)
+  if (parsed === undefined) return false
+  return String(range).split('||').map(clause => clause.trim()).filter(Boolean).some(clause => {
+    const match = clause.match(/^(\^|>=)\s*(\d+\.\d+\.\d+)$/)
+    if (match === null) return false
+    const base = parseSemver(match[2])
+    if (base === undefined) return false
+    if (match[1] === '>=') return semverAtLeast(actual, match[2])
+    return parsed[0] === base[0] && semverAtLeast(actual, match[2])
+  })
+}
+
 function probeFailure(result) {
   return `exit=${result.code}${result.stderr === '' ? '' : ` err=${result.stderr.split('\n')[0].slice(0, 160)}`}`
 }
 
 function checkRuntimeEnv() {
-  const entry = section('RC5-ENV-004', '镜像运行时：dsh 版本 / symlink realpath / mcp-client 同版 / node / v1 剥离',
+  const entry = section('RC5-ENV-004', '镜像运行时：dsh 版本 / symlink realpath / mcp-client 同版 / node',
     `目标=${runtimeTarget.kind}:${runtimeTarget.name}（只读探针）`)
   entry.runtime = runtimeTarget.kind
 
   /* ENV-004 dsh --version */
   const version = runtimeExec('dsh --version')
-  assert(entry, 'dsh --version = 0.2.2-rc.5',
+  assert(entry, `dsh --version = ${TARGET_VERSION}`,
     version.code === 0 && version.stdout === TARGET_VERSION,
     version.code === 0 ? `输出 ${version.stdout === '' ? '<empty>' : version.stdout}` : probeFailure(version))
 
@@ -896,7 +1087,7 @@ function checkRuntimeEnv() {
     'console.log(require(p+"/node_modules/@deepseek-ai/dsh-mcp-client/package.json").version)\' "$P"',
   )
   const [kernelVersion, mcpVersion] = pkgVersions.stdout.split('\n')
-  assert(entry, 'realpath 父目录的 dsh 包清单 = rc.5',
+  assert(entry, `realpath 父目录的 dsh 包清单 = ${TARGET_VERSION}`,
     pkgVersions.code === 0 && kernelVersion === TARGET_VERSION,
     pkgVersions.code === 0 ? `version=${kernelVersion ?? '<empty>'}` : probeFailure(pkgVersions))
   assert(entry, 'dsh-mcp-client 与内核同版（dsh 安装目录内）',
@@ -905,33 +1096,18 @@ function checkRuntimeEnv() {
 
   /* ENV-005 node 版本 + 根 package.json engines.node */
   const nodeVersion = runtimeExec('node -v')
-  const nodeOk = nodeVersion.code === 0 && semverAtLeast(nodeVersion.stdout, '24.9.0')
+  const nodeOk = nodeVersion.code === 0 && satisfiesNodeRange(nodeVersion.stdout, NODE_BASELINE_RANGE)
   let engines = '(读取失败)'
   try {
     engines = String(readJson(join(repoRoot, 'package.json')).engines?.node ?? '(无 engines.node)')
   } catch { /* 记录为读取失败 */ }
-  const enginesFloor = engines.match(/^>=\s*(\d+\.\d+\.\d+)$/)
-  const enginesOk = enginesFloor !== null && enginesFloor[1] === '24.9.0'
-  assert(entry, 'node -v ≥ 24.9（镜像实测）',
+  const enginesOk = engines === NODE_BASELINE_RANGE
+  assert(entry, `node -v 满足 ${NODE_BASELINE_RANGE}（镜像实测）`,
     nodeOk,
-    nodeVersion.code === 0 ? `node ${nodeVersion.stdout}（下限 24.9.0）` : probeFailure(nodeVersion))
-  assert(entry, '根 package.json engines.node = >=24.9.0',
+    nodeVersion.code === 0 ? `node ${nodeVersion.stdout}（基线 ${NODE_BASELINE_RANGE}）` : probeFailure(nodeVersion))
+  assert(entry, `根 package.json engines.node = ${NODE_BASELINE_RANGE}`,
     enginesOk,
     `engines.node=${engines}`)
-
-  /* T48 v1 剥离（运行层复核） */
-  const strip = runtimeExec(
-    'for p in core basis.yml ' + BASIS_PACKAGES.map(name => `packages/${name}`).join(' ') + '; do ' +
-    'test -e "/repo/$p" && echo "PRESENT /repo/$p" || echo "absent /repo/$p"; done',
-  )
-  const present = strip.code === 0
-    ? strip.stdout.split('\n').filter(line => line.startsWith('PRESENT'))
-    : ['(探针失败)']
-  assert(entry, 'v1 剥离：core/、basis.yml、6 个 @basis 包均不在运行镜像',
-    strip.code === 0 && present.length === 0,
-    strip.code === 0
-      ? (present.length === 0 ? '/repo 下 8 项全部 absent' : `仍存在: ${present.map(line => line.slice(8)).join(', ')}`)
-      : probeFailure(strip))
 
   /* 夹具不进镜像（T46 约束；.dockerignore 缺口另记 leftover） */
   const fixtures = runtimeExec('test -e /repo/tests/fixtures && echo present || echo absent')

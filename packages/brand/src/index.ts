@@ -5,13 +5,15 @@
  * 1. **服务端页面面**(本文件):`webServer.tapIndex` 在每次 index.html 渲染时
  *    改写 `<title>` 与 apple 短名;`/manifest.webmanifest` 由 fallback seat 的原
  *    静态服务返回上游原文,故以同路径 named route 接替(manifest 不经文档 DOM,
- *    客户端观察器永远看不到它)。
+ *    客户端槽位与标题守卫都管不到它)。
  * 2. **模型侧提示词面**(本文件):`system-prompt/assemble` 瀑布把上游固定身份句
  *    `You are an AI agent powered by DeepSeek Harness.`、运行时上下文
  *    `Current DSH file policy:` / `DeepSeek Harness implementation checkout` /
  *    `DeepSeek Harness Web GUI` 换成 EternaAgent。只替换文案,段名与顺序不动。
- * 3. **浏览器 DOM 面**(src/client):标题监听兜底、favicon 换装、侧栏 badge 覆写
- *    与残余鲸鱼置换。
+ * 3. **浏览器槽位面**(src/client,WP2.4):占用官方槽位 `sidebar.brand.mark` /
+ *    `sidebar.brand.name` 与 `conversation.hero.frame` / `conversation.hero.brand.mark`
+ *    (hero 样式按 D14 自注入);仅保留 `document.title` 写入守卫以改写官方
+ *    `ui-layout` 运行期写入的上游产品名,不再做 DOM 扫描 / favicon / locale 覆写。
  *
  * 装载 = 挂载集 insert 行 `- id: eterna-brand, name: '@eterna/brand'`(@eterna/panel
  * 同款双面配方;dsh.client 声明使 lib/client.js 进浏览器花名册)。
@@ -51,9 +53,19 @@ interface TextEntryLike {
   text?: unknown
 }
 
-/** 本插件消费的 Web 载体 seam(webServer.register/tapIndex 的结构子集)。 */
+/** rc.2 路由 auth 策略(静态两档;manifest 为公共 PWA 资源,必须显式 anonymous)。 */
+export type BrandWebAuthPolicy = 'anonymous' | 'required'
+
+/** 本插件消费的 Web 载体 seam(webServer.register/tapIndex 的结构子集;按 rc.2 扩展 auth/peer)。 */
 export interface BrandWebServerFace {
-  register(route: { kind: 'exact'; path: string; resource: (request: Request) => Promise<Response> }): () => void
+  register(route: {
+    kind: 'exact'
+    path: string
+    /** 对齐 rc.2 WebResourceRoute.auth;缺省按 rc.2 语义为 required,故 manifest 显式 anonymous。 */
+    auth?: BrandWebAuthPolicy
+    /** rc.2 WebResource 的可选 Peer 参数;用 unknown 保持结构 seam,不 import 上游类型。 */
+    resource: (request: Request, peer?: unknown) => Promise<Response>
+  }): () => void
   tapIndex(transform: (html: string) => string): () => void
 }
 
@@ -190,6 +202,8 @@ export function defineBrandPlugin(config: BrandPluginConfig = {}) {
           disposers.push(webServer.register({
             kind: 'exact',
             path: '/manifest.webmanifest',
+            // rc.2 默认 required;PWA manifest 必须匿名可取(附录 A §A.2.1 W6)。
+            auth: 'anonymous',
             resource: createManifestResource(manifestFile),
           }))
         }

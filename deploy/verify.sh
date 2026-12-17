@@ -36,9 +36,18 @@ check "匿名根路径跳登录页" "$BASE/login" "$loc"
 
 # 3) 管理员登录（JSON 契约）+ 会话
 JAR="$(mktemp)"
-resp=$(curl -s -c "$JAR" -w '\n%{http_code}' --max-time 8 -X POST "$BASE/login" \
+# 凭据仅经管道/stdin 传给 curl，绝不进 argv（避免 ps/日志暴露管理员口令；WP4.2）。
+if ! command -v node >/dev/null 2>&1; then
+  bad "缺少 node，无法在不落 argv 的情况下构造登录 JSON"
+  echo "── 结果: $PASS 过 / $FAIL 败"
+  exit 1
+fi
+login_body=$(printf '%s\n%s' "$ADMIN_USER" "$ADMIN_PASS" | node -e \
+  'const d=require("fs").readFileSync(0,"utf8").split("\n"); process.stdout.write(JSON.stringify({account:d[0],password:d[1]}))')
+resp=$(printf '%s' "$login_body" | curl -s -c "$JAR" -w '\n%{http_code}' --max-time 8 -X POST "$BASE/login" \
   -H 'Content-Type: application/json' \
-  -d "{\"account\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}")
+  --data-binary @-)
+unset login_body
 code="${resp##*$'\n'}"; body="${resp%$'\n'*}"
 check "管理员登录" 200 "$code"
 # dsh 桥接：登录 JSON 只回 redirect；必须跟一次 /?token=... 才铸 dsh 会话 cookie。

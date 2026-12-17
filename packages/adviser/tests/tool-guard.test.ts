@@ -5,8 +5,9 @@
  *
  * 1. **未知的全局工具默认被 deny**(fail-closed):将来任何插件新注册的全局写工具
  *    都自动被挡,不需要回来改清单。
- * 2. **只读白名单放行**:`working_directory` 与 knowledge 只读三件必须可见,否则
- *    参谋连「在哪个目录」「知识库有什么」都问不了。
+ * 2. **只读白名单放行**:knowledge 只读三件必须可见,否则参谋连「知识库有什么」
+ *    都问不了;`working_directory` 在 rc.2 已移除(当前目录走 working-directory-context
+ *    运行时上下文),旧名不得回到白名单,若旧 profile 仍注册则按未知全局工具 deny。
  * 3. **`knowledge_propose` 永不放行**:它是写操作,与只读三件由同一个插件一起注册,
  *    所以清单必须逐名列举、不能用通配。
  * 4. **晚注册追捕**:全局工具可能在守门之后才注册(装载顺序由服务可用性驱动,
@@ -39,7 +40,7 @@ function fakeContext(initialNames: readonly string[]) {
   }
   const ctx = {
     tools: {
-      definitions: () => [...names].map(name => ({ name })),
+      getAll: () => [...names].map(name => ({ name })),
       restrict: (filter: { allow?: readonly string[]; deny?: readonly string[] }) => {
         restrictCalls.push(filter)
         // 上游客观行为:restrict 自身 emit tools/change(自递归的根源)。
@@ -64,14 +65,9 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe('只读白名单', () => {
-  it('放行 working_directory(只读定位工具)', () => {
-    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).toContain('working_directory')
-  })
-
-  it('放行知识库只读三件(否则参谋查不了知识库)', () => {
-    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).toContain('knowledge_search')
-    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).toContain('knowledge_read')
-    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).toContain('knowledge_status')
+  it('仅含知识库只读三件(rc.2 已移除 working_directory,旧名不得放行)', () => {
+    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).toEqual(['knowledge_search', 'knowledge_read', 'knowledge_status'])
+    expect(ADVISER_ALLOWED_GLOBAL_TOOLS).not.toContain('working_directory')
   })
 
   it('永不放行 knowledge_propose(写操作;与只读三件同插件注册,必须逐名列举)', () => {
@@ -90,17 +86,17 @@ describe('只读白名单', () => {
 })
 
 describe('守门:挂载即封全局写工具', () => {
-  it('deny = 全部全局工具 − 白名单', () => {
+  it('deny = 全部全局工具 − 白名单(残留的 working_directory 也按未知全局工具 deny)', () => {
     const fake = fakeContext([
       'working_directory', 'knowledge_search', 'knowledge_read', 'knowledge_status',
       'knowledge_propose', 'memory_write', 'install_personal_plugin',
     ])
     createToolGuard(fake.ctx)
-    expect(fake.deniedNames()).toEqual(['install_personal_plugin', 'knowledge_propose', 'memory_write'])
+    expect(fake.deniedNames()).toEqual(['install_personal_plugin', 'knowledge_propose', 'memory_write', 'working_directory'])
   })
 
   it('全是白名单工具时不发 restrict(空 deny 面没有意义)', () => {
-    const fake = fakeContext(['working_directory', 'knowledge_search'])
+    const fake = fakeContext(['knowledge_search', 'knowledge_read'])
     createToolGuard(fake.ctx)
     expect(fake.restrictCalls).toHaveLength(0)
   })
@@ -114,7 +110,7 @@ describe('守门:挂载即封全局写工具', () => {
   it('restrict 抛错时静默降级(不炸预设挂载)', () => {
     const ctx = {
       tools: {
-        definitions: () => [{ name: 'knowledge_propose' }],
+        getAll: () => [{ name: 'knowledge_propose' }],
         restrict: () => { throw new Error('restrict() requires a scoped context') },
       },
     }
@@ -124,7 +120,7 @@ describe('守门:挂载即封全局写工具', () => {
 
 describe('守门:晚注册追捕', () => {
   it('守门之后注册的全局写工具会被追上并 deny', async () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     createToolGuard(fake.ctx)
     expect(fake.deniedNames()).toEqual(['memory_write'])
 
@@ -137,7 +133,7 @@ describe('守门:晚注册追捕', () => {
   })
 
   it('晚注册的只读白名单工具不会被 deny', async () => {
-    const fake = fakeContext(['working_directory'])
+    const fake = fakeContext(['knowledge_read'])
     createToolGuard(fake.ctx)
 
     fake.add('knowledge_search')
@@ -148,7 +144,7 @@ describe('守门:晚注册追捕', () => {
   })
 
   it('不在 tools/change 回调里同步 restrict(否则自递归爆栈)', async () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     // 让 restrict 记录自身被调用时的调用栈深度。
     const depths: number[] = []
     let depth = 0
@@ -168,7 +164,7 @@ describe('守门:晚注册追捕', () => {
   })
 
   it('同一名字不重复 deny(限制不随变更次数累积)', async () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     createToolGuard(fake.ctx)
     const firstCount = fake.restrictCalls.length
     for (let i = 0; i < 5; i += 1) {
@@ -179,7 +175,7 @@ describe('守门:晚注册追捕', () => {
   })
 
   it('已 deny 的名字被移除后又注册回来,不会重复 deny(denied 集合长期有效)', async () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     createToolGuard(fake.ctx)
     fake.remove('memory_write')
     fake.emitChange()
@@ -193,7 +189,7 @@ describe('守门:晚注册追捕', () => {
 
 describe('守门:生命周期', () => {
   it('dispose 后不再追捕(订阅已撤)', async () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     const guard = createToolGuard(fake.ctx)
     guard.dispose()
     const before = fake.restrictCalls.length
@@ -204,18 +200,18 @@ describe('守门:生命周期', () => {
   })
 
   it('dispose 幂等', () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     const guard = createToolGuard(fake.ctx)
     expect(() => { guard.dispose(); guard.dispose() }).not.toThrow()
   })
 
-  it('definitions 抛错时跳过本轮(不炸 types/change 回调)', async () => {
+  it('getAll 抛错时跳过本轮(不炸 tools/change 回调)', async () => {
     let throwNow = false
-    const fake = fakeContext(['working_directory', 'memory_write'])
-    const originalDefinitions = fake.ctx.tools.definitions
-    fake.ctx.tools.definitions = () => {
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
+    const originalGetAll = fake.ctx.tools.getAll
+    fake.ctx.tools.getAll = () => {
       if (throwNow) throw new Error('视图计算失败')
-      return originalDefinitions()
+      return originalGetAll()
     }
     createToolGuard(fake.ctx)
     throwNow = true
@@ -226,12 +222,12 @@ describe('守门:生命周期', () => {
 
 describe('守门:不影响父会话', () => {
   it('restrict 只在守门自己的 scope 上调用,全局视图不变', () => {
-    const fake = fakeContext(['working_directory', 'memory_write'])
+    const fake = fakeContext(['knowledge_search', 'memory_write'])
     const spy = vi.fn(fake.ctx.tools.restrict)
     fake.ctx.tools.restrict = spy
     createToolGuard(fake.ctx)
-    // 守门从不调用带 scope 参数的 definitions(那会取到 agent 视图);
-    // 它只取全局视图,而 restrict 由 cordis 归到调用者 scope。
+    // 守门只调用不带 scope 的 getAll(全局视图;rc.2 已移除 definitions);
+    // restrict 由 cordis 归到调用者 scope,不影响根 ctx 视图。
     expect(spy).toHaveBeenCalledWith({ deny: ['memory_write'] })
   })
 })

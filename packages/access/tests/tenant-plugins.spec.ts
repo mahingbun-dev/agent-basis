@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createTenantPluginLoader, type TenantPluginToolsFace, type TenantPluginWhen } from '../src/tenant-plugins.ts'
+import { createTenantPluginLoader, type TenantPluginToolDefinition, type TenantPluginToolRegistry, type TenantPluginToolsFace } from '../src/tenant-plugins.ts'
 
 /** 真实工具插件夹具:package.json(main+type module)+ index.js(apply 内注册工具)。 */
 function writeToolPlugin(dir: string, toolName: string, body = ''): string {
@@ -35,21 +35,33 @@ function writeManifestOnly(dir: string, manifest: Record<string, unknown>): stri
   return dir
 }
 
-/** tools 记录器假件:登记名+parameters+when 存档;disposer 标记注销。 */
+/** rc.2 tools include 记录器假件:保存作用域源快照;disposer 标记注销。 */
 interface RecordedTool {
   name: string
   parameters: unknown
-  when: TenantPluginWhen | undefined
+  definition: TenantPluginToolDefinition
+}
+interface RecordedInclude {
+  registry: TenantPluginToolRegistry
   disposed: boolean
 }
-function recorderTools(): { face: TenantPluginToolsFace; registered: RecordedTool[] } {
+function recorderTools(): {
+  face: TenantPluginToolsFace
+  registered: RecordedTool[]
+  included: RecordedInclude[]
+} {
   const registered: RecordedTool[] = []
+  const included: RecordedInclude[] = []
   return {
     registered,
+    included,
     face: {
-      register(definition, options) {
-        const row = { name: String(definition.name), parameters: definition.parameters, when: options?.when, disposed: false }
-        registered.push(row)
+      include(registry) {
+        const row = { registry, disposed: false }
+        included.push(row)
+        for (const definition of registry.getAll()) {
+          registered.push({ name: String(definition.name), parameters: definition.parameters, definition })
+        }
         return () => { row.disposed = true }
       },
     },
@@ -140,7 +152,8 @@ describe('T6 装载器:契约 fail-closed', () => {
 
 describe('T6 装载器:受限 ctx 与生命周期', () => {
   let dir: string
-  let registered: Array<{ name: string; parameters: unknown; when: TenantPluginWhen | undefined; disposed: boolean }>
+  let registered: RecordedTool[]
+  let included: RecordedInclude[]
   let owners: Map<string, number>
   let loader: ReturnType<typeof createTenantPluginLoader>
 
@@ -149,6 +162,7 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     owners = new Map()
     const rec = recorderTools()
     registered = rec.registered
+    included = rec.included
     loader = createTenantPluginLoader({
       store: {
         allEnabledUserPlugins: () => [],
@@ -167,29 +181,44 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
   })
   afterEach(() => { loader.dispose(); rmSync(dir, { recursive: true, force: true }) })
 
-  it('正常 mount:工具名命名空间 user_<账号>_<原名>;when 按归属过滤', async () => {
+  it('正常 mount:工具名命名空间 user_<账号>_<原名>;作用域可见性按归属过滤', async () => {
     const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
     const r = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
     expect(r.ok).toBe(true)
     expect(r.tools).toEqual(['user_alice_greet'])
-    const when = registered[0]?.when
-    expect(when).toBeDefined()
+    const personal = included[0]?.registry
+    expect(personal).toBeDefined()
+    const aliceSession = { session: { id: 's-owner' } }
+    const aliceAgent = { id: 's-owner' }
     // 未登记归属 = 不可见(fail-closed),登记后本人会话可见(session.id 与 agent.id 两条取径)
-    expect(when?.({ agent: { session: { id: 's-owner' } } })).toBe(false)
+    expect(personal?.get('user_alice_greet', aliceSession)).toBeUndefined()
+    expect(personal?.getAll(aliceSession)).toEqual([])
     owners.set('s-owner', 1)
-    expect(when?.({ agent: { session: { id: 's-owner' } } })).toBe(true)
-    expect(when?.({ agent: { id: 's-owner' } })).toBe(true)
+    const visible = personal?.get('user_alice_greet', aliceSession)
+    expect(visible).toBeDefined()
+    expect(personal?.get('user_alice_greet', aliceAgent)).toBe(visible)
     // 他人会话/无主/缺 agent 不可见(fail-closed)
     owners.set('s-other', 2)
-    expect(when?.({ agent: { session: { id: 's-other' } } })).toBe(false)
-    expect(when?.({ agent: { session: { id: 's-unknown' } } })).toBe(false)
-    expect(when?.({})).toBe(false)
-    // 共享 mount(无 owner)= 恒可见(when 缺省);命名空间段=shared(无账号归属)
+    expect(personal?.get('user_alice_greet', { session: { id: 's-other' } })).toBeUndefined()
+    expect(personal?.get('user_alice_greet', { session: { id: 's-unknown' } })).toBeUndefined()
+    expect(personal?.get('user_alice_greet', {})).toBeUndefined()
+    expect(personal?.getAll({ session: { id: 's-other' } })).toEqual([])
+    // 未限定 scope 是目录/冲突检查视图:保留定义名称;execute 仍按真实 agent 复核
+    expect(personal?.getAll().map(definition => definition.name)).toEqual(['user_alice_greet'])
+    await expect((visible?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, { agent: { session: { id: 's-other' } } }))
+      .rejects.toThrow('当前会话不可用')
+    await expect((visible?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, {}))
+      .rejects.toThrow('当前会话不可用')
+    await expect((visible?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, { agent: aliceSession }))
+      .resolves.toBe('ok')
+    // 共享 mount(无 owner)= 恒可见;命名空间段=shared(无账号归属)
     const shared = writeToolPlugin(join(dir, 'shared'), 'wave')
     const rs = await loader.mount('user:alice:shared', { dir: shared })
     expect(rs.ok).toBe(true)
     expect(rs.tools).toEqual(['shared_wave'])
-    expect(registered[1]?.when).toBeUndefined()
+    const sharedRegistry = included[1]?.registry
+    expect(sharedRegistry?.get('shared_wave', { id: 'any-session' })).toBeDefined()
+    expect(sharedRegistry?.get('shared_wave', {})).toBeDefined()
   })
 
   it('参数 schema 归一化:个人插件裸 properties 映射收敛为 JSON Schema(2026-11-19 MiMo 400)', async () => {
@@ -243,15 +272,17 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     // 停用共享 → 只拆共享层
     loader.unmount('user:alice:hello', 'shared')
     expect(loader.stateOf('user:alice:hello', 'shared').mounted).toBe(false)
-    expect(registered.filter(t => !t.disposed)).toHaveLength(0)
+    expect(included.filter(row => !row.disposed)).toHaveLength(0)
+    expect(included.every(row => row.registry.getAll().length === 0)).toBe(true)
   })
 
   it('unmount 回收:disposer 执行、名字释放、再装不撞名', async () => {
     const plugin = writeToolPlugin(join(dir, 'hello'), 'greet')
     await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
-    expect(registered[0]?.disposed).toBe(false)
+    expect(included[0]?.disposed).toBe(false)
     loader.unmount('user:alice:hello')
-    expect(registered[0]?.disposed).toBe(true)
+    expect(included[0]?.disposed).toBe(true)
+    expect(included[0]?.registry.getAll()).toEqual([])
     const again = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
     expect(again.ok).toBe(true)
     expect(again.tools).toEqual(['user_alice_greet'])
@@ -274,8 +305,12 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     const broken = writeToolPlugin(join(dir, 'broken'), 'greet', '  throw new Error("boom")')
     const r = await loader.mount('user:alice:broken', { dir: broken, ownerUserId: 1 })
     expect(r.ok).toBe(false); expect(r.error).toContain('boom')
-    expect(registered.every(t => t.disposed)).toBe(true)
+    expect(included.filter(row => !row.disposed)).toHaveLength(0)
     expect(loader.stateOf('user:alice:broken').mounted).toBe(false)
+    // 名字已释放:同名工具换合法插件后可装
+    const good = writeToolPlugin(join(dir, 'broken-good'), 'greet')
+    const retry = await loader.mount('user:alice:broken', { dir: good, ownerUserId: 1 })
+    expect(retry.ok, retry.error ?? '').toBe(true)
   })
 
   it('同一键并发 mount 串行化:两次都成功、不留撞名残留(2026-11-30 缺陷回归)', async () => {
@@ -290,12 +325,13 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     ])
     expect(r1.ok, r1.error ?? '').toBe(true)
     expect(r2.ok, r2.error ?? '').toBe(true)
-    // 只留一份活装载;旧记录的工具已被注销(不泄漏)
-    expect(registered.filter(t => !t.disposed)).toHaveLength(1)
+    // 只留一份活装载;旧记录的 include 已被注销(不泄漏)
+    expect(included.filter(row => !row.disposed)).toHaveLength(1)
+    expect(included.find(row => !row.disposed)?.registry.getAll().map(definition => definition.name)).toEqual(['user_alice_greet'])
     expect(loader.stateOf('user:alice:hello').mounted).toBe(true)
     // 泄漏会让后续 mount 恒撞名——这里必须能继续卸载与重装
     loader.unmount('user:alice:hello')
-    expect(registered.filter(t => !t.disposed)).toHaveLength(0)
+    expect(included.filter(row => !row.disposed)).toHaveLength(0)
     const again = await loader.mount('user:alice:hello', { dir: plugin, ownerUserId: 1 })
     expect(again.ok, again.error ?? '').toBe(true)
   })
@@ -309,10 +345,43 @@ describe('T6 装载器:受限 ctx 与生命周期', () => {
     const noManifest = join(dir, 'empty'); mkdirSync(noManifest)
     const failed = await loader.mount('user:alice:hello', { dir: noManifest, ownerUserId: 1 })
     expect(failed.ok).toBe(false)
-    // 旧装载已回收(disposer 执行),名字释放 → 再装合法目录可成功
-    expect(registered.every(t => t.disposed)).toBe(true)
+    // 旧装载已回收(include disposer 执行),名字释放 → 再装合法目录可成功
+    expect(included.every(row => row.disposed)).toBe(true)
     const retry = await loader.mount('user:alice:hello', { dir: good, ownerUserId: 1 })
     expect(retry.ok, retry.error ?? '').toBe(true)
+  })
+
+  it('双账号隔离回归:alice 个人工具对 bob 会话不可见且不可执行,共享工具双方可见;卸载即消失', async () => {
+    owners.set('alice-session', 1)
+    owners.set('bob-session', 2)
+    const personalPlugin = writeToolPlugin(join(dir, 'alice-tool'), 'secret')
+    const sharedPlugin = writeToolPlugin(join(dir, 'shared-tool'), 'public')
+    const personal = await loader.mount('user:alice:secret', { dir: personalPlugin, ownerUserId: 1 })
+    const shared = await loader.mount('shared:public', { dir: sharedPlugin })
+    expect(personal.ok, personal.error ?? '').toBe(true)
+    expect(shared.ok, shared.error ?? '').toBe(true)
+    const personalRegistry = included[0]!.registry
+    const sharedRegistry = included[1]!.registry
+    const aliceAgent = { session: { id: 'alice-session' } }
+    const bobAgent = { session: { id: 'bob-session' } }
+    const bobTool = personalRegistry.get('user_alice_secret', bobAgent)
+    expect(bobTool).toBeUndefined()
+    expect(personalRegistry.getAll(bobAgent)).toEqual([])
+    expect(personalRegistry.getAll(aliceAgent).map(definition => definition.name)).toEqual(['user_alice_secret'])
+    expect(sharedRegistry.get('shared_public', bobAgent)).toBeDefined()
+    expect(sharedRegistry.getAll(aliceAgent).map(definition => definition.name)).toEqual(['shared_public'])
+    // 即使绕过作用域过滤拿到定义对象,execute 仍按 exec.agent fail-closed
+    const aliceTool = personalRegistry.get('user_alice_secret', aliceAgent)
+    expect(aliceTool).toBeDefined()
+    await expect((aliceTool?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, { agent: bobAgent }))
+      .rejects.toThrow('当前会话不可用')
+    await expect((aliceTool?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, {}))
+      .rejects.toThrow('当前会话不可用')
+    await expect((aliceTool?.execute as (args: unknown, exec: unknown) => Promise<unknown>)({}, { agent: aliceAgent }))
+      .resolves.toBe('ok')
+    loader.unmount('user:alice:secret')
+    expect(personalRegistry.getAll(aliceAgent)).toEqual([])
+    expect(sharedRegistry.getAll(bobAgent).map(definition => definition.name)).toEqual(['shared_public'])
   })
 
   it('bootScan:个人 enabled 行按 owner 挂、共享 enabled 行全局挂;单插件失败不炸', async () => {

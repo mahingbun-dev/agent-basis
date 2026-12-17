@@ -25,7 +25,7 @@ describe('G-PH-01 渲染产物活性', () => {
     expect(engine().evaluate('list_agents').decision).toBe('allow')
   })
 
-  it.skipIf(!hasFixture)('working_directory 静默放行(2026-11-19 default allow;越界仍由 access 钳制 deny)', () => {
-    expect(engine().evaluate('working_directory').decision).toBe('allow')
+  it.skipIf(!hasFixture)('terminal_open 静默放行(rc.2 替代 working_directory 的 cwd 入口;越界仍由 access 钳制 deny)', () => {
+    expect(engine().evaluate('terminal_open').decision).toBe('allow')
   })
 })

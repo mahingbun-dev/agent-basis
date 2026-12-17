@@ -6,7 +6,8 @@
  * - memory:@eterna/memory buildMemoryAccountView(T-D 合一后的唯一真相源,只读);
  *   knowledge:node:sqlite 只读打开 glue 约定库路径(@eterna/knowledge wiki 存储契约)。
  * - @event 工具:CTX tools 注册表活过滤 + hitl.yaml 风险档(packs/event-planning/hitl.yaml)。
- * - 可观测:~/.dsh/sessions 的 session.v4.jsonl.zstd usage 折叠(session-logs.ts)。
+ * - 可观测:官方 `ctx.sessionQuery` listSessions/readSession 事件折叠(WP2.7 默认);
+ *   服务缺席或 ETERNA_SESSION_SOURCE=legacy 时回退 ~/.dsh/sessions 盘面日志直读。
  */
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -19,7 +20,8 @@ import type {
   EternaPanelSnapshot, GovernanceSnapshot, KnowledgeSnapshot,
   MemorySnapshot, ObservabilitySnapshot, ToolCard,
 } from './types.ts'
-import { readRecentSessionUsage } from './session-logs.ts'
+import { readRecentSessionUsage, readRecentSessionUsageFromOfficial } from './session-logs.ts'
+import { resolveSessionSource } from './session-source.ts'
 
 /** @event/pack 模型面工具全集(packs/event-planning/plugin.ts ctx.tools.register 名单)。 */
 const EVENT_TOOLS: readonly string[] = [
@@ -141,11 +143,13 @@ interface ToolDefinitionLike {
 }
 
 function readEventTools(ctx: Context): readonly ToolCard[] {
-  const tools = ctx.get('tools') as { definitions?: () => readonly ToolDefinitionLike[] } | undefined
-  if (tools?.definitions === undefined) return []
+  // rc.2 已移除 ToolsService.definitions()，查询面改为 get/getAll(scope?)；无作用域
+  // 视图列出全部已注册定义（目录用途）。缺失/异常一律降级为空表。
+  const tools = ctx.get('tools') as { getAll?: (scope?: unknown) => readonly ToolDefinitionLike[] } | undefined
+  if (tools?.getAll === undefined) return []
   let definitions: readonly ToolDefinitionLike[]
   try {
-    definitions = tools.definitions()
+    definitions = tools.getAll()
   } catch {
     return []
   }
@@ -176,7 +180,32 @@ function readObservability(sessionsRoot?: string, scope: BuildSnapshotScope = {}
       .filter(card => filter(card.id))
       .slice(0, RECENT_SESSION_LIMIT)
   if (sessions.length === 0) {
-    return { sessions: [], note: `未读到可用会话用量(${root} 无 session.v4.jsonl.zstd 或均无 usage 事件)` }
+    return { sessions: [], note: '未读到可用会话用量(无可用会话或均无 usage 事件)' }
+  }
+  return { sessions }
+}
+
+/**
+ * WP2.7 可观测读面(官方优先):sessionQuery 在场走官方事件源;归属过滤在
+ * listSessions 结果上按 id 读取前应用(不读他人会话事件);服务缺席/显式
+ * legacy 回退旧盘面直读(保留原 24 条扩大读窗语义)。
+ */
+async function readObservabilityAsync(
+  ctx: Context,
+  sessionsRoot?: string,
+  scope: BuildSnapshotScope = {},
+): Promise<ObservabilitySnapshot> {
+  const source = resolveSessionSource(ctx)
+  if (source.mode !== 'official' || source.query === undefined) {
+    return readObservability(sessionsRoot, scope)
+  }
+  const filter = scope.sessionFilter
+  const sessions = await readRecentSessionUsageFromOfficial(source.query, {
+    limit: RECENT_SESSION_LIMIT,
+    ...(filter !== undefined && { filter }),
+  })
+  if (sessions.length === 0) {
+    return { sessions: [], note: '未读到可用会话用量(无可用会话或均无 usage 事件)' }
   }
   return { sessions }
 }
@@ -283,13 +312,33 @@ export function buildSnapshotForIdentity(
   })
 }
 
-/** 组装完整快照(Host 侧 eternaPanel/snapshot 的方法体)。 */
-export function buildSnapshot(
+/** buildSnapshotForIdentity 的官方数据源版本(守卫身份通道运行时入口)。 */
+export async function buildSnapshotForIdentityAsync(
   ctx: Context,
-  cwd = process.cwd(),
+  identity: ScopedSnapshotIdentity,
   sessionsRoot?: string,
-  memoryDbPath?: string,
-  scope: BuildSnapshotScope = {},
+): Promise<EternaPanelSnapshot> {
+  if (identity.admin) {
+    const accounts = ctx.get('eterna-memory-accounts') as { dbPathForAccount?(account: string): string | undefined } | undefined
+    return buildSnapshotAsync(ctx, undefined, sessionsRoot, accounts?.dbPathForAccount?.(identity.account))
+  }
+  const accounts = ctx.get('eterna-memory-accounts') as { viewForAccount?(account: string): MemorySnapshot | undefined } | undefined
+  const memory = accounts?.viewForAccount?.(identity.account) ?? unavailableMemorySnapshot()
+  const owned = new Set(identity.ownedSessionIds.map(normalizeSessionId))
+  return buildSnapshotAsync(ctx, undefined, sessionsRoot, undefined, {
+    memory,
+    knowledge: knowledgeSnapshotForAccount(ctx, identity.account),
+    sessionFilter: (sessionDirName: string) => owned.has(normalizeSessionId(sessionDirName)),
+  })
+}
+
+/** 组装完整快照的同步主体(observability 由调用方给定,其余区块同步读取)。 */
+function assembleSnapshot(
+  ctx: Context,
+  cwd: string,
+  memoryDbPath: string | undefined,
+  scope: BuildSnapshotScope,
+  observability: ObservabilitySnapshot,
 ): EternaPanelSnapshot {
   const rulesPath = join(cwd, '.eterna', 'governance.rules.yml')
   return {
@@ -299,6 +348,29 @@ export function buildSnapshot(
     memory: scope.memory ?? readMemory(memoryDbPath ?? join(cwd, '.eterna', 'memory.sqlite3')),
     knowledge: scope.knowledge ?? readKnowledge(join(cwd, '.eterna', 'knowledge.sqlite3')),
     tools: readEventTools(ctx),
-    observability: readObservability(sessionsRoot, scope),
+    observability,
   }
+}
+
+/** 组装完整快照(旧同步入口:盘面直读可观测,保留给校验/测试与显式 legacy 路径)。 */
+export function buildSnapshot(
+  ctx: Context,
+  cwd = process.cwd(),
+  sessionsRoot?: string,
+  memoryDbPath?: string,
+  scope: BuildSnapshotScope = {},
+): EternaPanelSnapshot {
+  return assembleSnapshot(ctx, cwd, memoryDbPath, scope, readObservability(sessionsRoot, scope))
+}
+
+/** 组装完整快照(WP2.7 运行时入口:官方 sessionQuery 优先,服务缺席自动回退旧直读)。 */
+export async function buildSnapshotAsync(
+  ctx: Context,
+  cwd = process.cwd(),
+  sessionsRoot?: string,
+  memoryDbPath?: string,
+  scope: BuildSnapshotScope = {},
+): Promise<EternaPanelSnapshot> {
+  const observability = await readObservabilityAsync(ctx, sessionsRoot, scope)
+  return assembleSnapshot(ctx, cwd, memoryDbPath, scope, observability)
 }

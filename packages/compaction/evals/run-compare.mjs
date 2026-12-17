@@ -9,6 +9,7 @@
  * 凭据运行时读 .secrets/,不进 argv/日志/报告。
  */
 import { build } from 'esbuild'
+import { createRequire } from 'node:module'
 import { mkdirSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -18,6 +19,24 @@ const packageDir = resolve(scriptDir, '..')
 const repoRoot = resolve(packageDir, '../..')
 const cacheDir = join(packageDir, 'evals', '.cache')
 const bundlePath = join(cacheDir, 'compare-entry.mjs')
+
+// 官方 rc.2 仅以 TS 源码暴露 compaction-basic 的 region/config 辅助函数;
+// Node 拒绝从 node_modules 擦除 TS,故在打包期把这两个深路径解析到官方源文件
+// 并由 esbuild 内联(其余依赖仍保持 external),等价于 vitest 的加载方式。
+const packageRequire = createRequire(join(packageDir, 'package.json'))
+const officialBasicRoot = dirname(packageRequire.resolve('@deepseek-ai/dsh-compaction-basic/package.json'))
+const officialBasicRequire = createRequire(join(officialBasicRoot, 'package.json'))
+const officialBrandEntry = officialBasicRequire.resolve('@deepseek-ai/dsh-brand')
+const officialCompactionSourcePlugin = {
+  name: 'official-compaction-source',
+  setup(builder) {
+    builder.onResolve({ filter: /^@deepseek-ai\/dsh-compaction-basic\/src\// }, (args) => ({
+      path: join(officialBasicRoot, 'src', args.path.slice('@deepseek-ai/dsh-compaction-basic/src/'.length)),
+    }))
+    // dsh-brand 是官方 compaction-basic 的传递依赖(非本包直接依赖),同样内联。
+    builder.onResolve({ filter: /^@deepseek-ai\/dsh-brand$/ }, () => ({ path: officialBrandEntry }))
+  },
+}
 
 function parseArgs(argv) {
   const args = {}
@@ -51,6 +70,7 @@ await build({
   target: 'node24',
   // node_modules 运行时解析(工作区 deps),不打进包。
   packages: 'external',
+  plugins: [officialCompactionSourcePlugin],
   sourcemap: false,
   legalComments: 'none',
   logLevel: 'silent',

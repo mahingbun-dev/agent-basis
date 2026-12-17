@@ -41,6 +41,16 @@ export interface Claim {
 /** 投递方式。queue=对方空闲就起新轮、正在跑就排轮末(不打断);steer=在对方下一步插入;inject=只挂上下文不唤醒。 */
 export type DeliveryMode = 'queue' | 'steer' | 'inject'
 
+/**
+ * 会话消息的正文前缀形态。
+ *
+ * - `legacy`: presence 自有的 `[会话协作] …(#id):` 中文前缀(缺省,兼容旧格式);
+ * - `official-prefix`: 对齐上游 subagent `agent-message` 的 `Agent <name> sent a message: `
+ *   前缀(来源字段两者都已是官方 `{kind:'agent-message',form:'relay',senderSessionId}`)。
+ *   走上游 `subagents.sendMessage` 通道时由上游自行加该前缀,presence 不再重复前缀。
+ */
+export type PresenceMessageSource = 'legacy' | 'official-prefix'
+
 /** 消息台账状态。 */
 export type MessageState = 'pending' | 'delivered' | 'answered' | 'acked' | 'expired'
 
@@ -144,6 +154,11 @@ export interface PresenceConfig {
   readonly enabled?: boolean
   /** 默认投递档(缺省 queue)。 */
   readonly defaultMode?: DeliveryMode
+  /**
+   * 会话消息前缀形态(部署级,用户设置不可覆盖;缺省 legacy)。
+   * 环境变量 `ETERNA_PRESENCE_MESSAGE_SOURCE` 优先于本字段。
+   */
+  readonly messageSource?: PresenceMessageSource
   /** 允许子会话向同租户的其它主会话发消息(默认 false)。 */
   readonly allowSubToForeignMain?: boolean
   /** 声明过期时长 ms(缺省 30 分钟;超时不再参与查重)。 */

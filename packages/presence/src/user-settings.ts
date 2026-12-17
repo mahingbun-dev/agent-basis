@@ -10,6 +10,9 @@
  *
  * `overlapThreshold` / `topicWeight` 也不开放:它们同时影响**给别人**的告警,
  * 一个人把阈值调低会让整个团队的告警泛滥(告警泛滥 → 一律无视,比不告警更糟)。
+ *
+ * `messageSource`(legacy|official-prefix)也不开放:它决定消息正文协议形态,
+ * 属部署级开关(且环境变量可覆盖),用户覆盖会让同一宿主内协议口径分裂。
  */
 import type { DeliveryMode, PresenceConfig } from './types.ts'
 import { KV, type PresenceStore } from './store/store.ts'
@@ -105,16 +108,17 @@ function clampTtl(desired: number, deployed: number): number {
  *
  * @param base - 部署级基线。
  * @param overrides - 用户覆盖(已清洗)。
- * @returns 生效配置(`enabled` / `allowSubToForeignMain` / 重叠参数恒取基线)。
+ * @returns 生效配置(`enabled` / `allowSubToForeignMain` / `messageSource` / 重叠参数恒取基线)。
  */
 export function mergeUserSettings(
   base: Required<PresenceConfig>,
   overrides: UserSettings,
 ): Required<PresenceConfig> {
   return {
-    // 授权边界与告警参数**永不**来自用户覆盖。
+    // 授权边界、消息协议形态与告警参数**永不**来自用户覆盖。
     enabled: base.enabled,
     allowSubToForeignMain: base.allowSubToForeignMain,
+    messageSource: base.messageSource,
     overlapThreshold: base.overlapThreshold,
     topicWeight: base.topicWeight,
     defaultMode: overrides.defaultMode ?? base.defaultMode,

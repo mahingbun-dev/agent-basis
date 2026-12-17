@@ -164,6 +164,12 @@ export type { MemorySessionResolver } from './account-router.ts'
 export { buildMemoryAccountView } from './account-view.ts'
 export type { MemoryAccountView } from './account-view.ts'
 export {
+  resolveOfficialSessionQuery, resolveSessionSource, sessionSourceFlag,
+} from './session-source.ts'
+export type {
+  OfficialSessionHeaderLike, OfficialSessionLogSnapshotLike, OfficialSessionQueryLike, SessionSourceMode,
+} from './session-source.ts'
+export {
   buildMemoryMetrics, computeIndexZoneTokens, readMemoryAuditEvents,
 } from './metrics.ts'
 export type {

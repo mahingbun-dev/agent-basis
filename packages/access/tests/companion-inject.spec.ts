@@ -1,19 +1,21 @@
 /**
- * companion 身份注入单测（2026-11-13 注入点重做）：内核在 pre-execute 前 deepFreeze
- * arguments 且合同禁止改写（companion-inject.ts 头注详述），注入走 tools.executable
- * 分发边界 wrap——冻结 args 展开成新对象后注入，绝不触碰冻结原件。
- * 本测试以 Object.freeze 钉死该不变量（原实现在此处必炸：Cannot add property
- * _eternaToken, object is not extensible，2026-11-12 生产事故）。
+ * companion 身份注入单测（2026-11-13 注入点重做；2026-12-16 rc.2 适配）：
+ * 内核在 pre-execute 前 deepFreeze arguments 且合同禁止改写（companion-inject.ts 头注
+ * 详述），注入走 rc.2 执行宿主注册表（tools.setHosts）——冻结 args 展开成新对象后
+ * 注入，绝不触碰冻结原件。本测试以 Object.freeze 钉死该不变量（原实现在此处必炸：
+ * Cannot add property _eternaToken, object is not extensible，2026-11-12 生产事故）。
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   companionShadowDefinition,
-  installCompanionExecutableWrap,
+  createCompanionHostRegistry,
+  installCompanionHostWrap,
   readToolsService,
   routeCompanion,
   type CompanionInjectDeps,
-  type ExecutableCapable,
-  type ToolDefinitionLike,
+  type CompanionToolsFace,
+  type HostToolDefinition,
+  type ToolViewLike,
 } from '../src/companion-inject.ts'
 import { COMPANION_TOKEN_MISSING_REASON } from '../src/companion.ts'
 
@@ -30,9 +32,9 @@ function execOf(sessionId: string | undefined): unknown {
 
 /** 假工具定义：记录实际收到的 args（dispatch 边界的真实入参）。携带内核消费的
  * name/output 面（createSuccessResult 读 output.schema/render——shadow 必须透传）。 */
-function recordingDef(): { def: ToolDefinitionLike & Record<string, unknown>; seen: unknown[] } {
+function recordingDef(): { def: HostToolDefinition; seen: unknown[] } {
   const seen: unknown[] = []
-  const def: ToolDefinitionLike & Record<string, unknown> = {
+  const def: HostToolDefinition = {
     execute: async (args) => {
       seen.push(args)
       return { ok: true }
@@ -83,6 +85,7 @@ describe('companion:companionShadowDefinition', () => {
     expect(((shadow as Record<string, unknown>)['output'] as { schema: unknown }).schema).toEqual({ type: 'object' })
     expect((shadow as Record<string, unknown>)['name']).toBe('mcp__browser__browser_snapshot')
     expect((shadow as Record<string, unknown>)['description']).toBe('snapshot')
+    expect((shadow as Record<string, unknown>)['origin']).toBe(def)
     await shadow.execute(Object.freeze({ url: 'https://x' }), execOf('s-known'))
     expect(seen).toHaveLength(1)
     // execute 是换面:shadow.execute !== def.execute
@@ -118,44 +121,88 @@ describe('companion:companionShadowDefinition', () => {
   })
 })
 
-describe('companion:installCompanionExecutableWrap', () => {
-  function fakeTools(defs: Record<string, ToolDefinitionLike | undefined>): ExecutableCapable {
+describe('companion:rc.2 执行宿主注册表', () => {
+  function fakeRoots(defs: Record<string, HostToolDefinition | undefined>): ToolViewLike & { scopes: unknown[] } {
+    const scopes: unknown[] = []
     return {
-      executable: name => defs[name],
+      scopes,
+      get: (name, scope) => {
+        scopes.push(scope)
+        return defs[name]
+      },
+      getAll: (scope) => {
+        scopes.push(scope)
+        return Object.values(defs).filter((def): def is HostToolDefinition => def !== undefined)
+      },
     }
   }
 
-  it('browser 工具拿 shadow（execute 换面）；非 browser 拿原定义同一引用；未知名 undefined', async () => {
+  it('browser 工具拿 shadow（execute 换面、origin 指原定义）；非 browser 拿原定义同一引用；未知名 undefined', async () => {
     const { def: browserDef, seen } = recordingDef()
-    const otherDef: ToolDefinitionLike = { execute: async () => 'other' }
-    const tools = fakeTools({ 'mcp__browser__browser_snapshot': browserDef, bash: otherDef })
-    const dispose = installCompanionExecutableWrap(tools, deps)
-    const shadow = tools.executable('mcp__browser__browser_snapshot')
+    const otherDef: HostToolDefinition = { name: 'bash', execute: async () => 'other' }
+    const registry = createCompanionHostRegistry(deps)
+    registry.include(fakeRoots({ 'mcp__browser__browser_snapshot': browserDef, bash: otherDef }))
+    const shadow = registry.get('mcp__browser__browser_snapshot')
     expect(shadow).not.toBe(browserDef)
     expect(shadow?.execute).not.toBe(browserDef.execute)
+    expect(shadow?.origin).toBe(browserDef)
     await shadow?.execute(Object.freeze({ url: 'https://x' }), execOf('s-known'))
     expect((seen[0] as Record<string, unknown>)['_eternaToken']).toBe('ec-token-7')
-    expect(tools.executable('bash')).toBe(otherDef)
-    expect(tools.executable('definitely_not_registered')).toBeUndefined()
-    dispose()
+    expect(registry.get('bash')).toBe(otherDef)
+    expect(registry.get('definitely_not_registered')).toBeUndefined()
+    expect(registry.getAll().map(definition => definition.name)).toEqual([
+      'mcp__browser__browser_snapshot',
+      'bash',
+    ])
+    expect(registry.getAll().find(definition => definition.name === 'bash')).toBe(otherDef)
+    expect(registry.getAll().find(definition => definition.name === 'mcp__browser__browser_snapshot')).toBe(shadow)
   })
 
-  it('shadow 按原定义缓存（同一注册多次解析不重复包装）', () => {
+  it('shadow 按原定义缓存（同一注册多次解析不重复包装，模型步声明与派发命中同一对象）', () => {
     const { def: browserDef } = recordingDef()
-    const tools = fakeTools({ 'mcp__browser__browser_click': browserDef })
-    const dispose = installCompanionExecutableWrap(tools, deps)
-    const first = tools.executable('mcp__browser__browser_click')
-    const second = tools.executable('mcp__browser__browser_click')
+    const registry = createCompanionHostRegistry(deps)
+    registry.include(fakeRoots({ 'mcp__browser__browser_click': browserDef }))
+    const first = registry.get('mcp__browser__browser_click')
+    const second = registry.get('mcp__browser__browser_click')
     expect(first).toBe(second)
-    dispose()
+    expect(registry.getAll()[0]).toBe(first)
   })
 
-  it('disposer 还原 executable（卸载后回到原方法）', () => {
+  it('include 视图每次查询实时读取（root 延迟加载/重载可见）；重复 include 抛错；disposer 清空视图', () => {
     const { def: browserDef } = recordingDef()
-    const tools = fakeTools({ 'mcp__browser__browser_snapshot': browserDef })
-    const dispose = installCompanionExecutableWrap(tools, deps)
+    const roots = fakeRoots({ 'mcp__browser__browser_snapshot': browserDef })
+    const registry = createCompanionHostRegistry(deps)
+    const dispose = registry.include(roots)
+    expect(() => registry.include(roots)).toThrow('includes one roots view')
+    expect(registry.get('mcp__browser__browser_snapshot')).toBeDefined()
+    roots.get = () => undefined
+    roots.getAll = () => []
+    expect(registry.get('mcp__browser__browser_snapshot')).toBeUndefined()
+    expect(registry.getAll()).toEqual([])
     dispose()
-    expect(tools.executable('mcp__browser__browser_snapshot')).toBe(browserDef)
+    expect(roots.scopes.length).toBeGreaterThan(0)
+    expect(registry.getAll()).toEqual([])
+  })
+
+  it('register 恒抛错：执行宿主注册表没有自己的工具', () => {
+    const registry = createCompanionHostRegistry(deps)
+    expect(() => registry.register(recordingDef().def)).toThrow('offers only the entries')
+  })
+
+  it('installCompanionHostWrap 通过 tools.setHosts 安装并返回 disposer；setHosts 缺席返回 undefined', () => {
+    const disposeHost = vi.fn()
+    let installed: unknown
+    const tools: CompanionToolsFace = {
+      setHosts: vi.fn((registry) => {
+        installed = registry
+        return disposeHost
+      }),
+    }
+    const dispose = installCompanionHostWrap(tools, deps)
+    expect(dispose).toBe(disposeHost)
+    expect(tools.setHosts).toHaveBeenCalledTimes(1)
+    expect(installed).toBeDefined()
+    expect(installCompanionHostWrap({}, deps)).toBeUndefined()
   })
 })
 
@@ -173,7 +220,7 @@ describe('companion:readToolsService（2026-11-13 线上事故回归）', () => 
   })
 
   it('正常 ctx:tools 服务原样返回;tools 缺席/null 形态 → undefined', () => {
-    const tools: ExecutableCapable = { executable: () => undefined }
+    const tools: CompanionToolsFace = { setHosts: () => () => {} }
     expect(readToolsService({ tools })).toBe(tools)
     expect(readToolsService({})).toBeUndefined()
     expect(readToolsService({ tools: null })).toBeUndefined()

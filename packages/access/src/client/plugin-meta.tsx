@@ -85,7 +85,7 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
   },
   'eterna-brand': {
     title: '品牌层',
-    desc: '品牌面替换:标题、favicon 与侧栏徽标换装恒灵·EternaAgent。',
+    desc: '品牌层:标题、侧栏与首屏官方品牌槽位、模型身份与技能文案换装恒灵·EternaAgent。',
     Artwork: artworkFor('brand'),
   },
   'eterna-panel': {
@@ -96,7 +96,7 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
   // 2026-12-01 补登记:此前缺项,卡片画空图标块 + 说明退技术 id。
   'eterna-attachments': {
     title: '附件入口',
-    desc: '输入框工具行的常驻「附件」按钮:图片与文件上传、预览、失败重试。',
+    desc: '输入框工具行的常驻「附件」按钮:选取图片与文件,上传/预览复用上游附件链路。',
     Artwork: artworkFor('attachment'),
   },
   'eterna-prompt-studio': {
@@ -116,7 +116,7 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
   },
   'eterna-mobile': {
     title: '移动端适配',
-    desc: '窄屏下的底部导航、设备探测与返回仲裁;桌面形态不受影响。',
+    desc: '窄屏下的底部导航、设备形态(官方 uiResponsive 断点)与返回仲裁;桌面形态不受影响。',
     Artwork: artworkFor('mobile'),
   },
   'eterna-session-eval': {

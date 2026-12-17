@@ -64,7 +64,7 @@ import { MasterAssessor, type TriggerContext } from './session/assessor.ts'
 import { Prompts } from './session/prompts.ts'
 import { orchestratorTools, type OrchestratorToolsHost } from './tools/orchestrator.ts'
 import { toDshTool } from './tools/tool.ts'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { agentIdOf, createScopedToolRegistry, type ScopedToolRegistry } from './tools/scoped.ts'
 import { ticketOfSession, workerSessionId } from './executor/dsh.ts'
 import { MASTER_SESSION_TITLE, masterSessionId, Sessions, type SessionHostPorts, type SessionRole, type SessionsHost } from './session/sessions.ts'
 import { ORCHESTRATOR_PRESET_ID, WORKER_PRESET_ID } from './session/presets.ts'
@@ -93,6 +93,64 @@ export const TASKS_PLUGIN_NAME = 'eterna-tasks'
 export const DEFAULT_TASKS_REALM = 'default'
 /** pass 周期(28 号 §8-3「pass 周期(2s)刷新」,24a C6 拍板采纳后者;清单/时钟秒级延迟无害)。 */
 export const PASS_INTERVAL_MS = 2000
+
+/**
+ * 官方 `schedule` 桥接开关(WP2.9 / D9,2026-12-16)。
+ *
+ * - `off`(缺省):不桥接官方 `schedule`;profile 中 `schedule`/`ui-schedule` 行保持
+ *   `disabled: true`,产品 tasks 仅消费既有 channels/webchat Source;
+ * - `isolated`:路线预留——上游 `ScheduleService` 把任务写到 Host 级 storage domain
+ *   `schedule`(`<DSH_HOME>/storages/schedule.json`),任务记录无 creator/tenant 字段且
+ *   target 可为任意 sessionId;在完成「按租户隔离存储 + 创建者/目标作用域」前**严禁**
+ *   桥接。当前该值装配期 fail-closed 抛错,不会静默退回全局存储。
+ *
+ * 环境变量 `ETERNA_TASKS_SCHEDULE_SOURCE` 优先于行配置(便于不改 profile 回退 `off`)。
+ */
+export type ScheduleSource = 'off' | 'isolated'
+export const SCHEDULE_SOURCE_ENV = 'ETERNA_TASKS_SCHEDULE_SOURCE'
+export const OFFICIAL_SCHEDULE_BOUNDARY_REASON =
+  '官方 schedule 服务使用 Host 全局存储且任务记录无 creator/tenant 字段,WP2.9/D9 裁定未完成隔离存储前不桥接'
+
+/** 解析 scheduleSource 开关(非法值 fail-closed;空/缺席 → undefined)。 */
+function parseScheduleSource(raw: unknown, origin: string): ScheduleSource | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') throw new Error(`tasks.scheduleSource 配置非法(${origin}):仅支持 off|isolated`)
+  const value = raw.trim().toLowerCase()
+  if (value === '') return undefined
+  if (value === 'off' || value === 'isolated') return value
+  throw new Error(`tasks.scheduleSource 配置非法(${origin}=${JSON.stringify(raw)}):仅支持 off|isolated`)
+}
+
+/**
+ * 解析生效的 scheduleSource:环境变量 > 行配置 > 缺省 `off`。
+ * 非法值抛错(fail-closed,不把拼错的开关静默当成缺省)。
+ */
+export function resolveScheduleSource(
+  configured?: ScheduleSource,
+  env: string | undefined = process.env[SCHEDULE_SOURCE_ENV],
+): ScheduleSource {
+  return parseScheduleSource(env, SCHEDULE_SOURCE_ENV)
+    ?? parseScheduleSource(configured, 'tasks.scheduleSource')
+    ?? 'off'
+}
+
+/**
+ * WP2.9/D9 装配期守卫:解析开关并拒绝 `'isolated'`(未实现隔离存储)。
+ * 当前唯一合法值是 `'off'`;返回收窄后的 `'off'`。
+ */
+export function assertSupportedScheduleSource(
+  configured?: ScheduleSource,
+  env: string | undefined = process.env[SCHEDULE_SOURCE_ENV],
+): 'off' {
+  const source = resolveScheduleSource(configured, env)
+  if (source !== 'off') {
+    throw new Error(
+      `tasks.scheduleSource=${source} 不可用(fail-closed):${OFFICIAL_SCHEDULE_BOUNDARY_REASON};`
+      + '须先交付带 tenant/creator 隔离的存储与 Source 适配后再启用',
+    )
+  }
+  return 'off'
+}
 
 /**
  * realm 工作区目录缺省解析:部署指名的 realm 直接派生 `<tenantRoot>/<realm>`——Store 引导
@@ -388,6 +446,12 @@ export interface TasksOptions {
   /** pass 周期 ms(缺省 PASS_INTERVAL_MS=2000,28 号 §8-3)。 */
   readonly passIntervalMs?: number
   /**
+   * 官方 schedule 桥接开关(WP2.9/D9;缺省 `'off'`,可经 `ETERNA_TASKS_SCHEDULE_SOURCE`
+   * 覆盖)。官方 schedule 无 tenant/creator 隔离 → 当前不桥接;`'isolated'` 路线预留且
+   * 尚未实现,装配期 fail-closed 拒绝。
+   */
+  readonly scheduleSource?: ScheduleSource
+  /**
    * 主会话(orchestrator)的 session id([active-tickets] section 的会话过滤面,A24;SA
    * masterId 模式,SA app/sessions.ts ROUTER_PRESET 同位):master 会话引导解析的最高优先级
    * 来源(config 显式 > sessionHost.masterId > KV 既有约定 > 约定派生;解析结果恒写 KV,
@@ -565,6 +629,8 @@ export interface TasksRuntime extends TasksWorld {
   readonly board: HealthBoard
   /** 生效的 D1 subagent_policies(35 号 A18;缺省 DEFAULT_SUBAGENT_POLICIES;A20 worker 派生工具消费)。 */
   readonly subagentPolicies: SubagentPolicies
+  /** WP2.9/D9:官方 schedule 桥接状态(当前恒为 `'off'`;`'isolated'` 未实现前装配即拒)。 */
+  readonly scheduleSource: ScheduleSource
 }
 
 /** ctx.tasks 服务属性(governance-plugin 的 declare module 增广同款;provide('tasks') → ctx.tasks)。 */
@@ -716,6 +782,9 @@ export class BoundaryCompaction {
  * @throws 当注入的 dirOf 解析失败(fail-closed,23 号 §3.1)或 Store 开库失败时。
  */
 export function createTasks(options: TasksOptions = {}): TasksRuntime {
+  // WP2.9/D9:官方 schedule 无 tenant/creator 隔离,当前只允许 off;isolated 预留但未
+  // 实现 → 装配期 fail-closed 抛错(不静默桥接全局 schedule.json,也不静默降级)。
+  const scheduleSource = assertSupportedScheduleSource(options.scheduleSource)
   const realm = options.realm ?? DEFAULT_TASKS_REALM
   const tenantRoot = options.tenantRoot ?? defaultTenantRoot()
   const dirOf = options.dirOf ?? defaultTasksDirOf(tenantRoot)
@@ -1151,6 +1220,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     board,
     engine,
     subagentPolicies,
+    scheduleSource,
     masterId,
     wiring,
     settingsFace,
@@ -1356,11 +1426,11 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // webchat 入口不接线、scope 对 webchat 恒 filtered、工具面退回「非 worker 会话」基线
         // (fail-closed,不猜主会话)。
         const masterId = runtime.masterId
-        // ★A20 注册面(35 号表⑤-7「注册即 ctx.tools.register(def),disposer 必须进 ctx.effect」;
-        // B4 先例 packages/memory/src/tools.ts:282):orchestrator 14 工具面注册进宿主 ctx.tools
-        // (dsh-tools 服务,机会读取——裸 cordis ctx/测试宿主缺席即跳过,不炸装配)。角色分面
-        // (24 §8.3-4;34 §4-D tools 行)经注册 when 谓词钉住:worker session(id 约定
-        // worker-<ticketId>,executor/dsh.ts ticketOfSession)的步骤里主会话面不可见。
+        // ★A20 注册面(rc.2 适配,2026-12-16):`ctx.tools.register(tool)` 已无 `{when}`
+        // 选项;角色分面改由作用域工具源 + `ctx.tools.include` 承载——`get/getAll(scope)`
+        // 按观看 Agent 过滤,execute 再按 `exec.agent` fail-closed 复核(24 §8.3-4;
+        // 34 §4-D tools 行)。worker session(id 约定 worker-<ticketId>,executor/dsh.ts
+        // ticketOfSession)的步骤里主会话面不可见。disposer 全部进 ctx.effect。
         // worker 工具面(tools/worker.ts)由 executor 每 agent 安装(DshExecutor.installWorkerTools,
         // 2026-11-23 线上修复:launch/delivery 必经点经 agent.ctx 作用域注册;此前「随 executor
         // 建 worker session 时装入」只存在于注释,workerTools 全仓无消费方,worker 会话自始
@@ -1368,9 +1438,9 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // worker cwd 是工单子目录(R4),全局/realm 层注册对它不可见——隔离容器 E2E 实测
         // master 51 工具含全部 orchestrator_* 而 worker 43 个零 orchestrator_*)。
         try {
-          const tools = (ctx as unknown as { readonly tools?: { register(definition: ToolDefinition,
-            options?: { when?: (activation: { readonly agent: { readonly id: string } }) => boolean }): () => void } }).tools
-          if (tools !== undefined && typeof tools.register === 'function') {
+          const tools = (ctx as unknown as { readonly tools?: { include?: (registry: ScopedToolRegistry) => () => void } }).tools
+          const include = tools?.include
+          if (tools !== undefined && typeof include === 'function') {
             const host: OrchestratorToolsHost = {
               engine: runtime.engine,
               store: runtime.store,
@@ -1389,23 +1459,28 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
               requestPass: (): void => { runtime.pass() },
               policyChanged: (from, to, effects): void => { runtime.engine.policyChanged(from, to, effects) },
             }
+            const registry = createScopedToolRegistry()
+            const visible = (isSharedRead: boolean) => (agent: unknown): boolean => {
+              const id = agentIdOf(agent)
+              if (id === undefined) return false
+              if (isSharedRead) {
+                return ticketOfSession(id) !== undefined || masterId === undefined || id === masterId
+              }
+              return masterId !== undefined
+                ? id === masterId
+                : ticketOfSession(id) === undefined
+            }
             ctx.effect(function* (): Generator<() => void, void, void> {
               for (const definition of orchestratorTools(host)) {
                 // ★orchestrator_read 双模共享(2026-11-23 worker 工具面接线):worker 面同名词
-                // (全局层同名词注册即抛错"already registered"),故 read 单独注册——when 对
+                // (全局层同名词注册即抛错"already registered"),故 read 单独登记——谓词对
                 // 主会话与 worker session 双向放行,execute 按执行主体现分窄(worker 只读其
                 // 工单子树,orchestrator.ts 的 read 闭包)/全表;其余 13 个工具面只在主会话
                 // 可见(主会话 id 缺席时退回既有基线「非 worker 会话」,分面不破)。
                 const isSharedRead = definition.name === 'orchestrator_read'
-                yield tools.register(toDshTool(definition), {
-                  when: isSharedRead
-                    ? ({ agent }) => ticketOfSession(agent.id) !== undefined
-                      || masterId === undefined || agent.id === masterId
-                    : ({ agent }) => masterId !== undefined
-                      ? agent.id === masterId
-                      : ticketOfSession(agent.id) === undefined,
-                })
+                yield registry.add(toDshTool(definition), visible(isSharedRead))
               }
+              yield include.call(tools, registry)
             }, 'tasks orchestrator tools')
             logger?.info?.('[tasks] orchestrator 工具面已注册(14,read 双模共享)')
             // worker 工具面不在此全局注册:worker session 的 cwd 是工单子目录(R4),其工具

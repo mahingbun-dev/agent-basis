@@ -1,11 +1,11 @@
 /**
- * basic 引擎溢出恢复链单测(_registerAutomaticCompaction 的 agent/request-error
- * 监听器,语义钉死 :309-353):错误码分派、auto 门控、maxOverflowRetries 超限、
- * prune 先于 compact、replaceGeneration 前进 → retry 计数。
+ * 引擎溢出恢复链单测(官方 BasicCompactionEngine 监听器 + 适配层 live auto 门控):
+ * 错误码分派、auto 门控、maxOverflowRetries 超限、prune 先于 compact、
+ * replaceGeneration 前进 → retry 计数。
  */
 import { describe, expect, it } from 'vitest'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
-import type { BasicCompactionConfig } from '../src/basic/types.ts'
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {

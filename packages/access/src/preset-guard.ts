@@ -43,8 +43,15 @@ interface Principal {
   readonly userId?: number
 }
 
+interface InvocationLike {
+  /** 旧形态:principal 直挂 invocation。 */
+  readonly principal?: Principal
+  /** rc.5/rc.2 网关 GatewayInvocation:身份在 invocation.peer.principal。 */
+  readonly peer?: { readonly principal?: Principal }
+}
+
 interface PresetsFace {
-  readonly ctx?: { readonly invocation?: { readonly principal?: Principal } }
+  readonly ctx?: { readonly invocation?: InvocationLike }
   readonly [key: string]: unknown
 }
 
@@ -75,27 +82,51 @@ export function managedPresetUnavailable(
   return store.isPluginDisabled(ownerPlugin) || store.isPluginRemoved(ownerPlugin)
 }
 
-type AnyFn = (...args: unknown[]) => unknown
+type AnyFn = (this: unknown, ...args: unknown[]) => unknown
 
-function principalUserId(face: PresetsFace): number | undefined {
-  const principal = face.ctx?.invocation?.principal
+/** 调用方身份面:调用点 this.ctx.invocation(网关 receiverContext)优先,服务实例
+ *  ctx(单测/旧形态)兜底;principal 取 invocation.peer.principal(rc.2/rc.5)再退回
+ *  旧形态 invocation.principal。实例自身 ctx 是定义侧上下文,恒无 invocation。 */
+function principalUserId(face: PresetsFace, holder?: unknown): number | undefined {
+  const callSite = (holder as { ctx?: { invocation?: InvocationLike } } | undefined)?.ctx?.invocation
+  const invocation = callSite ?? face.ctx?.invocation
+  const principal = invocation?.peer?.principal ?? invocation?.principal
   if (principal?.kind !== 'eterna-user' || typeof principal.userId !== 'number') return undefined
   return principal.userId
 }
 
+/** 结构化远程错误形态:上游 api-gateway 的 rpcFailure 只在错误带
+ *  `isDSHRemoteError: true` + 字符串 code 时才透传业务错误码,否则一律折成
+ *  `gateway/internal`(WP3.1 实测 Bob 读 Alice 个人预设得到 gateway/internal)。
+ *  跨租户拒绝/停用预设必须让客户端拿到语义化 code;这里按 typert-protocol
+ *  RemoteError 的跨 realm 结构标记构造,不新增 access 对 typert-protocol 的运行时依赖。 */
+type GuardRemoteError = Error & {
+  code: string
+  details: Record<string, unknown>
+  isDSHRemoteError: true
+}
+
+function guardRemoteError(code: string, message: string, details: Record<string, unknown> = {}): GuardRemoteError {
+  const error = new Error(message) as GuardRemoteError
+  error.name = 'RemoteError'
+  error.code = code
+  error.details = details
+  error.isDSHRemoteError = true
+  return error
+}
+
 function denied(deps: PresetGuardDeps, presetId: string, userId: number | undefined): never {
   deps.audit({ kind: 'access.tenant', detail: { action: 'preset.denied', presetId, userId: userId ?? null } })
-  const error = new Error('该预设属于其他用户') as Error & { code?: string }
-  error.code = 'tenant/denied'
-  throw error
+  throw guardRemoteError('tenant/denied', '该预设属于其他用户')
 }
 
 /** 停用预设按上游 not-found 语义呈现(UI 与直接调用的错误面一致)。 */
 function presetUnavailableError(deps: PresetGuardDeps, presetId: string): never {
   deps.audit({ kind: 'access.tenant', detail: { action: 'preset.unavailable', presetId } })
-  const error = new Error(`该预设所属插件已停用:${presetId}`) as Error & { code?: string }
-  error.code = 'agent-preset/not-found'
-  throw error
+  throw guardRemoteError('agent-preset/not-found', `该预设所属插件已停用:${presetId}`, {
+    agentPreset: presetId,
+    available: [],
+  })
 }
 
 function isPresetNotFound(error: unknown): boolean {
@@ -189,19 +220,23 @@ function idText(value: unknown): string {
 function mountFallback(
   deps: PresetGuardDeps,
   original: AnyFn,
+  holder: unknown,
+  target: unknown,
   args: readonly unknown[],
   presetId: string,
   reason: 'plugin-disabled' | 'not-found',
 ): unknown {
   deps.audit({ kind: 'access.tenant', detail: { action: 'preset.fallback', presetId, reason, surface: 'mount' } })
-  return original(args[0], undefined)
+  return Reflect.apply(original, holder ?? target, [args[0], undefined])
 }
 
+/** 实例包装:不做 bind(否则网关调用点的 this.ctx.invocation 被钉死在装配侧 ctx);
+ *  包装函数非箭头,保留调用点 this(见 principalUserId)。 */
 function wrap(target: Record<string, unknown>, name: string, make: (original: AnyFn) => AnyFn): (() => void) | undefined {
   const original = target[name]
   if (typeof original !== 'function') return undefined
-  const bound = (original as AnyFn).bind(target)
-  target[name] = make(bound)
+  const fn = original as AnyFn
+  target[name] = make(fn)
   return () => { target[name] = original }
 }
 
@@ -223,33 +258,41 @@ export function installPresetGuard(face: unknown, deps: PresetGuardDeps): () => 
     if (dispose !== undefined) disposers.push(dispose)
   }
 
-  push(wrap(target, 'list', original => (...args: unknown[]) =>
-    Promise.resolve(original(...args)).then(value => filterRows(value, principalUserId(presets), deps))))
+  push(wrap(target, 'list', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve(Reflect.apply(original, this ?? target, args))
+      .then(value => filterRows(value, userId, deps))
+  }))
 
-  push(wrap(target, 'remoteExportList', original => (...args: unknown[]) =>
-    Promise.resolve(original(...args)).then(value => filterRows(value, principalUserId(presets), deps))))
+  push(wrap(target, 'remoteExportList', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve(Reflect.apply(original, this ?? target, args))
+      .then(value => filterRows(value, userId, deps))
+  }))
 
-  push(wrap(target, 'resolve', original => (...args: unknown[]) =>
-    Promise.resolve().then(() => {
+  push(wrap(target, 'resolve', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve().then(() => {
       const presetId = idText(idOfArgs(args))
       if (deps.presetUnavailable?.(presetId) === true) presetUnavailableError(deps, presetId)
-      const userId = principalUserId(presets)
       assertOwned(deps, idOfArgs(args), userId)
-      return original(...args)
-    })))
+      return Reflect.apply(original, this ?? target, args)
+    })
+  }))
 
-  push(wrap(target, 'readDocument', original => (...args: unknown[]) =>
-    Promise.resolve().then(() => {
+  push(wrap(target, 'readDocument', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve().then(() => {
       const presetId = idText(idOfArgs(args))
       if (deps.presetUnavailable?.(presetId) === true) presetUnavailableError(deps, presetId)
-      const userId = principalUserId(presets)
       assertOwned(deps, idOfArgs(args), userId)
-      return original(...args)
-    })))
+      return Reflect.apply(original, this ?? target, args)
+    })
+  }))
 
-  push(wrap(target, 'select', original => (...args: unknown[]) =>
-    Promise.resolve().then(() => {
-      const userId = principalUserId(presets)
+  push(wrap(target, 'select', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve().then(() => {
       const agent = args[0]
       const agentSession = sessionIdOfAgent(agent)
       const agentOwner = agentSession === undefined ? undefined : deps.sessionOwnerOf(agentSession)
@@ -262,39 +305,41 @@ export function installPresetGuard(face: unknown, deps: PresetGuardDeps): () => 
       const presetId = idText(idOfArgs(args.slice(1)))
       if (deps.presetUnavailable?.(presetId) === true) {
         deps.audit({ kind: 'access.tenant', detail: { action: 'preset.fallback', presetId, reason: 'plugin-disabled', surface: 'select' } })
-        return original(args[0], undefined)
+        return Reflect.apply(original, this ?? target, [args[0], undefined])
       }
-      return original(...args)
-    })))
+      return Reflect.apply(original, this ?? target, args)
+    })
+  }))
 
   // mount 是内部面(非 remote):优先按调用 principal;无 principal 时尝试从 ctx 解析
   // 会话归属(恢复会话/内部重组)。两者都拿不到时放行——否则会破坏既有会话恢复;
   // 用户可寻址的 select/readDocument/session-create 都已在上面严格拦截。
-  push(wrap(target, 'mount', original => (...args: unknown[]) =>
-    Promise.resolve().then(() => {
+  push(wrap(target, 'mount', original => function (this: unknown, ...args: unknown[]): unknown {
+    const userId = principalUserId(presets, this)
+    return Promise.resolve().then(() => {
       const presetId = idText(idOfArgs(args.slice(1)))
       const owner = personalPresetOwner(presetId)
       if (owner !== undefined) {
-        const userId = principalUserId(presets)
         const sessionId = sessionIdOfContext(args[0])
         const sessionOwner = sessionId === undefined ? undefined : deps.sessionOwnerOf(sessionId)
         const effective = userId ?? sessionOwner
         if (effective !== undefined && effective !== owner) denied(deps, presetId, effective)
-        return original(...args)
+        return Reflect.apply(original, this ?? target, args)
       }
       // 停用/删除 → 存量会话恢复回退部署默认(58 号 §9;恒灵插件禁用语义)。
       if (deps.presetUnavailable?.(presetId) === true) {
-        return mountFallback(deps, original, args, presetId, 'plugin-disabled')
+        return mountFallback(deps, original, this, target, args, presetId, 'plugin-disabled')
       }
       // 定义已缺席(重启后预设行被裁剪/部署回退)但停用旗标不在:对受管产品预设
       // 兜底,保证「存量会话默认切到标准模式」,不再因 not-found 恢复失败。
-      return Promise.resolve(original(...args)).catch((error: unknown) => {
+      return Promise.resolve(Reflect.apply(original, this ?? target, args)).catch((error: unknown) => {
         if (MANAGED_PRESET_OWNERS[presetId] !== undefined && isPresetNotFound(error)) {
-          return mountFallback(deps, original, args, presetId, 'not-found')
+          return mountFallback(deps, original, this, target, args, presetId, 'not-found')
         }
         throw error
       })
-    })))
+    })
+  }))
 
   return () => {
     for (const dispose of disposers.reverse()) {

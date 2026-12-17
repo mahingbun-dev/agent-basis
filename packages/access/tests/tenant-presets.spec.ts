@@ -5,9 +5,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createTenantPluginLoader, type TenantPluginPresetsFace, type TenantPluginToolsFace, type TenantPluginWhen } from '../src/tenant-plugins.ts'
+import { createTenantPluginLoader, type TenantPluginPresetsFace, type TenantPluginToolDefinition, type TenantPluginToolRegistry, type TenantPluginToolsFace } from '../src/tenant-plugins.ts'
 
-interface RecordedTool { name: string; when: TenantPluginWhen | undefined; disposed: boolean }
+interface RecordedTool {
+  name: string
+  definition: TenantPluginToolDefinition
+  registry: TenantPluginToolRegistry
+  disposed: boolean
+}
 
 function recorderTools(face?: TenantPluginToolsFace): {
   face: TenantPluginToolsFace | undefined
@@ -18,10 +23,15 @@ function recorderTools(face?: TenantPluginToolsFace): {
   return {
     recorded,
     face: {
-      register(definition, options) {
-        const row = { name: String(definition.name), when: options?.when, disposed: false }
-        recorded.push(row)
-        return () => { row.disposed = true }
+      include(registry) {
+        const rows = registry.getAll().map(definition => ({
+          name: String(definition.name),
+          definition,
+          registry,
+          disposed: false,
+        }))
+        recorded.push(...rows)
+        return () => { for (const row of rows) row.disposed = true }
       },
     },
   }
@@ -158,7 +168,8 @@ describe('个人预设装载', () => {
     const result = await loader.mount('user:alice:legal', { dir, ownerUserId: 1 })
     expect(result.ok).toBe(false)
     expect(result.error).toContain('预设注册失败')
-    expect(recorded[0]?.disposed).toBe(true)
+    // 预设注册失败发生在 include 之前:工具条目已回滚,宿主没有收到任何残余
+    expect(recorded).toHaveLength(0)
     expect(loader.stateOf('user:alice:legal').mounted).toBe(false)
   })
 

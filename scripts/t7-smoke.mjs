@@ -67,8 +67,11 @@ import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTargetDshVersion } from './dsh-target-version.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 隔离 profile 的 dsh 依赖版本跟随根 devDeps 事实源(WP1.13);ETERNA_DSH_VERSION 可覆盖。
+const TARGET_DSH_VERSION = resolveTargetDshVersion(repoRoot)
 const home = resolve(repoRoot, '.eterna-home-t7')
 const profile = resolve(home, 'profiles', 't7-studio')
 const profileName = 't7-studio'
@@ -109,10 +112,9 @@ function ensureProfile() {
     name: 'dsh-profile-t7-studio',
     private: true,
     dependencies: {
-      '@eterna/llm-openai': `file:${resolve(repoRoot, 'packages/llm-openai')}`,
-      '@deepseek-ai/dsh': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-base': '0.2.2-rc.5',
-      '@deepseek-ai/dsh-web-app': '0.2.2-rc.5',
+      '@deepseek-ai/dsh': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-base': TARGET_DSH_VERSION,
+      '@deepseek-ai/dsh-web-app': TARGET_DSH_VERSION,
     },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
     pnpm: { onlyBuiltDependencies: ['esbuild', '@deepseek-ai/dsh-subprocess-local', 'koffi', 'node-pty'] },
@@ -179,15 +181,23 @@ function buildPatch(marker) {
   if (prefixSeen !== 1) throw new Error(`expected exactly one prefix: line, got ${prefixSeen}`)
   const head = [
     '# T7.1 smoke patch layer(LLM 路由 + persona 冒烟标记 + eterna-prompt-studio 行;由 scripts/t7-smoke.mjs 生成)。',
-    '- insert:',
-    '    - id: eterna-llm',
-    "      name: '@eterna/llm-openai'",
-    '      config:',
-    `        baseURL: '${mimoBaseUrl()}'`,
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      eterna:',
+    '        displayName: Eterna 网关（OpenAI 兼容）',
     '        apiKeyEnv: MIMO_API_KEY',
-    "        provider: 'eterna'",
+    '        api: openai-completions',
+    `        baseURL: '${mimoBaseUrl()}'`,
+    '        compat:',
+    '          supportsStore: false',
+    '          supportsDeveloperRole: false',
+    '          maxTokensField: max_tokens',
     '        models:',
     '          - id: deepseek-flash',
+    '            name: deepseek-flash',
+    '            contextWindow: 128000',
+    '            maxTokens: 8192',
     '',
     '- id: llm-deepseek',
     '  disabled: true',
@@ -741,7 +751,7 @@ try {
   //     见头注 10:无 key 环境本节确定性全绿;真模型链路归 ps-v2-ai-smoke.mjs;
   //     合并 origin/dev 后承载行 apiKeyEnv=MIMO_API_KEY,降级 reason 锚定该名)。
   {
-    // 10a) ai-status:路由可解析(patch 兜底面:eterna-llm insert 块承载行)但 key
+    // 10a) ai-status:路由可解析(patch 兜底面:llm-pi-ai 根级行 provider eterna 承载)但 key
     //      缺席 → unavailable 明示(env 名在场、密钥值绝不出现在响应/日志)。
     const status = await dsh.call('loopPrompt/ai-status')
     check('T3.2 ai-status: 无 key 环境 unavailable 明示(reason 含 MIMO_API_KEY,文案锚点「AI 能力不可用」)',

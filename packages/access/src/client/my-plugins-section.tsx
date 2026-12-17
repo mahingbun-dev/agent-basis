@@ -61,18 +61,24 @@ interface NotificationItem {
   read: number
 }
 
-/** 侧栏插件页页签形态(plugins.tab):owner props 按 rc.5 `PluginTabProps` 全量声明
- *  (install/update/openPackage 均必填;`update` 为 rc.5 新增项)。
+/** 侧栏插件页页签形态(plugins.tab):owner props 按 rc.2 `PluginTabProps` 全量声明
+ *  (install/update/openPackage 与 rc.2 新增 page/openPage/closePage 均必填)。
  *  本页签的个人层插件走自绘目录导入/转内置链路,不依赖页面的安装与 git 更新能力
- *  ——`update` 只作契约对齐位,不渲染更新入口;`t` 由 slot inject 注入。 */
+ *  ——安装/更新/子页 props 只作契约对齐位,不渲染更新入口;`t` 由 slot inject 注入。 */
 export function MyPluginsTab(props: PluginTabProps & { readonly t: Translate }): React.JSX.Element {
   return <MyPluginsSection t={props.t} />
 }
 
-/** 编译期断言(rc.5):页签 props 必须携带必填 `update(target: PluginTabUpdate)`。
- *  契约影子若漏项/走形,此处先红;仅存在于类型层,不进 bundle。 */
+/** 编译期断言(rc.2):页签 props 必须携带必填 `update(target: PluginTabUpdate)` 与
+ *  `page`/`openPage`/`closePage`。契约影子若漏项/走形,此处先红;仅存在于类型层,不进 bundle。 */
 export type MyPluginsTabCarriesUpdate =
   Parameters<typeof MyPluginsTab>[0]['update'] extends (target: PluginTabUpdate) => void ? true : false
+export type MyPluginsTabCarriesPageProps =
+  Parameters<typeof MyPluginsTab>[0]['page'] extends string | undefined
+    ? Parameters<typeof MyPluginsTab>[0]['openPage'] extends (page: string) => void
+      ? Parameters<typeof MyPluginsTab>[0]['closePage'] extends () => void ? true : false
+      : false
+    : false
 
 export function MyPluginsSection(props: { readonly t: Translate }): React.JSX.Element {
   const { t } = props

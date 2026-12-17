@@ -27,7 +27,7 @@ session 事件流→指标聚合、feedback 低分→信号入队、漂移快照
 ## seam 钉住
 
 `tests/types.seam-pin.ts` 用已发布 `@deepseek-ai/dsh-session` / `dsh-llm` / `dsh-message-feedback`
-(0.2.2-alpha.2,与 deepseek-harness 同版)断言官方 `SessionEvent`/`TokenUsage`/`LlmCallConfig`/
+(0.3.0-rc.2,与 deepseek-harness 同版)断言官方 `SessionEvent`/`TokenUsage`/`LlmCallConfig`/
 `feedback/message-put` 可直接喂给本包——DSH 升级破坏 seam 时 `tsc --noEmit` 即失败。
 
 ## 验收

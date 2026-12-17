@@ -20,6 +20,8 @@ export interface ToolExecutionLike {
   readonly name: string
   readonly arguments?: unknown
   readonly callId?: string
+  /** rc.2:内核在 pre-execute 前解析的本调用可见定义(含作用域层工具)。 */
+  readonly definition?: unknown
 }
 
 type AnyListener = (...args: unknown[]) => unknown
