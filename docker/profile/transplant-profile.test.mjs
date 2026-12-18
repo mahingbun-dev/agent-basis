@@ -101,12 +101,133 @@ test('用户新增的 LLM provider 跨升级重渲染保留(事故回归)', () =
   assert.ok(text.indexOf('opendesign:') < providerAt, '模板 provider 仍在,新块追加在其后')
 })
 
-test('模板既有 provider 不被旧渲染覆盖(产品目录升级照常落地)', () => {
+test('无上一版模板快照:模板既有 provider 以模板为准(旧口径兜底)', () => {
   const old = `${OLD_RENDERED.replace('- id: deepseek-flash', '- id: deepseek-flash\n            name: 用户改过的名字')}`
   const { text } = transplantPatch(TEMPLATE, old)
-  assert.doesNotMatch(text, /用户改过的名字/, '模板路由以模板为准(既有口径)')
+  assert.doesNotMatch(text, /用户改过的名字/, '无快照无法区分模板升级与用户修改,保持旧口径')
   assert.match(text, /^ {6}deepseek:$/m)
   assert.match(text, /^ {6}baidu-token-plan:$/m)
+})
+
+/** Pull one provider block (key at 6 spaces) out of a rendered patch. */
+function providerBlock(text, key) {
+  const lines = text.split('\n')
+  const start = lines.findIndex((line) => line === `      ${key}:`)
+  assert.ok(start >= 0, `provider ${key} must exist`)
+  let end = start + 1
+  while (end < lines.length) {
+    const line = lines[end]
+    const indent = /^( *)/.exec(line)[1].length
+    if (line.trim() !== '' && indent <= 6) break
+    end++
+  }
+  return lines.slice(start, end).join('\n')
+}
+
+/** Drop one provider block (with its trailing blank line) from a rendered patch. */
+function withoutProvider(text, key) {
+  const lines = text.split('\n')
+  const start = lines.findIndex((line) => line === `      ${key}:`)
+  assert.ok(start >= 0)
+  let end = start + 1
+  while (end < lines.length) {
+    const line = lines[end]
+    const indent = /^( *)/.exec(line)[1].length
+    if (line.trim() !== '' && indent <= 6) break
+    end++
+  }
+  if (lines[end] === '') end++
+  lines.splice(start, end - start)
+  return lines.join('\n')
+}
+
+test('有快照:用户对既有 provider 的修改跨升级保留,模板未改字段的升级照常落地', () => {
+  const newTemplate = TEMPLATE
+    .replace('baseURL: https://api.deepseek.com', 'baseURL: https://api.deepseek.com/v2')
+    .replace('      opendesign:\n        displayName: OpenDesign', '      opendesign:\n        displayName: OpenDesign\n        timeoutMs: 60000')
+  const old = OLD_RENDERED
+    .replace('displayName: DeepSeek', 'displayName: DeepSeek 用户改')
+    .replace('baseURL: https://amr-link.open-design.ai', 'baseURL: https://user-edit.example.com')
+  const { text, preserved, merged } = transplantPatch(newTemplate, old, TEMPLATE)
+  assert.deepEqual(preserved, ['baidu-token-plan'])
+  assert.deepEqual([...merged].sort(), ['deepseek', 'opendesign'])
+  const deepseek = providerBlock(text, 'deepseek')
+  assert.match(deepseek, /displayName: DeepSeek 用户改/, '用户修改的字段保留')
+  assert.match(deepseek, /baseURL: https:\/\/api\.deepseek\.com\/v2/, '用户没改的字段跟新模板升级')
+  const opendesign = providerBlock(text, 'opendesign')
+  assert.match(opendesign, /baseURL: https:\/\/user-edit\.example\.com/, '用户修改的 baseURL 保留')
+  assert.match(opendesign, /timeoutMs: 60000/, '模板新增字段落地')
+  assert.match(text, /^ {6}baidu-token-plan:$/m, '用户新增 provider 仍保留')
+})
+
+test('有快照:用户修改 models 列表保留,模板对同一 provider 其它字段的更新仍落地', () => {
+  const newTemplate = TEMPLATE.replace(
+    '        baseURL: https://api.deepseek.com\n        models:\n          - id: deepseek-flash',
+    '        baseURL: https://api.deepseek.com\n        models:\n          - id: deepseek-flash\n          - id: deepseek-new-template-model',
+  )
+  const old = OLD_RENDERED.replace(
+    '        models:\n          - id: deepseek-flash',
+    '        models:\n          - id: deepseek-flash\n            name: 用户改名\n          - id: deepseek-user-model',
+  )
+  const { text, merged } = transplantPatch(newTemplate, old, TEMPLATE)
+  assert.deepEqual(merged, ['deepseek'])
+  const deepseek = providerBlock(text, 'deepseek')
+  assert.match(deepseek, /id: deepseek-user-model/, '用户加的模型保留')
+  assert.match(deepseek, /name: 用户改名/, '用户改的模型字段保留')
+  assert.doesNotMatch(deepseek, /deepseek-new-template-model/, '数组冲突以用户列表为准')
+})
+
+test('有快照:用户删除的模板 provider 不复活', () => {
+  const old = withoutProvider(OLD_RENDERED, 'opendesign')
+  const { text, removed } = transplantPatch(TEMPLATE, old, TEMPLATE)
+  assert.deepEqual(removed, ['opendesign'])
+  assert.doesNotMatch(text, /^ {6}opendesign:$/m)
+})
+
+test('有快照:模板主动删除的 provider 不再复活;用户改过的例外保留', () => {
+  const prevTemplate = TEMPLATE.replace(
+    '      opendesign:',
+    '      legacy-router:\n        displayName: Legacy\n        api: openai-completions\n        baseURL: https://legacy.example.com\n      opendesign:',
+  )
+  const oldUnmodified = prevTemplate.replace(/\n$/, '\n')
+  const untouched = transplantPatch(TEMPLATE, oldUnmodified, prevTemplate)
+  assert.doesNotMatch(untouched.text, /legacy-router/)
+  assert.match(untouched.text, /^ {6}opendesign:$/m)
+  // 用户改过 legacy-router:保留,避免存量会话 NO_ADAPTER
+  const oldModified = prevTemplate.replace('baseURL: https://legacy.example.com', 'baseURL: https://legacy-user.example.com')
+  const modified = transplantPatch(TEMPLATE, oldModified, prevTemplate)
+  assert.match(modified.text, /^ {6}legacy-router:$/m)
+  assert.match(modified.text, /baseURL: https:\/\/legacy-user\.example\.com/)
+})
+
+test('有快照:provider 注释/换行被设置页重写后仍按语义比较,不误判为用户修改', () => {
+  const old = OLD_RENDERED
+    .replace('      deepseek:', '      # 用户编辑后注释位置变化\n      deepseek:')
+    .replace('displayName: OpenDesign', 'displayName: "OpenDesign"') // 引号差异:同一字符串
+  const { text, merged } = transplantPatch(TEMPLATE, old, TEMPLATE)
+  assert.match(text, /displayName: OpenDesign/, '语义未变时以新模板为准')
+  // baidu-token-plan 被搬入属预期;既有 provider 没有合并
+  assert.equal(merged.length, 0)
+  assert.match(text, /^ {6}baidu-token-plan:$/m)
+})
+
+test('有快照:用户修改的默认模型(agent-default-model)跨升级保留;未改时模板新默认落地', () => {
+  const newTemplate = TEMPLATE.replace('    model: deepseek-flash', '    model: deepseek-flash-v2')
+  const userEdited = OLD_RENDERED.replace('    provider: deepseek\n    model: deepseek-flash', '    provider: opendesign\n    model: claude-fable-5')
+  const kept = transplantPatch(newTemplate, userEdited, TEMPLATE)
+  assert.deepEqual(kept.mergedRows, ['agent-default-model'])
+  assert.match(kept.text, /- id: agent-default-model\n {2}config:\n {4}provider: opendesign\n {4}model: claude-fable-5/)
+  const untouched = transplantPatch(newTemplate, OLD_RENDERED, TEMPLATE)
+  assert.deepEqual(untouched.mergedRows, [])
+  assert.match(untouched.text, /- id: agent-default-model\n {2}config:\n {4}provider: deepseek\n {4}model: deepseek-flash-v2/)
+})
+
+test('有快照且幂等:重复移植同一组三方输入产出逐字一致', () => {
+  const newTemplate = TEMPLATE.replace('baseURL: https://api.deepseek.com', 'baseURL: https://api.deepseek.com/v2')
+  const old = OLD_RENDERED.replace('displayName: DeepSeek', 'displayName: DeepSeek 用户改')
+  const first = transplantPatch(newTemplate, old, TEMPLATE).text
+  const second = transplantPatch(newTemplate, first, TEMPLATE).text
+  assert.equal(second, first)
 })
 
 test('历史移植面:disabled 标记与用户追加行保留', () => {

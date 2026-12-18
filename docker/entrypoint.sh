@@ -11,9 +11,11 @@
 #   未变则保留卷上用户文件——插件页启停(cordis.patch.yml disabled: 标记)、包级
 #   启停与模型设置(package.json dsh.profile / patch llm-pi-ai 行)跨重启持久;
 #   模板变更(镜像升级)才重渲染,并把旧文件的启停标记/追加覆写行/bundles 选择
-#   窄移植到新渲染。模型行 config 升级仍按模板重置(既有口径),但设置页新增的
-#   provider 路由(llm-pi-ai config.providers 下模板没有的键)例外——整块保留,
-#   理由见 2026-11-19 事故注(docker/profile/transplant-profile.mjs 头注)。
+#   窄移植到新渲染。模型行 llm-pi-ai 的 providers 与设置-模型「默认模型」
+#   (agent-default-model 行 config)按上一版模板快照三方合并:用户改过的字段/路由
+#   保留,未改字段仍随新模板升级(2026-12-18 修复「设置-模型修改已有供应商配置,
+#   升级/重启后恢复修改前配置」;2026-11-19 新增 provider 事故注见
+#   docker/profile/transplant-profile.mjs 头注)。
 #   提示词工坊托管值(2026-11-18 补:migrate-prompt-edits.mjs)另走基线快照移植
 #   ——persona/plan-mode section/maxBytes 共 6 条,经「旧文件 vs 基线快照」判定
 #   用户编辑后搬到新渲染;模板基线自身的更新照常落地。此前模板变更升级会把
@@ -175,6 +177,10 @@ render_profile() {
   # 2026-11-19 补:设置页新增的 LLM provider 路由(llm-pi-ai config.providers 下模板
   # 没有的键)也随升级移植——此前重渲染整份重置模型行 config,用户自建路由静默消失,
   # 存量会话 lastUsed 仍指向它,dsh-llm 逐轮 NO_ADAPTER(已发生的生产事故)。
+  # 2026-12-18 补:模板既有 provider 的用户修改与 agent-default-model 用户选择,按
+  # 上一版模板快照(.rendered.cordis.patch.template.snapshot)三方合并保留;未修改
+  # 字段的模板更新照常落地——此前重渲染整行 config 按模板重置,设置-模型改完重启
+  # 即恢复原值(rc.3 升级实证)。
   # 移植逻辑见 docker/profile/transplant-profile.mjs(可单测,node --test)。
   # 治理红线行不参与移植(其装载由本文件第 2.5 步 admin 清单独立管理)。
   #
