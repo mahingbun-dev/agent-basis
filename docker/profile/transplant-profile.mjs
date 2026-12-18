@@ -11,7 +11,7 @@
  * 消失;存量会话 modelSelection.lastUsed 仍指向它,dsh-llm 逐轮以 NO_ADAPTER
  * 「未为提供者注册适配器」失败(会话从此无法运行,页面只显示一句英文码)。
  *
- * 移植面(窄而可证,全部文本级、幂等):
+ * 移植面(窄而可证,文本级行操作 + provider/行 config 语义三方合并、幂等):
  *   1. 顶层行的显式 disabled: 标记——插件启停跨升级持久(历史行为,逐字保留);
  *   2. 仅存在于旧文件的顶层行(整块逐字搬,前提是行形状经 rowShapeError 判定可安全追加)。
  *      2026-12-02 扩容:原守卫只认「纯标量形状」(缩进 2 的 `key: 非空值`),设置页写入的
@@ -21,13 +21,26 @@
  *      仍拒收(整块逐字追加,才能保住主题这类一层嵌套的持久化设置)。
  *      同 providers 的既知局限:无「上一版模板」快照,模板主动删除过的行会被旧渲染复活,
  *      需管理员在设置页/插件页手动清一次;
- *   3. llm-pi-ai 行 config.providers 下「模板没有、旧文件有」的路由(用户新增 provider)——
- *      整块(含 models/兼容项)搬进新模板 providers 末尾。模板已有的路由一律用模板值
- *      (产品目录升级照常落地;用户对模板路由的局部修改仍重置——既有口径:模型行 config
- *      升级重置,只是不再连用户自建路由一起丢)。局限:本脚本无「上一版模板」快照,
- *      若模板主动删除某路由、而旧渲染仍含该键,无法区分「用户新增」与「模板删除」,
- *      该键会被保留——模板删路由后首次重渲染需管理员在设置页手动删除。
+ *   3. llm-pi-ai 行 config.providers 的用户层——含用户新增 provider 与对模板既有
+ *      provider 的修改,分两种情形:
+ *      - 有上一版模板快照(entrypoint 每次重渲染后落 .rendered.cordis.patch.template.snapshot):
+ *        providers 逐项三方合并(base=上一版模板/old=旧渲染/tpl=新模板)——
+ *        旧值=上一版模板(用户未改)→ 新模板值落地(模型目录升级照常传播);
+ *        旧值≠上一版模板(用户改过)→ 用户修改保留,且用户没碰的其它字段仍取新模板值
+ *        (嵌套对象递归合并,数组按整项、冲突以用户为准);用户新增的 provider 整块搬入;
+ *        用户删除的模板 provider 不再复活;模板主动删除的 router 若用户未改过则不再复活
+ *        (改过的仍保留,避免存量会话 NO_ADAPTER)。
+ *      - 无上一版模板快照(存量卷首启;快照机制上线前的旧卷):退回旧口径——模板既有路由
+ *        以模板值为准(局部修改重置),但用户新增的 provider 仍整块保留。
+ *      2026-12-18 实证:用户在设置页修改既有 provider(如 deepseek/opendesign 的 baseURL/
+ *      模型列表)后,rc.3 升级重渲染把该行 config 整块按模板重置——修改「重启即丢」。
+ *      本次改为沿用上一版模板快照做语义级三方合并(不依赖注释/换行文本),保留修改并
+ *      继续落地未改字段的模板更新。provider 块重新序列化会丢掉该块内注释(仅限被用户
+ *      修改过的 provider;未改的仍逐字保留模板原文与注释)。
  *   4. manifest 模式:dsh.profile 块整体保留旧文件值(bundles 选择跨升级持久,历史行为)。
+ *   5. 模板根级行的用户配置修改(当前仅 agent-default-model,设置-模型「默认模型」):
+ *      同样按上一版模板快照做三方合并(旧=快照→新模板默认落地;旧≠快照→用户选择保留),
+ *      避免用户改了默认模型后在下次模板变更(升级)被重置回模板值。
  *
  * 纪律:Fail-closed——任何结构定位失败只跳过该项并记日志,不炸 boot(保模板默认);
  * 模板/旧文件不可读 exit 1,entrypoint 侧 `|| cp` 回落直拷模板(与历史行为一致)。
@@ -35,6 +48,7 @@
  * 用法:node transplant-profile.mjs <模板路径> <旧渲染产物路径> <patch|manifest>
  */
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 const TAG = '[entrypoint] 移植'
@@ -131,38 +145,333 @@ function reindent(lines, delta) {
   })
 }
 
+let yamlModule
+/** Resolve the YAML library from the repo deps or the kernel's bundled copy. */
+function loadYaml() {
+  if (yamlModule !== undefined) return yamlModule
+  const req = createRequire(import.meta.url)
+  const attempt = (fn) => {
+    try { return fn() } catch { return null }
+  }
+  yamlModule = attempt(() => req('yaml'))
+    ?? attempt(() => createRequire(req.resolve('@deepseek-ai/dsh/package.json'))('yaml'))
+    ?? attempt(() => createRequire('/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json')('yaml'))
+  return yamlModule
+}
+
+const YAML_JS_TAG = [{ tag: 'tag:yaml.org,2002:js', resolve: (value) => value }]
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+/** Structural equality over YAML-derived values (object key order independent). */
+function deepEqual(a, b) {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a)) return a.length === b.length && a.every((value, i) => deepEqual(value, b[i]))
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every((key) => Object.hasOwn(b, key) && deepEqual(a[key], b[key]))
+}
+
 /**
- * Append every provider the template lacks from the old render into the template's
- * llm-pi-ai providers map. Template-owned routes are never overwritten.
+ * Three-way merge of one provider config: base=previous template, old=old render,
+ * ours=new template. Unchanged-old adopts the new template; unchanged-template keeps
+ * the user value; both-changed merges nested maps and lets the user win conflicts.
+ * Arrays are atomic: a user-edited list stays the user's list.
  */
-function preserveUserProviders(templateLines, oldLines) {
+function mergeConfigValue(base, oldValue, newValue) {
+  if (deepEqual(oldValue, base)) return newValue
+  if (deepEqual(newValue, base)) return oldValue
+  if (deepEqual(oldValue, newValue)) return oldValue
+  if (isRecord(oldValue) && isRecord(newValue)) {
+    const baseObj = isRecord(base) ? base : {}
+    const merged = {}
+    for (const key of Object.keys(newValue)) {
+      const value = mergeConfigValue(
+        Object.hasOwn(baseObj, key) ? baseObj[key] : undefined,
+        Object.hasOwn(oldValue, key) ? oldValue[key] : undefined,
+        newValue[key],
+      )
+      if (value !== undefined) merged[key] = value
+    }
+    for (const key of Object.keys(oldValue)) {
+      if (Object.hasOwn(newValue, key)) continue
+      const value = mergeConfigValue(
+        Object.hasOwn(baseObj, key) ? baseObj[key] : undefined,
+        oldValue[key],
+        undefined,
+      )
+      if (value !== undefined) merged[key] = value
+    }
+    return merged
+  }
+  return oldValue
+}
+
+/** Parse one provider entry's YAML block into its JS value; null on structural/parse failure. */
+function parseProviderEntry(yamlLib, lines, entry, keyIndent, label) {
+  const dedented = []
+  for (let i = entry.start; i < entry.end; i++) {
+    const line = lines[i]
+    if (isBlank(line)) {
+      dedented.push('')
+      continue
+    }
+    if (indentOf(line) < keyIndent) {
+      log(`WARNING ${label} provider 块缩进异常,跳过移植`)
+      return null
+    }
+    dedented.push(line.slice(keyIndent))
+  }
+  try {
+    const parsed = yamlLib.parse(`${dedented.join('\n')}\n`, { customTags: YAML_JS_TAG })
+    if (!isRecord(parsed) || Object.keys(parsed).length !== 1) return null
+    return Object.values(parsed)[0]
+  } catch (err) {
+    log(`WARNING 解析 ${label} provider 失败,跳过移植:${err?.message ?? err}`)
+    return null
+  }
+}
+
+/** Serialize a merged provider map back into indented YAML lines under `key:`. */
+function renderProviderEntry(yamlLib, key, value, keyIndent) {
+  if (!isRecord(value)) return null
+  let body
+  try {
+    body = yamlLib.stringify(value, { lineWidth: 0, aliasDuplicateObjects: false }).replace(/\n+$/, '')
+  } catch (err) {
+    log(`WARNING 序列化 ${key} provider 失败,跳过移植:${err?.message ?? err}`)
+    return null
+  }
+  const pad = ' '.repeat(keyIndent)
+  const padBody = ' '.repeat(keyIndent + 2)
+  return [
+    `${pad}${key}:`,
+    ...body.split('\n').map((line) => (line.trim() === '' ? '' : `${padBody}${line}`)),
+  ]
+}
+
+/** Apply disjoint line replacements/insertions in one pass (indices refer to original lines). */
+function applyLineOps(lines, ops) {
+  if (ops.length === 0) return lines
+  const sorted = [...ops].sort((a, b) => a.start - b.start || a.end - b.end)
+  const out = []
+  let cursor = 0
+  for (const op of sorted) {
+    if (op.start < cursor) {
+      log(`WARNING provider 行编辑重叠(忽略一处),保持模板值`)
+      continue
+    }
+    out.push(...lines.slice(cursor, op.start), ...op.lines)
+    cursor = op.end
+  }
+  out.push(...lines.slice(cursor))
+  return out
+}
+
+/** Root rows whose user-edited config is preserved via the same previous-template 3-way merge. */
+const PRESERVED_ROW_CONFIGS = ['agent-default-model']
+
+/** Span of a root row's block `config:` subtree (indent 2 key, children deeper). */
+function rowConfigSpanOf(lines, row) {
+  let start = -1
+  for (let i = row.start + 1; i < row.end; i++) {
+    if (/^ {2}config:[ \t]*$/.test(lines[i])) {
+      start = i
+      break
+    }
+  }
+  if (start < 0) return null
+  let end = start + 1
+  while (end < row.end) {
+    const line = lines[end]
+    if (isBlank(line)) {
+      let next = end + 1
+      while (next < row.end && isBlank(lines[next])) next++
+      if (next >= row.end || indentOf(lines[next]) <= 2) break
+      end = next
+      continue
+    }
+    if (indentOf(line) <= 2) break
+    end++
+  }
+  while (end > start + 1 && isBlank(lines[end - 1])) end--
+  return { start, end }
+}
+
+/** Parse one root row's `config:` block; null on parse/shape failure. */
+function parseRowConfig(yamlLib, lines, span, label) {
+  const body = lines.slice(span.start, span.end).map((line) => {
+    if (isBlank(line)) return ''
+    return indentOf(line) >= 2 ? line.slice(2) : line
+  }).join('\n')
+  try {
+    const parsed = yamlLib.parse(`${body}\n`, { customTags: YAML_JS_TAG })
+    if (!isRecord(parsed) || !Object.hasOwn(parsed, 'config')) return null
+    return parsed.config
+  } catch (err) {
+    log(`WARNING 解析 ${label} 行 config 失败,跳过移植:${err?.message ?? err}`)
+    return null
+  }
+}
+
+/** Serialize a merged row config back into `  config:` + indented YAML lines. */
+function renderRowConfig(yamlLib, value) {
+  if (!isRecord(value)) return null
+  let body
+  try {
+    body = yamlLib.stringify(value, { lineWidth: 0, aliasDuplicateObjects: false }).replace(/\n+$/, '')
+  } catch (err) {
+    log(`WARNING 序列化行 config 失败,跳过移植:${err?.message ?? err}`)
+    return null
+  }
+  return ['  config:', ...body.split('\n').map((line) => (line.trim() === '' ? '' : `    ${line}`))]
+}
+
+/**
+ * Preserve user edits to config of selected template-owned root rows (3-way with the
+ * previous template snapshot). Unmodified old config adopts the new template value.
+ */
+function reconcileRowConfigs(templateLines, oldLines, previousTemplateLines) {
+  const mergedRows = []
+  if (previousTemplateLines === null) return mergedRows
+  const yamlLib = loadYaml()
+  if (yamlLib === null) return mergedRows
+  for (const rowId of PRESERVED_ROW_CONFIGS) {
+    const tplRow = rowSpanOf(templateLines, rowId)
+    const oldRow = rowSpanOf(oldLines, rowId)
+    const prevRow = rowSpanOf(previousTemplateLines, rowId)
+    if (tplRow === null || oldRow === null || prevRow === null) continue
+    const tplSpan = rowConfigSpanOf(templateLines, tplRow)
+    const oldSpan = rowConfigSpanOf(oldLines, oldRow)
+    const prevSpan = rowConfigSpanOf(previousTemplateLines, prevRow)
+    if (tplSpan === null || oldSpan === null || prevSpan === null) continue
+    const tplCfg = parseRowConfig(yamlLib, templateLines, tplSpan, `新模板 ${rowId}`)
+    const oldCfg = parseRowConfig(yamlLib, oldLines, oldSpan, `旧文件 ${rowId}`)
+    const prevCfg = parseRowConfig(yamlLib, previousTemplateLines, prevSpan, `上一版模板 ${rowId}`)
+    if (tplCfg === null || oldCfg === null || prevCfg === null) continue
+    if (deepEqual(oldCfg, prevCfg)) continue // user untouched: template default lands
+    const merged = mergeConfigValue(prevCfg, oldCfg, tplCfg)
+    if (deepEqual(merged, tplCfg)) continue
+    const rendered = renderRowConfig(yamlLib, merged)
+    if (rendered === null) continue
+    templateLines.splice(tplSpan.start, tplSpan.end - tplSpan.start, ...rendered)
+    mergedRows.push(rowId)
+  }
+  return mergedRows
+}
+
+/**
+ * Reconcile llm-pi-ai providers between template, old render and previous template:
+ * preserve user-added routes, three-way merge user edits on template routes, and honor
+ * user deletions when the snapshot proves the previous template owned the route.
+ * Mutates `templateLines` in place; returns what changed for logging/tests.
+ */
+function reconcileProviders(templateLines, oldLines, previousTemplateLines) {
+  const result = { preserved: [], merged: [], removed: [] }
   const templateRow = rowSpanOf(templateLines, LLM_ROW_ID)
   const oldRow = rowSpanOf(oldLines, LLM_ROW_ID)
   if (templateRow === null || oldRow === null) {
     if (oldRow !== null) log(`WARNING 新模板无 ${LLM_ROW_ID} 行,用户新增 provider 无法移植`)
-    return []
+    return result
   }
   const templateProviders = providersSpanOf(templateLines, templateRow)
   const oldProviders = providersSpanOf(oldLines, oldRow)
   if (templateProviders === null || oldProviders === null) {
     if (oldProviders !== null) log(`WARNING 新模板 ${LLM_ROW_ID} 行无 providers 键,用户新增 provider 无法移植`)
-    return []
+    return result
   }
   const templateEntries = providerEntriesOf(templateLines, templateProviders)
   const oldEntries = providerEntriesOf(oldLines, oldProviders)
-  const missing = [...oldEntries.keys()].filter((key) => !templateEntries.has(key))
-  if (missing.length === 0) return []
 
-  const lastTemplate = [...templateEntries.values()].at(-1)
-  const insertAt = lastTemplate === undefined ? templateProviders.start + 1 : lastTemplate.end
-  const block = []
-  for (const key of missing) {
-    const entry = oldEntries.get(key)
-    const copied = reindent(oldLines.slice(entry.start, entry.end), templateProviders.keyIndent - oldProviders.keyIndent)
-    block.push('', ...copied)
+  let prevProviders = null
+  let prevEntries = new Map()
+  if (previousTemplateLines !== null) {
+    const prevRow = rowSpanOf(previousTemplateLines, LLM_ROW_ID)
+    if (prevRow !== null) {
+      prevProviders = providersSpanOf(previousTemplateLines, prevRow)
+      if (prevProviders !== null) prevEntries = providerEntriesOf(previousTemplateLines, prevProviders)
+    }
   }
-  templateLines.splice(insertAt, 0, ...block)
-  return missing
+
+  const yamlLib = loadYaml()
+  if (yamlLib === null) {
+    log('WARNING 未找到 yaml 解析库,既有 provider 修改按旧口径让位模板(用户新增仍保留)')
+  }
+
+  const ops = []
+  const removedKeys = new Set()
+
+  if (yamlLib !== null) {
+    for (const [key, tplEntry] of templateEntries) {
+      const oldEntry = oldEntries.get(key)
+      if (oldEntry === undefined) {
+        if (prevEntries.has(key)) {
+          // Previous template owned this provider and the old render dropped it: user deleted it.
+          removedKeys.add(key)
+          result.removed.push(key)
+          ops.push({ start: tplEntry.start, end: tplEntry.end, lines: [] })
+        }
+        continue
+      }
+      const inPrev = prevEntries.has(key)
+      if (!inPrev && previousTemplateLines === null) continue // legacy no-snapshot fallback: template wins
+      const tplObj = parseProviderEntry(yamlLib, templateLines, tplEntry, templateProviders.keyIndent, `新模板 ${key}`)
+      const oldObj = parseProviderEntry(yamlLib, oldLines, oldEntry, oldProviders.keyIndent, `旧文件 ${key}`)
+      if (tplObj === null || oldObj === null) continue
+      let baseObj
+      if (inPrev) {
+        const prevEntry = prevEntries.get(key)
+        baseObj = parseProviderEntry(yamlLib, previousTemplateLines, prevEntry, prevProviders.keyIndent, `上一版模板 ${key}`)
+        if (baseObj === null) continue
+        if (deepEqual(oldObj, baseObj)) continue // user untouched: template update lands
+      } else {
+        // User-added route that the new template now also declares: old wins conflicts.
+        baseObj = undefined
+      }
+      const merged = mergeConfigValue(baseObj, oldObj, tplObj)
+      if (deepEqual(merged, tplObj)) continue
+      const rendered = renderProviderEntry(yamlLib, key, merged, templateProviders.keyIndent)
+      if (rendered === null) continue
+      ops.push({ start: tplEntry.start, end: tplEntry.end, lines: rendered })
+      result.merged.push(key)
+    }
+  }
+
+  const copies = []
+  for (const [key, oldEntry] of oldEntries) {
+    if (templateEntries.has(key)) continue
+    if (prevEntries.has(key) && yamlLib !== null) {
+      // Template dropped this route in the new version. Honor the removal unless the user
+      // had modified it (then keep it: sessions may still reference it).
+      const oldObj = parseProviderEntry(yamlLib, oldLines, oldEntry, oldProviders.keyIndent, `旧文件 ${key}`)
+      const prevObj = parseProviderEntry(yamlLib, previousTemplateLines, prevEntries.get(key), prevProviders.keyIndent, `上一版模板 ${key}`)
+      if (oldObj !== null && prevObj !== null && deepEqual(oldObj, prevObj)) {
+        log(`跳过已被新模板删除的 LLM provider ${key}(模板主动移除且用户未修改)`)
+        continue
+      }
+    }
+    copies.push(key)
+  }
+  if (copies.length > 0) {
+    const surviving = [...templateEntries.entries()].filter(([key]) => !removedKeys.has(key))
+    const lastTemplate = surviving.at(-1)
+    const insertAt = lastTemplate === undefined ? templateProviders.start + 1 : lastTemplate[1].end
+    const block = []
+    for (const key of copies) {
+      const entry = oldEntries.get(key)
+      const copied = reindent(oldLines.slice(entry.start, entry.end), templateProviders.keyIndent - oldProviders.keyIndent)
+      block.push('', ...copied)
+    }
+    ops.push({ start: insertAt, end: insertAt, lines: block })
+    result.preserved.push(...copies)
+  }
+
+  if (ops.length > 0) {
+    const next = applyLineOps(templateLines, ops)
+    templateLines.splice(0, templateLines.length, ...next)
+  }
+  return result
 }
 
 /**
@@ -313,9 +622,10 @@ export function transplantPatch(tplText, oldText, prevTemplateText = null) {
   const oldLines = oldText.split('\n')
   const previousTemplateLines = prevTemplateText === null ? null : prevTemplateText.split('\n')
   const edits = transplantMarkers(templateLines, oldLines, previousTemplateLines)
-  const preserved = preserveUserProviders(templateLines, oldLines)
+  const mergedRows = reconcileRowConfigs(templateLines, oldLines, previousTemplateLines)
+  const { preserved, merged, removed } = reconcileProviders(templateLines, oldLines, previousTemplateLines)
   templateLines.push('')
-  return { text: templateLines.join('\n'), edits, preserved }
+  return { text: templateLines.join('\n'), edits, preserved, merged, removed, mergedRows }
 }
 
 /** Manifest-mode transplant: keep the old `dsh` block (bundle choices survive upgrades). */
@@ -357,9 +667,9 @@ function main() {
     console.error(`${TAG}: 未知模式 ${mode}(仅 patch|manifest)`)
     process.exit(1)
   }
-  const { text, edits, preserved } = transplantPatch(tplText, oldText, prevTemplateText)
+  const { text, edits, preserved, merged, removed, mergedRows } = transplantPatch(tplText, oldText, prevTemplateText)
   writeFileSync(dstPath, text)
-  log(`标记 ${edits} 处${preserved.length > 0 ? ` | 保留用户新增 LLM provider: ${preserved.join(',')}` : ''}`)
+  log(`标记 ${edits} 处${preserved.length > 0 ? ` | 保留用户新增 LLM provider: ${preserved.join(',')}` : ''}${merged.length > 0 ? ` | 合并用户修改 LLM provider: ${merged.join(',')}` : ''}${removed.length > 0 ? ` | 按用户删除移除 LLM provider: ${removed.join(',')}` : ''}${mergedRows.length > 0 ? ` | 合并用户修改的模板行: ${mergedRows.join(',')}` : ''}`)
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main()
