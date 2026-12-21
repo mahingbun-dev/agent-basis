@@ -57,6 +57,12 @@ export type IconName =
   | 'users'
   /* App 下载页(56 号 §11.2):侧栏「移动端」入口。 */
   | 'smartphone'
+  /* 流程启动条三态与操作(2026-12-21,对齐快捷词文档 §7.5):技能 / 组合 / 手柄 / 编辑 / 说明。 */
+  | 'star'
+  | 'combo'
+  | 'grip'
+  | 'edit'
+  | 'info'
 
 export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   /* 基座面板:半环仪表 + 指针,表达「观测/控制台」而非通用齿轮。 */
@@ -299,6 +305,36 @@ export const ICONS: Readonly<Record<IconName, readonly IconPrimitive[]>> = {
   'panel-right': [
     { tag: 'rect', attrs: { x: 3.5, y: 5, width: 17, height: 14, rx: 2.5 } },
     { tag: 'path', attrs: { d: 'M14.5 5v14' } },
+  ],
+  /* 流程启动条·常用技能:五角星描边(技能 = 可直接调用的能力)。 */
+  star: [
+    { tag: 'path', attrs: { d: 'M12 3.6l2.5 5.1 5.6.8-4 4 .9 5.6-5-2.6-5 2.6.9-5.6-4-4 5.6-.8z' } },
+  ],
+  /* 流程启动条·提问组合:气泡里一颗小星(提问 + 技能)。 */
+  combo: [
+    { tag: 'path', attrs: { d: 'M6.3 4.5h11.4a2 2 0 0 1 2 2v6.9a2 2 0 0 1-2 2h-5.9l-4.6 4v-4h-.9a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2z' } },
+    { tag: 'path', attrs: { d: 'M12 7.4l1 2 2.2.3-1.6 1.6.4 2.2-2-1-2 1 .4-2.2-1.6-1.6 2.2-.3z' } },
+  ],
+  /* 流程启动条·拖拽手柄:两列各三点(列表排序手柄的通用形)。 */
+  grip: [
+    { tag: 'circle', attrs: { cx: 9, cy: 6.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 9, cy: 12, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 9, cy: 17.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 15, cy: 6.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 15, cy: 12, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: 15, cy: 17.5, r: 1.3, fill: 'currentColor', stroke: 'none' } },
+  ],
+  /* 流程启动条·编辑:铅笔。 */
+  edit: [
+    { tag: 'path', attrs: { d: 'M4.5 19.5h15' } },
+    { tag: 'path', attrs: { d: 'M14.3 5.2l1.5-1.5a1.6 1.6 0 0 1 2.3 0l2.2 2.2a1.6 1.6 0 0 1 0 2.3l-1.5 1.5z' } },
+    { tag: 'path', attrs: { d: 'M14.3 5.2L5.6 13.9l-.9 4.4 4.4-.9 8.7-8.7' } },
+  ],
+  /* 流程启动条·字段说明:圆底 i。 */
+  info: [
+    { tag: 'circle', attrs: { cx: 12, cy: 12, r: 8.5 } },
+    { tag: 'path', attrs: { d: 'M12 11v5' } },
+    { tag: 'circle', attrs: { cx: 12, cy: 7.8, r: 1, fill: 'currentColor', stroke: 'none' } },
   ],
 }
 

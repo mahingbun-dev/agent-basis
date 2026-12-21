@@ -26,8 +26,9 @@ afterAll(() => {
   for (const dir of created) rmSync(dir, { recursive: true, force: true })
 })
 
-const chipA = { id: 'c-a', title: '知识检索', kickoff: '启动「知识检索」流程:请先和我确认主题与关键词。', enabled: true }
-const chipB = { id: 'c-b', title: '预算计算', kickoff: '启动「预算计算」流程:请先确认总额与比例口径。', note: '每日复盘用', enabled: false }
+// 夹具 = 当前落盘形态(条目带 type;2026-12-21 之前的文件没有 type,见文末「旧格式迁移」)。
+const chipA = { id: 'c-a', type: 'prompt', title: '知识检索', kickoff: '启动「知识检索」流程:请先和我确认主题与关键词。', enabled: true }
+const chipB = { id: 'c-b', type: 'prompt', title: '预算计算', kickoff: '启动「预算计算」流程:请先确认总额与比例口径。', note: '每日复盘用', enabled: false }
 
 describe('readChipsConfig(fail-closed)', () => {
   it('缺文件 → 默认空配置(触发条隐藏,不抛错)', () => {
@@ -46,7 +47,10 @@ describe('readChipsConfig(fail-closed)', () => {
     mkdirSync(dirname(chipsFilePath(dir)), { recursive: true })
     writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: -1, visible: true, chips: [] }), 'utf8')
     expect(readChipsConfig(dir)).toEqual(DEFAULT_CHIPS_CONFIG)
-    writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: 1, visible: true, chips: [{ id: 'c-x', title: '', kickoff: 'k', enabled: true }] }), 'utf8')
+    // 名称留空不再是坏条目(读入时回退为启动语);缺启动语才是。
+    writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: 1, visible: true, chips: [{ id: 'c-x', type: 'prompt', title: 'x', kickoff: '', enabled: true }] }), 'utf8')
+    expect(readChipsConfig(dir)).toEqual(DEFAULT_CHIPS_CONFIG)
+    writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: 1, visible: true, chips: [{ id: 'c-x', type: 'skill', title: 'x', skills: [], enabled: true }] }), 'utf8')
     expect(readChipsConfig(dir)).toEqual(DEFAULT_CHIPS_CONFIG)
     writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: 1, visible: true, chips: [chipA, chipA] }), 'utf8')
     expect(readChipsConfig(dir)).toEqual(DEFAULT_CHIPS_CONFIG)
@@ -87,11 +91,18 @@ describe('saveChipsConfig(CAS + 原子写)', () => {
     expect(saveChipsConfig(root, null)).toMatchObject({ code: 'invalid' })
     expect(saveChipsConfig(root, { revision: 1.5, visible: true, chips: [] })).toMatchObject({ code: 'invalid' })
     expect(saveChipsConfig(root, { revision: 0, visible: 'yes', chips: [] })).toMatchObject({ code: 'invalid' })
-    expect(saveChipsConfig(root, { revision: 0, visible: true, chips: [{ ...chipA, title: '  ' }] })).toMatchObject({ code: 'invalid' })
+    // 名称留空 = 回退为启动语前 16 字(合法);缺启动语才是拒收理由
+    expect(saveChipsConfig(root, { revision: 0, visible: true, chips: [{ ...chipA, title: '  ' }] })).toMatchObject({ ok: true })
+    expect(saveChipsConfig(root, { revision: 0, visible: true, chips: [{ ...chipA, kickoff: '  ' }] })).toMatchObject({ code: 'invalid' })
     expect(saveChipsConfig(root, { revision: 0, visible: true, chips: [chipA, chipA] })).toMatchObject({ code: 'invalid' })
     const many = Array.from({ length: 13 }, (_, i) => ({ ...chipA, id: `c-${i}` }))
-    expect(saveChipsConfig(root, { revision: 0, visible: true, chips: many })).toMatchObject({ code: 'invalid' })
-    expect(readChipsConfig(root)).toEqual(DEFAULT_CHIPS_CONFIG)
+    // 13 条早已在 50 条上限之内(2026-12-21 对齐快捷词文档):不再是拒收理由
+    // 上一条断言已成功写入一次(磁盘 revision=1),这里以最新 revision 保存
+    expect(saveChipsConfig(root, { revision: 1, visible: true, chips: many })).toMatchObject({ ok: true, config: { revision: 2 } })
+    const tooMany = Array.from({ length: 51 }, (_, i) => ({ ...chipA, id: `c-${i}` }))
+    expect(saveChipsConfig(root, { revision: 2, visible: true, chips: tooMany })).toMatchObject({ code: 'invalid' })
+    // 51 条被拒后,磁盘上仍是上一条成功写入的 13 条
+    expect(readChipsConfig(root).chips).toHaveLength(13)
   })
 
   it('原子写:保存后目录无 *.tmp 残留', () => {
@@ -156,5 +167,54 @@ describe('每用户隔离(两个用户根互不可见)', () => {
     // bob 毫发无损
     expect(readChipsConfig(bobRoot)).toMatchObject({ visible: true })
     expect(readChipsConfig(bobRoot).chips).toEqual([chipB])
+  })
+})
+
+// 2026-12-21 对齐快捷词三态:升级前落盘的条目没有 type/skills(只有 title+kickoff)。
+// 读入即视为常用提问,文件不迁移;下次保存自然带上 type。这条契约保证升级不丢数据。
+describe('旧格式迁移(2026-12-21 之前的 chips.json)', () => {
+  it('旧文件原样可读:条目读作常用提问;内容与 revision 不变', () => {
+    const dir = freshRoot()
+    mkdirSync(dirname(chipsFilePath(dir)), { recursive: true })
+    const legacy = {
+      revision: 4, visible: true,
+      chips: [
+        { id: 'c-1', title: '知识检索', kickoff: '启动「知识检索」流程', enabled: true },
+        { id: 'c-2', title: '预算计算', kickoff: '启动「预算计算」流程', note: '复盘用', enabled: false },
+      ],
+    }
+    writeFileSync(chipsFilePath(dir), JSON.stringify(legacy), 'utf8')
+    const read = readChipsConfig(dir)
+    expect(read.revision).toBe(4)
+    expect(read.visible).toBe(true)
+    expect(read.chips).toEqual([
+      { id: 'c-1', type: 'prompt', title: '知识检索', kickoff: '启动「知识检索」流程', enabled: true },
+      { id: 'c-2', type: 'prompt', title: '预算计算', kickoff: '启动「预算计算」流程', note: '复盘用', enabled: false },
+    ])
+  })
+
+  it('在旧文件基础上保存:旧条目带上 type,新三态条目(技能/组合)一并落盘,往返一致', () => {
+    const dir = freshRoot()
+    mkdirSync(dirname(chipsFilePath(dir)), { recursive: true })
+    writeFileSync(chipsFilePath(dir), JSON.stringify({ revision: 2, visible: true, chips: [
+      { id: 'c-1', title: '旧条目', kickoff: '启动流程', enabled: true },
+    ] }), 'utf8')
+    const current = readChipsConfig(dir)
+    const outcome = saveChipsConfig(dir, { revision: current.revision, visible: true, chips: [
+      ...current.chips,
+      { id: 'c-s', type: 'skill', title: '', skills: ['/pdf', 'pdf', 'docx'], kickoff: '', enabled: true },
+      { id: 'c-c', type: 'prompt', title: '', kickoff: '  帮我总结\r\n这份文档 ', skills: ['pdf'], enabled: true },
+    ] })
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok) return
+    expect(outcome.config.revision).toBe(3)
+    expect(outcome.config.chips.map(chip => chip.type)).toEqual(['prompt', 'skill', 'prompt'])
+    // 名称留空 → 回退(技能名 / 启动语前 16 字);技能名去斜杠去重;换行归一
+    expect(outcome.config.chips[1]).toMatchObject({ title: 'pdf docx', skills: ['pdf', 'docx'] })
+    expect(outcome.config.chips[2]).toMatchObject({ title: '帮我总结 这份文档', kickoff: '帮我总结\n这份文档', skills: ['pdf'] })
+    // 磁盘文件带上了 type;读回与保存结果一致
+    const onDisk = JSON.parse(readFileSync(chipsFilePath(dir), 'utf8')) as { chips: { type?: string }[] }
+    expect(onDisk.chips.every(chip => chip.type !== undefined)).toBe(true)
+    expect(readChipsConfig(dir)).toEqual(outcome.config)
   })
 })

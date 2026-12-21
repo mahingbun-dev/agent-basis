@@ -109,6 +109,59 @@ export type EternaPanelLocaleKey =
   | 'chips.conflict'
   | 'chips.error'
   | 'chips.loadError'
+  | 'chips.barAria'
+  | 'chips.kindSkill'
+  | 'chips.kindPrompt'
+  | 'chips.kindCombo'
+  | 'chips.manage'
+  | 'chips.addFirst'
+  | 'chips.scrollLeft'
+  | 'chips.scrollRight'
+  | 'chips.insertedPrompt'
+  | 'chips.insertedSkill'
+  | 'chips.insertedSkills'
+  | 'chips.insertedCombo'
+  | 'chips.insertFailed'
+  | 'chips.frozen'
+  | 'chips.reorderFailed'
+  | 'chips.settingsUnavailable'
+  | 'chips.summary'
+  | 'chips.tipClick'
+  | 'chips.tipDrag'
+  | 'chips.tipSwitch'
+  | 'chips.emptyTitle'
+  | 'chips.selectAll'
+  | 'chips.selectedCount'
+  | 'chips.enableSelected'
+  | 'chips.disableSelected'
+  | 'chips.clearSelection'
+  | 'chips.selectRow'
+  | 'chips.gripLabel'
+  | 'chips.badgeDisabled'
+  | 'chips.badgePending'
+  | 'chips.badgeUnavailable'
+  | 'chips.cancel'
+  | 'chips.refreshSkills'
+  | 'chips.skillsReady'
+  | 'chips.skillsLoading'
+  | 'chips.skillsError'
+  | 'chips.skillsUnsupported'
+  | 'chips.skillsUnavailable'
+  | 'chips.skillsLimit'
+  | 'chips.skillsAllAttached'
+  | 'chips.skillsNoMatch'
+  | 'chips.skillSearch'
+  | 'chips.skillSearchPlaceholder'
+  | 'chips.skillUnavailable'
+  | 'chips.removeSkill'
+  | 'chips.comboPreview'
+  | 'chips.fieldSkills'
+  | 'chips.fieldKickoffHint'
+  | 'chips.fieldSkillsHint'
+  | 'chips.fieldTitleHint'
+  | 'chips.typeLocked'
+  | 'chips.editorPickSkill'
+  | 'chips.editorNeedKickoff'
   | 'tab.overview'
   | 'tab.pending'
   | 'tab.memory'
@@ -349,6 +402,59 @@ export const zh: Record<EternaPanelLocaleKey, string> = {
   'chips.conflict': '配置已被其他窗口修改,已载入最新版本;请核对后再次保存(再次保存将以当前内容覆盖)。',
   'chips.error': '保存失败',
   'chips.loadError': '加载失败',
+  'chips.barAria': '流程启动条',
+  'chips.kindSkill': '常用技能',
+  'chips.kindPrompt': '常用提问',
+  'chips.kindCombo': '提问组合',
+  'chips.manage': '管理',
+  'chips.addFirst': '添加快捷入口',
+  'chips.scrollLeft': '向左滚动',
+  'chips.scrollRight': '向右滚动',
+  'chips.insertedPrompt': '已填入提问内容',
+  'chips.insertedSkill': '已填入技能 {name}',
+  'chips.insertedSkills': '已填入 {count} 个技能',
+  'chips.insertedCombo': '已填入提问和 {count} 个技能',
+  'chips.insertFailed': '填入失败,请点一下输入框后重试',
+  'chips.frozen': '正在发送消息,暂时不能填入',
+  'chips.reorderFailed': '排序未保存,请在设置 → 流程启动条里调整',
+  'chips.settingsUnavailable': '设置窗口暂时无法打开',
+  'chips.summary': '已启用 {on} / {all}',
+  'chips.tipClick': '点击条目只把内容填入输入框,不会自动发送',
+  'chips.tipDrag': '拖动条目或左侧手柄可以调整顺序',
+  'chips.tipSwitch': '每条右侧的开关控制它是否显示在触发条上',
+  'chips.emptyTitle': '还没有快捷入口',
+  'chips.selectAll': '全选',
+  'chips.selectedCount': '已选 {count} 条',
+  'chips.enableSelected': '启用所选',
+  'chips.disableSelected': '停用所选',
+  'chips.clearSelection': '取消选择',
+  'chips.selectRow': '选择此条',
+  'chips.gripLabel': '拖动排序(聚焦后按 ↑/↓ 移动)',
+  'chips.badgeDisabled': '已停用',
+  'chips.badgePending': '校验中',
+  'chips.badgeUnavailable': '当前会话不可用',
+  'chips.cancel': '取消',
+  'chips.refreshSkills': '刷新技能列表',
+  'chips.skillsReady': '当前会话可用技能 {count} 个',
+  'chips.skillsLoading': '正在加载技能目录…',
+  'chips.skillsError': '技能目录加载失败:{message}',
+  'chips.skillsUnsupported': '尚无会话技能目录,打开任意会话后可用',
+  'chips.skillsUnavailable': '技能目录当前不可用',
+  'chips.skillsLimit': '最多关联 {max} 个技能',
+  'chips.skillsAllAttached': '可用技能都已关联',
+  'chips.skillsNoMatch': '没有匹配的技能',
+  'chips.skillSearch': '搜索技能',
+  'chips.skillSearchPlaceholder': '搜索技能名称或描述',
+  'chips.skillUnavailable': '当前会话不可用',
+  'chips.removeSkill': '移除技能 {name}',
+  'chips.comboPreview': '组合预览(点击后填入输入框的内容)',
+  'chips.fieldSkills': '关联技能',
+  'chips.fieldKickoffHint': '点击条目时填入输入框的完整内容;可保留换行,给需要按实际情况补充的内容留空。',
+  'chips.fieldSkillsHint': '点击条目时在启动语前填入 /技能 指令;条目只在该会话确有这些技能时才显示。',
+  'chips.fieldTitleHint': '显示在触发条上的名称;留空时自动使用提问内容或技能名称。',
+  'chips.typeLocked': '类型已固定',
+  'chips.editorPickSkill': '请至少选择一个技能',
+  'chips.editorNeedKickoff': '请输入提问内容',
   'tab.overview': '总览',
   'tab.pending': '待审批',
   'tab.memory': '记忆库',
@@ -563,6 +669,59 @@ export const en: Record<EternaPanelLocaleKey, string> = {
   'chips.conflict': 'Changed in another window — latest version loaded; review and save again (saving again overwrites with your edits).',
   'chips.error': 'Save failed',
   'chips.loadError': 'Failed to load',
+  'chips.barAria': 'Flow triggers',
+  'chips.kindSkill': 'Skill',
+  'chips.kindPrompt': 'Prompt',
+  'chips.kindCombo': 'Combo',
+  'chips.manage': 'Manage',
+  'chips.addFirst': 'Add shortcut',
+  'chips.scrollLeft': 'Scroll left',
+  'chips.scrollRight': 'Scroll right',
+  'chips.insertedPrompt': 'Prompt filled in',
+  'chips.insertedSkill': 'Filled in skill {name}',
+  'chips.insertedSkills': 'Filled in {count} skills',
+  'chips.insertedCombo': 'Filled in the prompt and {count} skills',
+  'chips.insertFailed': 'Could not fill in — click the input box and try again',
+  'chips.frozen': 'A message is being sent; try again in a moment',
+  'chips.reorderFailed': 'Order not saved — adjust it in Settings → Flow triggers',
+  'chips.settingsUnavailable': 'Settings could not be opened right now',
+  'chips.summary': 'Enabled {on} / {all}',
+  'chips.tipClick': 'Clicking an entry only fills the input box; nothing is sent automatically',
+  'chips.tipDrag': 'Drag an entry or its handle to reorder',
+  'chips.tipSwitch': 'The switch on each row controls whether it shows on the bar',
+  'chips.emptyTitle': 'No shortcuts yet',
+  'chips.selectAll': 'Select all',
+  'chips.selectedCount': '{count} selected',
+  'chips.enableSelected': 'Enable selected',
+  'chips.disableSelected': 'Disable selected',
+  'chips.clearSelection': 'Clear selection',
+  'chips.selectRow': 'Select this row',
+  'chips.gripLabel': 'Drag to reorder (focus, then press ↑/↓ to move)',
+  'chips.badgeDisabled': 'Disabled',
+  'chips.badgePending': 'Checking',
+  'chips.badgeUnavailable': 'Not available in this session',
+  'chips.cancel': 'Cancel',
+  'chips.refreshSkills': 'Refresh skill list',
+  'chips.skillsReady': '{count} skills available in this session',
+  'chips.skillsLoading': 'Loading skill catalog…',
+  'chips.skillsError': 'Failed to load skills: {message}',
+  'chips.skillsUnsupported': 'No session skill catalog yet — open any session first',
+  'chips.skillsUnavailable': 'Skill catalog unavailable',
+  'chips.skillsLimit': 'Up to {max} skills can be linked',
+  'chips.skillsAllAttached': 'All available skills are linked',
+  'chips.skillsNoMatch': 'No matching skills',
+  'chips.skillSearch': 'Search skills',
+  'chips.skillSearchPlaceholder': 'Search by skill name or description',
+  'chips.skillUnavailable': 'Not available in this session',
+  'chips.removeSkill': 'Remove skill {name}',
+  'chips.comboPreview': 'Combo preview (what gets filled into the input box)',
+  'chips.fieldSkills': 'Linked skills',
+  'chips.fieldKickoffHint': 'The full content filled into the input box when the entry is clicked; line breaks are kept.',
+  'chips.fieldSkillsHint': 'Fills /skill commands before the kickoff line; the entry only shows in sessions that actually have these skills.',
+  'chips.fieldTitleHint': 'Shown on the trigger bar; leave blank to use the prompt text or skill names.',
+  'chips.typeLocked': 'Type locked',
+  'chips.editorPickSkill': 'Pick at least one skill',
+  'chips.editorNeedKickoff': 'Enter the prompt text',
   'tab.overview': 'Overview',
   'tab.pending': 'Approvals',
   'tab.memory': 'Memory',
