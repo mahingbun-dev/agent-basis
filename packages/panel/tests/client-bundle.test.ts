@@ -39,6 +39,11 @@ describe('模块装载冒烟(vm)', () => {
       if (specifier === 'react' || specifier === 'react/jsx-runtime') {
         return nodeRequire(specifier)
       }
+      // 宿主 Toast 原子(2026-12-21):基线外部模块,装载冒烟只需一个惰性占位
+      // ——不渲染,只证明产物经包根名引用它而非把它打进包。
+      if (specifier === '@deepseek-ai/dsh-client-ui-primitives') {
+        return { Toast: (): null => null }
+      }
       throw new Error(`unexpected require: ${specifier}`)
     }
     vm.runInNewContext(code, { window: sandboxWindow, require: requireStub, ...sandboxExtra })

@@ -98,15 +98,78 @@ export const CHIPS_SETTINGS_CSS = `
 [data-eterna-panel='chipcfg-input']::placeholder, [data-eterna-panel='chipcfg-textarea']::placeholder { color: var(--et-muted); }
 [data-eterna-panel='chipcfg-editdone'] { display: flex; justify-content: flex-end; }
 [data-eterna-panel='chipcfg-actions'] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-3); }
-[data-eterna-panel='chipcfg-issue'] { font-size: var(--et-text-caption); color: var(--et-danger); }
+[data-eterna-panel='chipcfg-issue'] { margin: 0; font-size: var(--et-text-caption); color: var(--et-danger); }
 [data-eterna-panel='chipcfg-note'] { font-size: var(--et-text-caption); color: var(--et-success); overflow-wrap: anywhere; }
 [data-eterna-panel='chipcfg-note'][data-ok='false'] { color: var(--et-danger); }
+/* —— 2026-12-21 三态/批量/技能目录 —— */
+[data-eterna-panel='chipcfg-tips'] { margin: 0; padding-left: var(--et-space-4); font-size: var(--et-text-caption); color: var(--et-muted); display: flex; flex-direction: column; gap: 2px; }
+[data-eterna-panel='chipcfg-summary'] { font-size: var(--et-text-caption); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-catalog'] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); font-size: var(--et-text-caption); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-catalog-dot'] { flex: none; width: 8px; height: 8px; border-radius: 9999px; background: var(--et-muted); }
+[data-eterna-panel='chipcfg-catalog'][data-status='ready'] [data-eterna-panel='chipcfg-catalog-dot'] { background: var(--et-success); }
+[data-eterna-panel='chipcfg-catalog'][data-status='loading'] [data-eterna-panel='chipcfg-catalog-dot'] { background: var(--et-accent); }
+[data-eterna-panel='chipcfg-catalog'][data-status='error'] [data-eterna-panel='chipcfg-catalog-dot'] { background: var(--et-danger); }
+[data-eterna-panel='chipcfg-catalog-text'] { min-width: 0; overflow-wrap: anywhere; }
+[data-eterna-panel='chipcfg-empty'] { display: flex; flex-direction: column; align-items: flex-start; gap: var(--et-space-2); padding: var(--et-space-5) var(--et-space-4); border: 1px dashed var(--et-border); border-radius: var(--et-radius-md); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-empty'] p { margin: 0; font-size: var(--et-text-caption); }
+[data-eterna-panel='chipcfg-empty-title'] { font-weight: 600; color: var(--et-fg); }
+[data-eterna-panel='chipcfg-empty'] [data-eterna-panel='chipcfg-btn'] { display: inline-flex; align-items: center; gap: 4px; }
+[data-eterna-panel='chipcfg-listhead'] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); min-height: 36px; }
+[data-eterna-panel='chipcfg-check'] { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--et-accent); cursor: pointer; }
+[data-eterna-panel='chipcfg-bulk'] { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2); }
+[data-eterna-panel='chipcfg-bulk-count'] { font-size: var(--et-text-caption); color: var(--et-fg); }
+[data-eterna-panel='chipcfg-grip'] { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; min-height: 36px; margin-left: calc(-1 * var(--et-space-2)); color: var(--et-muted); cursor: grab; border-radius: var(--et-radius-sm); }
+[data-eterna-panel='chipcfg-grip']:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
+[data-eterna-panel='chipcfg-row'] { position: relative; }
+[data-eterna-panel='chipcfg-row'][data-dragging] { opacity: 0.6; }
+[data-eterna-panel='chipcfg-row'][data-drop='before']::before, [data-eterna-panel='chipcfg-row'][data-drop='after']::after {
+  content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--et-accent); border-radius: 9999px;
+}
+[data-eterna-panel='chipcfg-row'][data-drop='before']::before { top: calc(-1 * var(--et-space-1) - 1px); }
+[data-eterna-panel='chipcfg-row'][data-drop='after']::after { bottom: calc(-1 * var(--et-space-1) - 1px); }
+[data-eterna-panel='chipcfg-row'][data-selected] { border-color: var(--et-accent); }
+[data-eterna-panel='chipcfg-nameline'] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-1) var(--et-space-2); }
+[data-eterna-panel='chipcfg-kind'] { font-size: var(--et-text-micro); color: var(--et-accent); padding: 1px 8px; border-radius: var(--et-radius-pill); background: var(--et-accent-soft); }
+[data-eterna-panel='chipcfg-kind'][data-kind='skill'] { color: var(--et-fg); background: var(--et-surface-2); }
+[data-eterna-panel='chipcfg-kind'][data-kind='combo'] { color: var(--et-fg); background: var(--et-accent-soft); box-shadow: inset 0 0 0 1px var(--et-accent); }
+[data-eterna-panel='chipcfg-badge'] { font-size: var(--et-text-micro); padding: 1px 8px; border-radius: var(--et-radius-pill); border: 1px solid var(--et-border); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-badge'][data-tone='warn'] { color: var(--et-warn); border-color: var(--et-warn); background: var(--et-warn-soft); }
+[data-eterna-panel='chipcfg-badge'][data-tone='pending'] { color: var(--et-accent); border-color: var(--et-accent); }
+[data-eterna-panel='chipcfg-skillpills'] { display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-1); }
+[data-eterna-panel='chipcfg-skillpill'] {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; font-family: var(--et-font-mono); font-size: var(--et-text-micro);
+  color: var(--et-fg); background: var(--et-surface-2); border: 1px solid var(--et-border); border-radius: var(--et-radius-sm);
+}
+[data-eterna-panel='chipcfg-skillpill'][data-missing] { border-style: dashed; border-color: var(--et-warn); color: var(--et-warn); background: var(--et-warn-soft); }
+[data-eterna-panel='chipcfg-skill-missing'] { font-family: var(--et-font-body); color: var(--et-warn); }
+/* 移除技能:图标很小,用不可见的伪元素把命中区扩到约 28px(触控目标纪律)。 */
+[data-eterna-panel='chipcfg-pill-remove'] { position: relative; display: inline-flex; align-items: center; padding: 0; border: 0; background: transparent; color: var(--et-muted); cursor: pointer; }
+[data-eterna-panel='chipcfg-pill-remove']::after { content: ""; position: absolute; inset: -8px; }
+[data-eterna-panel='chipcfg-pill-remove']:focus-visible { outline: none; box-shadow: var(--et-focus-ring); border-radius: var(--et-radius-sm); }
+[data-eterna-panel='chipcfg-confirm'] { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-1); font-size: var(--et-text-caption); color: var(--et-danger); }
+[data-eterna-panel='chipcfg-edit-head'] { display: flex; align-items: center; gap: var(--et-space-2); color: var(--et-fg); }
+[data-eterna-panel='chipcfg-edit-locked'] { font-size: var(--et-text-micro); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-flabel'] { display: inline-flex; align-items: center; gap: 4px; }
+[data-eterna-panel='chipcfg-fieldhint'] { display: inline-flex; color: var(--et-muted); cursor: help; }
+[data-eterna-panel='chipcfg-picker'] { position: relative; }
+[data-eterna-panel='chipcfg-picker-row'] { display: flex; align-items: center; gap: var(--et-space-2); padding: 0 10px; background: var(--et-surface-2); border: 1px solid var(--et-border); border-radius: var(--et-radius-sm); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-picker-row'] [data-eterna-panel='chipcfg-input'] { flex: 1 1 auto; background: transparent; border: 0; }
+[data-eterna-panel='chipcfg-picker-list'] { margin: var(--et-space-1) 0 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto; border: 1px solid var(--et-border); border-radius: var(--et-radius-md); background: var(--et-surface); }
+[data-eterna-panel='chipcfg-picker-option'] { margin: 0; }
+[data-eterna-panel='chipcfg-picker-btn'] { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: var(--et-space-2) var(--et-space-3); font: inherit; text-align: left; cursor: pointer; color: var(--et-fg); background: transparent; border: 0; }
+[data-eterna-panel='chipcfg-picker-option'][data-active] [data-eterna-panel='chipcfg-picker-btn'] { background: var(--et-accent-soft); }
+[data-eterna-panel='chipcfg-skill-name'] { font-family: var(--et-font-mono); font-size: var(--et-text-caption); }
+[data-eterna-panel='chipcfg-skill-desc'], [data-eterna-panel='chipcfg-skill-desc-single'] { margin: 0; font-size: var(--et-text-micro); color: var(--et-muted); overflow-wrap: anywhere; }
+[data-eterna-panel='chipcfg-picker-empty'] { margin: 0; padding: var(--et-space-2) var(--et-space-3); font-size: var(--et-text-caption); color: var(--et-muted); }
+[data-eterna-panel='chipcfg-preview'] { display: flex; flex-direction: column; gap: var(--et-space-1); }
+[data-eterna-panel='chipcfg-preview-text'] { margin: 0; padding: var(--et-space-2) var(--et-space-3); font-family: var(--et-font-mono); font-size: var(--et-text-caption); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--et-fg); background: var(--et-surface-2); border-radius: var(--et-radius-sm); max-height: 160px; overflow-y: auto; }
 @media (max-width: 640px) {
   [data-eterna-panel='chipcfg-row'] { flex-direction: column; }
   /* 行卡转纵排后 main 不得保留 flex-grow(240px basis 在 column 方向变纵向拉伸,
      kicker 与操作行之间会撑出整段空白——390 视口实测) */
   [data-eterna-panel='chipcfg-main'] { flex: 0 0 auto; }
   [data-eterna-panel='chipcfg-ops'] { width: 100%; justify-content: flex-end; }
+  [data-eterna-panel='chipcfg-grip'] { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-panel='chipcfg-switch'], [data-eterna-panel='chipcfg-thumb'], [data-eterna-panel='chipcfg-btn'],
@@ -509,36 +572,77 @@ const CSS = `
 .ep-placeholder, [data-eterna-panel='placeholder'] { font-size: var(--et-text-caption); color: var(--et-muted); }
 .ep-placeholder-error, [data-eterna-panel='placeholder'][data-eterna-panel-error='true'] { color: var(--et-danger); overflow-wrap: anywhere; }
 
-/* —— chips(conversation.input.dock:composer 卡上方整宽常驻条) —— */
+/* —— chips(conversation.input.dock:composer 卡上方整宽常驻条;2026-12-21 单行横滚) ——
+   布局:[左箭头] [横滚标签区(渐隐遮罩)] [右箭头] [管理]。条目不换行——此前 flex-wrap
+   在条目多时把输入卡越推越低;放不下的横向滚动,箭头只在可滚时出现。 */
 [data-eterna-panel='chips'] {
   box-sizing: border-box;
   flex: none;
   width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
   max-width: calc(var(--dsh-composer-card-max-width, 952px) - 4 * var(--dsh-composer-dock-inset, 8px));
   margin: 0 auto;
-  display: flex; flex-wrap: wrap; align-items: center; gap: var(--et-space-2);
+  display: flex; align-items: center; gap: var(--et-space-2);
   padding: 6px var(--et-space-3);
   border: 1px solid var(--et-border-soft); border-radius: var(--et-radius-md);
   background: var(--et-surface);
   container-type: inline-size;
 }
-[data-eterna-panel='chips-label'] {
-  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: var(--et-text-meta); color: var(--et-muted);
+/* 细条形态(配置为空/全部停用):只含添加入口,不做卡片,靠左轻量呈现。 */
+[data-eterna-panel='chips'][data-bare] { border-color: transparent; background: transparent; padding: 2px var(--et-space-3); }
+/* 细条里没有可滚内容:滚动区不占位,添加入口才靠左。 */
+[data-eterna-panel='chips'][data-bare] [data-eterna-panel='chips-scroll'] { display: none; }
+[data-eterna-panel='chips-scroll'] {
+  position: relative; flex: 1 1 auto; min-width: 0;
+  display: flex; align-items: center; gap: 8px;
+  overflow-x: auto; overflow-y: visible; scrollbar-width: none; scroll-behavior: auto;
+  /* 触屏:横向拖动留给排序,纵向滚动仍交给页面。 */
+  touch-action: pan-y;
 }
+[data-eterna-panel='chips-scroll']::-webkit-scrollbar { display: none; }
 [data-eterna-panel='chip'] {
-  position: relative; flex: 0 0 auto; padding: 5px 12px; font: inherit; font-size: var(--et-text-meta);
+  position: relative; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; font: inherit; font-size: var(--et-text-meta);
   line-height: var(--et-leading-snug); cursor: pointer; white-space: nowrap;
   color: var(--et-accent);
   background: var(--et-accent-soft);
   border: 0; border-radius: var(--et-radius-sm);
-  transition: background var(--et-motion-fast) var(--et-ease);
+  transition: background var(--et-motion-fast) var(--et-ease), transform var(--et-motion-fast) var(--et-ease);
+  will-change: transform;
 }
+[data-eterna-panel='chip-label'] { min-width: 0; overflow: hidden; text-overflow: ellipsis; max-width: 16em; }
+/* 组合态:与普通提问区分(紫系混色走 accent 派生,不写字面色值)。 */
+[data-eterna-panel='chip'][data-kind='combo'] { color: var(--et-fg); background: var(--et-surface-2); box-shadow: inset 0 0 0 1px var(--et-accent); }
+[data-eterna-panel='chip'][data-kind='skill'] { background: transparent; box-shadow: inset 0 0 0 1px var(--et-border); }
 [data-eterna-panel='chip']::after { content: ""; position: absolute; inset: -5px -4px; }
-@media (hover: hover) and (pointer: fine) { [data-eterna-panel='chip']:hover:not(:disabled) { background: color-mix(in oklab, var(--et-accent), transparent 82%); } }
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-panel='chip']:hover:not(:disabled) { background: color-mix(in oklab, var(--et-accent), transparent 82%); }
+  [data-eterna-panel='chip'][data-kind='combo']:hover:not(:disabled) { background: color-mix(in oklab, var(--et-accent), transparent 90%); }
+  [data-eterna-panel='chip'][data-kind='skill']:hover:not(:disabled) { background: var(--et-surface-2); }
+}
+[data-eterna-panel='chip']:focus-visible, [data-eterna-panel='chips-arrow']:focus-visible, [data-eterna-panel='chips-manage']:focus-visible {
+  outline: none; box-shadow: var(--et-focus-ring); border-color: var(--et-accent);
+}
 [data-eterna-panel='chip']:disabled { opacity: 0.45; cursor: default; }
+[data-eterna-panel='chips'][data-dragging] [data-eterna-panel='chip'] { cursor: grabbing; user-select: none; }
+/* 冻结(发送中):整条降低不透明度,标签禁用;管理按钮仍可点。 */
+[data-eterna-panel='chips'][data-frozen] [data-eterna-panel='chip'] { opacity: 0.45; }
+[data-eterna-panel='chips-arrow'], [data-eterna-panel='chips-manage'] {
+  flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 8px;
+  font: inherit; font-size: var(--et-text-meta); cursor: pointer; white-space: nowrap;
+  color: var(--et-muted); background: transparent; border: 0; border-radius: var(--et-radius-sm);
+  transition: background var(--et-motion-fast) var(--et-ease), color var(--et-motion-fast) var(--et-ease);
+}
+@media (hover: hover) and (pointer: fine) {
+  [data-eterna-panel='chips-arrow']:hover:not(:disabled), [data-eterna-panel='chips-manage']:hover { color: var(--et-fg); background: var(--et-surface-2); }
+}
+[data-eterna-panel='chips-arrow']:disabled { opacity: 0.45; cursor: default; }
+/* 溢出渐隐:遮罩贴在滚动区左右内缘,只在对应方向还能滚时显示。 */
+[data-eterna-panel='chips-scroll'][data-edge-left] { mask-image: linear-gradient(to right, transparent, black 24px); }
+[data-eterna-panel='chips-scroll'][data-edge-right] { mask-image: linear-gradient(to left, transparent, black 24px); }
+[data-eterna-panel='chips-scroll'][data-edge-left][data-edge-right] { mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent); }
 @container (max-width: 640px) {
-  [data-eterna-panel='chips-label'] { display: none; }
+  [data-eterna-panel='chip-label'] { max-width: 10em; }
+  [data-eterna-panel='chips-manage'] span { display: none; }
 }
 
 /* —— 容器断点(面板嵌在宿主窄列时按容器宽度降级;不依赖视口) —— */
@@ -612,7 +716,12 @@ const CSS = `
 
 @media (prefers-reduced-motion: reduce) {
   [data-eterna-panel='root'], [data-eterna-panel='tab'], [data-eterna-panel='refresh'], [data-eterna-panel='chip'],
-  [data-eterna-panel='prompt-copy'], .ep-btn, .ep-pending-row, .ep-filter, .ep-input, .ep-link { animation: none; transition: none; }
+  [data-eterna-panel='chips-arrow'], [data-eterna-panel='chips-manage'], [data-eterna-panel='prompt-copy'], .ep-btn, .ep-pending-row, .ep-filter, .ep-input, .ep-link { animation: none; transition: none; }
+}
+/* 粗指针:停靠位按钮触达 ≥44px */
+@media (pointer: coarse) {
+  [data-eterna-panel='chip'] { min-height: 44px; }
+  [data-eterna-panel='chips-arrow'], [data-eterna-panel='chips-manage'] { min-height: 44px; padding: 4px 10px; }
 }
 @keyframes et-fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { [data-eterna-panel='root'], [data-eterna-usage-stats], [data-t7-studio-root], [data-t7-trace-root] { animation: none; } }

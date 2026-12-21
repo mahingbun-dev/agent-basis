@@ -17,9 +17,12 @@ import { PanelPage, type CheckpointsOutcome, type CompactionCheckpointRow, type 
 import { ComposerChips } from './ComposerChips.tsx'
 import { NS, en, zh } from './locales.ts'
 import { injectPanelStyles } from './styles.ts'
-import { DEFAULT_CHIPS_CONFIG, parseChipsConfig } from '../chips.ts'
+import { DEFAULT_CHIPS_CONFIG, parseChipsConfig, type ChipConfig, type ChipsSaveOutcome } from '../chips.ts'
+import { parseSkillCatalog } from './chips-model.ts'
 import type { EternaPanelSnapshot } from '../types.ts'
-import type { ChipsClientState, PanelClientContext } from './client-types.ts'
+import type {
+  ChipsClientState, ExternalSource, PanelClientContext, SkillCatalogClientState, SlotsFace,
+} from './client-types.ts'
 import { ChipsSettingsSection } from './chips-settings.tsx'
 
 /** 侧栏入口与 main 面板共享的 id(MainPanelId 为品牌化字符串,自定值合法)。 */
@@ -36,6 +39,33 @@ export const CHIPS_ENDPOINT = 'eternaPanel/chips'
 
 /** 流程启动条配置·写端点(守卫落本人用户根;wire args={input:{revision,visible,chips}})。 */
 export const CHIPS_SAVE_ENDPOINT = 'eternaPanel/chipsSave'
+
+/** 会话技能目录·读端点(access 守卫 /api/skills/list:按会话归属鉴权,委派上游目录)。 */
+export const SKILLS_LIST_ENDPOINT = 'skills/list'
+
+/** 流程启动条设置分区 id(条上「管理」按钮经设置壳 actions.openSection 跳转)。 */
+export const CHIPS_SETTINGS_SECTION_ID = 'eternaPanel.chips'
+
+/**
+ * 打开设置弹窗并切到指定分区(ui-settings-general 把设置壳 store 钉在
+ * `sidebar.settings` 席位的单例上,actions.openSection(id) = 切换分区 + 打开面板;
+ * access 包 settings-nav.ts 同款实现——客户端半边不跨包 import,这里自含一份)。
+ * 壳未注册/结构变化 → false,由调用方提示而非静默。
+ */
+export function openSettingsSection(seats: Pick<SlotsFace, 'entries'>, id: string): boolean {
+  try {
+    const seated = seats.entries?.('sidebar.settings') ?? []
+    for (const entry of seated) {
+      const handle = entry.store as { create?: () => { actions?: { openSection?: (id: string) => void } } } | undefined
+      const actions = handle?.create?.().actions
+      if (typeof actions?.openSection === 'function') {
+        actions.openSection(id)
+        return true
+      }
+    }
+  } catch { /* 座位结构变化:降级为 false,由调用方提示 */ }
+  return false
+}
 
 /** 流程启动条跨标签同步频道(同浏览器多标签;board 的 'eterna-board' 同式)。 */
 export const CHIPS_BROADCAST_CHANNEL = 'eterna-chips'
@@ -197,6 +227,102 @@ export function apply(ctx: PanelClientContext): () => void {
     }
   }
 
+  // ── 会话技能目录(2026-12-21):触发条里带技能的条目(常用技能/提问组合)只在
+  // 该会话确实有这些技能时才展示,设置分区的技能选择器也从这里取候选。守卫
+  // 端点按会话归属鉴权(他人会话一律拒)。仓库里没有订阅宿主事件的先例,故不接
+  // agent-preset/changed 一类失效信号——发现目录变更靠:重新进入会话、设置分区
+  // 「刷新技能列表」、保存配置后重拉。每个会话一个 observable 源(hero 首屏与
+  // 对话内可能同时渲染两个停靠位,各自订阅,互不覆盖)。
+  interface SkillCatalogCell {
+    state: SkillCatalogClientState
+    readonly listeners: Set<() => void>
+    loading: boolean
+  }
+  const catalogCells = new Map<string, SkillCatalogCell>()
+  const notifyCatalog = (cell: SkillCatalogCell): void => {
+    for (const listener of cell.listeners) listener()
+  }
+  const loadSkills = (cell: SkillCatalogCell, sessionId: string): void => {
+    if (cell.loading) return
+    cell.loading = true
+    cell.state = { status: 'loading' }
+    notifyCatalog(cell)
+    ctx.connection.rpc.call('/api', SKILLS_LIST_ENDPOINT, { args: { sessionId } }).then((result) => {
+      if (result.ok) {
+        const skills = parseSkillCatalog(result.value)
+        cell.state = skills === undefined
+          ? { status: 'error', message: '技能目录返回格式不正确' }
+          : { status: 'ready', skills }
+      } else {
+        // 守卫拒(会话不存在/不属于本人)或网关缺席:落 error 态(带技能条目暂不
+        // 展示),原因用宿主回的,不吞成"没有技能"。
+        cell.state = { status: 'error', message: result.error?.message ?? result.error?.code ?? 'unknown' }
+      }
+      cell.loading = false
+      notifyCatalog(cell)
+    }).catch((error: unknown) => {
+      cell.state = { status: 'error', message: error instanceof Error ? error.message : String(error) }
+      cell.loading = false
+      notifyCatalog(cell)
+    })
+  }
+  /** 按会话取源;首次取即加载,之后沿用缓存(刷新走 refreshSkillCatalog)。 */
+  const skillCatalogSourceFor = (sessionId: string): ExternalSource<SkillCatalogClientState> => {
+    // 记下最近取过目录的会话:设置分区不绑定会话,技能候选沿用它。
+    latestSkillSessionId = sessionId
+    let cell = catalogCells.get(sessionId)
+    if (cell === undefined) {
+      cell = { state: { status: 'loading' }, listeners: new Set(), loading: false }
+      catalogCells.set(sessionId, cell)
+      loadSkills(cell, sessionId)
+    }
+    const owned = cell
+    return {
+      getSnapshot: (): SkillCatalogClientState => owned.state,
+      subscribe: (listener: () => void): (() => void) => {
+        owned.listeners.add(listener)
+        return () => { owned.listeners.delete(listener) }
+      },
+    }
+  }
+  /** 目录失效(设置分区手动刷新 / 保存配置后):已加载过的会话全部重拉。 */
+  const refreshSkillCatalog = (): void => {
+    for (const [sessionId, cell] of catalogCells) loadSkills(cell, sessionId)
+  }
+  /**
+   * 设置分区不绑定会话,技能候选取"最近一次加载过目录的会话"(停靠位按会话
+   * 首次取源时记下)。一个会话目录都没加载过时返回 undefined:选择器显示
+   * "尚无会话技能目录"的占位,由用户点刷新或先打开任一会话。
+   */
+  let latestSkillSessionId: string | undefined
+  const latestSkillCatalogSource = (): ExternalSource<SkillCatalogClientState> | undefined => {
+    return latestSkillSessionId === undefined ? undefined : skillCatalogSourceFor(latestSkillSessionId)
+  }
+
+  // 条上「管理」→ 设置分区(设置壳 actions.openSection;壳未就绪时回调返回 false,
+  // 停靠位以 toast 提示,不静默)。
+  const openChipsSettings = (): boolean => openSettingsSection(ctx.slots, CHIPS_SETTINGS_SECTION_ID)
+
+  // 条上拖拽排序落盘(2026-12-21):直接操作型写入,不走设置分区的合并保存,但沿用
+  // 同一把 CAS 锁——以当前配置的 revision 保存全量条目(仅顺序变化);revision 已
+  // 变(别处刚保存过)则不覆盖,返回 false 由停靠位提示到设置分区处理。
+  const reorderChips = async (chips: readonly ChipConfig[]): Promise<boolean> => {
+    const current = chipsState.status === 'ready' ? chipsState.config : undefined
+    if (current === undefined) return false
+    const result = await ctx.connection.rpc.call('/api', CHIPS_SAVE_ENDPOINT, {
+      args: { input: { revision: current.revision, visible: current.visible, chips } },
+    })
+    const value = result.ok && typeof result.value === 'object' && result.value !== null
+      ? result.value as ChipsSaveOutcome
+      : undefined
+    if (result.ok && value?.ok === true) {
+      publishChips({ status: 'ready', config: parseChipsConfig(value.config) ?? current })
+      broadcastChipsChange()
+      return true
+    }
+    return false
+  }
+
   // 记忆裁决(M-M2 T9 审批闭环):调宿主 eternaPanel/review;成功后立即刷新
   // 快照(队列即时出队)。防重复点击由调用侧 busy 态负责,这里不改全局态。
   const review = async (id: number, decision: 'approved' | 'rejected'): Promise<ReviewOutcome> => {
@@ -301,17 +427,34 @@ export function apply(ctx: PanelClientContext): () => void {
     name: 'conversation.input.dock',
     id: 'eterna-panel-trigger',
     locale: NS,
-    inject: () => ({ chipsSource }),
+    // session 作用域槽位的 inject 收到 sessionId:按会话取技能目录源(首次取即加载)。
+    // inject 面在 register 时求值一次;sessionId 取自运行时注入参数,取不到时降级为
+    // 不校验技能(目录缺席 = 带技能条目照常展示,见 chips.ts visibleChips)。
+    inject: (sessionId?: unknown) => ({
+      chipsSource,
+      translate: t,
+      openManager: openChipsSettings,
+      reorderChips,
+      skillCatalogSource: typeof sessionId === 'string' && sessionId !== '' ? skillCatalogSourceFor(sessionId) : undefined,
+    }),
   }, ComposerChips))
   // 设置分区「流程启动条」(2026-11-20,每用户各自一套;settings.section 席位,
   // order 46——40/41/43/44/45 已被 access/memory 占用;登录即可,数据面按 cookie
   // 路由到本人用户根,保存成功经 refreshChips() 同步 composer 触发条)。
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section',
-    id: 'eternaPanel.chips',
+    id: CHIPS_SETTINGS_SECTION_ID,
     order: 46,
     locale: NS,
-    inject: () => ({ t, connection: ctx.connection, refreshChips, broadcastChipsChange }),
+    inject: () => ({
+      t,
+      connection: ctx.connection,
+      refreshChips,
+      broadcastChipsChange,
+      // 技能目录:设置分区不绑定会话,取"最近一次加载过的会话"的目录做候选。
+      skillCatalogSource: latestSkillCatalogSource(),
+      refreshSkillCatalog,
+    }),
     label: () => t('chips.section'),
   }, ChipsSettingsSection))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
