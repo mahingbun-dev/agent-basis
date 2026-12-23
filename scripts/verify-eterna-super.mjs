@@ -73,7 +73,8 @@ const PROBE_TIMEOUT_MS = 10_000
 // 2026-11-27 presence +1;2026-11-30 board +1 / 58 号 domain-expert +1;#179 UI 半边另加行。
 // 2026-11-30 56 号:移动端适配层 +1 行(eterna-mobile 单插行)。
 // 2026-11-30 多模态生成 +3 行(eterna-imagegen 挂载行 + preset-image-gen + preset-video-gen)。
-const EXPECTED_HOST_ENTRIES = 278
+// 2026-12-23 共读: +2 行(eterna-reader 挂载行 + eterna-reader-preset)。
+const EXPECTED_HOST_ENTRIES = 280
 const EXPECTED_TEMPLATE_BLOCKS = 68
 const EXPECTED_TEMPLATE_INSERTS = 3
 const EXPECTED_TEMPLATE_OVERRIDES = 65
@@ -82,7 +83,7 @@ const GROUP_OVERRIDE_ROWS = new Set(['cua-runtime'])
 /** T36 固定产品客户端包（super 全挂：12/12）。 */
 const T36_PRODUCT_CLIENT_PACKAGES = [
   'access', 'attachments', 'brand', 'compaction', 'imagegen', 'llm-doctor',
-  'memory', 'mobile', 'panel', 'prompt-studio', 'usage-stats', 'workbench',
+  'memory', 'mobile', 'panel', 'prompt-studio', 'reader', 'usage-stats', 'workbench',
 ]
 /** 可选：设为目录时由本脚本落脱敏证据（inventory/boot 日志/槽位报告）。 */
 const EVIDENCE_DIR = process.env.ETERNA_EVIDENCE_DIR
@@ -196,6 +197,9 @@ const HOST_KEPT_ROWS = [
   'eterna-domain-expert',
   // 多模态生成（2026-11-30，与 eterna-web 同构）
   'eterna-imagegen',
+  // 共读（2026-12-23：预览头部按钮 + 独立阅读页 + 浮层输入条 + eterna-reader preset；
+  // @eterna/reader 双面插件）。缺链/缺 bundle 即静默 disable，必须断言 enabled+active。
+  'eterna-reader',
 ]
 
 /** Kept rows that live behind agent presets: present + enabled + active in `standard`. */
@@ -320,7 +324,12 @@ if (!existsSync(join(imagegenPkg, 'lib', 'client.js'))) {
   console.error('verify-eterna-super: packages/imagegen/lib/client.js 缺失——先跑 pnpm --filter @eterna/imagegen run build:client')
   process.exit(1)
 }
-const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen']
+const readerPkg = join(repoRoot, 'packages', 'reader')
+if (!existsSync(join(readerPkg, 'lib', 'client.js'))) {
+  console.error('verify-eterna-super: packages/reader/lib/client.js 缺失——先跑 pnpm --filter @eterna/reader run build:client')
+  process.exit(1)
+}
+const BASE_MOUNT_PACKAGES = ['glue', 'llm-doctor', 'brand', 'panel', 'access', 'usage-stats', 'governance', 'knowledge-admin', 'adviser', 'session-eval', 'presence', 'board', 'domain-expert', 'mobile', 'imagegen', 'reader']
 for (const pkg of BASE_MOUNT_PACKAGES) {
   symlinkSync(join(repoRoot, 'packages', pkg), join(profileDir, 'node_modules', '@eterna', pkg), 'dir')
 }
@@ -543,7 +552,7 @@ const domainExpert = presetByName.get('eterna-domain-expert-builder')
 pass('domain-expert builder preset composed (not broken)',
   domainExpert !== undefined && domainExpert.broken === undefined,
   domainExpert === undefined ? 'preset eterna-domain-expert-builder missing' : `broken=${String(domainExpert.broken ?? 'no')}`)
-for (const mediaPresetId of ['eterna-image-gen', 'eterna-video-gen']) {
+for (const mediaPresetId of ['eterna-image-gen', 'eterna-video-gen', 'eterna-reader']) {
   const mediaPreset = presetByName.get(mediaPresetId)
   pass(`${mediaPresetId} preset composed (not broken)`,
     mediaPreset !== undefined && mediaPreset.broken === undefined,

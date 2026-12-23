@@ -1094,6 +1094,88 @@
               complete: false
               includeRuntimeContext: true
 
+    # ── 共读（AI 辅助阅读与协同编写，2026-12-23）──────────────────────────────
+    # @eterna/reader 双面插件：文件预览头部「共读」按钮 + 独立阅读页 + Office/PDF
+    # 全屏预览浮层输入条；每「主会话 + 文件」一个共读子会话（spawn + eterna-reader
+    # preset）。前置：profile node_modules symlink @eterna/reader（entrypoint 第 3 步
+    # 清单）；缺链即整行静默 disable。预设必须在此定义（同 adviser 2026-11-24 定谳：
+    # profile 的 patch 不加载包内 bundle patch）。
+    #
+    # 守门纪律（preset 最后一行 @eterna/reader/tool-guard）：
+    #   - 全局工具动态 deny = 全部全局工具 − 只读白名单（同 adviser）；
+    #   - tools/pre-execute 按会话读修改开关：修改关 → write/edit/bash 拒绝；修改开
+    #     → write/edit 放行；bash 仅当前文件是 Office 类型时放行（Python 脚本改写）；
+    #     其它工具 fail-closed。
+    - id: eterna-reader
+      name: '@eterna/reader'
+    - id: eterna-reader-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-reader
+        name: Eterna 共读
+        description: "共读(AI 辅助阅读与协同编写)专用 preset:陪用户阅读当前文件、解释讨论;修改开关开启后可改写文件,Office 文件经命令行运行 Python 脚本修改。"
+        order: 96
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/reader/package.json')), 'persona.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              write: true
+              edit: true
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/engine-plugin'
+                config:
+                  summarizationProvider: ''
+                  summarizationModel: ''
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-guard
+            name: '@eterna/reader/tool-guard'
+
 # ── Companion 浏览器执行面（E4 生产挂载，2026-11-11）：用户浏览器=执行面 ────
 # dsh-mcp-client stdio 挂 browser-relay 的 MCP server（三工具 mcp__browser__*）；
 # relay 同容器 127.0.0.1:9310（entrypoint 后台拉起，扩展 ws 连入）。

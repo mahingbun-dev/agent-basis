@@ -1,0 +1,112 @@
+# @eterna/reader bundle:共读(AI 辅助阅读与协同编写)双面插件(一行两面)。
+# 装载形态:insert 语义插入基础树(裸 id 行只覆写既有行,基础树无 eterna-reader
+# 行会被 applyPatches 丢弃;与 @eterna/adviser / @eterna/board 同款)。
+# - Host 半边:name 解析到本包 exports "."(src/index.ts)——
+#   ① 载具(客户端双面包需宿主 Loader 条目才能进浏览器花名册);
+#   ② 承载共读子会话服务面(open/status/modify;context.subagents.startActivation
+#      + spawn + eterna-reader preset,每个「主会话 + 文件」一个共读会话)。
+# - 浏览器半边:package.json 声明 dsh.client(platform: web)且导出 ./client
+#   (lib/client.js),宿主 client-modules 把该行组进 window.__DSH_BOOT__ 花名册:
+#   ① 文件预览头部「共读」按钮(sidebar.right.tab.document.actions);
+#   ② 宿主 main keyed 独立阅读页(eterna-reader);
+#   ③ shell.overlay 悬浮输入条 + 聊天窗(Office/PDF 走上游全屏预览时在其上浮出)。
+#
+# 为什么共读会话是 subagent child(provider = spawn,不是 fork):
+# fork 的 capabilities.agentPreset=false 且继承父对话(与 adviser 同一实测定谳,
+# 见 packages/adviser/cordis.patch.yml),而共读需要独立 preset(写工具面 + 守门)
+# 与独立上下文;spawn 继承父会话 cwd,文件面落在同一工作区。
+- insert:
+    - id: eterna-reader
+      name: '@eterna/reader'
+
+# ── eterna-reader preset ──────────────────────────────────────────────────────
+# 共读会话的 agent 组合:可写文件面(默认被守门拦下)+ 命令执行(仅 Office 文件
+# 且修改开关开启时放行)+ 人格纪律 + 压缩组 + 守门行。
+#
+# 守门纪律不由工具面缺失保证(共读按需求必须能改文件),而由 preset 最后一行
+# `@eterna/reader/tool-guard` 硬保证:
+#   - 全局工具动态 deny = 全部全局工具 − 只读白名单(同 adviser);
+#   - tools/pre-execute 按**子会话**读修改开关(同一进程内 state.ts 模块级表,
+#     由宿主半边 open/setModify 写入):
+#       · 修改开关关 → write/edit/bash 一律拒绝;
+#       · 修改开关开 → write/edit 放行;bash 仅当目标是 Office 文件
+#         (xlsx/xls/ods/docx/doc/pptx/ppt)时放行——文本文件用 write/edit 即可;
+#       · 其它任何工具 fail-closed 拒绝。
+#   - 路径边界沿用 eterna-access 的 sandbox.ts pre-execute 钳制(账号根内)。
+#
+# ⚠ 必须在 profile 里也定义(profile 的 patch 只 insert 插件行,不加载包内
+# bundle patch)——见 docker/profile/cordis.patch.yml.template 同段。
+- insert:
+    - id: eterna-reader-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eterna-reader
+        name: Eterna 共读
+        description: "共读(AI 辅助阅读与协同编写)专用 preset:陪用户阅读当前文件、解释讨论;修改开关开启后可改写文件,Office 文件经命令行运行 Python 脚本修改。"
+        order: 96
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: !!js (() => { const { createRequire } = process.getBuiltinModule('node:module'); const { dirname, join } = process.getBuiltinModule('node:path'); const { readFileSync } = process.getBuiltinModule('node:fs'); return readFileSync(join(dirname(createRequire(baseUrl).resolve('@eterna/reader/package.json')), 'persona.md'), 'utf8') })()
+              suffix: ''
+              complete: false
+              includeRuntimeContext: true
+          # 可写文件面:write/edit 打开,但守门行在修改开关关闭时拒绝(见上)。
+          # applyPatch 统一 false(产品纪律:禁 apply_patch 工具面)。
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              write: true
+              edit: true
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          # 命令执行:只给 Office 文件的 Python 脚本修改用,守门按开关与文件类型放行/拒绝。
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          # 技能面(只读载入技能文本;无副作用)。
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          # ── 压缩组(28 号 §3 分层顺序;参数取缺省)────────────────────────
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+              staleToolResultPruner: true
+            config:
+              - id: stale-tool-result-pruner
+                name: '@eterna/compaction/stale-plugin'
+                config:
+                  keepGroups: 5
+                  minSavingsTokens: 4096
+                  thresholdRatio: 0.7
+              - id: compaction-basic
+                name: '@eterna/compaction/engine-plugin'
+                config:
+                  summarizationProvider: ''
+                  summarizationModel: ''
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # ── 全局工具守门 + 修改开关(pre-execute;必须最后一行)────────────
+          - id: tool-guard
+            name: '@eterna/reader/tool-guard'

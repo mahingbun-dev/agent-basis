@@ -103,6 +103,12 @@ export interface AccessDeps {
    */
   readonly adviser?: (() => AdviserFace | undefined) | undefined
   /**
+   * 共读服务面(2026-12-23 共读;反射键 'eternaReader' 的结构面):每次请求现读,
+   * 插件未装载/未就绪返回 undefined → 端点 503(fail-closed)。access 不 import
+   * @eterna/reader(adviser 同纪律;铁律 T2)。
+   */
+  readonly reader?: (() => ReaderFace | undefined) | undefined
+  /**
    * 实时评测服务面(2026-11-25 56 号 P0;反射键 'eternaSessionEval' 的结构面):
    * 每次请求现读,插件未装载返回 undefined → 端点 503(fail-closed)。
    * access 为 Tier1,**不 import @eterna/session-eval**——结构面声明在本文件
@@ -172,6 +178,26 @@ export interface AdviserFace {
    */
   model(parentSessionId: string, childSessionId: string, selection?: AdviserModelChoice): Promise<AdviserModelOutcome>
 }
+
+/**
+ * 共读服务面(结构子集;`packages/reader/src/service.ts` 的 ReaderService 签名)。
+ * 归属校验不在本层做——`parentSessionId` 由路由用 `store.sessionOwner` 校验后传入。
+ */
+export interface ReaderFace {
+  open(parentSessionId: string, filePath: string): Promise<ReaderOpenOutcome>
+  status(parentSessionId: string, childSessionId: string): Promise<ReaderModifyOutcome>
+  setModify(parentSessionId: string, childSessionId: string, modify: boolean): Promise<ReaderModifyOutcome>
+}
+
+/** 共读打开结果(与 reader 侧 ReaderOpenResult 同形)。 */
+export type ReaderOpenOutcome =
+  | { readonly ok: true; readonly sessionId: string; readonly modify: boolean }
+  | { readonly ok: false; readonly code: string; readonly message: string }
+
+/** 共读修改开关结果(与 reader 侧 ReaderModifyResult 同形)。 */
+export type ReaderModifyOutcome =
+  | { readonly ok: true; readonly modify: boolean }
+  | { readonly ok: false; readonly code: string; readonly message: string }
 
 /**
  * 评测服务面(结构子集;`packages/session-eval/src/service.ts` 的 SessionEvalService)。
@@ -298,6 +324,10 @@ export const TOGGLEABLE_PLUGINS: ReadonlyArray<{ id: string; label: string }> = 
   // 多模态生成插件(文生图 + 视频生成,2026-11-30):停用=连带取消文生图/视频生成两个
   // 预设与多模态模型适配器(entrypoint family 展开 + preset-guard 运行期隐藏与回退)。
   { id: 'eterna-imagegen', label: '多模态生成' },
+  // 共读(2026-12-23):停用后文件预览头部「共读」按钮、独立阅读页、全屏预览浮层
+  // 与 eterna-reader preset 一并消失(entrypoint family 展开裁 preset 行);access 的
+  // /access/api/reader/* 因服务面缺席回 503 fail-closed(不是 500)。
+  { id: 'eterna-reader', label: '共读' },
 ]
 
 export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): AccessReply {
@@ -398,6 +428,9 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
 
 /** 参谋端点是否属于本路由面(createNodeHandler 用它决定走异步入口)。 */
 export const ADVISER_ROUTE_PREFIX = '/access/api/adviser/'
+
+/** 共读端点前缀(createNodeHandler 用它决定走异步入口)。 */
+export const READER_ROUTE_PREFIX = '/access/api/reader/'
 
 /** 个人/共享 UI 插件清单(浏览器宿主拉取;同源 cookie 鉴权)。 */
 export const TENANT_PLUGIN_UI_ROUTE = '/access/api/my-plugins/ui'
@@ -590,6 +623,95 @@ function handleAdviserModelSet(deps: AccessDeps, req: AccessRequest, ip: string)
     })
     if (!result.ok) return adviserFailureReply(result.code, result.message)
     return jsonResponse(200, { ok: true, selection: result.selection ?? selection })
+  })
+}
+
+/**
+ * 共读面板异步入口(2026-12-23):三条端点全部异步(服务面本身是 Promise)。
+ * 鉴权与 adviser 同口径:登录 + 父会话归属本人;越权/不存在统一 404(不泄漏存在性);
+ * 服务面缺席 503(fail-closed)。no-store:修改开关是实时状态。
+ *   POST /access/api/reader/open   {parent, path}
+ *   POST /access/api/reader/status {parent, child}
+ *   POST /access/api/reader/modify {parent, child, modify}
+ * @param deps - access 依赖面。
+ * @param req - 已解析请求。
+ * @returns 应答(永不 reject;内部异常收口为 503)。
+ */
+export async function handleReaderRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const method = req.method.toUpperCase()
+  const ip = clientIp(req.xff)
+  if (method !== 'POST') return errorReply(405, 'method not allowed')
+  if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) return errorReply(403, '跨源请求被拒绝')
+  if (!deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
+  const action = req.pathname.slice(READER_ROUTE_PREFIX.length)
+  if (action === 'open') return handleReaderOpen(deps, req, ip)
+  if (action === 'status') return handleReaderStatus(deps, req)
+  if (action === 'modify') return handleReaderModify(deps, req, ip)
+  return errorReply(404, 'not found')
+}
+
+/** 共读端点须登录+父会话归属本人;越权/不存在统一 404。 */
+function authorizeReader(deps: AccessDeps, req: AccessRequest, parent: string):
+  | { readonly ok: true; readonly face: ReaderFace; readonly user: UserRow }
+  | { readonly ok: false; readonly reply: AccessReply } {
+  const user = requireUser(deps, req)
+  if (user === undefined) return { ok: false, reply: errorReply(401, '未登录') }
+  if (parent === '') return { ok: false, reply: errorReply(400, '参数不合法：缺少主会话 id') }
+  const owner = deps.store.sessionOwner(parent)
+  if (owner !== user.id) return { ok: false, reply: errorReply(404, '主会话不存在或不属于你') }
+  const face = deps.reader?.()
+  if (face === undefined) return { ok: false, reply: errorReply(503, '共读服务未就绪') }
+  return { ok: true, face, user }
+}
+
+function handleReaderOpen(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
+  const body = parseJsonBody(req.body)
+  const parent = typeof body?.parent === 'string' ? body.parent : ''
+  const path = typeof body?.path === 'string' ? body.path : ''
+  const authorized = authorizeReader(deps, req, parent)
+  if (!authorized.ok) return Promise.resolve(authorized.reply)
+  if (path.trim() === '') return Promise.resolve(errorReply(400, '参数不合法：缺少文件路径'))
+  const { face, user } = authorized
+  return runAdviser(face.open(parent, path), (result) => {
+    deps.audit({
+      kind: 'access.reader.open', account: user.account, ip, ok: result.ok,
+      detail: { parent, path, ...result.ok ? { sessionId: result.sessionId } : { code: result.code } },
+    })
+    if (!result.ok) return adviserFailureReply(result.code, result.message)
+    return jsonResponse(200, { ok: true, sessionId: result.sessionId, modify: result.modify }, [['cache-control', 'no-store']])
+  })
+}
+
+function handleReaderStatus(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const body = parseJsonBody(req.body)
+  const parent = typeof body?.parent === 'string' ? body.parent : ''
+  const child = typeof body?.child === 'string' ? body.child : ''
+  const authorized = authorizeReader(deps, req, parent)
+  if (!authorized.ok) return Promise.resolve(authorized.reply)
+  if (child === '') return Promise.resolve(errorReply(400, '参数不合法：缺少共读会话 id'))
+  return runAdviser(authorized.face.status(parent, child), (result) => {
+    if (!result.ok) return adviserFailureReply(result.code, result.message)
+    return jsonResponse(200, { ok: true, modify: result.modify }, [['cache-control', 'no-store']])
+  })
+}
+
+function handleReaderModify(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
+  const body = parseJsonBody(req.body)
+  const parent = typeof body?.parent === 'string' ? body.parent : ''
+  const child = typeof body?.child === 'string' ? body.child : ''
+  if (typeof body?.modify !== 'boolean') return Promise.resolve(errorReply(400, '参数不合法：modify 只能是 true 或 false'))
+  const modify = body.modify
+  const authorized = authorizeReader(deps, req, parent)
+  if (!authorized.ok) return Promise.resolve(authorized.reply)
+  if (child === '') return Promise.resolve(errorReply(400, '参数不合法：缺少共读会话 id'))
+  const { face, user } = authorized
+  return runAdviser(face.setModify(parent, child, modify), (result) => {
+    deps.audit({
+      kind: 'access.reader.modify', account: user.account, ip, ok: result.ok,
+      detail: { parent, child, modify, ...result.ok ? {} : { code: result.code } },
+    })
+    if (!result.ok) return adviserFailureReply(result.code, result.message)
+    return jsonResponse(200, { ok: true, modify: result.modify }, [['cache-control', 'no-store']])
   })
 }
 
