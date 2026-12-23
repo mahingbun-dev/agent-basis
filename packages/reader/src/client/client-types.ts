@@ -39,7 +39,16 @@ export interface SessionRefFace {
 
 /** 会话服务消费面(retain + 刷新父会话投影)。 */
 export interface SessionsFace {
-  retain(target: string, options: { readonly source: string; readonly signal?: AbortSignal }): SessionRefFace
+  retain(target: string, options: {
+    readonly source: string
+    readonly signal?: AbortSignal
+    /**
+     * 声明要保留计算的能力面。`conversation: true` 必须显式给:上游会话装配的折叠
+     * 只在有引用保留 conversation facet 时才运行(ui-conversation assembly.ts
+     * retainedConversation)——不给则消息列表恒为空。
+     */
+    readonly facets?: Readonly<Record<string, true>>
+  }): SessionRefFace
   refreshProjections(sessionId: string): Promise<void>
 }
 

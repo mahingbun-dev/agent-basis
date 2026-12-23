@@ -229,7 +229,7 @@ const CSS = `
 /* ── Office/PDF 全屏预览上的浮层(shell.overlay) ─────────────────────── */
 .et-reader-overlay-root { position: fixed; inset: 0; z-index: 1000; pointer-events: none; }
 .et-reader-overlay-root > * { pointer-events: auto; }
-.et-reader-overlay-dock { position: fixed; right: var(--et-gutter); bottom: var(--et-gutter); z-index: 1000; max-width: min(440px, calc(100% - 2 * var(--et-gutter))); }
+.et-reader-overlay-dock { position: fixed; right: var(--et-gutter); bottom: var(--et-gutter); z-index: 1000; max-width: min(440px, calc(100% - 2 * var(--et-gutter))); pointer-events: auto; }
 
 /* ── 响应式:断点只用 1100 / 760 / 640 ─────────────────────────────────── */
 @media (max-width: 1100px) {

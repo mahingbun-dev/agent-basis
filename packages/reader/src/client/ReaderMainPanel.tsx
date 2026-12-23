@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactElement, ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { setActiveReading, useActiveReading } from './state.ts'
 import type { ActiveReading } from './state.ts'
 import type {
@@ -40,13 +41,20 @@ function useSessionRef(sessions: SessionsFace | undefined, parent: string | unde
     if (sessions === undefined || parent === undefined || child === undefined) return
     let cancelled = false
     let held: SessionRefFace | undefined
-    sessions.refreshProjections(parent).catch(() => undefined).then(() => {
-      if (cancelled) return
-      try {
-        held = sessions.retain(child, { source: 'readerPanel' })
-        if (!cancelled) setReference(held)
-      } catch {
-        // 子会话暂不可解析:留在加载态;下次切换/重试再取。
+    sessions.refreshProjections(parent).catch(() => undefined).then(async () => {
+      // 刚由 open 创建的子会话需要等父会话 catalog 投影刷新到（隔离实例实测：
+      // 首次进入时 retain 可能因「未知会话」抛错，二次进入即好）——退避重试，
+      // 期间周期性再刷一次父会话投影。
+      for (let attempt = 0; attempt < 16 && !cancelled; attempt++) {
+        try {
+          held = sessions.retain(child, { source: 'readerPanel', facets: { conversation: true } })
+          if (cancelled) held.release()
+          else setReference(held)
+          return
+        } catch {
+          if (attempt % 4 === 3) await sessions.refreshProjections(parent).catch(() => undefined)
+          await new Promise<void>((resolve) => { setTimeout(resolve, 250) })
+        }
       }
     })
     return () => {
@@ -128,12 +136,16 @@ export function ReaderOverlayHost(props: ReaderPanelProps): ReactElement | null 
   if (overlayActive === undefined || SessionProvider === undefined || renderSlot === undefined || reference === undefined) {
     return null
   }
-  return (
+  // 挂到 document.body:宿主 shell.overlay 层(z-index 20)低于右侧栏全屏面板的
+  // 浮动/停靠层,留在槽位里会被预览器盖住(2026-12-23 隔离实例实测)。portal 到
+  // body 后按帧级浮层层级(z-index 1000)压在预览之上。
+  return createPortal(
     <div className="et-reader-overlay-root" data-eterna-reader-overlay>
       <SessionProvider session={reference} empty={() => null}>
         {renderSlot('eterna.reader.overlay', { active: overlayActive, onExit: exit })}
       </SessionProvider>
-    </div>
+    </div>,
+    document.body,
   )
 }
 

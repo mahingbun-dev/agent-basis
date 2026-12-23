@@ -20,8 +20,10 @@
  *
  * 表里没有的子会话(进程重启后旧子会话尚未重新 open)→ 拒绝一切写操作(默认只读)。
  *
- * 放行时直接返回 `{ kind: 'allow' }` 而不是 `next()`:子会话里审批流程没有审批卡
- * (ask 会被自动拒绝),共读的写与命令由本守门裁决,规则内即放行。
+ * 放行时一律 `next()` 透传:下游 governance/egress 的 deny 规则与规则 ask 仍须生效。
+ * 子会话没有审批卡(ask × approval never 会被自动拒绝),因此部署的 governance.rules.yml
+ * 必须对允许族显式 allow(默认 allow + allow-fs / allow-shell);规则外本守门显式
+ * deny,不依赖审批。拒绝信息一律中文并提示用户如何操作(开启修改开关)。
  */
 
 import { isOfficeKind, kindOf } from './file-kind.ts'
@@ -143,12 +145,16 @@ export function createReaderToolGuard(ctx: GuardContext): ReaderToolGuard {
       }
       return deny(`共读会话不能使用工具 ${name}`)
     }
+    // 放行时一律 next() 透传:下游 governance/egress 的 deny 规则(凭据面隔离、
+    // 出网白名单)与规则 ask 仍须生效(governance-plugin 头注的透传规则)。部署的
+    // governance.rules.yml 对允许族显式 allow(默认 allow),子会话即可静默放行;
+    // 「ask × 子会话 approval never」只会在规则文件缺失时出现(环境配置问题)。
     if (readonly.has(name) || allowedGlobal.has(name)) return next()
     if (writes.has(name)) {
       if (!state.modify) {
         return deny('修改开关尚未开启。请告诉用户:现在是只读模式,需要先打开输入条上的「可修改」开关')
       }
-      return { kind: 'allow' }
+      return next()
     }
     if (shells.has(name)) {
       if (!state.modify) {
@@ -157,7 +163,7 @@ export function createReaderToolGuard(ctx: GuardContext): ReaderToolGuard {
       if (!isOfficeKind(kindOf(state.filePath))) {
         return deny('只有 Excel / Word / PPT 等 Office 文件才允许运行命令修改;当前文件请直接用写文件或编辑工具')
       }
-      return { kind: 'allow' }
+      return next()
     }
     return deny(`共读会话不能使用工具 ${name}`)
   }

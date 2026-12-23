@@ -79,7 +79,9 @@ export function useReaderChat(session: ReaderSessionStandardProps, active: Activ
     const merged = [...chips]
     for (const chip of extra) if (!merged.some(existing => existing.id === chip.id)) merged.push(chip)
     actions.setDraft(composeOutgoing(trimmed, merged))
-    actions.submit()
+    // setDraft 经编辑器状态更新,投影(draft 文本)在下一拍才落稳;同一拍 submit 会
+    // 读到空草稿而被输入机忽略(2026-12-23 隔离实例实测)。延后一拍提交。
+    setTimeout(() => { actions.submit() }, 30)
     return true
   }, [chips, session.inputActions])
   return { chips, lastSelection, addChip, removeChip, setLastSelection, send }
