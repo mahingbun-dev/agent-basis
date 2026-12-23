@@ -85,14 +85,8 @@ export function ReaderDock(props: ReaderDockProps): ReactElement {
   const supported = modifySupported(active.kind)
   const modify = active.modify
   const blank = session.useSession?.(s => s.blank) ?? false
-  const handleCount = session.useConversation?.((value) => {
-    try {
-      const views = (value as unknown as { views?: { grouped?: (kind: string) => { entries?: readonly unknown[] } | undefined } }).views
-      return views?.grouped?.('chat')?.entries?.length ?? 0
-    } catch {
-      return 0
-    }
-  }) ?? 0
+  // 对话流节点数(用于判断是否仍是「刚开始」:只有开场轮时显示快捷提问建议)。
+  const [flowCount, setFlowCount] = useState(0)
 
   useEffect(() => {
     if (!menuOpen) return
@@ -133,6 +127,17 @@ export function ReaderDock(props: ReaderDockProps): ReactElement {
     }
     refreshBackups(false)
   }, [chatOpen, refreshBackups])
+  useEffect(() => {
+    if (!chatOpen) return
+    const read = (): void => {
+      const flow = chatRef.current?.querySelector('[data-chat-flow]')
+      setFlowCount(flow !== null && flow !== undefined ? flow.children.length : 0)
+    }
+    read()
+    const timer = setInterval(read, 600)
+    return () => { clearInterval(timer) }
+  }, [chatOpen])
+
 
   useEffect(() => {
     if (previousRunning.current && !running) {
@@ -255,7 +260,7 @@ export function ReaderDock(props: ReaderDockProps): ReactElement {
   const hasCellChip = cellChip !== undefined && chat.chips.some(chip => chip.id === cellChip.id)
   const showChange = change !== undefined
   const showBackupNotice = !showChange && backupNotice !== undefined && !dismissedBackupNotice
-  const showSuggestions = handleCount <= 2
+  const showSuggestions = flowCount <= 2
 
   const lockTitle = !supported
     ? 'PDF / 图片暂不支持修改,只能讨论'
