@@ -10,6 +10,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  ReaderModelRejection,
   ReaderService,
   type ReaderActivationSpec,
   type ReaderModelSelection,
@@ -25,11 +26,43 @@ export interface ReaderFace extends ReaderService {}
 /** 宿主 Agent 的模型面(上游 AgentModel 的结构子集)。 */
 interface HostModel {
   current?(): unknown
+  select?(selection: ReaderModelSelection): unknown
 }
 
 /** 宿主 Agent 的最小子集(结构面,避免 import 上游 agent 包)。 */
 interface HostAgent {
   readonly id: string
+  readonly session?: {
+    readonly header?: {
+      readonly cwd?: string
+    }
+  }
+}
+
+/** `ctx.sessionQuery` 的结构子集(冷会话模型读取:modelSelection 投影)。 */
+interface SessionQueryLike {
+  observeSession(sessionId: string, options?: { readonly projectionMode?: 'all' | 'none' }): Promise<{
+    readonly projections?: {
+      readonly values?: {
+        readonly modelSelection?: { readonly lastUsed?: unknown; readonly next?: unknown }
+      }
+    }
+    readonly [Symbol.dispose]: () => void
+  }>
+}
+
+/** 冷会话写句柄的结构子集(上游 SessionHandle)。 */
+interface PersistenceHandleLike {
+  read(offset?: number): Promise<{ readonly events: readonly { readonly seq?: unknown }[] }>
+  append(events: readonly unknown[]): Promise<void>
+  flush(): Promise<void>
+  close(): Promise<void>
+}
+
+/** `ctx.sessionPersistence` 的结构子集(只在冷会话切换模型时用到写面)。 */
+interface SessionPersistenceLike {
+  stat(sessionId: string): Promise<{ readonly eventCount?: number }>
+  open(sessionId: string, access: 'write'): Promise<PersistenceHandleLike>
 }
 
 /** `ctx.subagents` 的结构子集。 */
@@ -78,6 +111,21 @@ function asHostAgent(value: unknown): HostAgent | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const candidate = value as Record<string, unknown>
   return typeof candidate.id === 'string' ? value as HostAgent : undefined
+}
+
+function asSessionQuery(value: unknown): SessionQueryLike | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  return typeof (value as Record<string, unknown>).observeSession === 'function'
+    ? value as SessionQueryLike
+    : undefined
+}
+
+function asSessionPersistence(value: unknown): SessionPersistenceLike | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.stat === 'function' && typeof candidate.open === 'function'
+    ? value as SessionPersistenceLike
+    : undefined
 }
 
 /** 规范化模型选择(provider/model 至少非空)。 */
@@ -144,6 +192,21 @@ export function createHostPorts(ctx: Context): ReaderPorts {
   const agentsNow = (): { get(id: string): unknown } | undefined => asAgentRegistry(readService(ctx, 'agents'))
   const subagentsNow = (): SubagentsLike | undefined => asSubagents(readService(ctx, 'subagents'))
   const controllerNow = (): SessionControllerLike | undefined => asSessionController(readService(ctx, 'sessionController'))
+  const queryNow = (): SessionQueryLike | undefined => asSessionQuery(readService(ctx, 'sessionQuery'))
+  const persistenceNow = (): SessionPersistenceLike | undefined => asSessionPersistence(readService(ctx, 'sessionPersistence'))
+
+  const liveSelectionOf = (sessionId: string): ReaderModelSelection | undefined => liveSelection(sessionId)
+
+  /** 校验所选模型在本机是否可用(供应商已装配、档位被适配器支持);llm 缺席放行。 */
+  const assertModelAvailable = async (selection: ReaderModelSelection): Promise<void> => {
+    const llm = readService(ctx, 'llm') as { resolveCallConfig?: (config: unknown) => Promise<unknown> } | undefined
+    if (typeof llm?.resolveCallConfig !== 'function') return
+    try {
+      await llm.resolveCallConfig(selection)
+    } catch {
+      throw new ReaderModelRejection('invalid', `所选模型不可用:${selection.provider}/${selection.model}`)
+    }
+  }
 
   const asAgent = (value: unknown): HostAgent | undefined => asHostAgent(value)
 
@@ -218,7 +281,82 @@ export function createHostPorts(ctx: Context): ReaderPorts {
     parentModel(parentSessionId) {
       return liveSelection(parentSessionId)
     },
+    parentCwd(parentSessionId) {
+      const agent = asAgent(agentsNow()?.get(parentSessionId))
+      const cwd = agent?.session?.header?.cwd
+      return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+    },
+    async readModel(childSessionId) {
+      // live 优先:Agent.model.current() 与上游模型选择器是同一份投影。
+      const live = liveSelectionOf(childSessionId)
+      if (live !== undefined) return live
+      const query = queryNow()
+      if (query === undefined) return undefined
+      try {
+        using observation = await query.observeSession(childSessionId, { projectionMode: 'all' })
+        const selection = observation.projections?.values?.modelSelection
+        return asSelection(selection?.next) ?? asSelection(selection?.lastUsed)
+      } catch {
+        return undefined
+      }
+    },
+    async writeModel(childSessionId, selection) {
+      await assertModelAvailable(selection)
+      const agent = asAgent(agentsNow()?.get(childSessionId))
+      const model = (agent as { model?: HostModel } | undefined)?.model
+      if (model !== undefined && typeof model.select === 'function') {
+        try {
+          model.select.call(model, selection)
+          return
+        } catch (error) {
+          throw new ReaderModelRejection('unavailable', `切换共读模型失败:${errorText(error)}`)
+        }
+      }
+      // 冷会话:向持久化日志追加 model/selection(与 live select 落同一事件)。
+      const persistence = persistenceNow()
+      if (persistence === undefined) {
+        throw new ReaderModelRejection('unavailable', '共读会话尚未激活,当前无法切换模型')
+      }
+      let handle: PersistenceHandleLike
+      try {
+        handle = await persistence.open(childSessionId, 'write')
+      } catch {
+        throw new ReaderModelRejection('unavailable', '共读会话当前不可写(可能正被占用或正在恢复),请稍后再试')
+      }
+      try {
+        const seq = await nextEventSeq(persistence, handle, childSessionId)
+        await handle.append([{ type: 'model/selection', seq, time: Date.now(), data: selection }])
+        await handle.flush()
+      } catch {
+        throw new ReaderModelRejection('unavailable', '共读会话当前不可写(可能正被占用或正在恢复),请稍后再试')
+      } finally {
+        await handle.close().catch(() => { /* 已关/已失主:忽略 */ })
+      }
+    },
   }
+}
+
+/** 异常文本(不泄露堆栈)。 */
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message === '' ? error.name : error.message
+  return String(error)
+}
+
+/** 冷会话下一个事件 seq:优先 stat().eventCount;不可用时读全量取末条+1。 */
+async function nextEventSeq(
+  persistence: SessionPersistenceLike,
+  handle: PersistenceHandleLike,
+  sessionId: string,
+): Promise<number> {
+  try {
+    const stat = await persistence.stat(sessionId)
+    if (typeof stat.eventCount === 'number' && stat.eventCount >= 0) return stat.eventCount
+  } catch {
+    // stat 不可用:走全量读。
+  }
+  const { events } = await handle.read()
+  const last = events[events.length - 1]
+  return (last !== undefined && typeof last.seq === 'number' ? last.seq : -1) + 1
 }
 
 /**

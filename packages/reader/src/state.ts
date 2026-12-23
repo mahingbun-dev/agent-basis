@@ -19,6 +19,8 @@ export interface ReaderSessionState {
   readonly parentSessionId: string
   /** 打开共读的文件绝对路径(与子会话 cwd 同一工作区)。 */
   readonly filePath: string
+  /** 会话工作区根(父会话 cwd;备份目录与相对路径解析用;未知为空串)。 */
+  readonly workspaceRoot: string
   /** 是否允许修改(输入条上的修改开关;默认 false)。 */
   modify: boolean
 }
@@ -30,11 +32,17 @@ export function registerReaderState(input: {
   readonly childSessionId: string
   readonly parentSessionId: string
   readonly filePath: string
+  readonly workspaceRoot?: string
   readonly modify?: boolean
 }): ReaderSessionState {
   const existing = states.get(input.childSessionId)
   if (existing !== undefined) {
-    const next: ReaderSessionState = { ...existing, filePath: input.filePath, modify: input.modify ?? existing.modify }
+    const next: ReaderSessionState = {
+      ...existing,
+      filePath: input.filePath,
+      workspaceRoot: input.workspaceRoot !== undefined && input.workspaceRoot !== '' ? input.workspaceRoot : existing.workspaceRoot,
+      modify: input.modify ?? existing.modify,
+    }
     states.set(input.childSessionId, next)
     return next
   }
@@ -42,6 +50,7 @@ export function registerReaderState(input: {
     childSessionId: input.childSessionId,
     parentSessionId: input.parentSessionId,
     filePath: input.filePath,
+    workspaceRoot: input.workspaceRoot ?? '',
     modify: input.modify ?? false,
   }
   states.set(input.childSessionId, created)

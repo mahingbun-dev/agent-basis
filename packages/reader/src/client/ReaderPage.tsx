@@ -1,20 +1,25 @@
 /**
  * 共读的独立阅读页(main keyed 面板内的 session-scope 正文):
- * 顶栏(返回/文件名/目录/字号/进度) + 可选目录 + 文档区 + 右下角悬浮输入条。
+ * 顶栏(返回/文件名/目录/字号/进度环/重读) + 可选目录 + 文档区 + 右下角悬浮输入条。
  *
  * 文档渲染:
- * - Markdown:上游 `MarkdownText`(`@deepseek-ai/dsh-client-ui-primitives/client`,
- *   与文件预览器同一份实现;取不到时降级 <pre>);
+ * - Markdown:上游 `MarkdownText`(与文件预览器同一份实现,本地图片经 pathImages
+ *   解析到鉴权 api/file 路由;取不到组件时降级 <pre>);
  * - JSON:格式化 <pre>;CSV:表格;其余文本:等宽 <pre>。
  * Office/PDF 不走本页(入口直接进宿主全屏预览 + 浮层输入条)。
+ *
+ * 外部变更:每 2s 用 workspaceFiles.stat 的 version 检测(页面可见且 AI 不在回复时),
+ * 变化即自动重读;AI 回合结束也会重读并产出改动摘要卡片(改动卡片)。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent, ReactElement, ReactNode } from 'react'
+import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactElement, ReactNode } from 'react'
 import { Icon } from '@eterna/ui/icons'
 import { selectionChip, useReaderChat } from './chat.tsx'
 import { ReaderDock } from './Dock.tsx'
-import { readAllText } from './file-load.ts'
+import { readAllTextDetailed, statFileVersion } from './file-load.ts'
+import { resolveMarkdownImageUrl } from './markdown-images.ts'
 import { getHostMarkdown } from './primitives.ts'
+import { lineDiffSummary, type LineDiffSummary } from './text-diff.ts'
 import type { ActiveReading } from './state.ts'
 import type { ReaderSessionStandardProps, RemoteFace } from './client-types.ts'
 import { kindOf } from '../file-kind.ts'
@@ -97,7 +102,6 @@ function sectionTitleOf(node: Node | null, root: HTMLElement | null): string {
   for (let guard = 0; guard < 64 && current !== null && current !== root.parentNode; guard++) {
     const element: HTMLElement | null = current.nodeType === 1 ? current as HTMLElement : null
     if (element !== null && /^H[1-3]$/.test(element.tagName)) return (element.textContent ?? '').trim().slice(0, 24)
-    // 向前找最近的小节标题兄弟(选区在段落文字节点里:最常见形态)。
     const anchorElement: Element | null = element ?? current.parentElement ?? null
     if (anchorElement !== null) {
       let prev: Element | null = anchorElement.previousElementSibling
@@ -132,12 +136,28 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
   const [progress, setProgress] = useState(0)
   const [pill, setPill] = useState<SelectionPillState | undefined>(undefined)
   const [chatOpen, setChatOpen] = useState(false)
+  const [changeCard, setChangeCard] = useState<LineDiffSummary | undefined>(undefined)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const articleRef = useRef<HTMLDivElement | null>(null)
+  const previousRawRef = useRef<string | undefined>(undefined)
+  const versionRef = useRef<string | undefined>(undefined)
+  const lastJumpRef = useRef<string | undefined>(undefined)
+  const runningRef = useRef(false)
   const chat = useReaderChat(session, active)
 
   const running = session.useSession?.(s => s.running) ?? false
   const previousRunning = useRef(running)
+
+  // 切换文件:清掉上一份文档的差异基线与改动卡片。
+  useEffect(() => {
+    previousRawRef.current = undefined
+    versionRef.current = undefined
+    lastJumpRef.current = undefined
+    setChangeCard(undefined)
+    setRaw(undefined)
+    setPill(undefined)
+    setProgress(0)
+  }, [active.filePath])
 
   // 读取全文(加载/重载/文件切换)。
   useEffect(() => {
@@ -145,10 +165,17 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
     const controller = new AbortController()
     setLoading(true)
     setError(undefined)
-    readAllText(remote, active.parentSessionId, active.filePath, controller.signal)
-      .then((text) => {
+    readAllTextDetailed(remote, active.parentSessionId, active.filePath, controller.signal)
+      .then((result) => {
         if (!alive) return
-        setRaw(text)
+        const before = previousRawRef.current
+        if (before !== undefined && before !== result.text) {
+          const summary = lineDiffSummary(before, result.text)
+          if (summary !== undefined) setChangeCard(summary)
+        }
+        previousRawRef.current = result.text
+        if (result.version !== undefined) versionRef.current = result.version
+        setRaw(result.text)
         setLoading(false)
       })
       .catch((reason: unknown) => {
@@ -166,7 +193,54 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
   useEffect(() => {
     if (previousRunning.current && !running) setReloadKey(key => key + 1)
     previousRunning.current = running
+    runningRef.current = running
   }, [running])
+
+  // 外部文件变更轮询(页面可见、非 AI 回合、非加载中时每 2s 查一次 version)。
+  useEffect(() => {
+    if (remote?.workspaceFiles.stat === undefined) return
+    let alive = true
+    let polling = false
+    const timer = setInterval(() => {
+      if (!alive || polling || document.visibilityState === 'hidden' || runningRef.current || loading) return
+      polling = true
+      void statFileVersion(remote, active.parentSessionId, active.filePath)
+        .then((version) => {
+          polling = false
+          if (!alive || version === undefined) return
+          if (versionRef.current === undefined) {
+            versionRef.current = version
+            return
+          }
+          if (version !== versionRef.current) {
+            versionRef.current = version
+            setReloadKey(key => key + 1)
+          }
+        })
+        .catch(() => { polling = false })
+    }, 2000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [remote, active.parentSessionId, active.filePath, loading])
+
+  // 聊天文件链接带行号跳转(#L23):按行占比滚动。
+  useEffect(() => {
+    const line = active.targetLine
+    if (line === undefined || raw === undefined) return
+    const key = `${active.filePath}:${line}`
+    if (lastJumpRef.current === key) return
+    lastJumpRef.current = key
+    requestAnimationFrame(() => {
+      const el = scrollRef.current
+      if (el === null) return
+      const total = raw.split('\n').length
+      const ratio = Math.min(1, Math.max(0, (line - 1) / Math.max(1, total)))
+      el.scrollTop = ratio * Math.max(0, el.scrollHeight - el.clientHeight)
+      setProgress(Math.round(ratio * 100))
+    })
+  }, [active.targetLine, active.filePath, raw])
 
   const headings = useMemo(() => (raw === undefined ? [] : parseHeadings(raw)), [raw])
   const kind = active.kind === 'text' ? kindOf(active.filePath) : active.kind
@@ -238,6 +312,9 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
 
   const Markdown = getHostMarkdown()
   const labels = useMemo(() => ({ code: { copyLabel: '复制', copiedLabel: '已复制' }, footnotes: '脚注' }), [])
+  const pathImages = useMemo(() => ({
+    resolve: (value: string): string | undefined => resolveMarkdownImageUrl(document.baseURI, active.filePath, value),
+  }), [active.filePath])
 
   let docContent: ReactNode
   if (loading) {
@@ -268,10 +345,12 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
       </table>
     )
   } else if (kind === 'markdown' && raw !== undefined && Markdown !== undefined) {
-    docContent = <Markdown text={raw} labels={labels} streaming={false} />
+    docContent = <Markdown text={raw} labels={labels} streaming={false} pathImages={pathImages} />
   } else {
     docContent = <pre className="et-reader-pre">{raw ?? ''}</pre>
   }
+
+  const progressStyle = { '--reader-progress': `${progress}%` } as CSSProperties
 
   return (
     <section className="et-reader-page" data-eterna-reader-page aria-label={`共读 ${active.fileName}`}>
@@ -294,7 +373,10 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
           <button type="button" className="et-reader-tool" aria-label="重新读取文件" title="重新读取文件" onClick={() => { setReloadKey(key => key + 1) }}>
             <Icon name="replay" size={16} />
           </button>
-          <span className="et-reader-progress" aria-label="阅读进度">已读 {progress}%</span>
+          <span className="et-reader-progress" aria-label="阅读进度" title={`已读 ${progress}%`}>
+            <span className="et-reader-ring" style={progressStyle} aria-hidden="true" />
+            <span className="et-reader-progress-txt">已读 {progress}%</span>
+          </span>
         </div>
       </header>
 
@@ -340,6 +422,9 @@ export function ReaderPageBody(props: ReaderPageBodyProps): ReactElement {
         onChatOpenChange={setChatOpen}
         onExit={onExit}
         running={running}
+        change={changeCard}
+        onDismissChange={() => { setChangeCard(undefined) }}
+        onRestored={() => { setReloadKey(key => key + 1) }}
       />
     </section>
   )

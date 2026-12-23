@@ -15,6 +15,8 @@ import { injectReaderStyles } from './styles.ts'
 import { ReaderDocumentAction } from './DocumentAction.tsx'
 import { ReaderMainPanel, ReaderOverlayBody, ReaderOverlayHost, READER_PANEL_ID } from './ReaderMainPanel.tsx'
 import { ReaderPageBody } from './ReaderPage.tsx'
+import { bindReaderNavigation } from './navigation.ts'
+import { getActiveReading } from './state.ts'
 import type { ReaderClientContext, SlotsFace } from './client-types.ts'
 
 export const inject = ['slots', 'layout', 'sessions', 'sidebarRight', 'remote', 'remote.workspaceFiles']
@@ -30,6 +32,7 @@ const OVERLAY_SLOT = 'eterna.reader.overlay'
 export function apply(ctx: ReaderClientContext): () => void {
   const disposeStyles = injectReaderStyles()
   const slots: SlotsFace = ctx.slots
+  bindReaderNavigation({ layout: ctx.layout, sidebarRight: ctx.sidebarRight })
   const services = {
     layout: ctx.layout,
     sessions: ctx.sessions,
@@ -67,7 +70,30 @@ export function apply(ctx: ReaderClientContext): () => void {
     name: OVERLAY_SLOT,
   }, ReaderOverlayBody as never))
 
+  // 刷新页面后恢复共读页:sessionStorage 里仍有 active 目标时,自动重新选中
+  // 阅读页(page)或重新进入全屏预览(overlay);短暂重试等宿主面板/会话就绪,
+  // 用户主动返回会话(leaveReader 清态)后不再触发。
+  let restoreTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  const restore = (attempt: number): void => {
+    if (disposed) return
+    const active = getActiveReading()
+    if (active === undefined) return
+    if (active.mode === 'page') {
+      if (document.querySelector('[data-eterna-reader-page], [data-eterna-reader-empty]') !== null) return
+      ctx.layout.selectPanel(READER_PANEL_ID)
+    } else {
+      if (document.querySelector('[data-eterna-reader-overlay]') !== null) return
+      const mounted = ctx.sidebarRight.mounted?.getSnapshot()
+      if (mounted !== undefined && mounted !== '') ctx.sidebarRight.enterFullscreen()
+    }
+    if (attempt < 8) restoreTimer = setTimeout(() => { restore(attempt + 1) }, 300)
+  }
+  restoreTimer = setTimeout(() => { restore(0) }, 200)
+
   return () => {
+    disposed = true
+    if (restoreTimer !== undefined) clearTimeout(restoreTimer)
     disposeOverlayBody()
     disposeOverlayHost()
     disposePage()

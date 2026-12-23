@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createReaderToolGuard } from '../src/tool-guard.ts'
 import type { GuardContext, GuardExecLike } from '../src/tool-guard.ts'
-import { registerReaderState, resetReaderStates, setReaderModify } from '../src/state.ts'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readerStateOf, registerReaderState, resetReaderStates, setReaderModify } from '../src/state.ts'
+import { listBackups } from '../src/backup.ts'
 
 type PreListener = (exec: GuardExecLike, next: () => Promise<{ kind: 'allow' }>) => Promise<{ kind: string; reason?: string }>
 
@@ -28,10 +32,10 @@ function setup(globalTools: string[]) {
   return { ctx, guard, restrictions, listeners }
 }
 
-async function fire(ctx: GuardContext, name: string, sessionId: string) {
+async function fire(ctx: GuardContext, name: string, sessionId: string, args?: unknown) {
   const listener = capturedListeners.get(ctx)?.[0]
   if (listener === undefined) throw new Error('no pre-execute listener')
-  return listener({ name, agent: { session: { id: sessionId } } }, async () => ({ kind: 'allow' }))
+  return listener({ name, arguments: args, agent: { session: { id: sessionId } } }, async () => ({ kind: 'allow' }))
 }
 
 afterEach(() => { resetReaderStates() })
@@ -78,6 +82,27 @@ describe('共读守门:按会话修改开关', () => {
     expect((await fire(ctx, 'bash', textChild)).kind).toBe('deny')
     expect((await fire(ctx, 'bash', sheetChild)).kind).toBe('allow')
     guard.dispose()
+  })
+
+  it('修改开时放行前自动备份目标文件(edit 按 file_path;bash 备份当前文件)', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'reader-guard-'))
+    try {
+      const file = join(ws, 'a.md')
+      writeFileSync(file, 'before\n')
+      registerReaderState({ childSessionId: textChild, parentSessionId: 'parent-1', filePath: file, workspaceRoot: ws, modify: true })
+      const { ctx, guard } = setup([])
+      void textChild
+      expect((await fire(ctx, 'edit', textChild, { file_path: file, old_string: 'before', new_string: 'after' })).kind).toBe('allow')
+      const state = readerStateOf(textChild)
+      if (state === undefined) throw new Error('state missing')
+      const backups = await listBackups(state)
+      expect(backups).toHaveLength(1)
+      expect(backups[0]?.fileName).toBe('a.md')
+      expect(readFileSync(file, 'utf8')).toBe('before\n')
+      guard.dispose()
+    } finally {
+      rmSync(ws, { recursive: true, force: true })
+    }
   })
 
   it('未知工具 fail-closed;未登记会话只读工具放行、写与命令拒绝', async () => {

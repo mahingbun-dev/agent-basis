@@ -6,21 +6,24 @@
  * - page(文本类):保留共读子会话引用 → SessionProvider 切到子会话作用域 →
  *   renderSlot('eterna.reader.page') 渲染完整阅读页(含对话输入条);
  * - overlay(Office/PDF):入口直接进宿主全屏预览,本组件经 shell.overlay 只渲染
- *   悬浮输入条 + 聊天窗,主面板不被选中。
+ *   悬浮输入条 + 聊天窗,主面板不被选中。浮层用 portal 挂到 document.body
+ *   (宿主 shell.overlay 层 z-index 低于右侧栏全屏面板的浮动/停靠层)。
  */
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactElement, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { setActiveReading, useActiveReading } from './state.ts'
+import { Icon } from '@eterna/ui/icons'
+import { useActiveReading } from './state.ts'
 import type { ActiveReading } from './state.ts'
 import type {
   LayoutFace, ReaderSessionStandardProps, RemoteFace, SessionRefFace, SessionsFace, SidebarRightFace,
 } from './client-types.ts'
 import { ReaderDock } from './Dock.tsx'
 import { useReaderChat } from './chat.tsx'
+import { leaveReader, READER_PANEL_ID } from './navigation.ts'
+import { useSpreadsheetSelection } from './spreadsheet-selection.ts'
 
-/** 阅读页在 main 槽的 key(与 READER_PANEL_ID 同值;导出供门禁/测试断言)。 */
-export const READER_PANEL_ID = 'eterna-reader'
+export { READER_PANEL_ID }
 
 /** 客户端服务束(apply 注入)。 */
 export interface ReaderServices {
@@ -66,12 +69,16 @@ function useSessionRef(sessions: SessionsFace | undefined, parent: string | unde
   return reference
 }
 
-/** 空态(没从文件预览进入共读时)。 */
-function ReaderEmpty({ title, hint }: { readonly title: string; readonly hint: string }): ReactElement {
+/** 空态/等待态(带返回会话出口,避免陈旧状态卡死)。 */
+function ReaderNotice(props: { readonly title: string; readonly hint: string; readonly busy?: boolean }): ReactElement {
+  const exit = useCallback((): void => { leaveReader() }, [])
   return (
-    <div className="et-reader-empty" data-eterna-reader-empty>
-      <h1>{title}</h1>
-      <p>{hint}</p>
+    <div className="et-reader-empty" data-eterna-reader-empty aria-busy={props.busy === true ? 'true' : undefined}>
+      <h1>{props.title}</h1>
+      <p>{props.hint}</p>
+      <button type="button" className="et-reader-back" onClick={exit}>
+        <Icon name="chevron-left" size={16} />返回会话
+      </button>
     </div>
   )
 }
@@ -91,28 +98,24 @@ export function ReaderMainPanel(props: ReaderPanelProps): ReactElement {
   const pageActive = active?.mode === 'page' ? active : undefined
   const reference = useSessionRef(services?.sessions, pageActive?.parentSessionId, pageActive?.childSessionId)
 
-  const exit = useCallback((): void => {
-    setActiveReading(undefined)
-    services?.layout.selectPanel(null)
-  }, [services])
+  const exit = useCallback((): void => { leaveReader() }, [])
 
   if (pageActive === undefined) {
-    return <ReaderEmpty title="共读" hint="还没有打开要共读的文件。请在右侧栏打开一个文件,然后点预览头部的「共读」。" />
+    if (active?.mode === 'overlay') {
+      return <ReaderNotice title="共读" hint="当前文件以全屏预览方式共读,请使用浮层输入条;或返回会话退出共读。" />
+    }
+    return <ReaderNotice title="共读" hint="还没有打开要共读的文件。请在右侧栏打开一个文件,然后点预览头部的「共读」。" />
   }
   if (SessionProvider === undefined || renderSlot === undefined) {
-    return <ReaderEmpty title="共读" hint="共读页面暂时不可用(宿主槽位未就绪),请刷新页面后重试。" />
+    return <ReaderNotice title="共读" hint="共读页面暂时不可用(宿主槽位未就绪),请刷新页面后重试。" />
   }
   if (reference === undefined) {
-    return (
-      <section className="et-reader-page" data-eterna-reader-page aria-busy="true">
-        <p className="et-reader-loading" style={{ padding: 'var(--et-space-8) var(--et-gutter)' }}>正在打开共读会话…</p>
-      </section>
-    )
+    return <ReaderNotice title="共读" hint="正在打开共读会话…" busy />
   }
   return (
     <SessionProvider
       session={reference}
-      empty={() => <ReaderEmpty title="共读会话不可用" hint="共读会话可能已被清理。请返回后重新打开文件。" />}
+      empty={() => <ReaderNotice title="共读会话不可用" hint="共读会话可能已被清理。请返回后重新打开文件。" />}
     >
       {renderSlot('eterna.reader.page', { active: pageActive, remote: services?.remote, onExit: exit })}
     </SessionProvider>
@@ -128,17 +131,13 @@ export function ReaderOverlayHost(props: ReaderPanelProps): ReactElement | null 
   const overlayActive = active?.mode === 'overlay' ? active : undefined
   const reference = useSessionRef(services?.sessions, overlayActive?.parentSessionId, overlayActive?.childSessionId)
 
-  const exit = useCallback((): void => {
-    setActiveReading(undefined)
-    services?.sidebarRight.exitFullscreen()
-  }, [services])
+  const exit = useCallback((): void => { leaveReader() }, [])
 
   if (overlayActive === undefined || SessionProvider === undefined || renderSlot === undefined || reference === undefined) {
     return null
   }
   // 挂到 document.body:宿主 shell.overlay 层(z-index 20)低于右侧栏全屏面板的
-  // 浮动/停靠层,留在槽位里会被预览器盖住(2026-12-23 隔离实例实测)。portal 到
-  // body 后按帧级浮层层级(z-index 1000)压在预览之上。
+  // 浮动/停靠层,留在槽位里会被预览器盖住(2026-12-23 隔离实例实测)。
   return createPortal(
     <div className="et-reader-overlay-root" data-eterna-reader-overlay>
       <SessionProvider session={reference} empty={() => null}>
@@ -160,6 +159,7 @@ export function ReaderOverlayBody(props: ReaderOverlayBodyProps): ReactElement {
   const chat = useReaderChat(session, active)
   const [chatOpen, setChatOpen] = useState(false)
   const running = session.useSession?.(s => s.running) ?? false
+  const cellSelection = useSpreadsheetSelection(active.kind === 'excel')
   return (
     <ReaderDock
       active={active}
@@ -170,6 +170,7 @@ export function ReaderOverlayBody(props: ReaderOverlayBodyProps): ReactElement {
       overlay
       onExit={onExit}
       running={running}
+      cellSelection={cellSelection}
     />
   )
 }

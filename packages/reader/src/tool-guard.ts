@@ -28,6 +28,7 @@
 
 import { isOfficeKind, kindOf } from './file-kind.ts'
 import { readerStateOf } from './state.ts'
+import { snapshotBeforeTool } from './backup.ts'
 
 /** 共读允许使用的全局只读工具名(glue 全局注册的知识库只读三件;同 adviser)。 */
 export const READER_ALLOWED_GLOBAL_TOOLS: readonly string[] = [
@@ -154,6 +155,8 @@ export function createReaderToolGuard(ctx: GuardContext): ReaderToolGuard {
       if (!state.modify) {
         return deny('修改开关尚未开启。请告诉用户:现在是只读模式,需要先打开输入条上的「可修改」开关')
       }
+      // 修改前自动备份(失败不阻断工具;备份目录在 <workspace>/.eterna/reader-backups/)。
+      try { await snapshotBeforeTool(state, name, exec.arguments) } catch { /* 备份失败不阻断 */ }
       return next()
     }
     if (shells.has(name)) {
@@ -163,6 +166,7 @@ export function createReaderToolGuard(ctx: GuardContext): ReaderToolGuard {
       if (!isOfficeKind(kindOf(state.filePath))) {
         return deny('只有 Excel / Word / PPT 等 Office 文件才允许运行命令修改;当前文件请直接用写文件或编辑工具')
       }
+      try { await snapshotBeforeTool(state, name, exec.arguments) } catch { /* 备份失败不阻断 */ }
       return next()
     }
     return deny(`共读会话不能使用工具 ${name}`)

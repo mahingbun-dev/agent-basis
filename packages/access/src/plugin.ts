@@ -513,6 +513,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           const raw = ctx.reflect.get('eternaReader', false) as Record<string, unknown> | undefined
           if (raw === undefined) return undefined
           return typeof raw.open === 'function' && typeof raw.status === 'function' && typeof raw.setModify === 'function'
+            && typeof raw.model === 'function' && typeof raw.backups === 'function' && typeof raw.restore === 'function'
             ? raw as unknown as ReaderFace
             : undefined
         },

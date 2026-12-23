@@ -24,6 +24,10 @@ export interface ActiveReading {
   readonly fileName: string
   readonly kind: ReaderFileKind
   readonly modify: boolean
+  /** 打开/跳转时要定位到的行号(聊天里的文件链接如 file.md#L23)。 */
+  readonly targetLine?: number
+  /** 会话工作区根(host open 返回;解析工作区相对链接用)。 */
+  readonly workspaceRoot?: string
 }
 
 const STORAGE_KEY = 'eterna.reader.active'
@@ -46,6 +50,12 @@ function readStored(): ActiveReading | undefined {
       fileName: typeof parsed.fileName === 'string' ? parsed.fileName : parsed.filePath.split('/').pop() ?? parsed.filePath,
       kind: typeof parsed.kind === 'string' ? parsed.kind : 'text',
       modify: parsed.modify === true,
+      ...typeof parsed.targetLine === 'number' && Number.isFinite(parsed.targetLine) && parsed.targetLine > 0
+        ? { targetLine: Math.floor(parsed.targetLine) }
+        : {},
+      ...typeof parsed.workspaceRoot === 'string' && parsed.workspaceRoot !== ''
+        ? { workspaceRoot: parsed.workspaceRoot }
+        : {},
     }
   } catch {
     return undefined

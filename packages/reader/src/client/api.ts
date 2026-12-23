@@ -41,12 +41,16 @@ async function call<T>(path: string, body: unknown): Promise<T> {
 export async function openReader(
   parent: string,
   path: string,
-): Promise<{ readonly sessionId: string; readonly modify: boolean }> {
-  const result = await call<{ sessionId?: string; modify?: boolean }>('/access/api/reader/open', { parent, path })
+): Promise<{ readonly sessionId: string; readonly modify: boolean; readonly workspaceRoot?: string }> {
+  const result = await call<{ sessionId?: string; modify?: boolean; workspaceRoot?: string }>('/access/api/reader/open', { parent, path })
   if (typeof result.sessionId !== 'string' || result.sessionId === '') {
     throw new ReaderApiError(500, '共读会话创建失败')
   }
-  return { sessionId: result.sessionId, modify: result.modify === true }
+  return {
+    sessionId: result.sessionId,
+    modify: result.modify === true,
+    ...typeof result.workspaceRoot === 'string' && result.workspaceRoot !== '' ? { workspaceRoot: result.workspaceRoot } : {},
+  }
 }
 
 /** 读修改开关。 */
@@ -77,4 +81,99 @@ export function describeReaderError(error: unknown): string {
     return error.message
   }
   return error instanceof Error ? error.message : String(error)
+}
+
+
+// ── 模型切换(2026-12-23 增补;同参谋模型面)────────────────────────────────
+
+/** 共读模型选择(与 host 侧 ReaderModelSelection 同形)。 */
+export interface ReaderModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+/** 模型目录的思考档位。 */
+export interface ReaderReasoningEffort {
+  readonly id: string
+  readonly name: string
+}
+
+/** 模型目录的一行模型。 */
+export interface ReaderCatalogModel {
+  readonly id: string
+  readonly name: string
+  readonly reasoning?: {
+    readonly efforts: readonly ReaderReasoningEffort[]
+    readonly defaultEffort?: string
+  }
+}
+
+/** 模型目录的一个供应商。 */
+export interface ReaderCatalogProvider {
+  readonly id: string
+  readonly name?: string
+  readonly models?: readonly ReaderCatalogModel[]
+}
+
+/** 读共读当前模型(未知返回 null)。 */
+export async function readReaderModel(parent: string, child: string): Promise<ReaderModelSelection | null> {
+  const result = await call<{ selection?: ReaderModelSelection | null }>('/access/api/reader/model/read', { parent, child })
+  return result.selection ?? null
+}
+
+/** 切共读模型(只影响共读子会话)。 */
+export async function setReaderModel(
+  parent: string,
+  child: string,
+  selection: ReaderModelSelection,
+): Promise<ReaderModelSelection> {
+  const result = await call<{ selection?: ReaderModelSelection }>('/access/api/reader/model', {
+    parent, child, ...selection,
+  })
+  return result.selection ?? selection
+}
+
+/** 读全局模型目录(宿主 typert 端点;与主会话模型菜单同一份数据)。 */
+export async function fetchReaderModelCatalog(): Promise<readonly ReaderCatalogProvider[]> {
+  const body = JSON.stringify({
+    type: 'client-request',
+    rpcId: globalThis.crypto.randomUUID(),
+    method: 'modelCatalog',
+    payload: { args: {} },
+  })
+  const response = await fetch('/api/session/modelCatalog', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' }, body,
+  })
+  const parsed = await response.json().catch(() => null) as {
+    result?: { ok?: boolean; value?: { groups?: readonly ReaderCatalogProvider[] }; error?: { message?: string } }
+  } | null
+  if (parsed?.result?.ok !== true) {
+    throw new ReaderApiError(response.status, parsed?.result?.error?.message ?? '模型目录不可用')
+  }
+  return parsed.result.value?.groups ?? []
+}
+
+// ── 自动备份与撤销(2026-12-23 增补)─────────────────────────────────────────
+
+/** 一份自动备份。 */
+export interface ReaderBackupInfo {
+  readonly id: string
+  readonly fileName: string
+  readonly createdAt: number
+  readonly bytes: number
+  readonly reason: string
+}
+
+/** 列出共读会话的自动备份(按时间倒序)。 */
+export async function listReaderBackups(parent: string, child: string): Promise<readonly ReaderBackupInfo[]> {
+  const result = await call<{ backups?: readonly ReaderBackupInfo[] }>('/access/api/reader/backups', { parent, child })
+  return result.backups ?? []
+}
+
+/** 恢复某份自动备份到原文件。 */
+export async function restoreReaderBackup(parent: string, child: string, backupId: string): Promise<{ fileName: string }> {
+  const result = await call<{ fileName?: string }>('/access/api/reader/restore', { parent, child, backupId })
+  return { fileName: typeof result.fileName === 'string' ? result.fileName : '' }
 }

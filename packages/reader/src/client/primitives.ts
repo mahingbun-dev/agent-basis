@@ -18,6 +18,10 @@ export interface HostMarkdownProps {
     readonly footnotes: string
   }
   readonly variant?: 'body' | 'compact'
+  /** 本地图片路径解析器(上游 MarkdownText 的 pathImages 面)。 */
+  readonly pathImages?: {
+    resolve(value: string): string | undefined
+  } | undefined
 }
 
 declare const require: ((id: string) => unknown) | undefined

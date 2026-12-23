@@ -65,12 +65,28 @@ export interface WorkspaceFileTextFace {
   readonly text: string
   readonly lines: number
   readonly eof: boolean
+  /** 文件新鲜度令牌(上游 WorkspaceFileText 继承 WorkspaceFileStat.version)。 */
+  readonly version?: string
 }
 
 /** Remote 结果(判别联合)。 */
 export type RemoteResultFace<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: unknown }
+
+/** 文件元数据(workspaceFiles.stat 的返回子集)。 */
+export interface WorkspaceFileStatFace {
+  readonly absolutePath: string
+  readonly version: string
+  readonly bytes?: number
+}
+
+/** 文件字节窗口(workspaceFiles.readBytes 的返回子集)。 */
+export interface WorkspaceFileBytesFace {
+  readonly offset: number
+  readonly data: Uint8Array
+  readonly eof: boolean
+}
 
 /** workspaceFiles Remote 消费面。 */
 export interface WorkspaceFilesFace {
@@ -80,6 +96,13 @@ export interface WorkspaceFilesFace {
     range: { readonly offset?: number; readonly limit?: number },
     signal?: AbortSignal,
   ): Promise<RemoteResultFace<WorkspaceFileTextFace>>
+  stat?(sessionId: string, path: string, signal?: AbortSignal): Promise<RemoteResultFace<WorkspaceFileStatFace>>
+  readBytes?(
+    sessionId: string,
+    path: string,
+    range: { readonly offset?: number; readonly limit?: number },
+    signal?: AbortSignal,
+  ): Promise<RemoteResultFace<WorkspaceFileBytesFace>>
 }
 
 /** `ctx.remote` 消费面。 */
