@@ -249,6 +249,12 @@ const CSS = `
 @media (max-width: 640px) {
   .et-reader-lock .et-reader-lock-lbl { display: none; }
 }
+@media (pointer: coarse) {
+  .et-reader-entry { height: 36px; }
+  .et-reader-chip { height: 36px; }
+  .et-reader-chip button { width: 32px; height: 32px; }
+  .et-reader-pill button, .et-reader-suggest, .et-reader-menu button { min-height: 40px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .et-reader-page *, .et-reader-dock *, .et-reader-overlay-root * { transition-duration: 120ms !important; animation-duration: 120ms !important; }
 }
