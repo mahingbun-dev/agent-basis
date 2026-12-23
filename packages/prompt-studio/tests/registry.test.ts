@@ -220,11 +220,11 @@ describe('T1.3 ②条目模型完整性(每条 {id,层,来源,定位,当前值,�
   })
 
   it('存量规模与分布:preset×9 / 领域×4 / 运行时×7 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;WP0.1 删除 legacy 包后移除 v1 线两条运行时条目);patch 值型×15 / 运行时注入型×7', () => {
-    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(22)
+    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(23)
     const byLayer = countBy(PROMPT_REGISTRY_ENTRIES, e => LAYER_LABELS[e.layer])
-    expect(byLayer).toEqual({ 'preset 层': 9, '领域层': 4, '运行时层': 7, '元提示词层': 2 })
+    expect(byLayer).toEqual({ 'preset 层': 10, '领域层': 4, '运行时层': 7, '元提示词层': 2 })
     const byKind = countBy(PROMPT_REGISTRY_ENTRIES, e => ENTRY_KIND_LABELS[e.kind])
-    expect(byKind).toEqual({ 'patch 值型': 15, '运行时注入型': 7 })
+    expect(byKind).toEqual({ 'patch 值型': 16, '运行时注入型': 7 })
   })
 
   it('每型至少 1 条被真文件钉住:全部条目锚点对真文件核对通过(分型不缺判据)', () => {

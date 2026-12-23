@@ -4,7 +4,7 @@
 
 ## 前端与产品形态铁律（2026-11-10 起，用户强制要求；2026-11-19 升 v4）
 
-**产品内功能一律做成 dsh 原生扩展点插件，禁止自建独立页面入口**（登录门禁页 /login 是唯一例外）：
+**产品内功能一律做成 dsh 原生扩展点插件，禁止自建独立页面入口**（仅两处例外：① 登录门禁页 `/login`；② 共读功能的独立阅读页 `eterna-reader`——它只以宿主 `main` keyed 全局页存在、不新增任何 HTTP 页面路由、只能从文件预览头部的「共读」按钮进入，见 `packages/reader`）：
 
 1. **设置类功能 = 设置弹窗分区**：注册 `settings.section` slot（`packages/access/src/client/index.tsx` 为参考实现——账号/用户管理/插件启停三分区）。上游设计宣言：adding a setting never means editing the shell（dsh-client-ui-settings contract/slots.d.ts）。
 2. **UI 渲染统一走 `@eterna/ui` 设计令牌 `--et-*`**（v4「温润如玉」）：应用内插件面经 DSH 桥接层（`--dsw-alias-*`）跟随产品深浅主题；独立页用 v4 令牌块。禁止字面色值（仅 `packages/ui/src/tokens.ts`、品牌插画/图标资产、扩展设置页令牌块豁免）。**圆角只允许阶梯值**（8/12/16/22/28/36/pill），且嵌套必须满足同心弧（子 = 父 − 内距）。**正文禁止 `font-weight:500`**（只用 400/500/600 三档，500 仅强调）。图标统一走 `@eterna/ui/icons`（React）或 `@eterna/ui/icon-data`（服务端字符串），禁止上游图标、一次性手写 SVG 与 emoji 功能图标。参考 `packages/access/src/client/styles.ts`、`docs/design/design-tokens.md` 与 `docs/design/iconography.md`。

@@ -144,4 +144,9 @@ export const PLUGIN_META: Readonly<Record<string, PluginMeta>> = {
     desc: '文生图与视频生成双预设、多模态模型目录（「图片生成」/「视频生成」标签）与按需委派能力。',
     Artwork: artworkFor('media'),
   },
+  'eterna-reader': {
+    title: '共读',
+    desc: '文件预览头部「共读」入口：独立阅读页与悬浮输入条/聊天窗，选中文字加入上下文；修改开关开启后 AI 可改写文档。',
+    Artwork: artworkFor('knowledge'),
+  },
 }

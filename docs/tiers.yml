@@ -24,6 +24,8 @@
 # packages/domain-expert 已落地,入 tier1 参与 TIER001 扫描。
 # imagegen 登记(2026-11-30):多模态生成插件(文生图/视频生成双预设 + opendesign-media
 # 适配器 + 设置分区),packages/imagegen 已落地,入 tier1 参与 TIER001 扫描。
+# reader 登记(2026-12-23):共读(AI 辅助阅读与协同编写)双面插件,packages/reader
+# 已落地,入 tier1 参与 TIER001 扫描。
 # cache-guard 冻结(D8/WP2.11,2026-12-16):保留源码不删包/不清 lockfile,继续登记 tier1
 # (包仍存在,TIER001 照常扫描);未挂载/无运行时消费方,不纳入升级门禁,详见
 # packages/cache-guard/README.md 与 docs/design/64 §8 WP2.11。
@@ -54,6 +56,7 @@ tier1:
   - panel
   - presence
   - prompt-studio
+  - reader
   - session-eval
   - toolkit
   - ui

@@ -388,6 +388,28 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
       note: '文件真值 + !!js 读取:改 persona-video.md 后新会话立即用新文;进行中会话沿用开启时快照。',
     },
   },
+  // ── preset 层:共读预设的人格(reader,2026-12-23)──────────────────────────
+  {
+    id: 'preset.reader.persona',
+    layer: 'preset',
+    kind: 'patch-value',
+    source: '@deepseek-ai/dsh-persona',
+    // 整文件值(同 preset.domain-expert-builder.persona 先例):persona 文本只在
+    // packages/reader/persona.md 维护,四个 profile patch 用 !!js 读取;不带 yaml 定位。
+    anchors: [
+      { file: 'packages/reader/persona.md', line: 1, contains: '你是 EternaAgent 的「共读」助手' },
+      { file: WEB_PATCH, line: 1128, contains: "resolve('@eterna/reader/package.json')" },
+    ],
+    note: '共读预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/reader/package.json 同目录 persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
+    description: '「Eterna 共读」预设的人格前缀:陪用户阅读当前文件、解释讨论;修改开关默认关闭时只读、明确要求且开关开启才改动、Office 文件用 Python 脚本改写、只操作工作区内相关文件。只影响共读子会话。',
+    risks: [UPGRADE_OVERWRITE_RISK, '人格是行为约束:改写若删掉「开关关闭时不要尝试写入/编辑/执行命令」「只操作工作区内相关文件」两条,共读可能在只读态尝试写盘或越界操作。'],
+    redLine: 'exempt',
+    maxBytes: MAX_PERSONA_BYTES,
+    effect: {
+      radius: 'immediate-new-session',
+      note: '文件真值 + !!js 读取:改 persona.md 后新开的共读子会话立即用新文;已开的共读子会话沿用开启时快照。',
+    },
+  },
   // ── 领域层:两 pack 的 system-prompt.personaPrefix(>- 块标量)+ persona.md 全文 ──
   {
     id: 'domain.event-planning.persona-prefix',
@@ -748,6 +770,14 @@ export const PROMPT_TEMPLATE_REGISTRATIONS: readonly PromptTemplateRegistration[
   {
     yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['preset-video-gen', 'persona'], configKey: 'prefix' },
     note: 'super 模板 preset-video-gen persona prefix = base 模板同键同文镜像(真值条目 preset.video-gen.persona,registry yaml 锚定 packages/imagegen/persona-video.md);super 侧不立双条目',
+  },
+  {
+    yaml: { file: WEB_PATCH, rowId: 'directory-picker', pluginPath: ['eterna-reader-preset', 'persona'], configKey: 'prefix' },
+    note: 'base 模板 eterna-reader-preset persona prefix = 整文件条目 preset.reader.persona 的 !!js 读取点;insert 块内行的扫描归属=前一个顶层行(directory-picker),真值仍以 packages/reader/persona.md 为准',
+  },
+  {
+    yaml: { file: SUPER_PATCH, rowId: 'directory-picker', pluginPath: ['eterna-reader-preset', 'persona'], configKey: 'prefix' },
+    note: 'super 模板 eterna-reader-preset persona prefix = base 模板同键同文镜像(真值条目 preset.reader.persona,registry yaml 锚定 packages/reader/persona.md);super 侧不立双条目',
   },
   {
     yaml: { file: ACP_PATCH, rowId: 'system-prompt', configKey: 'personaPrefix' },

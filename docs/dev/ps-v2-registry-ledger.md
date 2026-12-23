@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(22 条:preset 层 9 / 领域层 4 / 运行时层 7 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目)
+## 对账清单(23 条:preset 层 10 / 领域层 4 / 运行时层 7 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目;2026-12-23 增 preset.reader.persona(共读预设人格))
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -45,6 +45,7 @@
 | preset.domain-expert-builder.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:852 packages/domain-expert/persona.md:1 | exempt | immediate-new-session |
 | preset.image-gen.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:930 packages/imagegen/persona-image.md:1 | exempt | immediate-new-session |
 | preset.video-gen.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:947 packages/imagegen/persona-video.md:1 | exempt | immediate-new-session |
+| preset.reader.persona | preset 层 | patch 值型 | @deepseek-ai/dsh-persona | docker/profile/cordis.patch.yml.template:1128 packages/reader/persona.md:1 | exempt | immediate-new-session |
 | domain.event-planning.persona-prefix | 领域层 | patch 值型 | @event/pack | packs/event-planning/cordis.patch.yml:12-17 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.event-planning.persona-md | 领域层 | patch 值型 | @event/pack | packs/event-planning/persona.md:1-31 | required(eterna.red-lines.standard) | not-composed-anywhere |
 | domain.industrial-analysis.persona-prefix | 领域层 | patch 值型 | @industrial-analysis/pack | packs/industrial-analysis/cordis.patch.yml:12-19 | required(eterna.red-lines.industrial-analysis) | not-composed-anywhere |
@@ -158,8 +159,9 @@
 
 - **required(6 条)**:全部 persona 类条目(两预设 persona、两包 personaPrefix
   与 persona.md)——写链路必检红线锚点,防「编辑把 safety rails 删掉」。
-- **exempt(16 条)**:preset 层非 persona 类 7 条(plan-mode.section×2、agent-instructions×2、
+- **exempt(17 条)**:preset 层非 persona 类 7 条(plan-mode.section×2、agent-instructions×2、
   preset.domain-expert-builder.persona、preset.image-gen.persona、preset.video-gen.persona)、
+  共读预设人格 preset.reader.persona、
   运行时层 7 条(memory index-section / memory.search-prefix / glue 装载点 /
   tasks active-tickets / adviser.discipline / presence.discipline / board.discipline)、
   元提示词×2——非 persona

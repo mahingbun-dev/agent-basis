@@ -31,9 +31,9 @@ import type { Context } from '@deepseek-ai/cordis'
 // 下方 companion 身份注入钩子的监听签名依赖该声明文件进入本包 tsc 程序。
 import type {} from '@deepseek-ai/dsh-tools'
 import {
-  ADVISER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
-  handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
-  type AccessDeps, type AdviserFace, type SessionEvalFace, type TasksSettingsFace,
+  ADVISER_ROUTE_PREFIX, READER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
+  handleReaderRequest, handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
+  type AccessDeps, type AdviserFace, type ReaderFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
 import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
 import { handleBoardRequest, BOARD_ROUTE_PREFIX, type BoardFace } from './board-routes.ts'
@@ -220,17 +220,19 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
       // 参谋面与评测面是异步路由面(服务面 Promise),走独立入口;其余全部同步。
       const reply = pathname.startsWith(ADVISER_ROUTE_PREFIX)
         ? await handleAdviserRequest(deps, request)
-        : pathname.startsWith(PRESENCE_ROUTE_PREFIX)
-          ? await handlePresenceRequest(deps, request)
-          : pathname.startsWith(BOARD_ROUTE_PREFIX)
-            ? handleBoardRequest(deps, request)
-            : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
-              ? await handleSessionEvalRequest(deps, request)
-              : pathname === TENANT_PLUGIN_HTTP_ROUTE
-                ? await handleTenantPluginHttpRequest(deps, request)
-                : pathname.startsWith(MODEL_POLICY_ROUTE_PREFIX)
-                  ? await handleModelPolicyRequest(deps, request)
-                  : handleAccessRequest(deps, request)
+        : pathname.startsWith(READER_ROUTE_PREFIX)
+          ? await handleReaderRequest(deps, request)
+          : pathname.startsWith(PRESENCE_ROUTE_PREFIX)
+            ? await handlePresenceRequest(deps, request)
+            : pathname.startsWith(BOARD_ROUTE_PREFIX)
+              ? handleBoardRequest(deps, request)
+              : pathname.startsWith(SESSION_EVAL_ROUTE_PREFIX)
+                ? await handleSessionEvalRequest(deps, request)
+                : pathname === TENANT_PLUGIN_HTTP_ROUTE
+                  ? await handleTenantPluginHttpRequest(deps, request)
+                  : pathname.startsWith(MODEL_POLICY_ROUTE_PREFIX)
+                    ? await handleModelPolicyRequest(deps, request)
+                    : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
@@ -502,6 +504,17 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           if (raw === undefined) return undefined
           return typeof raw.list === 'function' && typeof raw.create === 'function' && typeof raw.deliver === 'function'
             ? raw as unknown as AdviserFace
+            : undefined
+        },
+        // 共读服务面(2026-12-23 共读):反射键 'eternaReader' 现读(@eterna/reader 的
+        // mountReader provide 的 ReaderService;插件未装载 → 端点 503)。三键齐备才算
+        // 就绪(结构校验 fail-closed;access 不 import reader)。
+        reader: (): ReaderFace | undefined => {
+          const raw = ctx.reflect.get('eternaReader', false) as Record<string, unknown> | undefined
+          if (raw === undefined) return undefined
+          return typeof raw.open === 'function' && typeof raw.status === 'function' && typeof raw.setModify === 'function'
+            && typeof raw.model === 'function' && typeof raw.backups === 'function' && typeof raw.restore === 'function'
+            ? raw as unknown as ReaderFace
             : undefined
         },
         // 实时评测服务面(2026-11-25,56 号 P0):反射键 'eternaSessionEval' 现读
