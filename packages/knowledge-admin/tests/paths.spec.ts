@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import {
   GLOBAL_ACCOUNT, accountIsOpen, isValidAccountName, knowledgeAdminHome, listAccountNames,
   resolveAccountPath, resolveGlobalPath, resolveTenantRoot,
@@ -165,6 +166,37 @@ describe('服务面越权 sanitize(端到端)', () => {
       if (global.ok) expect(global.value.items).toEqual([])
     } finally {
       service.dispose()
+      rig.cleanup()
+    }
+  })
+
+  it('listAccounts:管理员只列 access 台账里的真实账号(遗留目录不算账号)', async () => {
+    const rig = createRig()
+    try {
+      // access users.db 只注册 bob;bob 与 stray 都有目录(遗留/测试目录不得进切换器)
+      mkdirSync(join(rig.tenantRoot, 'bob', 'knowledge.wiki'), { recursive: true })
+      mkdirSync(join(rig.tenantRoot, 'stray', 'knowledge.wiki'), { recursive: true })
+      const accessPath = join(rig.root, 'access', 'users.db')
+      mkdirSync(join(rig.root, 'access'), { recursive: true })
+      const db = new DatabaseSync(accessPath)
+      try {
+        db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY, account TEXT NOT NULL, role TEXT NOT NULL)')
+        db.prepare('INSERT INTO users (id, account, role) VALUES (?, ?, ?)').run(2, 'bob', 'user')
+      } finally {
+        db.close()
+      }
+      const service = new KnowledgeAdminService(rig.deps())
+      try {
+        const all = await service.listAccounts(adminCaller(), {})
+        expect(all.ok).toBe(true)
+        if (all.ok) {
+          expect(all.value.accounts.map(a => a.account)).toEqual([GLOBAL_ACCOUNT, 'bob'])
+          expect(all.value.accounts[0]?.global).toBe(true)
+        }
+      } finally {
+        service.dispose()
+      }
+    } finally {
       rig.cleanup()
     }
   })

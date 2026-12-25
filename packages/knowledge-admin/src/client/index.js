@@ -1133,6 +1133,10 @@ window.__ModuleLoader__.load({
         accounts: [],
         /** 管理员才看到切换器(`*` 只出现在管理员清单里)。 */
         admin: false,
+        /** 用户是否主动选过账号(主动选过就不再按面板默认自动切换)。 */
+        accountPicked: false,
+        /** 文档库进入时是否自动切到了本人账号(离开文档库时据此恢复全局库)。 */
+        docLibAuto: false,
         loading: true,
         error: null,
         tab: 'docs',
@@ -1199,7 +1203,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'connection'],
+      inject: ['slots', 'locale', 'connection', 'layout'],
       apply: function (ctx) {
         var disposers = [];
         var disposeStyles = injectStyles(document);
@@ -1390,20 +1394,51 @@ window.__ModuleLoader__.load({
           });
         };
 
+        /** 读取宿主 layout 面(可选;缺席时按非文档库面板处理)。 */
+        var layoutBridge = function () {
+          try {
+            if (typeof ctx.get === 'function') {
+              var viaGet = ctx.get('layout');
+              if (viaGet !== undefined && viaGet !== null) return viaGet;
+            }
+          } catch (error) {
+            // 落到 ctx.layout 直读
+          }
+          try {
+            return ctx.layout;
+          } catch (error) {
+            return undefined;
+          }
+        };
+        var activePanelId = function () {
+          var layout = layoutBridge();
+          if (layout === undefined || layout === null || layout.panelInfo === undefined || layout.panelInfo === null) return null;
+          try {
+            var info = layout.panelInfo.getSnapshot();
+            return info !== null && info !== undefined && typeof info.activePanelId === 'string' ? info.activePanelId : null;
+          } catch (error) {
+            return null;
+          }
+        };
+
         var loadAccounts = function () {
           return call(ctx.connection.rpc, 'listAccounts', {}).then(function (result) {
             if (!settle(result)) { set({ auth: 'anonymous', loading: false }); return; }
             var accounts = (result.value && result.value.accounts) || [];
-            // 当前账号:管理员默认全局库(`*`,融合口径:知识底座的管理视角),普通账号恒本人。
+            // 当前账号:管理员在知识库面板默认全局库(`*`),在文档库面板默认当前登录账号
+            // (文档库没有全局库,`*` 只会显示"请选择账号");普通账号恒本人。
             // 绝不从"可管理账号列表"里猜管理员本人账号(生产实证:登录 Mr.Ma 显示成 cherry)。
             var selfInfo = accounts.filter(function (info) { return info.self === true; })[0] || accounts[0];
             var admin = accounts.some(function (info) { return info.account === '*' && info.global === true; });
+            var inDocLib = activePanelId() === DOC_LIBRARY_PANEL_KEY;
+            var docLibAuto = admin && inDocLib && selfInfo !== undefined && selfInfo.account !== '';
             set({
               auth: 'authenticated',
               accounts: accounts,
               admin: admin,
               selfAccount: selfInfo ? selfInfo.account : '',
-              account: admin ? '*' : (selfInfo ? selfInfo.account : ''),
+              account: admin ? ((inDocLib && selfInfo) ? selfInfo.account : '*') : (selfInfo ? selfInfo.account : ''),
+              docLibAuto: docLibAuto,
             });
             loadOverview();
             loadRawDocs();
@@ -1441,7 +1476,7 @@ window.__ModuleLoader__.load({
         };
 
         /** 切换目标账号:清掉当前 tab 的旧数据,按新账号重载。 */
-        var selectAccount = function (account) {
+        var switchAccount = function (account) {
           if (account === current().account) return;
           set({
             account: account,
@@ -1489,7 +1524,10 @@ window.__ModuleLoader__.load({
 
         var ui = {
           refresh: refresh,
-          selectAccount: selectAccount,
+          selectAccount: function (account) {
+            set({ accountPicked: true, docLibAuto: false });
+            switchAccount(account);
+          },
           setTab: function (tab) {
             set({ tab: tab, confirmRemove: null });
             if (tab === 'proposals') listProposals();
@@ -1712,6 +1750,34 @@ window.__ModuleLoader__.load({
 
         // 身份探测:listAccounts 非 admin 只返回本人账号 —— 缺席/未登录即匿名。
         loadAccounts();
+
+        // 进入文档库时,若管理员尚未主动选过账号且当前仍是全局库(`*`),自动切到当前登录账号。
+        (function () {
+          var layout = layoutBridge();
+          if (layout === undefined || layout === null || layout.panelInfo === undefined || layout.panelInfo === null) return;
+          if (typeof layout.panelInfo.subscribe !== 'function') return;
+          var syncDocLibAccount = function () {
+            var state = current();
+            if (state.auth !== 'authenticated' || state.admin !== true) return;
+            if (activePanelId() === DOC_LIBRARY_PANEL_KEY) {
+              // 进入文档库:管理员默认看当前登录账号(文档库没有全局库),除非已主动选过账号。
+              if (state.accountPicked === true) return;
+              if (state.account === '*' && state.selfAccount !== '') {
+                set({ docLibAuto: true });
+                switchAccount(state.selfAccount);
+              }
+              return;
+            }
+            // 离开文档库:若之前是自动切的、且仍停在本人账号,则恢复知识库的全局库默认视角。
+            if (state.docLibAuto === true && state.accountPicked !== true && state.account === state.selfAccount) {
+              set({ docLibAuto: false });
+              switchAccount('*');
+            }
+          };
+          var disposePanel = layout.panelInfo.subscribe(syncDocLibAccount);
+          if (typeof disposePanel === 'function') disposers.push(disposePanel);
+          syncDocLibAccount();
+        })();
 
         ctx.slots.inject('sidebar.panellist', function () {
           return ctx.slots.register({

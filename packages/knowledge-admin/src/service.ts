@@ -270,8 +270,12 @@ export class KnowledgeAdminService {
   // ── listAccounts ─────────────────────────────────────────────────────────────
 
   listAccounts(caller: KnowledgeAdminCaller, args: ListAccountsArgs): Promise<KnowledgeResult<ListAccountsValue>> {
+    // 管理员可切换账号 = access 台账里真实注册的账号(users.db 只读查询);
+    // 绝不用 tenantRoot 下的目录枚举:测试/遗留目录会被当成「账号」出现在切换器里。
+    // users.db 缺席(本地 TUI/单用户)或查询失败时退回目录枚举(与旧行为一致)。
+    const registered = this.#access.listAccounts()
     const names = caller.admin && args.includeAll !== false
-      ? [GLOBAL_ACCOUNT, ...listAccountNames(this.#paths)]
+      ? [GLOBAL_ACCOUNT, ...(registered ?? listAccountNames(this.#paths))]
       : [caller.account]
     const accounts = names.map(name => this.#accountInfo(caller, name))
     return Promise.resolve(ok({ accounts }))
