@@ -260,6 +260,27 @@ it('缺省 SourceScope 真实现(三断点③):webchat 主会话 listened,余一
   runtime.dispose()
 })
 
+it('eternaAccounts 在场但未配置 multiAccount 端口:保持已装配的单账号形态,不建 default 伪账号目录', async () => {
+  openRealm('Mr.Ma')
+  const ctx = new Context()
+  ctx.reflect.provide('eternaAccounts', {
+    list: () => [{ realm: 'Mr.Ma', ownerId: 1, workspaceRoot: join(root, 'Mr.Ma') }],
+    ofSession: () => undefined,
+  })
+  const plugin = defineTasksPlugin({ tenantRoot: root, passIntervalMs: 3_600_000 })
+  const dispose = plugin.apply(ctx, { realm: 'Mr.Ma' })
+  try {
+    // 等子 fiber 回调跑完(服务在场会触发 armMultiAccountSwitch 回调)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const tasks = ctx.tasks as TasksWorld
+    expect(tasks.realm).toBe('Mr.Ma')
+    expect(tasks.stats().realm).toBe('Mr.Ma')
+    expect(existsSync(join(root, 'default', '.eterna', 'tasks.sqlite3'))).toBe(false)
+  } finally {
+    dispose()
+  }
+})
+
 it('插件形态:apply(ctx) 以 TASKS_SERVICE_ID provide ctx.tasks 服务,disposer 先撤服务再逆序关停', () => {
   openRealm()
   const ctx = new Context()

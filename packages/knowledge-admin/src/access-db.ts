@@ -26,6 +26,8 @@ export interface AccessDirectory {
   sessionOwner(sessionId: string): number | undefined
   userById(id: number): AccessUser | undefined
   accountOfUser(userId: number): string | undefined
+  /** 台账里全部已注册账号名(按字母序);users.db 缺席/损坏 → undefined(调用方按不可枚举处理)。 */
+  listAccounts(): readonly string[] | undefined
 }
 
 /** users.db 缺省位置(`$DSH_HOME/access/users.db`;与 access 插件落盘位置同源)。 */
@@ -61,11 +63,21 @@ export function createAccessDirectory(dbPath: string): AccessDirectory {
       | undefined
     return row === undefined ? undefined : { account: row.account, role: row.role }
   }
+  const listAccounts = (): readonly string[] | undefined => {
+    const rows = query(db => db.prepare('SELECT account FROM users ORDER BY account').all()) as
+      | ReadonlyArray<{ account?: unknown }>
+      | undefined
+    if (rows === undefined) return undefined
+    return rows
+      .map(row => (typeof row.account === 'string' ? row.account : ''))
+      .filter((account): account is string => account.length > 0)
+  }
   return {
     dbPath,
     available: existsSync(dbPath),
     sessionOwner,
     userById,
     accountOfUser: (userId: number): string | undefined => userById(userId)?.account,
+    listAccounts,
   }
 }

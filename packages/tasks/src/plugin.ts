@@ -1315,6 +1315,14 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // 子 fiber:服务就绪才回调(access 缺席的部署永不回调 = 保持单账号,零副作用)。
         inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
           if (stopped) return
+          // 未显式配置 multiAccount 端口时**不切换**:defineMultiAccountTasksPlugin 会回落
+          // 单账号 createTasks(缺 derived sessionHost 与 rowConfig 的 realm),既把已装配好的
+          // 单账号 runtime 拆掉,又落到缺省 realm `default` 在 tenantRoot 下建出伪账号目录
+          // `workspaces/default/`(2026-12-24 生产数据排查实证)。保持已 boot 的单账号形态。
+          if ((config as { readonly multiAccount?: unknown }).multiAccount === undefined) {
+            loggerFor(ctx)?.info?.('[tasks] eternaAccounts 就绪但未配置 multiAccount 端口,保持单账号形态')
+            return
+          }
           const directory = accountDirectoryFromContext(inner)
           if (directory === undefined) return
           // 先撤单账号装配(上游 ctx 服务与工具/section 全部反注册),再装多账号。
@@ -1322,7 +1330,7 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
           disposeTasks?.()
           disposeTasks = undefined
           const multi = defineMultiAccountTasksPlugin(config)
-          disposeTasks = multi.apply(ctx, config)
+          disposeTasks = multi.apply(ctx, rowConfig)
           loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
         })
       }
@@ -1343,11 +1351,11 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         //
         // 显式 config.sessionHost(测试/自定义装配)不参与多账号:账号隔离依赖宿主真实会话面,
         // 假会话面下按账号建 runtime 只会造出无法回收的空实例。
-        if (config.sessionHost === undefined) {
+        if (config.sessionHost === undefined && (config as { readonly multiAccount?: unknown }).multiAccount !== undefined) {
           const directory = accountDirectoryFromContext(ctx)
           if (directory !== undefined) {
             const multi = defineMultiAccountTasksPlugin(config)
-            disposeTasks = multi.apply(ctx, config)
+            disposeTasks = multi.apply(ctx, rowConfig)
             return
           }
           // 服务尚未就绪:先按单账号装配保证 boot 即刻可用;服务到位后由子 fiber 切多账号。

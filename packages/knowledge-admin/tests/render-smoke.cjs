@@ -90,6 +90,17 @@ const ctx = {
     },
   },
   effect(fn) { fn(); return () => {} },
+  layout: (function () {
+    let panel = { activePanelId: null }
+    const listeners = new Set()
+    return {
+      panelInfo: {
+        getSnapshot() { return panel },
+        subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      selectPanel(id) { panel = { activePanelId: id }; listeners.forEach((listener) => listener()) },
+    }
+  })(),
 }
 const styleNode = { setAttribute() {}, remove() {}, textContent: '' }
 const document = {
@@ -139,6 +150,15 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
 ;(async () => {
   await tick() // 初次 loadAccounts → overview → listDocs 链
+  // 知识库面板(非文档库)管理员默认仍是全局库;进入文档库自动切到当前登录账号。
+  if (S().account !== '*') throw new Error('管理员在知识库面板应默认全局库,实际=' + S().account)
+  ctx.layout.selectPanel('eterna-doc-library'); await tick()
+  if (S().account !== 'alice') throw new Error('进入文档库后应默认当前登录账号 alice,实际=' + S().account)
+  if (!rpcCalls.some((c) => c.endpoint === 'knowledgeAdmin/listRawDocs' && c.payload.args.account === 'alice')) {
+    throw new Error('进入文档库后未按当前账号请求 listRawDocs')
+  }
+  ctx.layout.selectPanel(null); await tick()
+  if (S().account !== '*') throw new Error('离开文档库后应恢复全局库默认,实际=' + S().account)
 
   // 驱动全部 ui 动作(每个动作至少触发一次端点;方法集合必须恰好 20 个)
   ui.refresh()
