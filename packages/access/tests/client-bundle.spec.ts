@@ -23,6 +23,7 @@ import {
   ROLE_ATTRIBUTE,
   WRITE_CONTROL_SELECTORS,
 } from '../src/client/plugin-page-guard.ts'
+import type { FileMenus } from '../src/client/file-actions.tsx'
 
 const bundlePath = join(import.meta.dirname, '..', 'lib', 'client.js')
 const nodeRequire = createRequire(import.meta.url)
@@ -123,6 +124,7 @@ function fakeDocument(): FakeDocument {
 interface RegisteredSlot {
   slot: string
   options: Record<string, unknown>
+  component: unknown
 }
 
 interface Harness {
@@ -174,23 +176,28 @@ async function loadBundle(role: string | undefined): Promise<Harness> {
 
   const slots: RegisteredSlot[] = []
   const injected: string[][] = []
+  const fileMenus: FileMenus = {
+    register: () => () => undefined,
+    notify: () => undefined,
+  }
+  const fakeSlots = {
+    // inject 的 contribute 回调由壳在席位声明出现时调用;冒烟立即触发以断言注册面。
+    inject: (_slot: string, contribute: () => unknown) => { contribute(); return () => undefined },
+    register: (options: Record<string, unknown>, component: unknown) => {
+      slots.push({ slot: options.name as string, options, component })
+      return () => undefined
+    },
+    entries: () => [],
+  }
   const fakeCtx = {
     // 客户端 UI 宿主用惰性 inject 等 loader/modules(不进静态 inject 表)。
     inject: (services: string[], callback: (inner: unknown) => unknown) => {
       injected.push([...services])
       // 浏览器壳就绪时回调会带 loader/modules;冒烟按服务缺席跑(降级分支)。
-      callback({})
+      callback({ contextMenus: fileMenus, slots: fakeSlots })
       return () => undefined
     },
-    slots: {
-      // inject 的 contribute 回调由壳在席位声明出现时调用;冒烟立即触发以断言注册面。
-      inject: (_slot: string, contribute: () => unknown) => { contribute(); return () => undefined },
-      register: (options: Record<string, unknown>) => {
-        slots.push({ slot: options.name as string, options })
-        return () => undefined
-      },
-      entries: () => [],
-    },
+    slots: fakeSlots,
     locale: {
       register: () => () => undefined,
       bind: () => (key: string) => key,
@@ -222,6 +229,39 @@ describe('模块装载冒烟(vm)', () => {
     const harness = await loadBundle('user')
     expect(typeof harness.exports.apply).toBe('function')
     expect(harness.exports.inject).toEqual(['slots', 'locale', 'theme', 'layout', 'uiWorkspace', 'sessions', 'configForms'])
+    harness.dispose()
+  })
+
+  it('文件动作槽位把非空 sessionId 注入 FileActions，组件可渲染', async () => {
+    const harness = await loadBundle('user')
+    const entry = harness.slots.find(item => item.slot === 'sidebar.right.tab.files.actions')
+    expect(entry?.options.id).toBe('eterna-workspace-files')
+    expect(entry?.options.order).toBe(10)
+    const inject = entry?.options.inject as ((sessionId: string) => { menus: FileMenus; sessionId: string }) | undefined
+    const render = entry?.component
+    if (!inject || typeof render !== 'function') throw new Error('文件动作槽位未注册 inject 或组件')
+
+    const sessionId = 'session-standard-prop'
+    const injected = inject(sessionId)
+    expect(injected.sessionId).toBe(sessionId)
+    expect(typeof injected.menus.register).toBe('function')
+    expect(typeof injected.menus.notify).toBe('function')
+
+    const element = (render as (props: Record<string, unknown>) => { props?: Record<string, unknown> } | null)({
+      ...injected,
+      absolutePath: '/workspace/task',
+    })
+    expect(element).not.toBeNull()
+    expect(element?.props).toEqual(expect.objectContaining({
+      sessionId,
+      absolutePath: '/workspace/task',
+      menus: injected.menus,
+    }))
+    expect((render as (props: Record<string, unknown>) => unknown)({
+      ...injected,
+      sessionId: '',
+      absolutePath: '/workspace/task',
+    })).toBeNull()
     harness.dispose()
   })
 

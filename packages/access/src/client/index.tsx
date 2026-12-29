@@ -494,7 +494,7 @@ export function apply(ctx: AccessClientContext): () => void {
       name: 'sidebar.right.tab.files.actions',
       id: 'eterna-workspace-files',
       order: 10,
-      inject: () => ({ menus }),
+      inject: (sessionId: string) => ({ menus, sessionId }),
     }, FileActions))
   })
 
