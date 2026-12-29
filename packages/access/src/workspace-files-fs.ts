@@ -11,11 +11,15 @@
  *   重新做路径 realpath + lstat(dev/ino、非符号链接)复核并与已验证路径严格比对,
  *   新建/打开条目用 O_NOFOLLOW。残余风险:复核与实际路径系统调用之间仍有极窄窗口
  *   (纯 Node 无 openat2(RESOLVE_BENEATH) 原子约束);生产为 Linux 容器,走句柄隔离。
+ * - chmod 一律经 O_NOFOLLOW(目录加 O_DIRECTORY)打开子项、fstat 核对创建/打开时记录的 dev/ino 与类型后
+ *   用句柄 fchmod(绝不对 /proc/self/fd/<父fd>/<name> 路径直接 chmod);
+ * - 内部清理(removeEntryLenient)全程句柄递归:每层子项相对已打开目录句柄 lstat/readdir/unlink/rmdir,
+ *   不按拼接路径递归。
  */
 import { constants as FS } from 'node:fs'
 import type { Stats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
-import { chmod, link, lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { WorkspaceFileErrorCode } from './workspace-files-ops.ts'
 
@@ -58,6 +62,36 @@ export function errnoOf(error: unknown): string | undefined {
 
 function isMissingErrno(code: string | undefined): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+/** 期望的子项身份(创建/打开时记录;chmod/link 前核对 dev/ino 与类型,防临时名被替换)。 */
+export interface ChildExpectation {
+  readonly dev: number
+  readonly ino: number
+  readonly isDirectory: boolean
+}
+
+export function expectationOf(info: Stats): ChildExpectation {
+  return { dev: info.dev, ino: info.ino, isDirectory: info.isDirectory() }
+}
+
+export function expectationOfHandle(handle: DirHandle): ChildExpectation {
+  return { dev: handle.dev, ino: handle.ino, isDirectory: true }
+}
+
+function matchesExpectation(st: Stats, expected: ChildExpectation): boolean {
+  if (st.dev !== expected.dev || st.ino !== expected.ino) return false
+  return expected.isDirectory ? st.isDirectory() : st.isFile()
+}
+
+/** fstat 已打开的 FileHandle;失败时先关闭句柄再抛出(防 fd 泄漏)。 */
+async function fetchStats(fh: FileHandle): Promise<Stats> {
+  try {
+    return await fh.stat()
+  } catch (error) {
+    await fh.close().catch(() => {})
+    throw error
+  }
 }
 
 /**
@@ -147,7 +181,7 @@ export async function verifyHandle(handle: DirHandle, roots: Roots): Promise<voi
 }
 
 async function makeHandleFromFd(fh: FileHandle, expectedReal: string, path: string, roots: Roots): Promise<DirHandle> {
-  const st = await fh.stat()
+  const st = await fetchStats(fh)
   if (!st.isDirectory()) {
     await fh.close().catch(() => {})
     throw new SafeFsError('not-directory', '目标不是目录')
@@ -198,7 +232,7 @@ export async function openRootDir(absPath: string, roots: Roots, hook?: HandleHo
     }
     return await makeHandleFromFd(fh, expected, `/proc/self/fd/${fh.fd}`, roots)
   }
-  const st = await fh.stat()
+  const st = await fetchStats(fh)
   await fh.close().catch(() => {})
   if (!st.isDirectory()) throw new SafeFsError('not-directory', '目标不是目录')
   // 非 Linux:重新 lstat 期望路径,确认仍非符号链接且 dev/ino 与已打开句柄一致
@@ -288,7 +322,7 @@ async function openRealChildDir(openPath: string, expectedReal: string, roots: R
     if (mapped.code === 'io-error') throw error
     throw mapped
   }
-  const st = await fh.stat()
+  const st = await fetchStats(fh)
   if (!st.isDirectory()) {
     await fh.close().catch(() => {})
     throw new SafeFsError('not-directory', '目标不是目录')
@@ -364,7 +398,7 @@ export async function openDirNoFollow(
       if (mapped.code === 'not-directory') throw new SafeFsError('outside-workspace', '路径超出工作区')
       throw mapped
     }
-    const st = await fh.stat()
+    const st = await fetchStats(fh)
     if (!st.isDirectory() || st.dev !== info.dev || st.ino !== info.ino) {
       await fh.close().catch(() => {})
       throw new SafeFsError('outside-workspace', '路径超出工作区')
@@ -509,8 +543,14 @@ export async function openSourceFile(parent: DirHandle, name: string, roots: Roo
   return { handle: fh, stat: st, realPath: real }
 }
 
+/** createTempChild 返回值:已打开的临时文件句柄 + 创建时记录的身份(供后续 chmod/link 核对)。 */
+export interface CreatedTempChild {
+  readonly handle: FileHandle
+  readonly expectation: ChildExpectation
+}
+
 /** 在目录句柄下独占创建临时文件(0o600;O_CREAT|O_EXCL|O_NOFOLLOW)。 */
-export async function createTempChild(parent: DirHandle, tmpName: string, roots: Roots, hook?: HandleHook): Promise<FileHandle> {
+export async function createTempChild(parent: DirHandle, tmpName: string, roots: Roots, hook?: HandleHook): Promise<CreatedTempChild> {
   await verifyHandle(parent, roots)
   const childAccess = fdPath(parent, tmpName)
   await hook?.('create-temp', childAccess)
@@ -523,7 +563,7 @@ export async function createTempChild(parent: DirHandle, tmpName: string, roots:
     if (code === 'EEXIST') throw new SafeFsError('already-exists', '目标目录已有同名项目')
     throw error
   }
-  const st = await fh.stat()
+  const st = await fetchStats(fh)
   if (!st.isFile()) {
     await fh.close().catch(() => {})
     throw new SafeFsError('io-error', '不支持的文件类型')
@@ -536,7 +576,7 @@ export async function createTempChild(parent: DirHandle, tmpName: string, roots:
       throw new SafeFsError('outside-workspace', '路径超出工作区')
     }
   }
-  return fh
+  return { handle: fh, expectation: expectationOf(st) }
 }
 
 /** 在目录句柄下 mkdir(独占;EEXIST → already-exists)。 */
@@ -554,16 +594,32 @@ export async function mkdirChild(parent: DirHandle, name: string, roots: Roots, 
   }
 }
 
-/** 在目录句柄下 link(tmpName → destName);EEXIST → already-exists,不支持返回 false。 */
-export async function linkChild(parent: DirHandle, tmpName: string, destName: string, roots: Roots, hook?: HandleHook): Promise<boolean> {
+async function verifyTempBeforeLink(from: string, expected: ChildExpectation | undefined): Promise<void> {
+  let info: Stats
+  try {
+    info = await lstat(from)
+  } catch {
+    throw new SafeFsError('outside-workspace', '路径超出工作区')
+  }
+  if (info.isSymbolicLink() || !info.isFile()) throw new SafeFsError('outside-workspace', '路径超出工作区')
+  if (expected !== undefined && (info.dev !== expected.dev || info.ino !== expected.ino)) {
+    throw new SafeFsError('outside-workspace', '路径超出工作区')
+  }
+}
+
+/** 在目录句柄下 link(tmpName → destName);link 前后核对临时文件仍为创建时的同一常规文件(macOS link 会跟随 oldpath 符号链接)。EEXIST → already-exists,不支持返回 false。 */
+export async function linkChild(
+  parent: DirHandle, tmpName: string, destName: string, roots: Roots, hook?: HandleHook, expected?: ChildExpectation,
+): Promise<boolean> {
   await verifyHandle(parent, roots)
   const from = fdPath(parent, tmpName)
   const to = fdPath(parent, destName)
+  await verifyTempBeforeLink(from, expected)
   await hook?.('link', to)
   await verifyHandle(parent, roots)
+  await verifyTempBeforeLink(from, expected)
   try {
     await link(from, to)
-    return true
   } catch (error) {
     const code = errnoOf(error)
     if (code === 'EEXIST') throw new SafeFsError('already-exists', '目标目录已有同名项目')
@@ -572,6 +628,20 @@ export async function linkChild(parent: DirHandle, tmpName: string, destName: st
     }
     throw error
   }
+  // link 后复核目标确为同一常规文件;不符(如被替换成符号链接/他文件硬链)则撤销链接并报错
+  let linkedInfo: Stats | undefined
+  try {
+    linkedInfo = await lstat(to)
+  } catch {
+    linkedInfo = undefined
+  }
+  const valid = linkedInfo !== undefined && !linkedInfo.isSymbolicLink() && linkedInfo.isFile()
+    && (expected === undefined || (linkedInfo.dev === expected.dev && linkedInfo.ino === expected.ino))
+  if (!valid) {
+    if (linkedInfo !== undefined) await unlink(to).catch(() => {})
+    throw new SafeFsError('outside-workspace', '路径超出工作区')
+  }
+  return true
 }
 
 /** 同目录句柄下 rename(from → to)。 */
@@ -646,62 +716,145 @@ export async function rmdirChild(parent: DirHandle, name: string, roots: Roots, 
   }
 }
 
-/** 在目录句柄下 chmod 条目(目录复制保留源 mode / 上传落盘前设置最终权限用)。 */
-export async function chmodChild(parent: DirHandle, name: string, mode: number, roots: Roots, hook?: HandleHook): Promise<void> {
+/**
+ * 在目录句柄下修改条目权限(目录复制保留源 mode / 上传落盘前设置最终权限用)。
+ * 绝不对 /proc/self/fd/<父fd>/<name> 路径直接 chmod(会跟随符号链接):先以 O_RDONLY|O_NOFOLLOW
+ * (目录再加 O_DIRECTORY)打开子项,确认仍是创建/打开时记录的同一 dev/ino 与类型,再用句柄 fchmod。
+ * 打开失败或身份不符视为已被替换 → outside-workspace(调用方清理已创建条目并返回错误)。
+ */
+export async function chmodChild(
+  parent: DirHandle, name: string, mode: number, roots: Roots, hook?: HandleHook, expected?: ChildExpectation,
+): Promise<void> {
   await verifyHandle(parent, roots)
   const childAccess = fdPath(parent, name)
   await hook?.('chmod-final', childAccess)
   await verifyHandle(parent, roots)
-  await chmod(childAccess, mode)
+  const isDir = expected?.isDirectory === true
+  const flags = FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK | (isDir ? FS.O_DIRECTORY : 0)
+  let fh: FileHandle
+  try {
+    fh = await open(childAccess, flags)
+  } catch (error) {
+    const code = errnoOf(error)
+    if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'ENOENT' || code === 'EISDIR') {
+      throw new SafeFsError('outside-workspace', '路径超出工作区')
+    }
+    throw error
+  }
+  let st: Stats
+  try {
+    st = await fetchStats(fh)
+  } catch {
+    throw new SafeFsError('io-error', '文件操作失败')
+  }
+  const valid = expected !== undefined
+    ? matchesExpectation(st, expected)
+    : (st.isFile() || st.isDirectory())
+  if (!valid) {
+    await fh.close().catch(() => {})
+    throw new SafeFsError('outside-workspace', '路径超出工作区')
+  }
+  try {
+    await fh.chmod(mode)
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
+/** 条目名单段语法校验(拒绝空名 / `.` / `..` / 含 `/` 或 NUL;防路径穿越)。 */
+function isSafeEntryName(name: string): boolean {
+  if (name === '' || name === '.' || name === '..') return false
+  if (name.includes('/') || name.includes('\0')) return false
+  return true
 }
 
 /**
  * 尽力清理 parent 下的条目(内部临时文件/回滚目标树用;绝不跟随符号链接)。
- * Linux:经已打开的目录 fd(/proc/self/fd/<fd>/<name>)递归,即使目录事后被重命名/替换仍清理原目录对象;
- * 非 Linux:仅在 verifyHandle 复核通过时按路径递归清理,否则放弃(路径已被替换,避免误删他处)。
+ * 全程句柄递归:每层子项相对已打开目录句柄 lstat/readdir/unlink/rmdir,目录经 O_NOFOLLOW|O_DIRECTORY
+ * 打开并核对 dev/ino;不拼接目标路径字符串递归,外层目录事后被换成符号链接也不会越界删除他处内容。
+ * 永不抛出;目标名在清理期间被替换成符号链接时只 unlink 链接本身(不留残留、不跟随)。
  */
-export async function removeEntryLenient(parent: DirHandle, name: string, roots: Roots): Promise<void> {
-  if (parent.fd === undefined) {
-    try {
-      await verifyHandle(parent, roots)
-    } catch {
-      return
-    }
-  }
-  await removeRecursive(fdPath(parent, name))
+export async function removeEntryLenient(parent: DirHandle, name: string, roots: Roots, hook?: HandleHook): Promise<void> {
+  if (!isSafeEntryName(name)) return
+  await removeEntryHandle(parent, name, roots, hook)
 }
 
-async function removeRecursive(target: string): Promise<void> {
-  let info: Stats
+async function removeEntryHandle(parent: DirHandle, name: string, roots: Roots, hook?: HandleHook): Promise<void> {
   try {
-    info = await lstat(target)
+    await verifyHandle(parent, roots)
   } catch {
     return
   }
+  let info: Stats | undefined
+  try {
+    info = await lstatChild(parent, name, roots, hook, 'remove-lstat')
+  } catch {
+    return
+  }
+  if (info === undefined) return
   if (info.isDirectory() && !info.isSymbolicLink()) {
-    let names: string[]
+    let dir: DirHandle | undefined
     try {
-      names = await readdir(target)
+      dir = await openDirNoFollow(parent, name, roots, info, hook, 'remove-open-dir')
     } catch {
+      dir = undefined
+    }
+    if (dir === undefined) {
+      // 目录已被替换为符号链接/其他条目:仅清理目标名本身(不跟随),绝不按路径递归
+      await removeResidueQuiet(parent, name, roots, hook)
       return
     }
-    for (const child of names) await removeRecursive(fdPathOf(target, child))
     try {
-      await rmdir(target)
-    } catch {
-      // 尽力清理
+      let names: string[]
+      try {
+        names = await readdirHandle(dir, roots, hook)
+      } catch {
+        names = []
+      }
+      for (const child of names) {
+        if (!isSafeEntryName(child)) continue
+        await removeEntryHandle(dir, child, roots, hook)
+      }
+    } finally {
+      await dir.close().catch(() => {})
     }
+    try {
+      await rmdirChild(parent, name, roots, hook)
+    } catch {
+      // 尽力清理(目录可能非空或已被替换)
+    }
+    await removeResidueQuiet(parent, name, roots, hook)
     return
   }
   try {
-    await unlink(target)
+    await unlinkChild(parent, name, roots, hook)
   } catch {
     // 尽力清理
   }
 }
 
-function fdPathOf(base: string, name: string): string {
-  return base.endsWith(sep) ? `${base}${name}` : `${base}${sep}${name}`
+/** 清理目标名残留:符号链接/普通文件/特殊文件只 unlink;仍为真实目录时仅尝试 rmdir 空目录(不递归)。 */
+async function removeResidueQuiet(parent: DirHandle, name: string, roots: Roots, hook?: HandleHook): Promise<void> {
+  let info: Stats | undefined
+  try {
+    info = await lstatChild(parent, name, roots, hook, 'remove-lstat')
+  } catch {
+    return
+  }
+  if (info === undefined) return
+  if (info.isDirectory() && !info.isSymbolicLink()) {
+    try {
+      await rmdirChild(parent, name, roots, hook)
+    } catch {
+      // 非空或已被替换
+    }
+    return
+  }
+  try {
+    await unlinkChild(parent, name, roots, hook)
+  } catch {
+    // 尽力清理
+  }
 }
 
 /** 经句柄流式复制源文件到目标临时 FileHandle,返回字节数。 */
@@ -723,18 +876,46 @@ export async function copyHandleToHandle(src: FileHandle, dst: FileHandle): Prom
   return total
 }
 
-/** 把上传临时文件写入目标临时 FileHandle(0o600),返回字节数。 */
-export async function copyTempFileIntoHandle(tempFile: string, dst: FileHandle): Promise<number> {
-  const src = await open(tempFile, FS.O_RDONLY | FS.O_NOFOLLOW)
+/** 把上传临时文件写入目标临时 FileHandle(0o600),返回字节数。打开后核对常规文件与 dev/ino(与 lstat 记录一致)。 */
+export async function copyTempFileIntoHandle(
+  tempFile: string, dst: FileHandle, expected?: { readonly dev: number; readonly ino: number },
+): Promise<number> {
+  let src: FileHandle
   try {
+    src = await open(tempFile, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK)
+  } catch (error) {
+    const code = errnoOf(error)
+    if (code === 'ELOOP' || code === 'ENOTDIR') throw new SafeFsError('outside-workspace', '路径超出工作区')
+    throw error
+  }
+  try {
+    const st = await fetchStats(src)
+    if (!st.isFile()) throw new SafeFsError('outside-workspace', '路径超出工作区')
+    if (expected !== undefined && (st.dev !== expected.dev || st.ino !== expected.ino)) {
+      throw new SafeFsError('outside-workspace', '路径超出工作区')
+    }
     return await copyHandleToHandle(src, dst)
   } finally {
     await src.close().catch(() => {})
   }
 }
 
-/** 上传临时文件大小(字节)。 */
-export async function sizeOfTempFile(tempFile: string): Promise<number> {
-  const info = await stat(tempFile)
-  return info.size
+export interface TempFileInfo {
+  readonly size: number
+  readonly dev: number
+  readonly ino: number
+}
+
+/** 上传临时文件 lstat 检查(不跟随符号链接):仅接受常规文件,返回大小与 dev/ino 供后续复制核对。 */
+export async function inspectTempFile(tempFile: string): Promise<TempFileInfo> {
+  let info: Stats
+  try {
+    info = await lstat(tempFile)
+  } catch (error) {
+    const code = errnoOf(error)
+    if (isMissingErrno(code)) throw new SafeFsError('not-found', '上传临时文件不存在')
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isFile()) throw new SafeFsError('outside-workspace', '路径超出工作区')
+  return { size: info.size, dev: info.dev, ino: info.ino }
 }

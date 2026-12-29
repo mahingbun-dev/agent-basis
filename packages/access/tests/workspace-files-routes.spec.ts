@@ -3,7 +3,7 @@
  * 405/403/429/401/404/400 错误码、copy/move/delete 成功与冲突、审计事件、
  * cache-control no-store、响应不含绝对路径、审计故障不影响响应、handleAccessRequest 同步。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -335,6 +335,76 @@ describe('workspace-files JSON 路由(/access/api/workspace-files/{copy,move,del
     const d = await call('delete', { sessionId: 's-alice', path: '.eterna/x' })
     expect(d.status).toBe(400)
     expect(bodyOf(d)['error']).toBe('workspace-files/invalid-delete')
+  })
+
+  it('回归:.eterna 真实路径保护(根内 alias 符号链接):copy/move 403 forbidden、delete 400 invalid-delete', async () => {
+    mkdirSync(join(accountRoot, '.eterna'), { recursive: true })
+    writeFileSync(join(accountRoot, '.eterna/state.db'), 'STATE')
+    mkdirSync(join(accountRoot, 'docs'))
+    writeFileSync(join(accountRoot, 'f.txt'), 'f')
+    symlinkSync(join(accountRoot, '.eterna'), join(accountRoot, 'alias'))
+    const copyTarget = await call('copy', { sessionId: 's-alice', path: 'f.txt', targetDir: 'alias' })
+    expect(copyTarget.status).toBe(403)
+    expect(bodyOf(copyTarget)['error']).toBe('workspace-files/forbidden')
+    expect(existsSync(join(accountRoot, '.eterna/f.txt'))).toBe(false)
+    const copySource = await call('copy', { sessionId: 's-alice', path: 'alias/state.db', targetDir: 'docs' })
+    expect(copySource.status).toBe(403)
+    expect(bodyOf(copySource)['error']).toBe('workspace-files/forbidden')
+    expect(existsSync(join(accountRoot, 'docs/state.db'))).toBe(false)
+    const moveSource = await call('move', { sessionId: 's-alice', path: 'alias/state.db', targetDir: 'docs' })
+    expect(moveSource.status).toBe(403)
+    expect(bodyOf(moveSource)['error']).toBe('workspace-files/forbidden')
+    expect(existsSync(join(accountRoot, 'docs/state.db'))).toBe(false)
+    const del = await call('delete', { sessionId: 's-alice', path: 'alias/state.db' })
+    expect(del.status).toBe(400)
+    expect(bodyOf(del)['error']).toBe('workspace-files/invalid-delete')
+    expect(readFileSync(join(accountRoot, '.eterna/state.db'), 'utf8')).toBe('STATE')
+  })
+
+  it('回归:路径超 128 段 → 400 invalid-path;审计 path/targetDir/sessionId 截断到 512 字符', async () => {
+    const longPath = Array.from({ length: 90 }, (_, i) => `seg${String(i).padStart(3, '0')}`).join('/')
+    expect(longPath.length).toBeGreaterThan(512)
+    // 超深路径(129 段)→ 400 invalid-path(不触达 fd 耗尽 500)
+    const deep = Array.from({ length: 129 }, (_, i) => `s${i}`).join('/')
+    auditEvents.length = 0
+    const deepReply = await call('delete', { sessionId: 's-alice', path: deep })
+    expect(deepReply.status).toBe(400)
+    expect(bodyOf(deepReply)['error']).toBe('workspace-files/invalid-path')
+    const deepEvent = auditEvents.at(-1)
+    expect(deepEvent?.detail?.['code']).toBe('invalid-path')
+    // 合法深度但超 512 字符的 path → 404;审计 path 截断为 512 字符并带标记
+    const longDelete = await call('delete', { sessionId: 's-alice', path: longPath })
+    expect(longDelete.status).toBe(404)
+    const pathDetail = auditEvents.at(-1)?.detail?.['path']
+    expect(typeof pathDetail).toBe('string')
+    expect((pathDetail as string).length).toBe(512)
+    expect(pathDetail).toMatch(/…\[truncated\]$/u)
+    const deepPathDetail = deepEvent?.detail?.['path']
+    expect((deepPathDetail as string).length).toBe(512)
+    expect(deepPathDetail).toMatch(/…\[truncated\]$/u)
+    // 超长 targetDir → 审计 targetDir 截断
+    auditEvents.length = 0
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    const longCopy = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: longPath })
+    expect(longCopy.status).toBe(404)
+    const targetDetail = auditEvents.at(-1)?.detail?.['targetDir']
+    expect((targetDetail as string).length).toBe(512)
+    expect(targetDetail).toMatch(/…\[truncated\]$/u)
+    // 超长 sessionId → 404;审计 sessionId 截断
+    auditEvents.length = 0
+    const longSid = 's'.repeat(600)
+    const sidReply = await call('delete', { sessionId: longSid, path: 'a.txt' })
+    expect(sidReply.status).toBe(404)
+    const sidDetail = auditEvents.at(-1)?.detail?.['sessionId']
+    expect((sidDetail as string).length).toBe(512)
+    expect(sidDetail).toMatch(/…\[truncated\]$/u)
+    // 正常长度不截断
+    auditEvents.length = 0
+    const okDir = join(accountRoot, 'dest')
+    mkdirSync(okDir)
+    const okReply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: 'dest' })
+    expect(okReply.status).toBe(200)
+    expect(auditEvents.at(-1)?.detail).toMatchObject({ sessionId: 's-alice', path: 'a.txt', targetDir: 'dest', dest: 'dest/a.txt' })
   })
 
   it('目录 move 审计含 entries;maxEntries 注入超限 → 413 too-large 并写审计', async () => {

@@ -76,6 +76,15 @@ function safeAudit(deps: AccessDeps, event: Parameters<AccessDeps['audit']>[0]):
   }
 }
 
+const AUDIT_FIELD_MAX_CHARS = 512
+const AUDIT_TRUNCATE_MARKER = '…[truncated]'
+
+/** 审计字段长度上限(防超长 path/targetDir/sessionId 膨胀审计日志);超限截断并加标记。 */
+function capAudit(value: string): string {
+  if (value.length <= AUDIT_FIELD_MAX_CHARS) return value
+  return value.slice(0, AUDIT_FIELD_MAX_CHARS - AUDIT_TRUNCATE_MARKER.length) + AUDIT_TRUNCATE_MARKER
+}
+
 function auditDetail(
   base: {
     sessionId: string
@@ -88,15 +97,15 @@ function auditDetail(
   result: WorkspaceFileResult,
 ): Record<string, unknown> {
   const detail: Record<string, unknown> = {
-    sessionId: base.sessionId,
+    sessionId: capAudit(base.sessionId),
     op: base.op,
-    ...(base.path !== undefined ? { path: base.path } : {}),
-    ...(base.targetDir !== undefined ? { targetDir: base.targetDir } : {}),
-    ...(base.dest !== undefined ? { dest: base.dest } : {}),
+    ...(base.path !== undefined ? { path: capAudit(base.path) } : {}),
+    ...(base.targetDir !== undefined ? { targetDir: capAudit(base.targetDir) } : {}),
+    ...(base.dest !== undefined ? { dest: capAudit(base.dest) } : {}),
     ...(base.clamped === true ? { clamped: true } : {}),
   }
   if (result.ok) {
-    detail.dest = result.path
+    detail.dest = capAudit(result.path)
     if (result.entries !== undefined) detail.entries = result.entries
     if (result.skippedLinks !== undefined) detail.skippedLinks = result.skippedLinks
     if (result.bytes !== undefined) detail.bytes = result.bytes
@@ -150,7 +159,7 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     if (typeof body.sessionId !== 'string') return auditFail({}, '缺少会话 id', 'bad-request')
     const sessionId = body.sessionId
     const pathInput = body.path
-    const auditBadRequest = (message: string): AccessReply => auditFail({ sessionId }, message, 'bad-request')
+    const auditBadRequest = (message: string): AccessReply => auditFail({ sessionId: capAudit(sessionId) }, message, 'bad-request')
     if (typeof pathInput !== 'string') return auditBadRequest('缺少路径参数')
     let targetDirInput: string | undefined
     if (action !== 'delete') {
@@ -160,7 +169,7 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     if (sessionId === '' || deps.store.sessionOwner(sessionId) !== user.id) {
       safeAudit(deps, {
         kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
-        detail: { sessionId, op: action, code: 'not-found' },
+        detail: { sessionId: capAudit(sessionId), op: action, code: 'not-found' },
       })
       return workspaceFilesError('not-found', '会话不存在或不属于你')
     }
@@ -168,7 +177,7 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     if (!resolved.ok) {
       safeAudit(deps, {
         kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
-        detail: { sessionId, op: action, path: pathInput, code: resolved.code },
+        detail: { sessionId: capAudit(sessionId), op: action, path: capAudit(pathInput), code: resolved.code },
       })
       return workspaceFilesError(resolved.code, resolved.message)
     }
@@ -207,7 +216,7 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
 // ── upload 精确路由(原始流) ─────────────────────────────────────────────────
 
 function sendUploadReply(res: ServerResponse, reply: AccessReply): void {
-  if (res.headersSent || res.writableEnded) return
+  if (res.headersSent || res.writableEnded || res.destroyed || !res.writable) return
   res.statusCode = reply.status
   for (const [name, value] of reply.headers) res.setHeader(name, value)
   if (reply.body === undefined) res.end()
@@ -225,9 +234,12 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
   const maxFileBytes = deps.workspaceFilesUploadMaxBytes ?? DEFAULT_UPLOAD_MAX_BYTES
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let tempPath: string | undefined
+    let ip = 'unknown'
+    // 入口登录态用户:catch 分支使用该快照写审计(不重新解析 cookie,登录后失败必审计)
+    let authUser: { readonly account: string } | undefined
     try {
       const method = (req.method ?? 'GET').toUpperCase()
-      const ip = clientIp(req.headers['x-forwarded-for'])
+      ip = clientIp(req.headers['x-forwarded-for'])
       if (method !== 'POST') {
         req.resume()
         sendUploadReply(res, uploadError('method-not-allowed', '仅支持 POST'))
@@ -249,6 +261,7 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
         sendUploadReply(res, uploadError('unauthorized', '未登录'))
         return
       }
+      authUser = user
       const parsed = await parseMultipartRequest(req, req.headers['content-type'], {
         maxFileBytes,
         maxTotalBytes: maxFileBytes + MULTIPART_OVERHEAD_BYTES,
@@ -279,8 +292,8 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
           kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
           detail: {
             op: 'upload',
-            ...(sessionIdField !== undefined ? { sessionId: sessionIdField } : {}),
-            ...(targetDir !== undefined ? { targetDir } : {}),
+            ...(sessionIdField !== undefined ? { sessionId: capAudit(sessionIdField) } : {}),
+            ...(targetDir !== undefined ? { targetDir: capAudit(targetDir) } : {}),
             ...(bytesKnown !== undefined ? { bytes: bytesKnown } : {}),
             code,
           },
@@ -342,10 +355,9 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
     } catch (error) {
       logOpError('upload', 'upload', error)
       if (tempPath !== undefined) await deleteTempFileQuiet(tempPath)
-      const authed = userByCookie(deps, req.headers.cookie)
-      if (authed !== undefined) {
+      if (authUser !== undefined) {
         safeAudit(deps, {
-          kind: 'access.workspace-files.upload', account: authed.account, ip: clientIp(req.headers['x-forwarded-for']),
+          kind: 'access.workspace-files.upload', account: authUser.account, ip,
           ok: false, detail: { op: 'upload', code: 'internal' },
         })
       }

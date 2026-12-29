@@ -22,10 +22,10 @@ import { userRootFor } from './tenant.ts'
 import { withinRoot } from './within-root.ts'
 import {
   SafeFsError, chmodChild, copyHandleToHandle, copyTempFileIntoHandle, createTempChild,
-  errnoOf, filePathOf, linkChild, lstatChild, mkdirChild, openDirNoFollow, openRootDir, openSourceFile,
-  prepareRoots, readdirHandle, removeEntryLenient, renameBetween, renameChild, resolveDirWalk, rmdirChild,
-  sizeOfTempFile, unlinkChild, verifyHandle, withinReal,
-  type DirHandle, type HandleHook, type Roots,
+  errnoOf, expectationOfHandle, filePathOf, inspectTempFile, linkChild, lstatChild, mkdirChild,
+  openDirNoFollow, openRootDir, openSourceFile, prepareRoots, readdirHandle, removeEntryLenient, renameBetween,
+  renameChild, resolveDirWalk, rmdirChild, unlinkChild, verifyHandle, withinReal,
+  type ChildExpectation, type DirHandle, type HandleHook, type Roots, type TempFileInfo,
 } from './workspace-files-fs.ts'
 
 export type WorkspaceFileErrorCode =
@@ -147,6 +147,8 @@ export type ParseRelPathResult = ParsedRelPath | ParsedRelPathFailure
 
 const MAX_REL_PATH_BYTES = 4096
 const MAX_SEGMENT_BYTES = 255
+/** 路径段数上限(逐层打开目录句柄,防超深路径耗尽 fd/触发 500)。 */
+const MAX_SEGMENTS = 128
 // NUL、C0 控制字符与 DEL(防截断/日志注入)
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const DRIVE_PREFIX_RE = /^[A-Za-z]:/
@@ -161,6 +163,7 @@ export function parseRelPath(input: unknown): ParseRelPathResult {
   if (input.includes('\\')) return { ok: false, code: 'invalid-path' }
   if (DRIVE_PREFIX_RE.test(input)) return { ok: false, code: 'invalid-path' }
   const segments = input.split('/')
+  if (segments.length > MAX_SEGMENTS) return { ok: false, code: 'invalid-path' }
   for (const segment of segments) {
     if (segment === '' || segment === '.' || segment === '..') return { ok: false, code: 'invalid-path' }
     if (Buffer.byteLength(segment, 'utf8') > MAX_SEGMENT_BYTES) return { ok: false, code: 'invalid-path' }
@@ -170,6 +173,14 @@ export function parseRelPath(input: unknown): ParseRelPathResult {
 
 export function isProtectedSegments(segments: readonly string[]): boolean {
   return segments[0] === PROTECTED_PREFIX
+}
+
+/**
+ * 真实路径保护:解析后的真实路径等于或位于 `.eterna` 之下(账号根下与工作区根下都检查;
+ * 仅看字面首段会被根内 `alias -> .eterna` 符号链接绕过)。
+ */
+export function isProtectedReal(real: string, roots: Roots): boolean {
+  return withinReal(real, join(roots.acReal, PROTECTED_PREFIX)) || withinReal(real, join(roots.wsReal, PROTECTED_PREFIX))
 }
 
 // ── 上传文件名清洗(§7.3;S4 保留名拦截) ─────────────────────────────────────
@@ -428,17 +439,18 @@ type PublishSource =
     readonly kind: 'handle'
     readonly file: import('node:fs/promises').FileHandle
   }
-  | { readonly kind: 'temp'; readonly tempFile: string }
+  | { readonly kind: 'temp'; readonly tempFile: string; readonly tempInfo: TempFileInfo }
 
 interface PublishResult {
   readonly ok: boolean
   readonly failure?: WorkspaceFileFailure
+  readonly bytes?: number
 }
 
 /**
  * 在 destParent 句柄下独占创建 0o600 临时文件,写入内容(默认经 fd 读写;测试注入缝走句柄访问路径),
- * chmod 到 finalMode,再 link(tmp → destName)(不支持 link 时锁内 lstat + rename,仍不覆盖)。
- * 任何退出路径删除临时名。
+ * chmod 到 finalMode(句柄 fchmod + 核对 dev/ino),再 link(tmp → destName,link 前后核对临时文件身份);
+ * 不支持 link 时锁内 lstat + rename(仍不覆盖)。任何退出路径删除临时名。
  */
 async function publishFileViaTemp(
   src: PublishSource,
@@ -452,40 +464,46 @@ async function publishFileViaTemp(
   let tmpCreated = false
   let tmpRenamed = false
   try {
-    const fh = await createTempChild(destParent, tmp, roots, opts.hook)
+    const created = await createTempChild(destParent, tmp, roots, opts.hook)
     tmpCreated = true
+    let bytes: number | undefined
     try {
       if (opts.copyFile !== undefined) {
         // 注入缝也走文件描述符路径(Linux /proc/self/fd/<fd>,非 Linux /dev/fd/<fd>):
         // 源/目标均为已打开的文件句柄,不经父目录路径名,事后替换目录也无从逃逸
         const srcPath = src.kind === 'handle' ? filePathOf(src.file) : src.tempFile
-        await opts.copyFile(srcPath, filePathOf(fh))
+        await opts.copyFile(srcPath, filePathOf(created.handle))
       } else if (src.kind === 'handle') {
-        await copyHandleToHandle(src.file, fh)
+        bytes = await copyHandleToHandle(src.file, created.handle)
       } else {
-        await copyTempFileIntoHandle(src.tempFile, fh)
+        bytes = await copyTempFileIntoHandle(src.tempFile, created.handle, src.tempInfo)
       }
     } finally {
-      await fh.close().catch(() => {})
+      await created.handle.close().catch(() => {})
     }
-    await chmodChild(destParent, tmp, finalMode, roots, opts.hook)
-    const linked = await linkChild(destParent, tmp, destName, roots, opts.hook)
+    await chmodChild(destParent, tmp, finalMode, roots, opts.hook, created.expectation)
+    const linked = await linkChild(destParent, tmp, destName, roots, opts.hook, created.expectation)
     if (linked) {
-      return { ok: true }
+      return { ok: true, ...(bytes !== undefined ? { bytes } : {}) }
     }
-    // 部分文件系统不支持 hardlink:锁内 lstat + rename(仍不覆盖)
+    // 部分文件系统不支持 hardlink:锁内核对临时文件身份 + lstat 目标不存在 + rename(仍不覆盖)
+    const tmpInfo = await lstatChild(destParent, tmp, roots, opts.hook, 'lstat-tmp')
+    if (tmpInfo === undefined || tmpInfo.isSymbolicLink() || !tmpInfo.isFile()
+      || tmpInfo.dev !== created.expectation.dev || tmpInfo.ino !== created.expectation.ino) {
+      throw new SafeFsError('outside-workspace', '路径超出工作区')
+    }
     const existing = await lstatChild(destParent, destName, roots, opts.hook, 'lstat-dest')
     if (existing !== undefined) {
       return { ok: false, failure: workspaceFileFail('already-exists', '目标目录已有同名项目') }
     }
     await renameChild(destParent, tmp, destName, roots, opts.hook)
     tmpRenamed = true
-    return { ok: true }
+    return { ok: true, ...(bytes !== undefined ? { bytes } : {}) }
   } catch (error) {
     return { ok: false, failure: mapFsError(error) }
   } finally {
     if (tmpCreated && !tmpRenamed) {
-      await removeEntryLenient(destParent, tmp, roots)
+      await removeEntryLenient(destParent, tmp, roots, opts.hook)
     }
   }
 }
@@ -545,16 +563,23 @@ async function inspectLocked(
     const roots = await prepareRoots(workspaceRoot, opts.accountRoot)
     const workspaceHandle = scope.track(await openRootDir(roots.workspaceRoot, roots, opts.hook, 'open-workspace-root'))
     const destParent = await walkFromWorkspace(workspaceHandle, parsedTarget.segments, roots, opts.hook, scope)
+    if (parsedTarget.segments.length > 0 && isProtectedReal(destParent.realPath, roots)) {
+      return workspaceFileFail('forbidden', '不允许操作此目录')
+    }
     const srcParentSegs = parsedSrc.segments.slice(0, -1)
     const srcName = parsedSrc.segments[parsedSrc.segments.length - 1] ?? ''
     const srcParent = await walkFromWorkspace(workspaceHandle, srcParentSegs, roots, opts.hook, scope)
+    const srcParentReal = srcParent.realPath
+    const destParentReal = destParent.realPath
+    const srcReal = join(srcParentReal, srcName)
+    // 真实路径保护:根内符号链接别名指向 `.eterna` 时同样拒绝(不只看字面首段)
+    if (isProtectedReal(srcReal, roots)) {
+      return workspaceFileFail('forbidden', '不允许操作此目录')
+    }
     const srcInfo = await lstatChild(srcParent, srcName, roots, opts.hook)
     if (srcInfo === undefined) return workspaceFileFail('not-found', '源文件或目标目录不存在')
     if (srcInfo.isSymbolicLink()) return workspaceFileFail('outside-workspace', '路径超出工作区')
     if (!srcInfo.isFile() && !srcInfo.isDirectory()) return workspaceFileFail('io-error', '不支持的文件类型')
-    const srcParentReal = srcParent.realPath
-    const destParentReal = destParent.realPath
-    const srcReal = join(srcParentReal, srcName)
     if (!withinReal(srcReal, roots.wsReal) || !withinReal(srcReal, roots.acReal)) {
       return workspaceFileFail('outside-workspace', '路径超出工作区')
     }
@@ -570,6 +595,9 @@ async function inspectLocked(
     }
     const destRel = relOf(parsedTarget.rel, srcName)
     const destReal = join(destParentReal, srcName)
+    if (isProtectedReal(destReal, roots)) {
+      return workspaceFileFail('forbidden', '不允许操作此目录')
+    }
     if (!withinReal(destReal, roots.wsReal) || !withinReal(destReal, roots.acReal)) {
       return workspaceFileFail('outside-workspace', '路径超出工作区')
     }
@@ -631,14 +659,16 @@ async function copyItemLocked(
     await mkdirChild(destParent, destName, roots, opts.hook)
     counters.entries += 1
     if (counters.entries > maxEntries) {
-      await removeEntryLenient(destParent, destName, roots)
+      await removeEntryLenient(destParent, destName, roots, opts.hook)
       throw new EntryLimitExceeded()
     }
     let srcDir: DirHandle | undefined
     let destDir: DirHandle | undefined
+    let expected: ChildExpectation | undefined
     try {
       srcDir = await openDirNoFollow(srcParent, srcName, roots, srcStat, opts.hook, 'open-src-dir')
       destDir = await openDirNoFollow(destParent, destName, roots, undefined, opts.hook, 'open-dest-dir')
+      expected = expectationOfHandle(destDir)
       const names = await readdirHandle(srcDir, roots, opts.hook)
       for (const childName of names) {
         const childStat = await lstatChild(srcDir, childName, roots, opts.hook)
@@ -660,12 +690,18 @@ async function copyItemLocked(
     } catch (error) {
       if (srcDir !== undefined) await srcDir.close().catch(() => {})
       if (destDir !== undefined) await destDir.close().catch(() => {})
-      await removeEntryLenient(destParent, destName, roots)
+      await removeEntryLenient(destParent, destName, roots, opts.hook)
       throw error
     }
     await srcDir.close().catch(() => {})
     await destDir.close().catch(() => {})
-    await chmodChild(destParent, destName, srcStat.mode & 0o777, roots, opts.hook)
+    try {
+      await chmodChild(destParent, destName, srcStat.mode & 0o777, roots, opts.hook, expected)
+    } catch (error) {
+      // chmod 失败(目标目录被替换/句柄失效):清理已复制目录并返回错误
+      await removeEntryLenient(destParent, destName, roots, opts.hook)
+      throw error
+    }
     return
   }
   throw new SafeFsError('io-error', '不支持的文件类型')
@@ -789,7 +825,7 @@ export async function moveEntry(
           target.srcParent, target.srcName, target.srcInfo, roots, opts.hook, deleteCounters, maxEntries,
         )
       } catch (removeError) {
-        await removeEntryLenient(target.destParent, target.srcName, roots)
+        await removeEntryLenient(target.destParent, target.srcName, roots, opts.hook)
         return mapFsError(removeError)
       }
       return {
@@ -883,11 +919,13 @@ export async function deleteEntry(
       const parentSegs = parsed.segments.slice(0, -1)
       const name = parsed.segments[parsed.segments.length - 1] ?? ''
       const parent = await walkFromWorkspace(workspaceHandle, parentSegs, roots, opts.hook, scope)
+      const real = join(parent.realPath, name)
+      // 真实路径保护:经根内符号链接别名指向 `.eterna` 下 → 400 invalid-delete(不只看字面首段)
+      if (isProtectedReal(real, roots)) return workspaceFileFail('invalid-delete', '不允许删除此项目')
       const info = await lstatChild(parent, name, roots, opts.hook)
       if (info === undefined) return workspaceFileFail('not-found', '源文件或目标目录不存在')
       // A7:源 path 本身是符号链接(无论指向工作区内/外)一律拒绝,不删除链接也不跟随
       if (info.isSymbolicLink()) return workspaceFileFail('outside-workspace', '路径超出工作区')
-      const real = join(parent.realPath, name)
       if (!withinReal(real, roots.wsReal) || !withinReal(real, roots.acReal)) {
         return workspaceFileFail('outside-workspace', '路径超出工作区')
       }
@@ -939,16 +977,25 @@ export async function uploadInto(
     return await withWorkspaceLock(opts.accountRoot, async () => {
       const scope = new HandleScope()
       try {
-        let bytes: number
+        let tempInfo: TempFileInfo
         try {
-          bytes = await sizeOfTempFile(tempFile)
-        } catch {
-          return workspaceFileFail('not-found', '上传临时文件不存在')
+          tempInfo = await inspectTempFile(tempFile)
+        } catch (error) {
+          if (error instanceof SafeFsError && error.code === 'not-found') {
+            return workspaceFileFail('not-found', '上传临时文件不存在')
+          }
+          return mapFsError(error)
         }
         const roots = await prepareRoots(workspaceRoot, opts.accountRoot)
         const workspaceHandle = scope.track(await openRootDir(roots.workspaceRoot, roots, opts.hook, 'open-workspace-root'))
         const targetDir = await walkFromWorkspace(workspaceHandle, target.segments, roots, opts.hook, scope)
+        if (target.segments.length > 0 && isProtectedReal(targetDir.realPath, roots)) {
+          return workspaceFileFail('forbidden', '不允许操作此目录')
+        }
         const destReal = join(targetDir.realPath, name)
+        if (isProtectedReal(destReal, roots)) {
+          return workspaceFileFail('forbidden', '不允许操作此目录')
+        }
         if (!withinReal(destReal, roots.wsReal) || !withinReal(destReal, roots.acReal)) {
           return workspaceFileFail('outside-workspace', '路径超出工作区')
         }
@@ -956,10 +1003,10 @@ export async function uploadInto(
           return workspaceFileFail('already-exists', '目标目录已有同名项目')
         }
         const published = await publishFileViaTemp(
-          { kind: 'temp', tempFile }, targetDir, name, FINAL_UPLOAD_MODE, roots, opts,
+          { kind: 'temp', tempFile, tempInfo }, targetDir, name, FINAL_UPLOAD_MODE, roots, opts,
         )
         if (!published.ok) return published.failure ?? workspaceFileFail('io-error', '文件操作失败')
-        return { ok: true, path: destRel, entries: 1, bytes }
+        return { ok: true, path: destRel, entries: 1, bytes: published.bytes ?? tempInfo.size }
       } catch (error) {
         return mapFsError(error)
       } finally {

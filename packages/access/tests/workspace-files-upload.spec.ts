@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { SessionService } from '../src/session.ts'
@@ -419,6 +419,125 @@ describe('workspace-files upload 精确路由', () => {
     } finally {
       localServer.closeAllConnections()
       await new Promise<void>((resolve) => { localServer.close(() => { resolve() }) })
+    }
+  })
+
+  it('M1b 回归:超限失败后剩余请求体 >8 MiB → 服务端主动断连(客户端见 ECONNRESET/EPIPE、无 HTTP 状态),审计仍写 too-large 且无残留', async () => {
+    // 架构师裁决:失败判定后最多 drain 8 MiB(让普通客户端读完拿到 413);恶意超长残余流超过 8 MiB 时
+    // 服务端 req.destroy() 主动断连,客户端表现为连接重置/EPIPE 且收不到 HTTP 状态码,防止无限流占住连接。
+    mkdirSync(join(accountRoot, 'docs'))
+    deps = { ...deps, workspaceFilesUploadMaxBytes: 4096 }
+    const localServer = createServer((req, res) => { void createWorkspaceFileUploadHandler(deps)(req, res) })
+    await new Promise<void>((resolve) => { localServer.listen(0, '127.0.0.1', resolve) })
+    const localPort = (localServer.address() as AddressInfo).port
+    const before = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('eterna-upload-')))
+    try {
+      const boundary = 'drainoverboundary'
+      const head = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="sessionId"\r\n\r\ns-alice\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="targetDir"\r\n\r\ndocs\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="huge.bin"\r\n\r\n`,
+        'utf8',
+      )
+      const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
+      // 超过 maxFileBytes(4096) 判定失败后仍需 drain >8 MiB 才触发主动断连
+      const payload = Buffer.alloc(9 * 1024 * 1024, 0x62)
+      const result = await new Promise<{ status: number; error?: string }>((resolve) => {
+        const req = httpRequest({
+          host: '127.0.0.1', port: localPort, method: 'POST', path: '/access/api/workspace-files/upload',
+          headers: {
+            origin: `http://127.0.0.1:${localPort}`,
+            cookie: aliceCookie,
+            'content-type': `multipart/form-data; boundary=${boundary}`,
+            'transfer-encoding': 'chunked',
+          },
+        }, (res) => {
+          res.resume()
+          res.on('end', () => { resolve({ status: res.statusCode ?? 0 }) })
+          res.on('error', (error: Error & { code?: string }) => { resolve({ status: -1, error: error.code ?? error.message }) })
+        })
+        req.on('error', (error: Error & { code?: string }) => { resolve({ status: -1, error: error.code ?? error.message }) })
+        const chunks = [head, payload, tail]
+        let ci = 0
+        let offset = 0
+        let stopped = false
+        const writeNext = (): void => {
+          if (stopped) return
+          if (ci >= chunks.length) { req.end(); return }
+          const current = chunks[ci] as Buffer
+          if (offset >= current.length) { ci += 1; offset = 0; writeNext(); return }
+          const next = current.subarray(offset, offset + 64 * 1024)
+          offset += 64 * 1024
+          const onError = (): void => { stopped = true }
+          req.once('error', onError)
+          req.write(next, () => {
+            req.off('error', onError)
+            setTimeout(writeNext, 1)
+          })
+        }
+        req.on('socket', () => { writeNext() })
+      })
+      // 客户端看到连接被重置/EPIPE,没有 HTTP 状态码(>8 MiB 残余流的既定行为)
+      expect(result.status).toBe(-1)
+      expect(['ECONNRESET', 'EPIPE']).toContain(result.error)
+      await new Promise(r => setTimeout(r, 50))
+      expect(readdirSync(join(accountRoot, 'docs'))).toEqual([])
+      const event = auditEvents.find(e => e.kind === 'access.workspace-files.upload')
+      expect(event).toMatchObject({ account: 'alice', ok: false })
+      expect(event?.detail?.['code']).toBe('too-large')
+      const leftovers = readdirSync(tmpdir()).filter(n => n.startsWith('eterna-upload-') && !before.has(n))
+      expect(leftovers).toEqual([])
+    } finally {
+      localServer.closeAllConnections()
+      await new Promise<void>((resolve) => { localServer.close(() => { resolve() }) })
+    }
+  })
+
+  it('回归:.eterna 别名符号链接 upload → 403 forbidden(含子目录)', async () => {
+    mkdirSync(join(accountRoot, '.eterna/sub'), { recursive: true })
+    writeFileSync(join(accountRoot, '.eterna/state.db'), 'STATE')
+    mkdirSync(join(accountRoot, 'docs'))
+    symlinkSync(join(accountRoot, '.eterna'), join(accountRoot, 'alias'))
+    const aliasRes = await postRaw(multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'alias' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="x.txt"', payload: 'x' },
+    ]))
+    expect(aliasRes.status).toBe(403)
+    expect(aliasRes.body['error']).toBe('workspace-files/forbidden')
+    expect(existsSync(join(accountRoot, '.eterna/x.txt'))).toBe(false)
+    expect(readFileSync(join(accountRoot, '.eterna/state.db'), 'utf8')).toBe('STATE')
+    const aliasSubRes = await postRaw(multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'alias/sub' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="y.txt"', payload: 'y' },
+    ]))
+    expect(aliasSubRes.status).toBe(403)
+    expect(aliasSubRes.body['error']).toBe('workspace-files/forbidden')
+    expect(existsSync(join(accountRoot, '.eterna/sub/y.txt'))).toBe(false)
+  })
+
+  it('回归:登录后异常仍用入口登录用户写 internal 审计(不重新解析 cookie);临时文件清理', async () => {
+    mkdirSync(join(accountRoot, 'docs'))
+    auditEvents.length = 0
+    let resolveCalls = 0
+    const origResolve = session.resolveUser.bind(session)
+    const resolveSpy = vi.spyOn(session, 'resolveUser').mockImplementation((cookie: string | undefined) => {
+      resolveCalls += 1
+      return resolveCalls === 1 ? origResolve(cookie) : undefined
+    })
+    vi.spyOn(store, 'sessionOwner').mockImplementation(() => { throw new Error('boom') })
+    expect(resolveSpy).toBeDefined()
+    try {
+      const res = await postRaw(standardParts())
+      expect(res.status).toBe(500)
+      expect(res.body['error']).toBe('workspace-files/internal')
+      expect(resolveCalls).toBe(1)
+      const event = auditEvents.find(e => e.kind === 'access.workspace-files.upload')
+      expect(event).toMatchObject({ account: 'alice', ok: false })
+      expect(event?.detail).toMatchObject({ op: 'upload', code: 'internal' })
+    } finally {
+      vi.restoreAllMocks()
     }
   })
 
