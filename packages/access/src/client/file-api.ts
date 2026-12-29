@@ -14,7 +14,7 @@ const errors = {
   'invalid-name': '文件名不合法',
   'invalid-delete': '不允许删除此项目',
   'not-directory': '目标不是目录',
-  'too-large': '文件超过上传大小限制',
+  'too-large': '文件超过上传大小限制，或目录条目数超过上限',
   'bad-request': '请求参数有误',
   'method-not-allowed': '请求方法不支持',
   unauthorized: '登录已失效，请重新登录',

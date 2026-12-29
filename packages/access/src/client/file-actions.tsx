@@ -60,11 +60,19 @@ function FileControls({ sessionId, absolutePath, menus }: FileProps): React.JSX.
     const lifetime = new AbortController()
     const { signal } = lifetime
     let locked = false
+    let busyNoticeShown = false
     let clipboard: FileClip | undefined
     const remember = (next?: FileClip): void => { clipboard = next; setClip(next) }
+    const notifyBusy = (): void => {
+      if (busyNoticeShown) return
+      busyNoticeShown = true
+      menus.notify('正在处理中，请稍候', false)
+    }
     const execute = async (changes: FileChange[]): Promise<void> => {
-      if (locked || signal.aborted) return
+      if (signal.aborted) return
+      if (locked) { notifyBusy(); return }
       locked = true
+      busyNoticeShown = false
       setBusy(true)
       setPending(undefined)
       setConflict(undefined)
@@ -92,6 +100,7 @@ function FileControls({ sessionId, absolutePath, menus }: FileProps): React.JSX.
         menus.notify(failure ? (changes.length > 1 ? summary + '，' : '') + failure : summary, !failure)
       } finally {
         locked = false
+        busyNoticeShown = false
         if (!signal.aborted) setBusy(false)
       }
     }

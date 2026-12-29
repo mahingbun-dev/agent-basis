@@ -32,7 +32,7 @@ it('上传保留原文件，使用浏览器生成的 multipart 边界', async ()
   expect(init.headers).toBeUndefined()
   expect(Object.fromEntries((init.body as FormData).entries())).toEqual({ sessionId: 's', targetDir: 'b', file })
 })
-it.each([[409, '同名'], [403, '权限'], [413, '大小'], [404, '不存在']] as const)('错误 %i 不自动重试或覆盖', async (status, hint) => {
+it.each([[409, '同名'], [403, '权限'], [413, '文件超过上传大小限制，或目录条目数超过上限'], [404, '不存在']] as const)('错误 %i 不自动重试或覆盖', async (status, hint) => {
   const send = vi.fn().mockResolvedValue(Response.json({ error: 'unknown', message: 'internal' }, { status }))
   vi.stubGlobal('fetch', send)
   await expect(changeFile('s', { op: 'copy', path: 'a', targetDir: 'b' }, signal)).rejects.toThrow(hint)
@@ -42,6 +42,7 @@ it.each([
   ['invalid-path', 400, '路径不合法'],
   ['invalid-target', 400, '无法移动到自身或其子目录'],
   ['invalid-name', 400, '文件名不合法'],
+  ['too-large', 413, '文件超过上传大小限制，或目录条目数超过上限'],
   ['bad-request', 400, '请求参数有误'],
   ['method-not-allowed', 405, '请求方法不支持'],
   ['unauthorized', 401, '登录已失效，请重新登录'],
@@ -56,6 +57,7 @@ it.each([
 })
 it.each([
   [400, '请求参数有误'],
+  [413, '文件超过上传大小限制，或目录条目数超过上限'],
   [405, '请求方法不支持'],
   [429, '操作过于频繁，请稍后再试'],
   [500, '服务器保存失败，请稍后重试'],

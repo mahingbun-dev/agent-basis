@@ -93,7 +93,7 @@ export function bindFileTree(page: HTMLElement, root: string, actions: TreeActio
       if (key === 'v') actions.paste(targetDir(entry))
       else if (entry && (key === 'c' || key === 'x')) actions.copy(entry, key === 'x')
       else return
-    } else if (entry && key === 'delete') actions.remove(entry)
+    } else if (entry && (key === 'delete' || key === 'backspace')) actions.remove(entry)
     else return
     event.preventDefault()
     event.stopPropagation()

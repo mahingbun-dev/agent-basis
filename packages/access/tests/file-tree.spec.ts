@@ -4,7 +4,8 @@ import { bindFileTree } from '../src/client/file-tree.ts'
 class Row extends EventTarget {
   dataset = { filesEntry: 'file', filesPath: '/w/a' }
   firstElementChild = this
-  closest(selector: string): Row | null { return selector.includes('input') ? null : this }
+  constructor(private readonly input = false) { super() }
+  closest(selector: string): Row | null { return selector.includes('input') && !this.input ? null : this }
   querySelectorAll(): Row[] { return [] }
   setAttribute = vi.fn()
   removeAttribute = vi.fn()
@@ -13,8 +14,8 @@ class Row extends EventTarget {
   }
 }
 
-function fixture() {
-  const page = new Row()
+function fixture(input = false) {
+  const page = new Row(input)
   vi.stubGlobal('Element', Row)
   const actions = {
     copy: vi.fn(), remove: vi.fn(), move: vi.fn(), paste: vi.fn(),
@@ -67,8 +68,28 @@ it('快捷键支持剪切粘贴，忽略重复键和输入法组合事件', () =
   expect(actions.copy).toHaveBeenCalledWith({ path: 'a', kind: 'file' }, true)
   page.send('keydown', { key: 'v', ctrlKey: true })
   expect(actions.paste).toHaveBeenCalledWith('')
+  page.send('keydown', { key: 'Delete' })
+  expect(actions.remove).toHaveBeenCalledWith({ path: 'a', kind: 'file' })
   page.send('keydown', { key: 'Delete', repeat: true })
   page.send('keydown', { key: 'Delete', isComposing: true })
-  expect(actions.remove).not.toHaveBeenCalled()
+  page.send('keydown', { key: 'Backspace', repeat: true })
+  page.send('keydown', { key: 'Backspace', isComposing: true })
+  expect(actions.remove).toHaveBeenCalledTimes(1)
   dispose()
+})
+
+it('Backspace 等效 Delete 触发删除，未选中行或输入框内退格不触发', () => {
+  const selected = fixture()
+  expect(selected.page.send('keydown', { key: 'Backspace' })).toBe(false)
+  expect(selected.actions.remove).toHaveBeenCalledOnce()
+  expect(selected.actions.remove).toHaveBeenCalledWith({ path: 'a', kind: 'file' })
+  selected.page.dataset.filesPath = '/w'
+  expect(selected.page.send('keydown', { key: 'Backspace' })).toBe(true)
+  expect(selected.actions.remove).toHaveBeenCalledTimes(1)
+  selected.dispose()
+
+  const input = fixture(true)
+  expect(input.page.send('keydown', { key: 'Backspace' })).toBe(true)
+  expect(input.actions.remove).not.toHaveBeenCalled()
+  input.dispose()
 })
