@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   decodeRfc5987, parseContentDisposition, parseMultipartContentType, parsePartHeaders,
-  parseMultipartRequest, preferredFilename, MULTIPART_FIELD_MAX_BYTES,
+  parseMultipartRequest, preferredFilename, MULTIPART_FIELD_MAX_BYTES, MULTIPART_DRAIN_MAX_BYTES,
 } from '../src/multipart.ts'
 
 function multipartBody(boundary: string, parts: Array<{ headers: string; payload: Buffer | string }>, close = true): Buffer {
@@ -211,6 +211,97 @@ describe('parseMultipartRequest', () => {
     const totalRes = await parseMultipartRequest(reqOf(overTotal) as unknown as import('node:http').IncomingMessage,
       'multipart/form-data; boundary=b6', { maxFileBytes: 1000, maxTotalBytes: 1100, tempDir: dir })
     expect(totalRes).toMatchObject({ ok: false, code: 'too-large' })
+    expect(readdirSync(dir)).toEqual([])
+  })
+
+  it('重复 sessionId / targetDir 字段 → bad-request 且清理临时文件;其它字段仍 last-wins', async () => {
+    const dupSession = multipartBody('bd1', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-1' },
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-2' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    const r1 = await parseMultipartRequest(reqOf(dupSession) as unknown as import('node:http').IncomingMessage,
+      'multipart/form-data; boundary=bd1', { maxFileBytes: 1024, tempDir: dir })
+    expect(r1).toMatchObject({ ok: false, code: 'bad-request' })
+    expect(readdirSync(dir)).toEqual([])
+
+    const dupTarget = multipartBody('bd2', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-1' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'a' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'b' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    const r2 = await parseMultipartRequest(reqOf(dupTarget) as unknown as import('node:http').IncomingMessage,
+      'multipart/form-data; boundary=bd2', { maxFileBytes: 1024, tempDir: dir })
+    expect(r2).toMatchObject({ ok: false, code: 'bad-request' })
+
+    const otherDup = multipartBody('bd3', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-1' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'docs' },
+      { headers: 'Content-Disposition: form-data; name="extra"', payload: '1' },
+      { headers: 'Content-Disposition: form-data; name="extra"', payload: '2' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    const r3 = await parseMultipartRequest(reqOf(otherDup) as unknown as import('node:http').IncomingMessage,
+      'multipart/form-data; boundary=bd3', { maxFileBytes: 1024, tempDir: dir })
+    expect(r3.ok).toBe(true)
+    if (r3.ok) {
+      expect(r3.multipart.fields.get('extra')).toBe('2')
+      rmSync(r3.multipart.file!.tempPath, { force: true })
+    }
+  })
+
+  it('M1 提前失败(超限/畸形)仍 drain 剩余字节直到请求结束再返回失败', async () => {
+    const boundary = 'bm1'
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="sessionId"\r\n\r\ns-1\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.bin"\r\n\r\n`,
+      'utf8',
+    )
+    const stream = new PassThrough()
+    let ended = false
+    const pending = parseMultipartRequest(stream as unknown as import('node:http').IncomingMessage,
+      `multipart/form-data; boundary=${boundary}`, { maxFileBytes: 100, tempDir: dir })
+    void pending.then(() => { ended = true })
+    stream.write(head)
+    stream.write(Buffer.alloc(200, 1)) // 超限 → 判定失败 early
+    await new Promise(r => setTimeout(r, 20))
+    expect(ended).toBe(false) // 未提前返回
+    stream.write(Buffer.alloc(50_000, 2)) // 继续发送,仍在阈值内被丢弃
+    await new Promise(r => setTimeout(r, 20))
+    expect(ended).toBe(false)
+    stream.end()
+    const res = await pending
+    expect(res).toMatchObject({ ok: false, code: 'too-large' })
+    expect(ended).toBe(true)
+    expect(readdirSync(dir)).toEqual([])
+
+    // 畸形边界同样 drain
+    const badStream = new PassThrough()
+    const badPending = parseMultipartRequest(badStream as unknown as import('node:http').IncomingMessage,
+      'multipart/form-data; boundary=bad', { maxFileBytes: 100, tempDir: dir })
+    badStream.write(Buffer.from('--bad\r\nContent-Disposition: form-data; name="x"\r\n\r\nabc\r\n--bad!!'))
+    badStream.write(Buffer.alloc(10_000, 3))
+    badStream.end()
+    expect(await badPending).toMatchObject({ ok: false, code: 'bad-request' })
+  })
+
+  it('M1 失败后丢弃量超过阈值才主动关闭连接并返回原失败', async () => {
+    expect(MULTIPART_DRAIN_MAX_BYTES).toBe(8 * 1024 * 1024)
+    const boundary = 'bm2'
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.bin"\r\n\r\n`,
+      'utf8',
+    )
+    const stream = new PassThrough()
+    const pending = parseMultipartRequest(stream as unknown as import('node:http').IncomingMessage,
+      `multipart/form-data; boundary=${boundary}`, { maxFileBytes: 10, tempDir: dir, drainMaxBytes: 1000 })
+    stream.write(head)
+    stream.write(Buffer.alloc(50, 1))
+    await new Promise(r => setTimeout(r, 10))
+    stream.write(Buffer.alloc(2000, 2))
+    expect(await pending).toMatchObject({ ok: false, code: 'too-large' })
+    expect(stream.destroyed).toBe(true)
     expect(readdirSync(dir)).toEqual([])
   })
 

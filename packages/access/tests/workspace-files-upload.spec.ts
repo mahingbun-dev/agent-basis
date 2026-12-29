@@ -283,15 +283,24 @@ describe('workspace-files upload 精确路由', () => {
     const badPath = await send('..')
     expect(badPath.status).toBe(400)
     expect(badPath.body['error']).toBe('workspace-files/invalid-path')
+    // 契约决策 #2:targetDir 在 .eterna 下 → 403 forbidden
     const protectedDir = await send('.eterna')
-    expect(protectedDir.status).toBe(400)
-    expect(protectedDir.body['error']).toBe('workspace-files/invalid-target')
+    expect(protectedDir.status).toBe(403)
+    expect(protectedDir.body['error']).toBe('workspace-files/forbidden')
+    const protectedSub = await send('.eterna/sub')
+    expect(protectedSub.status).toBe(403)
+    expect(protectedSub.body['error']).toBe('workspace-files/forbidden')
+    // 上传文件名 .eterna / .eterna-upload-* → 400 invalid-name(系统保留名)
+    for (const reserved of ['.eterna', '.eterna-upload-x']) {
+      const reservedRes = await send('docs', reserved)
+      expect(reservedRes.status).toBe(400)
+      expect(reservedRes.body['error']).toBe('workspace-files/invalid-name')
+    }
     const badName = await send('docs', 'CON')
     expect(badName.status).toBe(400)
     expect(badName.body['error']).toBe('workspace-files/invalid-name')
     // 会话不属于本人 → 404
     mkdirSync(join(accountRoot, 'x'))
-    void aliceId
   })
 
   it('I25 >2 MiB 文件(3 MiB)upload 成功、磁盘字节一致', async () => {
@@ -349,6 +358,120 @@ describe('workspace-files upload 精确路由', () => {
       localServer.closeAllConnections()
       await new Promise<void>((resolve) => { localServer.close(() => { resolve() }) })
     }
+  })
+
+  it('M1 慢速分块超限上传仍收到 413(无 EPIPE/连接重置)', async () => {
+    mkdirSync(join(accountRoot, 'docs'))
+    deps = { ...deps, workspaceFilesUploadMaxBytes: 4096 }
+    const localServer = createServer((req, res) => { void createWorkspaceFileUploadHandler(deps)(req, res) })
+    await new Promise<void>((resolve) => { localServer.listen(0, '127.0.0.1', resolve) })
+    const localPort = (localServer.address() as AddressInfo).port
+    try {
+      const boundary = 'slowboundary'
+      const head = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="sessionId"\r\n\r\ns-alice\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="targetDir"\r\n\r\ndocs\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="slow.bin"\r\n\r\n`,
+        'utf8',
+      )
+      const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')
+      const oversized = Buffer.alloc(200 * 1024, 0x61)
+      const result = await new Promise<{ status: number; body: Record<string, unknown>; error?: string }>((resolve) => {
+        const req = httpRequest({
+          host: '127.0.0.1', port: localPort, method: 'POST', path: '/access/api/workspace-files/upload',
+          headers: {
+            origin: `http://127.0.0.1:${localPort}`,
+            cookie: aliceCookie,
+            'content-type': `multipart/form-data; boundary=${boundary}`,
+            'transfer-encoding': 'chunked',
+          },
+        }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (c: Buffer) => { chunks.push(c) })
+          res.on('end', () => {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+            resolve({ status: res.statusCode ?? 0, body: parsed })
+          })
+        })
+        req.on('error', (error: Error & { code?: string }) => { resolve({ status: -1, body: {}, error: error.code ?? error.message }) })
+        // 慢速分块写入,必须在判定超限后继续排空而不被服务端提前关闭导致 EPIPE
+        const payload = Buffer.concat([head, oversized, tail])
+        let offset = 0
+        const writeNext = (): void => {
+          if (offset >= payload.length) {
+            req.end()
+            return
+          }
+          const next = payload.subarray(offset, offset + 8192)
+          offset += 8192
+          req.write(next, () => { setTimeout(writeNext, 2) })
+        }
+        req.on('socket', () => { writeNext() })
+      })
+      expect(result.error).toBeUndefined()
+      expect(result.status).toBe(413)
+      expect(result.body['error']).toBe('workspace-files/too-large')
+      expect(readdirSync(join(accountRoot, 'docs'))).toEqual([])
+      // M2:解析阶段 413 也写审计(已通过登录)
+      const event = auditEvents.find(e => e.kind === 'access.workspace-files.upload')
+      expect(event).toMatchObject({ account: 'alice', ok: false })
+      expect(event?.detail?.['code']).toBe('too-large')
+    } finally {
+      localServer.closeAllConnections()
+      await new Promise<void>((resolve) => { localServer.close(() => { resolve() }) })
+    }
+  })
+
+  it('M2 登录后失败(解析失败/缺字段/重复字段)均写审计;登录前 405/403/429/401 不写审计', async () => {
+    mkdirSync(join(accountRoot, 'docs'))
+    auditEvents.length = 0
+    // 登录前阶段不写审计
+    expect((await postRaw(Buffer.alloc(0), {}, 'GET')).status).toBe(405)
+    expect((await postRaw(standardParts(), { origin: 'http://evil.example' })).status).toBe(403)
+    expect((await postRaw(standardParts(), { cookie: '' })).status).toBe(401)
+    expect(auditEvents).toEqual([])
+    // 非 multipart 解析失败 → 401 之后,写审计 bad-request
+    expect((await postRaw(standardParts(), { 'content-type': 'application/json' })).status).toBe(400)
+    expect(auditEvents.at(-1)).toMatchObject({ kind: 'access.workspace-files.upload', account: 'alice', ok: false })
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // 缺 sessionId
+    const missingSession = multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'docs' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    expect((await postRaw(missingSession)).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // 缺 targetDir
+    const missingTarget = multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    expect((await postRaw(missingTarget)).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // 缺 file part
+    const noFile = multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'docs' },
+    ])
+    expect((await postRaw(noFile)).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // 重复 sessionId
+    const dupSession = multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'docs' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename="a.txt"', payload: 'a' },
+    ])
+    expect((await postRaw(dupSession)).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // 空文件名 → invalid-name 审计
+    const emptyName = multipartBody('testboundary', [
+      { headers: 'Content-Disposition: form-data; name="sessionId"', payload: 's-alice' },
+      { headers: 'Content-Disposition: form-data; name="targetDir"', payload: 'docs' },
+      { headers: 'Content-Disposition: form-data; name="file"; filename=""', payload: 'a' },
+    ])
+    expect((await postRaw(emptyName)).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('invalid-name')
   })
 
   it('缺 sessionId / targetDir 字段 → 400 bad-request;sessionId 非本人 → 404', async () => {

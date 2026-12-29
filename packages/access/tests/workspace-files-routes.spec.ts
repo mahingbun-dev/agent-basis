@@ -266,15 +266,94 @@ describe('workspace-files JSON 路由(/access/api/workspace-files/{copy,move,del
     expect(bodyOf(reply)['account']).toBe('alice')
   })
 
-  it('未预期异常 → 500 internal,响应不带堆栈/绝对路径', async () => {
+  it('未预期异常 → 500 internal,响应不带堆栈/绝对路径;日志只含操作名与错误码', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    deps = { ...deps, globalWindow: { hit: () => { throw new Error('boom') } } as unknown as SlidingWindow }
+    deps = { ...deps, globalWindow: { hit: () => { throw Object.assign(new Error('boom /secret/path'), { code: 'EACCES' }) } } as unknown as SlidingWindow }
     const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' })
     expect(reply.status).toBe(500)
     expect(bodyOf(reply)['error']).toBe('workspace-files/internal')
     expect(String(reply.body)).not.toContain('boom')
     expect(spy).toHaveBeenCalled()
+    const logged = spy.mock.calls.map(args => args.map(String).join(' ')).join('\n')
+    expect(logged).toContain('EACCES')
+    expect(logged).not.toContain('boom')
+    expect(logged).not.toContain('/secret/path')
     spy.mockRestore()
+  })
+
+  it('M2 登录后失败均写审计;登录前 405/403/429/401 不写审计', async () => {
+    auditEvents.length = 0
+    expect((await call('copy', { sessionId: 's-alice', path: 'a', targetDir: '' }, { method: 'GET' })).status).toBe(405)
+    expect((await call('copy', { sessionId: 's-alice', path: 'a', targetDir: '' }, { origin: 'http://evil.example' })).status).toBe(403)
+    expect((await call('copy', { sessionId: 's-alice', path: 'a', targetDir: '' }, { cookie: undefined })).status).toBe(401)
+    expect(auditEvents).toEqual([])
+
+    // 未知 action(登录后)→ 404 + 审计
+    const unknown = await call('rename', { sessionId: 's-alice', path: 'a' })
+    expect(unknown.status).toBe(404)
+    expect(auditEvents.at(-1)).toMatchObject({ account: 'alice', ok: false })
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('not-found')
+    // Content-Type 非 application/json → 400 + 审计
+    for (const contentType of [undefined, 'text/plain', 'application/x-www-form-urlencoded']) {
+      const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' }, { contentType })
+      expect(reply.status).toBe(400)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/bad-request')
+      expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+      expect(auditEvents.at(-1)?.account).toBe('alice')
+    }
+    // 带 charset 参数允许
+    mkdirSync(join(accountRoot, 'dest'))
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    expect((await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: 'dest' }, { contentType: 'Application/JSON; charset=utf-8' })).status).toBe(200)
+    // JSON 解析失败 → 400 + 审计
+    auditEvents.length = 0
+    expect((await call('copy', '{bad')).status).toBe(400)
+    expect(auditEvents.at(-1)).toMatchObject({ account: 'alice', ok: false })
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    // sessionId 缺失/非字符串 → 400 + 审计
+    for (const body of [{ path: 'a.txt', targetDir: '' }, { sessionId: 123, path: 'a.txt', targetDir: '' }]) {
+      expect((await call('copy', body)).status).toBe(400)
+      expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    }
+    // path/targetDir 参数错 → 400 + 审计
+    expect((await call('copy', { sessionId: 's-alice', targetDir: '' })).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    expect((await call('copy', { sessionId: 's-alice', path: 'a.txt' })).status).toBe(400)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+  })
+
+  it('决策 #2 targetDir 在 .eterna 下 copy/move → 403 forbidden;delete .eterna 仍 400 invalid-delete', async () => {
+    mkdirSync(join(accountRoot, '.eterna'), { recursive: true })
+    writeFileSync(join(accountRoot, 'x.txt'), 'x')
+    const c = await call('copy', { sessionId: 's-alice', path: 'x.txt', targetDir: '.eterna' })
+    expect(c.status).toBe(403)
+    expect(bodyOf(c)['error']).toBe('workspace-files/forbidden')
+    const m = await call('move', { sessionId: 's-alice', path: 'x.txt', targetDir: '.eterna/sub' })
+    expect(m.status).toBe(403)
+    expect(bodyOf(m)['error']).toBe('workspace-files/forbidden')
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('forbidden')
+    const d = await call('delete', { sessionId: 's-alice', path: '.eterna/x' })
+    expect(d.status).toBe(400)
+    expect(bodyOf(d)['error']).toBe('workspace-files/invalid-delete')
+  })
+
+  it('目录 move 审计含 entries;maxEntries 注入超限 → 413 too-large 并写审计', async () => {
+    mkdirSync(join(accountRoot, 'd/sub'), { recursive: true })
+    writeFileSync(join(accountRoot, 'd/a.txt'), 'a')
+    writeFileSync(join(accountRoot, 'd/sub/b.txt'), 'b')
+    mkdirSync(join(accountRoot, 'dest'))
+    const okReply = await call('move', { sessionId: 's-alice', path: 'd', targetDir: 'dest' })
+    expect(okReply.status).toBe(200)
+    const event = auditEvents.find(e => e.kind === 'access.workspace-files.move' && e.ok === true)
+    expect(event?.detail).toMatchObject({ op: 'move', path: 'd', targetDir: 'dest', dest: 'dest/d', entries: 4 })
+
+    // maxEntries=3 注入:d 含 4 条目(d/sub/a.txt/b.txt)→ 413 too-large,源/目标均不动
+    deps = { ...deps, workspaceFilesMaxEntries: 3 }
+    const limited = await call('move', { sessionId: 's-alice', path: 'dest/d', targetDir: '' })
+    expect(limited.status).toBe(413)
+    expect(bodyOf(limited)['error']).toBe('workspace-files/too-large')
+    expect(existsSync(join(accountRoot, 'dest/d/a.txt'))).toBe(true)
+    expect(auditEvents.at(-1)?.detail?.['code']).toBe('too-large')
   })
 })
 

@@ -19,9 +19,10 @@ import {
 import { userByCookie, type AccessDeps } from './routes.ts'
 import {
   copyEntry, deleteEntry, deleteTempFileQuiet, moveEntry, resolveWorkspaceRoot, uploadInto,
-  DEFAULT_UPLOAD_MAX_BYTES, WORKSPACE_FILE_ERROR_STATUS, type OpsOptions, type WorkspaceFileErrorCode,
-  type WorkspaceFileResult,
+  DEFAULT_MAX_ENTRIES, DEFAULT_UPLOAD_MAX_BYTES, WORKSPACE_FILE_ERROR_STATUS, type OpsOptions,
+  type WorkspaceFileErrorCode, type WorkspaceFileResult,
 } from './workspace-files-ops.ts'
+import { errnoOf } from './workspace-files-fs.ts'
 
 export const WORKSPACE_FILES_ROUTE_PREFIX = '/access/api/workspace-files/'
 
@@ -51,8 +52,20 @@ function resultReply(result: WorkspaceFileResult): AccessReply {
   return jsonResponse(result.httpStatus, workspaceFilesErrorBody(result.code, result.message), NO_STORE)
 }
 
-function opsOptionsOf(accountRoot: string): OpsOptions {
-  return { accountRoot }
+function opsOptionsOf(accountRoot: string, deps: AccessDeps): OpsOptions {
+  return { accountRoot, maxEntries: deps.workspaceFilesMaxEntries ?? DEFAULT_MAX_ENTRIES }
+}
+
+/** 日志只打印操作名 + errno(不打印完整 error 对象/绝对路径,PR #250 S10)。 */
+function logOpError(scope: string, op: string, error: unknown): void {
+  const errno = errnoOf(error)
+  console.error(`[eterna-access] workspace-files ${scope} ${op} error: ${errno ?? 'unknown'}`)
+}
+
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (typeof contentType !== 'string') return false
+  const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  return mediaType === 'application/json'
 }
 
 function safeAudit(deps: AccessDeps, event: Parameters<AccessDeps['audit']>[0]): void {
@@ -98,9 +111,13 @@ function auditDetail(
  * 永不 reject:未预期异常收口为 500 internal(日志落容器,响应不带绝对路径/堆栈)。
  */
 export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  let op = 'unknown'
+  let auditUser: { readonly account: string } | undefined
+  let ip = 'unknown'
   try {
     const method = req.method.toUpperCase()
-    const ip = clientIp(req.xff)
+    ip = clientIp(req.xff)
+    // 鉴权前阶段(405/403/429/401)按 77 号 §8.3 豁免不写审计(PR #250 M2);登录后所有失败均写审计。
     if (method !== 'POST') return workspaceFilesError('method-not-allowed', '仅支持 POST')
     if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) {
       return workspaceFilesError('forbidden', '跨源请求被拒绝')
@@ -108,22 +125,32 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     if (!deps.globalWindow.hit(ip)) return workspaceFilesError('rate-limited', '请求过于频繁，请稍后再试')
     const user = userByCookie(deps, req.cookie)
     if (user === undefined) return workspaceFilesError('unauthorized', '未登录')
+    auditUser = user
     const action = req.pathname.slice(WORKSPACE_FILES_ROUTE_PREFIX.length)
+    op = action
     if (action !== 'copy' && action !== 'move' && action !== 'delete') {
+      safeAudit(deps, {
+        kind: 'access.workspace-files.unknown', account: user.account, ip, ok: false,
+        detail: { op: action.slice(0, 64), code: 'not-found' },
+      })
       return workspaceFilesError('not-found', '未知操作')
     }
-    const body = parseJsonBody(req.body)
-    if (body === undefined) return workspaceFilesError('bad-request', '请求体不是合法 JSON')
-    if (typeof body.sessionId !== 'string') return workspaceFilesError('bad-request', '缺少会话 id')
-    const sessionId = body.sessionId
-    const pathInput = body.path
-    const auditBadRequest = (message: string): AccessReply => {
+    const auditFail = (detail: Record<string, unknown>, message: string, code: WorkspaceFileErrorCode): AccessReply => {
       safeAudit(deps, {
         kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
-        detail: { sessionId, op: action, code: 'bad-request' },
+        detail: { op: action, ...detail, code },
       })
-      return workspaceFilesError('bad-request', message)
+      return workspaceFilesError(code, message)
     }
+    if (!isJsonContentType(req.contentType)) {
+      return auditFail({}, '请求头 Content-Type 必须为 application/json', 'bad-request')
+    }
+    const body = parseJsonBody(req.body)
+    if (body === undefined) return auditFail({}, '请求体不是合法 JSON', 'bad-request')
+    if (typeof body.sessionId !== 'string') return auditFail({}, '缺少会话 id', 'bad-request')
+    const sessionId = body.sessionId
+    const pathInput = body.path
+    const auditBadRequest = (message: string): AccessReply => auditFail({ sessionId }, message, 'bad-request')
     if (typeof pathInput !== 'string') return auditBadRequest('缺少路径参数')
     let targetDirInput: string | undefined
     if (action !== 'delete') {
@@ -145,7 +172,7 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
       })
       return workspaceFilesError(resolved.code, resolved.message)
     }
-    const opts = opsOptionsOf(resolved.accountRoot)
+    const opts = opsOptionsOf(resolved.accountRoot, deps)
     let result: WorkspaceFileResult
     if (action === 'copy') {
       result = await copyEntry(resolved.workspaceRoot, pathInput, targetDirInput, opts)
@@ -166,7 +193,13 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     })
     return resultReply(result)
   } catch (error) {
-    console.error('[eterna-access] workspace-files error:', error)
+    logOpError('json', op, error)
+    if (auditUser !== undefined) {
+      safeAudit(deps, {
+        kind: `access.workspace-files.${op}`, account: auditUser.account, ip, ok: false,
+        detail: { op, code: 'internal' },
+      })
+    }
     return workspaceFilesError('internal', '文件操作失败')
   }
 }
@@ -221,65 +254,77 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
         maxTotalBytes: maxFileBytes + MULTIPART_OVERHEAD_BYTES,
       })
       if (!parsed.ok) {
+        // M2:登录后解析失败(413/400/io-error/aborted)也写审计;405/403/429/401 在登录前不写(§8.3 豁免)
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
+          detail: { op: 'upload', code: parsed.code },
+        })
         if (parsed.code === 'aborted') {
           // 客户端已断开:无响应可发
           if (!res.writableEnded && !res.destroyed) res.destroy()
           return
         }
-        // 让剩余请求体被丢弃后再响应,避免浏览器 fetch 写流未完成报网络错误(§8.2)
+        // 解析器已把剩余请求体 drain 到结束(或超过阈值主动关闭,PR #250 M1)
         req.resume()
         sendUploadReply(res, uploadError(parsed.code, parsed.message))
         return
       }
       const mp = parsed.multipart
       tempPath = mp.file?.tempPath
+      const bytesKnown = mp.file?.bytes
       const sessionIdField = mp.fields.get('sessionId')
       const targetDir = mp.fields.get('targetDir')
+      const auditUploadFail = (code: WorkspaceFileErrorCode): void => {
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
+          detail: {
+            op: 'upload',
+            ...(sessionIdField !== undefined ? { sessionId: sessionIdField } : {}),
+            ...(targetDir !== undefined ? { targetDir } : {}),
+            ...(bytesKnown !== undefined ? { bytes: bytesKnown } : {}),
+            code,
+          },
+        })
+      }
       if (sessionIdField === undefined) {
         await deleteTempFileQuiet(tempPath); tempPath = undefined
+        auditUploadFail('bad-request')
         sendUploadReply(res, uploadError('bad-request', '缺少会话 id'))
         return
       }
       if (targetDir === undefined) {
         await deleteTempFileQuiet(tempPath); tempPath = undefined
+        auditUploadFail('bad-request')
         sendUploadReply(res, uploadError('bad-request', '缺少目标目录参数'))
         return
       }
       if (mp.file === undefined) {
+        auditUploadFail('bad-request')
         sendUploadReply(res, uploadError('bad-request', '缺少上传文件'))
         return
       }
       const sessionId = sessionIdField
       if (sessionId === '' || deps.store.sessionOwner(sessionId) !== user.id) {
         await deleteTempFileQuiet(tempPath); tempPath = undefined
-        safeAudit(deps, {
-          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
-          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: 'not-found' },
-        })
+        auditUploadFail('not-found')
         sendUploadReply(res, uploadError('not-found', '会话不存在或不属于你'))
         return
       }
       const rawName = preferredFilename(mp.file)
       if (rawName === undefined || rawName === '') {
         await deleteTempFileQuiet(tempPath); tempPath = undefined
-        safeAudit(deps, {
-          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
-          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: 'invalid-name' },
-        })
+        auditUploadFail('invalid-name')
         sendUploadReply(res, uploadError('invalid-name', '文件名不合法'))
         return
       }
       const resolved = await resolveWorkspaceRoot(deps, user, sessionId)
       if (!resolved.ok) {
         await deleteTempFileQuiet(tempPath); tempPath = undefined
-        safeAudit(deps, {
-          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
-          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: resolved.code },
-        })
+        auditUploadFail(resolved.code)
         sendUploadReply(res, uploadError(resolved.code, resolved.message))
         return
       }
-      const opts = opsOptionsOf(resolved.accountRoot)
+      const opts = opsOptionsOf(resolved.accountRoot, deps)
       // uploadInto 在任意退出路径删除临时文件(含校验失败/冲突)
       tempPath = undefined
       const result = await uploadInto(resolved.workspaceRoot, targetDir, rawName, mp.file.tempPath, opts)
@@ -295,8 +340,15 @@ export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: Incomi
       })
       sendUploadReply(res, resultReply(result))
     } catch (error) {
-      console.error('[eterna-access] workspace-files error:', error)
+      logOpError('upload', 'upload', error)
       if (tempPath !== undefined) await deleteTempFileQuiet(tempPath)
+      const authed = userByCookie(deps, req.headers.cookie)
+      if (authed !== undefined) {
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: authed.account, ip: clientIp(req.headers['x-forwarded-for']),
+          ok: false, detail: { op: 'upload', code: 'internal' },
+        })
+      }
       req.resume()
       sendUploadReply(res, uploadError('internal', '文件操作失败'))
     }

@@ -23,12 +23,21 @@ export const MULTIPART_OVERHEAD_BYTES = 64 * 1024
 export const MULTIPART_HEADER_MAX_BYTES = 16 * 1024
 /** os.tmpdir() 临时文件前缀(与目标目录内 `.eterna-upload-` 区分)。 */
 export const MULTIPART_TEMP_PREFIX = 'eterna-upload-'
+/**
+ * 提前失败(超限/格式错误)后仍继续 drain 丢弃请求体的上限:失败判定后再收到超过 8 MiB 才主动关闭连接
+ * (PR #250 M1:让慢速客户端能读完响应拿到 413/400,避免浏览器 fetch 连接重置)。
+ */
+export const MULTIPART_DRAIN_MAX_BYTES = 8 * 1024 * 1024
+/** 出现重复时视为非法请求的必填字段(PR #250 建议项)。 */
+const DUPLICATE_REJECT_FIELDS: ReadonlySet<string> = new Set(['sessionId', 'targetDir'])
 
 export interface MultipartLimits {
   readonly maxFileBytes: number
   readonly maxTotalBytes?: number | undefined
   readonly maxFieldBytes?: number | undefined
   readonly tempDir?: string | undefined
+  /** 失败判定后继续 drain 的最大字节数(默认 MULTIPART_DRAIN_MAX_BYTES)。 */
+  readonly drainMaxBytes?: number | undefined
 }
 
 export interface ParsedMultipartFile {
@@ -252,6 +261,7 @@ export async function parseMultipartRequest(
   const maxFieldBytes = limits.maxFieldBytes ?? MULTIPART_FIELD_MAX_BYTES
   const maxTotalBytes = limits.maxTotalBytes ?? maxFileBytes + MULTIPART_OVERHEAD_BYTES
   const tempDir = limits.tempDir ?? tmpdir()
+  const drainMaxBytes = limits.drainMaxBytes ?? MULTIPART_DRAIN_MAX_BYTES
   const boundary = ct.boundary
   const startDelimiter = Buffer.from(`--${boundary}`, 'latin1')
   const bodyDelimiter = Buffer.from(`\r\n--${boundary}`, 'latin1')
@@ -306,10 +316,14 @@ export async function parseMultipartRequest(
     return undefined
   }
 
-  const finishPart = (): MultipartParseResult | undefined => {
+  const finishPart = async (): Promise<MultipartParseResult | undefined> => {
     if (sink === undefined) return undefined
     if (sink.kind === 'field') {
-      fields.set(sink.name, Buffer.concat(sink.chunks).toString('utf8'))
+      const name = sink.name
+      if (DUPLICATE_REJECT_FIELDS.has(name) && fields.has(name)) {
+        return await fail('bad-request', '表单字段重复')
+      }
+      fields.set(name, Buffer.concat(sink.chunks).toString('utf8'))
       sink = undefined
       return undefined
     }
@@ -324,8 +338,8 @@ export async function parseMultipartRequest(
     }
     const name = parsed.name
     const hasFilename = parsed.filename !== undefined || parsed.filenameStar !== undefined
-    const looksLikeFile = hasFilename || name === 'file'
-    if (looksLikeFile) {
+    // 严格按是否有 filename 判断文件 part(S8):无 filename 的 name="file" 字段按普通字段处理
+    if (hasFilename) {
       if (fileAssigned) return await fail('bad-request', '只允许上传一个文件')
       fileAssigned = true
       let handle: FileHandle
@@ -410,7 +424,8 @@ export async function parseMultipartRequest(
         pending = pending.subarray(idx + bodyDelimiter.length)
         const failure = await deliver(chunk)
         if (failure !== undefined) return failure
-        finishPart()
+        const finishFailure = await finishPart()
+        if (finishFailure !== undefined) return finishFailure
         state = 'after-delimiter'
         continue
       }
@@ -425,20 +440,41 @@ export async function parseMultipartRequest(
     }
   }
 
+  // 提前失败(M1):不立即 return/close,继续读并丢弃剩余字节,让慢客户端写完请求体后仍能收到 413/400。
+  // 仅当失败判定后丢弃量超过 drainMaxBytes 才主动关闭连接,防止恶意无限流占住连接。
+  let early: MultipartParseResult | undefined
+  let drained = 0
   try {
     for await (const raw of req) {
       const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array)
       totalBytes += chunk.length
-      if (totalBytes > maxTotalBytes) return await fail('too-large', '请求体超过大小限制')
+      if (early !== undefined) {
+        drained += chunk.length
+        if (drained > drainMaxBytes) {
+          req.destroy()
+          return early
+        }
+        continue
+      }
+      if (totalBytes > maxTotalBytes) {
+        early = await fail('too-large', '请求体超过大小限制')
+        pending = Buffer.alloc(0)
+        continue
+      }
       pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk])
       const failure = await consume()
-      if (failure !== undefined) return failure
+      if (failure !== undefined) {
+        early = failure
+        pending = Buffer.alloc(0)
+      }
     }
   } catch (error) {
+    if (early !== undefined) return early
     if (isAbortError(error, req)) return await fail('aborted')
     return await fail('io-error', '请求读取失败')
   }
 
+  if (early !== undefined) return early
   const finalState: string = state
   if (finalState !== 'done') return await fail('bad-request', 'multipart 请求体不完整')
   // 关闭文件句柄并把文件名信息交给成功结果

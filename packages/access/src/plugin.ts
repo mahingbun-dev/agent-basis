@@ -90,6 +90,8 @@ export interface AccessPluginConfig {
   readonly workspaceFilesUploadMaxBytes?: number | undefined
   /** 上传独立限流窗口(每 IP 每分钟次数;77 号 §16 O4,默认 60)。 */
   readonly workspaceFilesUploadRatePerMinute?: number | undefined
+  /** 目录递归 copy/move/delete 条目数上限(默认 10000;77 号 §16 O10)。 */
+  readonly workspaceFilesMaxEntries?: number | undefined
 }
 
 /** rc.2 路由 auth 策略(与上游 WebAuthPolicy 的静态两档同构;函数选择器本插件不需要)。 */
@@ -430,6 +432,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         ),
         workspaceFilesUploadMaxBytes: typeof config.workspaceFilesUploadMaxBytes === 'number' && config.workspaceFilesUploadMaxBytes > 0
           ? Math.floor(config.workspaceFilesUploadMaxBytes)
+          : undefined,
+        workspaceFilesMaxEntries: typeof config.workspaceFilesMaxEntries === 'number' && config.workspaceFilesMaxEntries > 0
+          ? Math.floor(config.workspaceFilesMaxEntries)
           : undefined,
         audit,
         // rc.2 无 authenticatedUrl:现场 emit `webserver/entry-url` 收集官方入口

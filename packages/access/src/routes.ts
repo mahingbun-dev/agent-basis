@@ -145,6 +145,8 @@ export interface AccessDeps {
   readonly uploadWindow?: SlidingWindow | undefined
   /** 单文件上传上限(字节;77 号 §16 O2 默认 50 MiB);测试可注入小上限。 */
   readonly workspaceFilesUploadMaxBytes?: number | undefined
+  /** 目录递归 copy/move/delete 条目数上限(默认 10000,§16 O10);测试可注入小上限。 */
+  readonly workspaceFilesMaxEntries?: number | undefined
 }
 
 /** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */

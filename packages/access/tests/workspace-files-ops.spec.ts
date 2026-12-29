@@ -2,13 +2,16 @@
  * workspace-files-ops 单元测试(78 号 §4.1 U01–U28):路径/文件名纯函数 + 临时目录上的
  * copy/move/delete/upload、锁串行、符号链接策略与临时文件清理。
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   copyEntry, deleteEntry, moveEntry, parseRelPath, resolveWorkspaceRoot, sanitizeFileName,
-  uploadInto, withWorkspaceLock, type OpsOptions,
+  uploadInto, withWorkspaceLock, DEFAULT_MAX_ENTRIES, type OpsOptions,
 } from '../src/workspace-files-ops.ts'
 
 describe('parseRelPath(§7.1)', () => {
@@ -42,7 +45,7 @@ describe('sanitizeFileName(§7.3)', () => {
   })
 
   it('U04 非法文件名', () => {
-    const bad: unknown[] = ['', '.', '..', 'CON', 'con.txt', 'PRN.md', 'AUX', 'NUL', 'COM1', 'com9.log', 'LPT1', 'lpt9.txt', 'a<b', 'a>b', 'a:b', 'a"b', 'a|b', 'a?b', 'a*b', 'x.', 'x ', 'dir/', 'a\u0000b', 'a\u0001b', '中'.repeat(86), 'a'.repeat(256), 42]
+    const bad: unknown[] = ['', '.', '..', '.eterna', '.eterna-upload-abc', 'CON', 'con.txt', 'PRN.md', 'AUX', 'NUL', 'COM1', 'com9.log', 'LPT1', 'lpt9.txt', 'a<b', 'a>b', 'a:b', 'a"b', 'a|b', 'a?b', 'a*b', 'x.', 'x ', 'dir/', 'a\u0000b', 'a\u0001b', '中'.repeat(86), 'a'.repeat(256), 42]
     for (const input of bad) {
       expect(sanitizeFileName(input), String(input).slice(0, 40)).toMatchObject({ ok: false, code: 'invalid-name' })
     }
@@ -215,10 +218,7 @@ describe('ops(copy/move/delete/upload)', () => {
     // 回退 copy 失败:源保留、目标无半成品
     mkdirSync(join(root, 'src2'), { recursive: true })
     writeFileSync(join(root, 'src2/z.txt'), 'z')
-    const failCopy = (src: string, dest: string): Promise<void> => {
-      if (src.endsWith('z.txt')) return Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' }))
-      return Promise.resolve().then(() => { writeFileSync(dest, 'partial') })
-    }
+    const failCopy = (): Promise<void> => Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' }))
     const failRes = await moveEntry(root, 'src2', 'dest', { ...opts, rename: exdev, copyFile: failCopy })
     expect(failRes).toMatchObject({ ok: false, code: 'io-error', httpStatus: 500 })
     expect(existsSync(join(root, 'src2/z.txt'))).toBe(true)
@@ -250,9 +250,11 @@ describe('ops(copy/move/delete/upload)', () => {
     mkdirSync(join(root, 'dest'))
     expect(await copyEntry(root, '.eterna', 'dest', opts)).toMatchObject({ ok: false })
     expect(await moveEntry(root, '.eterna', 'dest', opts)).toMatchObject({ ok: false })
-    // 目标目录在 .eterna 内拒绝
+    // 目标目录在 .eterna 内拒绝(403 forbidden;契约决策 #2:与 upload 一致)
     writeFileSync(join(root, 'x.txt'), 'x')
-    expect(await copyEntry(root, 'x.txt', '.eterna', opts)).toMatchObject({ ok: false, code: 'invalid-target' })
+    expect(await copyEntry(root, 'x.txt', '.eterna', opts)).toMatchObject({ ok: false, code: 'forbidden', httpStatus: 403 })
+    expect(await moveEntry(root, 'x.txt', '.eterna', opts)).toMatchObject({ ok: false, code: 'forbidden', httpStatus: 403 })
+    expect(existsSync(join(root, '.eterna/x.txt'))).toBe(false)
     // OS 层解析后等于根的路径不可删(此处仅以合法相对路径无法构造,直接断言根保护已覆盖)
   })
 
@@ -260,19 +262,42 @@ describe('ops(copy/move/delete/upload)', () => {
     expect(await deleteEntry(root, 'nope', opts)).toMatchObject({ ok: false, code: 'not-found', httpStatus: 404 })
   })
 
-  it('U20 delete 符号链接只删链接', async () => {
+  it('U20 delete 源符号链接一律 403 outside-workspace(A7);目录内符号链接只删链接本身', async () => {
     writeFileSync(join(root, 'target.txt'), 'keep')
     writeFileSync(join(base, 'outside.txt'), 'outside')
     symlinkSync(join(root, 'target.txt'), join(root, 'in-link'))
     symlinkSync(join(base, 'outside.txt'), join(root, 'out-link'))
     mkdirSync(join(root, 'dir'))
     symlinkSync(join(base, 'outside.txt'), join(root, 'dir/nested-link'))
-    expect(await deleteEntry(root, 'in-link', opts)).toMatchObject({ ok: true, path: 'in-link' })
-    expect(existsSync(join(root, 'in-link'))).toBe(false)
+    symlinkSync(join(root, 'target.txt'), join(root, 'dir/nested-in-link'))
+    // 源 path 本身是符号链接:指向工作区内/外均 403,链接与目标都不动
+    expect(await deleteEntry(root, 'in-link', opts)).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(await deleteEntry(root, 'out-link', opts)).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(lstatSync(join(root, 'in-link')).isSymbolicLink()).toBe(true)
+    expect(lstatSync(join(root, 'out-link')).isSymbolicLink()).toBe(true)
     expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('keep')
-    expect(await deleteEntry(root, 'out-link', opts)).toMatchObject({ ok: true })
     expect(readFileSync(join(base, 'outside.txt'), 'utf8')).toBe('outside')
-    expect(await deleteEntry(root, 'dir', opts)).toMatchObject({ ok: true })
+    // 删除目录时目录内符号链接只 unlink 链接本身,目标保留
+    expect(await deleteEntry(root, 'dir', opts)).toMatchObject({ ok: true, path: 'dir' })
+    expect(existsSync(join(root, 'dir'))).toBe(false)
+    expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('keep')
+    expect(readFileSync(join(base, 'outside.txt'), 'utf8')).toBe('outside')
+  })
+
+  it('U20b copy/move/delete 对源符号链接一致 403 outside-workspace(指向内/外)', async () => {
+    mkdirSync(join(root, 'dest'))
+    writeFileSync(join(root, 'target.txt'), 'keep')
+    writeFileSync(join(base, 'outside.txt'), 'outside')
+    symlinkSync(join(root, 'target.txt'), join(root, 'in-link.txt'))
+    symlinkSync(join(base, 'outside.txt'), join(root, 'out-link.txt'))
+    for (const name of ['in-link.txt', 'out-link.txt']) {
+      expect(await copyEntry(root, name, 'dest', opts)).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+      expect(await moveEntry(root, name, 'dest', opts)).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+      expect(await deleteEntry(root, name, opts)).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+      expect(lstatSync(join(root, name)).isSymbolicLink()).toBe(true)
+    }
+    expect(readdirSync(join(root, 'dest'))).toEqual([])
+    expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('keep')
     expect(readFileSync(join(base, 'outside.txt'), 'utf8')).toBe('outside')
   })
 
@@ -312,7 +337,8 @@ describe('ops(copy/move/delete/upload)', () => {
     mkdirSync(join(root, '.eterna'))
     const temp = join(base, 'tmp-upload')
     writeFileSync(temp, 'x')
-    expect(await uploadInto(root, '.eterna', 'a.txt', temp, opts)).toMatchObject({ ok: false, code: 'invalid-target' })
+    expect(await uploadInto(root, '.eterna', 'a.txt', temp, opts)).toMatchObject({ ok: false, code: 'forbidden', httpStatus: 403 })
+    expect(await uploadInto(root, '.eterna/sub', 'a.txt', temp, opts)).toMatchObject({ ok: false, code: 'forbidden', httpStatus: 403 })
     expect(existsSync(temp)).toBe(false)
     // targetDir 不存在
     const temp2 = join(base, 'tmp-upload2')
@@ -384,6 +410,303 @@ describe('ops(copy/move/delete/upload)', () => {
     const left = readdirSync(join(root, 'dest')).filter(name => name.startsWith('.eterna-upload-'))
     expect(left).toEqual([])
     expect(existsSync(temp)).toBe(false)
+  })
+
+  it('U30 临时文件 0o600 → 最终权限(copy 保留源 mode / upload 0o644),无临时残留', async () => {
+    mkdirSync(join(root, 'dest'))
+    writeFileSync(join(root, 's.sh'), '#!/bin/sh\n')
+    chmodSync(join(root, 's.sh'), 0o755)
+    const seen: Array<{ event: string; path: string; mode: number | undefined }> = []
+    const hook = (event: string, path: string): void => {
+      if (event === 'chmod-final' || event === 'link' || event === 'create-temp') {
+        let mode: number | undefined
+        try { mode = lstatSync(path).mode & 0o777 } catch { mode = undefined }
+        seen.push({ event, path, mode })
+      }
+    }
+    expect(await copyEntry(root, 's.sh', 'dest', { ...opts, hook })).toMatchObject({ ok: true, path: 'dest/s.sh' })
+    expect(statSync(join(root, 'dest/s.sh')).mode & 0o777).toBe(0o755)
+    const tempCreated = seen.find(e => e.event === 'create-temp')
+    expect(tempCreated?.path).toContain('.eterna-upload-')
+    // create-temp 之后临时文件为 0o600(chmod-final 钩子触发时仍是 0o600,随后才 chmod)
+    expect(seen.find(e => e.event === 'chmod-final')?.mode).toBe(0o600)
+    expect(seen.some(e => e.event === 'link')).toBe(true)
+
+    seen.length = 0
+    const temp = join(base, 'tmp-up-mode')
+    writeFileSync(temp, 'data')
+    expect(await uploadInto(root, 'dest', 'u.txt', temp, { ...opts, hook })).toMatchObject({ ok: true, path: 'dest/u.txt' })
+    expect(statSync(join(root, 'dest/u.txt')).mode & 0o777).toBe(0o644)
+    expect(seen.find(e => e.event === 'chmod-final')?.mode).toBe(0o600)
+    expect(readdirSync(join(root, 'dest')).filter(n => n.startsWith('.eterna-upload-'))).toEqual([])
+  })
+
+  it('U31 maxEntries:copy/move/delete 目录超限 → 413 too-large(默认 10000;含目录自身)', async () => {
+    expect(DEFAULT_MAX_ENTRIES).toBe(10_000)
+    mkdirSync(join(root, 'big/sub'), { recursive: true })
+    writeFileSync(join(root, 'big/a.txt'), 'a')
+    writeFileSync(join(root, 'big/sub/b.txt'), 'b')
+    mkdirSync(join(root, 'dest'))
+    const limit = { ...opts, maxEntries: 3 }
+    // big 含 4 条目(big/sub/a.txt/b.txt)
+    expect(await copyEntry(root, 'big', 'dest', limit)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(existsSync(join(root, 'dest/big'))).toBe(false)
+    expect(await moveEntry(root, 'big', 'dest', limit)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(existsSync(join(root, 'big/a.txt'))).toBe(true)
+    expect(existsSync(join(root, 'dest/big'))).toBe(false)
+    // 4 条目上限时成功
+    expect(await copyEntry(root, 'big', 'dest', { ...opts, maxEntries: 4 })).toMatchObject({ ok: true, path: 'dest/big', entries: 4 })
+    // delete 超限:413 too-large(已删部分不回滚)
+    mkdirSync(join(root, 'bigdel/sub'), { recursive: true })
+    writeFileSync(join(root, 'bigdel/a.txt'), 'a')
+    writeFileSync(join(root, 'bigdel/sub/b.txt'), 'b')
+    expect(await deleteEntry(root, 'bigdel', limit)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+  })
+
+  it('U32 锁按账号根(accountRoot)串行:同账号不同 workspaceRoot 也串行,不同账号并行', async () => {
+    const otherRoot = join(accountRoot, 'ws2')
+    mkdirSync(otherRoot)
+    const events: string[] = []
+    let release!: () => void
+    const slow = withWorkspaceLock(accountRoot, () => new Promise<void>((r) => { release = r }))
+    const sameAccount = withWorkspaceLock(accountRoot, async () => { events.push('same-account') })
+    const bobAccount = join(base, 'bob-ws')
+    mkdirSync(bobAccount)
+    const otherAccount = withWorkspaceLock(bobAccount, async () => { events.push('other-account') })
+    await otherAccount
+    expect(events).toEqual(['other-account'])
+    // 同账号第二个操作排队等待,不因 workspaceRoot 不同而并行
+    await new Promise(r => setTimeout(r, 10))
+    expect(events).toEqual(['other-account'])
+    release()
+    await Promise.all([slow, sameAccount])
+    expect(events).toEqual(['other-account', 'same-account'])
+    // 同账号不同会话目录经 ops 调用同样串行(一个先完成)
+    writeFileSync(join(root, 'a.txt'), 'a')
+    mkdirSync(join(otherRoot, 'dest'))
+    writeFileSync(join(otherRoot, 'b.txt'), 'b')
+    mkdirSync(join(root, 'dest'))
+    const [r1, r2] = await Promise.all([
+      copyEntry(root, 'a.txt', 'dest', opts),
+      copyEntry(otherRoot, 'b.txt', 'dest', opts),
+    ])
+    expect(r1.ok).toBe(true)
+    expect(r2.ok).toBe(true)
+  })
+
+  it('U33 竞争窗口:校验后替换目标目录为指向账号外目录的符号链接 → 零账号外写入/读出/删除', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(bobDir)
+    writeFileSync(join(bobDir, 'secret.txt'), 'bob-secret')
+    mkdirSync(join(root, 'target'))
+    writeFileSync(join(root, 'src.txt'), 'alice-src')
+    const swapToOutside = (): void => {
+      try {
+        rmSync(join(root, 'target'), { recursive: true, force: true })
+        symlinkSync(bobDir, join(root, 'target'))
+      } catch {
+        // 已在本轮注入过
+      }
+    }
+    // 1) copy 文件:在目标目录创建临时文件钩子处替换 target → 句柄失效/外指,必须拒绝且不写 bob
+    let injected = false
+    const copyRes = await copyEntry(root, 'src.txt', 'target', {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'create-temp') { injected = true; swapToOutside() }
+      },
+    })
+    expect(injected).toBe(true)
+    expect(copyRes).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readdirSync(bobDir)).toEqual(['secret.txt'])
+
+    // 2) move 文件:在 rename 钩子处替换目标目录 → 拒绝,源/目标/账号外均不变
+    rmSync(join(root, 'target'), { recursive: true, force: true })
+    mkdirSync(join(root, 'target'))
+    writeFileSync(join(root, 'm.txt'), 'move-me')
+    let moveInjected = false
+    const moveRes = await moveEntry(root, 'm.txt', 'target', {
+      ...opts,
+      hook: (event) => {
+        if (!moveInjected && event === 'rename') { moveInjected = true; swapToOutside() }
+      },
+    })
+    expect(moveInjected).toBe(true)
+    expect(moveRes).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readdirSync(bobDir)).toEqual(['secret.txt'])
+    // 源仍在原处(未被执行 rename)
+    expect(readFileSync(join(root, 'm.txt'), 'utf8')).toBe('move-me')
+    expect(existsSync(join(bobDir, 'm.txt'))).toBe(false)
+  })
+
+  it('U34 竞争窗口:源文件/源目录子项在校验后被替换为越界符号链接 → 不读出账号外内容', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(bobDir)
+    writeFileSync(join(bobDir, 'secret.txt'), 'bob-secret')
+    mkdirSync(join(root, 'dest'))
+    writeFileSync(join(root, 'src.txt'), 'alice')
+    // 校验后、打开源文件前替换源为指向 bob 的符号链接
+    const swapSrc = (): void => {
+      try {
+        rmSync(join(root, 'src.txt'), { force: true })
+        symlinkSync(join(bobDir, 'secret.txt'), join(root, 'src.txt'))
+      } catch {
+        // ignore
+      }
+    }
+    let injected = false
+    const res = await copyEntry(root, 'src.txt', 'dest', {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'open-file') { injected = true; swapSrc() }
+      },
+    })
+    expect(injected).toBe(true)
+    // 校验后源被替换为指向账号外的符号链接 → O_NOFOLLOW 拒绝,且未读出 bob 内容
+    expect(res).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readdirSync(join(root, 'dest'))).toEqual([])
+    expect(readdirSync(join(bobDir))).toEqual(['secret.txt'])
+  })
+
+  it('U35 竞争窗口:目录复制/删除在子目录层替换子项为越界符号链接 → 零账号外读写删', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(bobDir)
+    writeFileSync(join(bobDir, 'secret.txt'), 'bob-secret')
+    mkdirSync(join(bobDir, 'sub'))
+    writeFileSync(join(bobDir, 'sub/x.txt'), 'bob-x')
+    // 目录复制:进入源子目录后把子项替换成指向 bob 的目录链接 → 跳过或以句柄拒绝,不读 bob
+    mkdirSync(join(root, 'srcdir/subdir'), { recursive: true })
+    writeFileSync(join(root, 'srcdir/subdir/inner.txt'), 'inner')
+    mkdirSync(join(root, 'dest'))
+    let injected = false
+    const copyRes = await copyEntry(root, 'srcdir', 'dest', {
+      ...opts,
+      hook: (event, path) => {
+        if (!injected && event === 'lstat' && path.includes('inner.txt')) {
+          injected = true
+          rmSync(join(root, 'srcdir/subdir/inner.txt'), { force: true })
+          symlinkSync(join(bobDir, 'secret.txt'), join(root, 'srcdir/subdir/inner.txt'))
+        }
+      },
+    })
+    expect(injected).toBe(true)
+    // 目录内符号链接按策略跳过并计数,不读取 bob 内容
+    expect(copyRes).toMatchObject({ ok: true, path: 'dest/srcdir', skippedLinks: 1 })
+    expect(existsSync(join(root, 'dest/srcdir/subdir/inner.txt'))).toBe(false)
+    expect(readdirSync(join(bobDir)).sort()).toEqual(['secret.txt', 'sub'])
+
+    // 目录删除:删除子目录内条目时把子目录替换为指向 bob/sub 的符号链接 → 不删 bob
+    mkdirSync(join(root, 'deldir/child'), { recursive: true })
+    writeFileSync(join(root, 'deldir/child/data.txt'), 'data')
+    let delInjected = false
+    const delRes = await deleteEntry(root, 'deldir', {
+      ...opts,
+      hook: (event) => {
+        if (!delInjected && event === 'unlink') {
+          delInjected = true
+          rmSync(join(root, 'deldir/child'), { recursive: true, force: true })
+          symlinkSync(join(bobDir, 'sub'), join(root, 'deldir/child'))
+        }
+      },
+    })
+    expect(delInjected).toBe(true)
+    // 句柄复核发现路径被替换(fd realpath 变化)→ fail-closed outside-workspace,绝不跟随符号链接删除 bob 内容
+    expect(delRes).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readFileSync(join(bobDir, 'sub/x.txt'), 'utf8')).toBe('bob-x')
+    expect(readdirSync(join(bobDir, 'sub'))).toEqual(['x.txt'])
+  })
+
+  it('U36 竞争窗口:删除目录后目标目录被替换为指向账号外的符号链接 → 不删除 bob 内容', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(join(bobDir, 'victim'), { recursive: true })
+    writeFileSync(join(bobDir, 'victim/keep.txt'), 'keep')
+    mkdirSync(join(root, 'victim/sub'), { recursive: true })
+    writeFileSync(join(root, 'victim/sub/a.txt'), 'a')
+    let injected = false
+    const res = await deleteEntry(root, 'victim', {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'delete-open-dir') {
+          injected = true
+          rmSync(join(root, 'victim'), { recursive: true, force: true })
+          symlinkSync(join(bobDir, 'victim'), join(root, 'victim'))
+        }
+      },
+    })
+    expect(injected).toBe(true)
+    expect(res).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readFileSync(join(bobDir, 'victim/keep.txt'), 'utf8')).toBe('keep')
+    expect(lstatSync(join(root, 'victim')).isSymbolicLink()).toBe(true)
+  })
+
+  it('U37 竞争窗口:upload 目标目录在创建临时文件后被替换为越界符号链接 → 拒绝且不写账号外', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(bobDir)
+    mkdirSync(join(root, 'docs'))
+    const temp = join(base, 'tmp-up-race')
+    writeFileSync(temp, 'payload')
+    let injected = false
+    const res = await uploadInto(root, 'docs', 'up.txt', temp, {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'create-temp') {
+          injected = true
+          rmSync(join(root, 'docs'), { recursive: true, force: true })
+          symlinkSync(bobDir, join(root, 'docs'))
+        }
+      },
+    })
+    expect(injected).toBe(true)
+    expect(res).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readdirSync(bobDir)).toEqual([])
+    expect(existsSync(temp)).toBe(false)
+  })
+
+  it('U38 竞争窗口:目录 copy 在写入子文件前替换目标子目录/父目录 → 拒绝且不写账号外', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(bobDir)
+    mkdirSync(join(root, 'srcdir/sub'), { recursive: true })
+    writeFileSync(join(root, 'srcdir/sub/a.txt'), 'a')
+    mkdirSync(join(root, 'dest'))
+    // 复制进入子目录后、写子文件前,把 dest 整体替换为指向 bob 的符号链接
+    let injected = false
+    const res = await copyEntry(root, 'srcdir', 'dest', {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'create-temp') {
+          injected = true
+          rmSync(join(root, 'dest'), { recursive: true, force: true })
+          symlinkSync(bobDir, join(root, 'dest'))
+        }
+      },
+    })
+    expect(injected).toBe(true)
+    expect(res).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(readdirSync(bobDir)).toEqual([])
+  })
+
+  it('U39 竞争窗口:删除目录时在更深子目录层替换子目录为越界符号链接 → 不删账号外内容', async () => {
+    const bobDir = join(base, 'bob')
+    mkdirSync(join(bobDir, 'deep/child'), { recursive: true })
+    writeFileSync(join(bobDir, 'deep/child/keep.txt'), 'keep')
+    mkdirSync(join(root, 'tree/level/deep'), { recursive: true })
+    writeFileSync(join(root, 'tree/level/deep/x.txt'), 'x')
+    let injected = false
+    const res = await deleteEntry(root, 'tree', {
+      ...opts,
+      hook: (event) => {
+        if (!injected && event === 'unlink') {
+          injected = true
+          rmSync(join(root, 'tree/level/deep'), { recursive: true, force: true })
+          symlinkSync(join(bobDir, 'deep'), join(root, 'tree/level/deep'))
+        }
+      },
+    })
+    expect(injected).toBe(true)
+    expect(readFileSync(join(bobDir, 'deep/child/keep.txt'), 'utf8')).toBe('keep')
+    expect(res).toMatchObject({ ok: false, code: 'outside-workspace', httpStatus: 403 })
+    expect(existsSync(join(root, 'tree/level/deep'))).toBe(true)
+    expect(lstatSync(join(root, 'tree/level/deep')).isSymbolicLink()).toBe(true)
   })
 
   it('resolveWorkspaceRoot: scopeOf 优先、越界夹取、回退 accountRoot', async () => {
