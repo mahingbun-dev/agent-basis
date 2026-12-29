@@ -1,0 +1,280 @@
+/**
+ * workspace-files JSON 路由集成测试(78 号 §4.2 I01–I15/I28/I29):
+ * 405/403/429/401/404/400 错误码、copy/move/delete 成功与冲突、审计事件、
+ * cache-control no-store、响应不含绝对路径、审计故障不影响响应、handleAccessRequest 同步。
+ */
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AccessAuditEvent } from '../src/audit.ts'
+import type { AccessReply, AccessRequest } from '../src/http.ts'
+import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
+import { SlidingWindow } from '../src/ratelimit.ts'
+import { SessionService } from '../src/session.ts'
+import { UserStore } from '../src/store.ts'
+import { handleWorkspaceFilesRequest, WORKSPACE_FILES_ROUTE_PREFIX } from '../src/workspace-files-routes.ts'
+
+describe('workspace-files JSON 路由(/access/api/workspace-files/{copy,move,delete})', () => {
+  let base: string
+  let store: UserStore
+  let session: SessionService
+  let deps: AccessDeps
+  let auditEvents: AccessAuditEvent[]
+  let aliceCookie: string
+  let bobCookie: string
+  let aliceId: number
+  let accountRoot: string
+
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'eterna-wsf-routes-'))
+    store = new UserStore(join(base, 'users.db'))
+    session = new SessionService(Buffer.from('wsf-routes-test-secret-000000'))
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+    const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8' })
+    aliceId = alice.user.id
+    accountRoot = join(base, 'tenant', 'alice')
+    mkdirSync(accountRoot, { recursive: true })
+    store.recordSession('s-alice', alice.user.id, null)
+    store.recordSession('s-bob', bob.user.id, null)
+    store.recordChildSession('s-alice-child', 's-alice')
+    auditEvents = []
+    deps = {
+      store,
+      session,
+      loginWindow: new SlidingWindow(5, 60_000),
+      globalWindow: new SlidingWindow(30, 60_000),
+      audit: event => auditEvents.push(event),
+      bridgeHome: origin => origin,
+      dataDir: base,
+      provisionWorkspace: async () => {},
+      tenantRoot: join(base, 'tenant'),
+    }
+    const pwv = store.getUserById(alice.user.id)?.passwordVersion ?? 1
+    aliceCookie = `eterna_session=${session.issue({ userId: alice.user.id, passwordVersion: pwv })}`
+    const bobPwv = store.getUserById(bob.user.id)?.passwordVersion ?? 1
+    bobCookie = `eterna_session=${session.issue({ userId: bob.user.id, passwordVersion: bobPwv })}`
+  })
+
+  afterEach(() => {
+    store.close()
+    rmSync(base, { recursive: true, force: true })
+  })
+
+  function req(action: string, body: unknown, overrides: Partial<AccessRequest> = {}): AccessRequest {
+    return {
+      method: 'POST',
+      pathname: `${WORKSPACE_FILES_ROUTE_PREFIX}${action}`,
+      cookie: aliceCookie,
+      origin: 'http://localhost:3111',
+      host: 'localhost:3111',
+      xff: '127.0.0.1',
+      contentType: 'application/json',
+      body: Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)),
+      ...overrides,
+    }
+  }
+
+  async function call(action: string, body: unknown, overrides: Partial<AccessRequest> = {}): Promise<AccessReply> {
+    return await handleWorkspaceFilesRequest(deps, req(action, body, overrides))
+  }
+
+  function bodyOf(reply: AccessReply): Record<string, unknown> {
+    expect(typeof reply.body).toBe('string')
+    return JSON.parse(reply.body as string) as Record<string, unknown>
+  }
+
+  it('I01 非 POST → 405 workspace-files/method-not-allowed', async () => {
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+      const reply = await call('copy', { sessionId: 's-alice', path: 'a', targetDir: '' }, { method })
+      expect(reply.status).toBe(405)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/method-not-allowed')
+      expect(reply.headers).toContainEqual(['cache-control', 'no-store'])
+    }
+  })
+
+  it('I02/I03 跨源 Origin 与 Origin:null → 403 forbidden', async () => {
+    for (const origin of ['http://evil.example', 'null']) {
+      const reply = await call('copy', { sessionId: 's-alice', path: 'a', targetDir: '' }, { origin })
+      expect(reply.status).toBe(403)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/forbidden')
+    }
+  })
+
+  it('I04/I05 未登录 / 过期 passwordVersion → 401 unauthorized', async () => {
+    const noCookie = await call('delete', { sessionId: 's-alice', path: 'a' }, { cookie: undefined })
+    expect(noCookie.status).toBe(401)
+    expect(bodyOf(noCookie)['error']).toBe('workspace-files/unauthorized')
+    const stale = `eterna_session=${session.issue({ userId: aliceId, passwordVersion: 999 })}`
+    const staleReply = await call('delete', { sessionId: 's-alice', path: 'a' }, { cookie: stale })
+    expect(staleReply.status).toBe(401)
+    expect(bodyOf(staleReply)['error']).toBe('workspace-files/unauthorized')
+  })
+
+  it('I06 sessionId 不存在 / 属于他人 / 为空 → 404 not-found', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    for (const sid of ['s-missing', 's-bob', '']) {
+      const reply = await call('copy', { sessionId: sid, path: 'a.txt', targetDir: '' })
+      expect(reply.status).toBe(404)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/not-found')
+    }
+    // bob 用自己的 cookie 操作 alice 会话 → 404
+    const cross = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' }, { cookie: bobCookie })
+    expect(cross.status).toBe(404)
+  })
+
+  it('I07 子会话 sessionId(父会话属本人)允许', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    mkdirSync(join(accountRoot, 'dest'))
+    const reply = await call('copy', { sessionId: 's-alice-child', path: 'a.txt', targetDir: 'dest' })
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toEqual({ ok: true, path: 'dest/a.txt' })
+  })
+
+  it('I08 JSON 非法 / 缺 path / path 非字符串 / targetDir 缺失 → 400 bad-request', async () => {
+    const cases: Array<[string, unknown]> = [
+      ['copy', '{not json'],
+      ['copy', { sessionId: 's-alice', targetDir: '' }],
+      ['copy', { sessionId: 's-alice', path: 123, targetDir: '' }],
+      ['copy', { sessionId: 's-alice', path: 'a.txt' }],
+      ['move', { sessionId: 's-alice', path: 'a.txt' }],
+      ['copy', { path: 'a.txt', targetDir: '' }],
+    ]
+    for (const [action, body] of cases) {
+      const reply = await call(action, body)
+      expect(reply.status, JSON.stringify(body)).toBe(400)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/bad-request')
+    }
+  })
+
+  it('I09 copy 成功:200 {ok:true,path}、no-store、审计 access.workspace-files.copy', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'hello')
+    mkdirSync(join(accountRoot, 'docs'))
+    const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: 'docs' })
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toEqual({ ok: true, path: 'docs/a.txt' })
+    expect(reply.headers).toContainEqual(['content-type', 'application/json; charset=utf-8'])
+    expect(reply.headers).toContainEqual(['cache-control', 'no-store'])
+    expect(readFileSync(join(accountRoot, 'docs/a.txt'), 'utf8')).toBe('hello')
+    const event = auditEvents.find(e => e.kind === 'access.workspace-files.copy')
+    expect(event).toMatchObject({ account: 'alice', ip: '127.0.0.1', ok: true })
+    expect(event?.detail).toMatchObject({ sessionId: 's-alice', op: 'copy', path: 'a.txt', targetDir: 'docs', dest: 'docs/a.txt', entries: 1 })
+  })
+
+  it('I10 copy 冲突 → 409 already-exists,审计 ok:false code', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'new')
+    writeFileSync(join(accountRoot, 'b.txt'), 'old')
+    const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' })
+    expect(reply.status).toBe(409)
+    expect(bodyOf(reply)['error']).toBe('workspace-files/already-exists')
+    expect(readFileSync(join(accountRoot, 'b.txt'), 'utf8')).toBe('old')
+    const event = auditEvents.find(e => e.kind === 'access.workspace-files.copy')
+    expect(event?.ok).toBe(false)
+    expect(event?.detail?.['code']).toBe('already-exists')
+  })
+
+  it('I11 move 成功 / 冲突 / 自身子目录', async () => {
+    mkdirSync(join(accountRoot, 'd/child'), { recursive: true })
+    writeFileSync(join(accountRoot, 'm.txt'), 'm')
+    mkdirSync(join(accountRoot, 'dest'))
+    const okReply = await call('move', { sessionId: 's-alice', path: 'm.txt', targetDir: 'dest' })
+    expect(okReply.status).toBe(200)
+    expect(bodyOf(okReply)).toEqual({ ok: true, path: 'dest/m.txt' })
+    expect(existsSync(join(accountRoot, 'm.txt'))).toBe(false)
+    expect(existsSync(join(accountRoot, 'dest/m.txt'))).toBe(true)
+
+    writeFileSync(join(accountRoot, 'conflict.txt'), '1')
+    writeFileSync(join(accountRoot, 'dest/conflict.txt'), '2')
+    const conflictReply = await call('move', { sessionId: 's-alice', path: 'conflict.txt', targetDir: 'dest' })
+    expect(conflictReply.status).toBe(409)
+    expect(bodyOf(conflictReply)['error']).toBe('workspace-files/already-exists')
+
+    const selfReply = await call('move', { sessionId: 's-alice', path: 'd', targetDir: 'd/child' })
+    expect(selfReply.status).toBe(400)
+    expect(bodyOf(selfReply)['error']).toBe('workspace-files/invalid-target')
+    const auditEvent = auditEvents.find(e => e.kind === 'access.workspace-files.move')
+    expect(auditEvent?.ok).toBe(true)
+  })
+
+  it('I12 delete 根 → 400 invalid-delete', async () => {
+    const reply = await call('delete', { sessionId: 's-alice', path: '' })
+    expect(reply.status).toBe(400)
+    expect(bodyOf(reply)['error']).toBe('workspace-files/invalid-delete')
+    const dotEterna = await call('delete', { sessionId: 's-alice', path: '.eterna/x' })
+    expect(dotEterna.status).toBe(400)
+    expect(bodyOf(dotEterna)['error']).toBe('workspace-files/invalid-delete')
+  })
+
+  it('I13 delete 成功并审计', async () => {
+    writeFileSync(join(accountRoot, 'del.txt'), 'x')
+    const reply = await call('delete', { sessionId: 's-alice', path: 'del.txt' })
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toEqual({ ok: true, path: 'del.txt' })
+    expect(existsSync(join(accountRoot, 'del.txt'))).toBe(false)
+    const event = auditEvents.find(e => e.kind === 'access.workspace-files.delete')
+    expect(event?.account).toBe('alice')
+    expect(event?.ok).toBe(true)
+    expect(event?.detail).toMatchObject({ op: 'delete', path: 'del.txt', entries: 1 })
+  })
+
+  it('I14 限流:超过窗口(注入小窗口) → 429 rate-limited', async () => {
+    deps = { ...deps, globalWindow: new SlidingWindow(2, 60_000) }
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' }) // 409 也计数
+    await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' })
+    const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' })
+    expect(reply.status).toBe(429)
+    expect(bodyOf(reply)['error']).toBe('workspace-files/rate-limited')
+  })
+
+  it('I15 响应体(含错误 message)不含绝对路径', async () => {
+    const replies = [
+      await call('copy', { sessionId: 's-alice', path: '/etc/passwd', targetDir: '' }),
+      await call('copy', { sessionId: 's-alice', path: 'missing.txt', targetDir: '' }),
+      await call('copy', { sessionId: 's-bob', path: 'a.txt', targetDir: '' }),
+      await call('delete', { sessionId: 's-alice', path: '' }),
+      await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '..' }),
+    ]
+    expect(replies.map(r => r.status)).toEqual([400, 404, 404, 400, 400])
+    for (const reply of replies) {
+      const text = String(reply.body)
+      expect(text).not.toContain(base)
+      expect(text).not.toContain(accountRoot)
+      const parsed = bodyOf(reply)
+      expect(String(parsed['error'])).toMatch(/^workspace-files\/[a-z-]+$/u)
+      const message = parsed['message']
+      if (typeof message === 'string') expect(message).not.toContain('/')
+    }
+  })
+
+  it('I29 审计抛错不影响响应', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    deps = { ...deps, audit: () => { throw new Error('audit down') } }
+    mkdirSync(join(accountRoot, 'dest'))
+    const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: 'dest' })
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toEqual({ ok: true, path: 'dest/a.txt' })
+  })
+
+  it('I28 handleAccessRequest 仍为同步函数(不返回 Promise)', () => {
+    const reply = handleAccessRequest(deps, {
+      method: 'GET', pathname: '/access/api/me', cookie: aliceCookie,
+      origin: undefined, host: 'localhost:3111', xff: '127.0.0.1', contentType: undefined, body: undefined,
+    })
+    expect(reply instanceof Promise).toBe(false)
+    expect(typeof reply.status).toBe('number')
+    expect(bodyOf(reply)['account']).toBe('alice')
+  })
+
+  it('未预期异常 → 500 internal,响应不带堆栈/绝对路径', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    deps = { ...deps, globalWindow: { hit: () => { throw new Error('boom') } } as unknown as SlidingWindow }
+    const reply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: '' })
+    expect(reply.status).toBe(500)
+    expect(bodyOf(reply)['error']).toBe('workspace-files/internal')
+    expect(String(reply.body)).not.toContain('boom')
+    expect(spy).toHaveBeenCalled()
+    spy.mockRestore()
+  })
+})
+

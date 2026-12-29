@@ -1,0 +1,304 @@
+/**
+ * workspace-files 路由面(77 号 §4.3/§5/§8,78 号 S2/S3):
+ * - handleWorkspaceFilesRequest: copy/move/delete 的 JSON 路由异步入口(由 createNodeHandler
+ *   在 handleAccessRequest 之前分发;handleAccessRequest 保持同步契约不变);
+ * - createWorkspaceFileUploadHandler: upload 精确路由(绕开 collectBody 2 MiB 上限),
+ *   原始流 → multipart 流式解析到 os.tmpdir() 临时文件 → 鉴权/归属/targetDir/文件名校验 →
+ *   ops.uploadInto 锁内原子落盘(不覆盖)。
+ * 所有响应 content-type: application/json; charset=utf-8 + cache-control: no-store;
+ * 错误体 {error:'workspace-files/<code>', message?:'中文'(不含绝对路径)}。
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  parseMultipartRequest, preferredFilename, MULTIPART_OVERHEAD_BYTES,
+} from './multipart.ts'
+import { SlidingWindow } from './ratelimit.ts'
+import {
+  clientIp, isSameOrigin, jsonResponse, parseJsonBody, type AccessReply, type AccessRequest,
+} from './http.ts'
+import { userByCookie, type AccessDeps } from './routes.ts'
+import {
+  copyEntry, deleteEntry, deleteTempFileQuiet, moveEntry, resolveWorkspaceRoot, uploadInto,
+  DEFAULT_UPLOAD_MAX_BYTES, WORKSPACE_FILE_ERROR_STATUS, type OpsOptions, type WorkspaceFileErrorCode,
+  type WorkspaceFileResult,
+} from './workspace-files-ops.ts'
+
+export const WORKSPACE_FILES_ROUTE_PREFIX = '/access/api/workspace-files/'
+
+/** 上传精确路由路径(与 plugin.ts 注册处字面量保持一致)。 */
+export const WORKSPACE_FILES_UPLOAD_ROUTE = '/access/api/workspace-files/upload'
+
+/** 上传独立限流默认值(77 号 §16 O4:每 IP 60 次/分)。 */
+export const DEFAULT_UPLOAD_RATE_PER_MINUTE = 60
+
+const NO_STORE: ReadonlyArray<readonly [string, string]> = [['cache-control', 'no-store']]
+
+/** 构造 workspace-files 错误应答体(机器码 + 可选中文说明)。 */
+export function workspaceFilesErrorBody(code: WorkspaceFileErrorCode, message?: string): Record<string, unknown> {
+  const body: Record<string, unknown> = { error: `workspace-files/${code}` }
+  if (message !== undefined && message !== '') body.message = message
+  return body
+}
+
+function workspaceFilesError(code: WorkspaceFileErrorCode, message?: string): AccessReply {
+  return jsonResponse(WORKSPACE_FILE_ERROR_STATUS[code], workspaceFilesErrorBody(code, message), NO_STORE)
+}
+
+function resultReply(result: WorkspaceFileResult): AccessReply {
+  if (result.ok) {
+    return jsonResponse(200, { ok: true, path: result.path }, NO_STORE)
+  }
+  return jsonResponse(result.httpStatus, workspaceFilesErrorBody(result.code, result.message), NO_STORE)
+}
+
+function opsOptionsOf(accountRoot: string): OpsOptions {
+  return { accountRoot }
+}
+
+function safeAudit(deps: AccessDeps, event: Parameters<AccessDeps['audit']>[0]): void {
+  try {
+    deps.audit(event)
+  } catch {
+    // 审计故障吞掉:不改变操作结果(77 号 §8.3)
+  }
+}
+
+function auditDetail(
+  base: {
+    sessionId: string
+    op: string
+    path?: string | undefined
+    targetDir?: string | undefined
+    dest?: string | undefined
+    clamped?: boolean | undefined
+  },
+  result: WorkspaceFileResult,
+): Record<string, unknown> {
+  const detail: Record<string, unknown> = {
+    sessionId: base.sessionId,
+    op: base.op,
+    ...(base.path !== undefined ? { path: base.path } : {}),
+    ...(base.targetDir !== undefined ? { targetDir: base.targetDir } : {}),
+    ...(base.dest !== undefined ? { dest: base.dest } : {}),
+    ...(base.clamped === true ? { clamped: true } : {}),
+  }
+  if (result.ok) {
+    detail.dest = result.path
+    if (result.entries !== undefined) detail.entries = result.entries
+    if (result.skippedLinks !== undefined) detail.skippedLinks = result.skippedLinks
+    if (result.bytes !== undefined) detail.bytes = result.bytes
+  } else {
+    detail.code = result.code
+  }
+  return detail
+}
+
+/**
+ * JSON 写操作路由入口(copy/move/delete)。顺序:方法 → 同源 → 限流 → 登录 → 归属 → 解析 → ops。
+ * 永不 reject:未预期异常收口为 500 internal(日志落容器,响应不带绝对路径/堆栈)。
+ */
+export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  try {
+    const method = req.method.toUpperCase()
+    const ip = clientIp(req.xff)
+    if (method !== 'POST') return workspaceFilesError('method-not-allowed', '仅支持 POST')
+    if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) {
+      return workspaceFilesError('forbidden', '跨源请求被拒绝')
+    }
+    if (!deps.globalWindow.hit(ip)) return workspaceFilesError('rate-limited', '请求过于频繁，请稍后再试')
+    const user = userByCookie(deps, req.cookie)
+    if (user === undefined) return workspaceFilesError('unauthorized', '未登录')
+    const action = req.pathname.slice(WORKSPACE_FILES_ROUTE_PREFIX.length)
+    if (action !== 'copy' && action !== 'move' && action !== 'delete') {
+      return workspaceFilesError('not-found', '未知操作')
+    }
+    const body = parseJsonBody(req.body)
+    if (body === undefined) return workspaceFilesError('bad-request', '请求体不是合法 JSON')
+    if (typeof body.sessionId !== 'string') return workspaceFilesError('bad-request', '缺少会话 id')
+    const sessionId = body.sessionId
+    const pathInput = body.path
+    const auditBadRequest = (message: string): AccessReply => {
+      safeAudit(deps, {
+        kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
+        detail: { sessionId, op: action, code: 'bad-request' },
+      })
+      return workspaceFilesError('bad-request', message)
+    }
+    if (typeof pathInput !== 'string') return auditBadRequest('缺少路径参数')
+    let targetDirInput: string | undefined
+    if (action !== 'delete') {
+      if (typeof body.targetDir !== 'string') return auditBadRequest('缺少目标目录参数')
+      targetDirInput = body.targetDir
+    }
+    if (sessionId === '' || deps.store.sessionOwner(sessionId) !== user.id) {
+      safeAudit(deps, {
+        kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
+        detail: { sessionId, op: action, code: 'not-found' },
+      })
+      return workspaceFilesError('not-found', '会话不存在或不属于你')
+    }
+    const resolved = await resolveWorkspaceRoot(deps, user, sessionId)
+    if (!resolved.ok) {
+      safeAudit(deps, {
+        kind: `access.workspace-files.${action}`, account: user.account, ip, ok: false,
+        detail: { sessionId, op: action, path: pathInput, code: resolved.code },
+      })
+      return workspaceFilesError(resolved.code, resolved.message)
+    }
+    const opts = opsOptionsOf(resolved.accountRoot)
+    let result: WorkspaceFileResult
+    if (action === 'copy') {
+      result = await copyEntry(resolved.workspaceRoot, pathInput, targetDirInput, opts)
+    } else if (action === 'move') {
+      result = await moveEntry(resolved.workspaceRoot, pathInput, targetDirInput, opts)
+    } else {
+      result = await deleteEntry(resolved.workspaceRoot, pathInput, opts)
+    }
+    safeAudit(deps, {
+      kind: `access.workspace-files.${action}`,
+      account: user.account,
+      ip,
+      ok: result.ok,
+      detail: auditDetail(
+        { sessionId, op: action, path: pathInput, targetDir: targetDirInput, clamped: resolved.clamped },
+        result,
+      ),
+    })
+    return resultReply(result)
+  } catch (error) {
+    console.error('[eterna-access] workspace-files error:', error)
+    return workspaceFilesError('internal', '文件操作失败')
+  }
+}
+
+// ── upload 精确路由(原始流) ─────────────────────────────────────────────────
+
+function sendUploadReply(res: ServerResponse, reply: AccessReply): void {
+  if (res.headersSent || res.writableEnded) return
+  res.statusCode = reply.status
+  for (const [name, value] of reply.headers) res.setHeader(name, value)
+  if (reply.body === undefined) res.end()
+  else if (typeof reply.body === 'string') res.end(reply.body)
+  else res.end(Buffer.from(reply.body))
+}
+
+function uploadError(code: WorkspaceFileErrorCode, message?: string): AccessReply {
+  return workspaceFilesError(code, message)
+}
+
+/** 构造 upload 精确路由 handler(原始 IncomingMessage 流,流式 multipart)。 */
+export function createWorkspaceFileUploadHandler(deps: AccessDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const uploadWindow = deps.uploadWindow ?? new SlidingWindow(DEFAULT_UPLOAD_RATE_PER_MINUTE, 60_000)
+  const maxFileBytes = deps.workspaceFilesUploadMaxBytes ?? DEFAULT_UPLOAD_MAX_BYTES
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let tempPath: string | undefined
+    try {
+      const method = (req.method ?? 'GET').toUpperCase()
+      const ip = clientIp(req.headers['x-forwarded-for'])
+      if (method !== 'POST') {
+        req.resume()
+        sendUploadReply(res, uploadError('method-not-allowed', '仅支持 POST'))
+        return
+      }
+      if (!isSameOrigin(req.headers.origin, req.headers.host, deps.session.secure, deps.publicOrigin)) {
+        req.resume()
+        sendUploadReply(res, uploadError('forbidden', '跨源请求被拒绝'))
+        return
+      }
+      if (!uploadWindow.hit(ip)) {
+        req.resume()
+        sendUploadReply(res, uploadError('rate-limited', '请求过于频繁，请稍后再试'))
+        return
+      }
+      const user = userByCookie(deps, req.headers.cookie)
+      if (user === undefined) {
+        req.resume()
+        sendUploadReply(res, uploadError('unauthorized', '未登录'))
+        return
+      }
+      const parsed = await parseMultipartRequest(req, req.headers['content-type'], {
+        maxFileBytes,
+        maxTotalBytes: maxFileBytes + MULTIPART_OVERHEAD_BYTES,
+      })
+      if (!parsed.ok) {
+        if (parsed.code === 'aborted') {
+          // 客户端已断开:无响应可发
+          if (!res.writableEnded && !res.destroyed) res.destroy()
+          return
+        }
+        // 让剩余请求体被丢弃后再响应,避免浏览器 fetch 写流未完成报网络错误(§8.2)
+        req.resume()
+        sendUploadReply(res, uploadError(parsed.code, parsed.message))
+        return
+      }
+      const mp = parsed.multipart
+      tempPath = mp.file?.tempPath
+      const sessionIdField = mp.fields.get('sessionId')
+      const targetDir = mp.fields.get('targetDir')
+      if (sessionIdField === undefined) {
+        await deleteTempFileQuiet(tempPath); tempPath = undefined
+        sendUploadReply(res, uploadError('bad-request', '缺少会话 id'))
+        return
+      }
+      if (targetDir === undefined) {
+        await deleteTempFileQuiet(tempPath); tempPath = undefined
+        sendUploadReply(res, uploadError('bad-request', '缺少目标目录参数'))
+        return
+      }
+      if (mp.file === undefined) {
+        sendUploadReply(res, uploadError('bad-request', '缺少上传文件'))
+        return
+      }
+      const sessionId = sessionIdField
+      if (sessionId === '' || deps.store.sessionOwner(sessionId) !== user.id) {
+        await deleteTempFileQuiet(tempPath); tempPath = undefined
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
+          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: 'not-found' },
+        })
+        sendUploadReply(res, uploadError('not-found', '会话不存在或不属于你'))
+        return
+      }
+      const rawName = preferredFilename(mp.file)
+      if (rawName === undefined || rawName === '') {
+        await deleteTempFileQuiet(tempPath); tempPath = undefined
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
+          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: 'invalid-name' },
+        })
+        sendUploadReply(res, uploadError('invalid-name', '文件名不合法'))
+        return
+      }
+      const resolved = await resolveWorkspaceRoot(deps, user, sessionId)
+      if (!resolved.ok) {
+        await deleteTempFileQuiet(tempPath); tempPath = undefined
+        safeAudit(deps, {
+          kind: 'access.workspace-files.upload', account: user.account, ip, ok: false,
+          detail: { sessionId, op: 'upload', targetDir, bytes: mp.file.bytes, code: resolved.code },
+        })
+        sendUploadReply(res, uploadError(resolved.code, resolved.message))
+        return
+      }
+      const opts = opsOptionsOf(resolved.accountRoot)
+      // uploadInto 在任意退出路径删除临时文件(含校验失败/冲突)
+      tempPath = undefined
+      const result = await uploadInto(resolved.workspaceRoot, targetDir, rawName, mp.file.tempPath, opts)
+      safeAudit(deps, {
+        kind: 'access.workspace-files.upload',
+        account: user.account,
+        ip,
+        ok: result.ok,
+        detail: {
+          ...auditDetail({ sessionId, op: 'upload', targetDir, clamped: resolved.clamped }, result),
+          bytes: result.ok ? (result.bytes ?? mp.file.bytes) : mp.file.bytes,
+        },
+      })
+      sendUploadReply(res, resultReply(result))
+    } catch (error) {
+      console.error('[eterna-access] workspace-files error:', error)
+      if (tempPath !== undefined) await deleteTempFileQuiet(tempPath)
+      req.resume()
+      sendUploadReply(res, uploadError('internal', '文件操作失败'))
+    }
+  }
+}
