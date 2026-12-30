@@ -36,6 +36,7 @@ import type { AccessAuditEvent, AuditReflect } from './audit.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore } from './store.ts'
 import { runWithSessionSearchUser } from './session-search-scope.ts'
+import { isAttachmentId, RPC_DENY_REASON } from './attachment-isolation.ts'
 
 /** 守卫消费的 connection.fetch 注册面(结构子集,register 返回 async disposer)。 */
 export interface TenantFetchRegistry {
@@ -73,6 +74,14 @@ export interface TenantDeps {
   readonly pluginLoader?: UserPluginLoader
   /** 个人 MCP 补挂:会话归属行写入后调用(agent/created 早于账本,见 runtime 注)。 */
   readonly ensurePersonalMcp?: ((sessionId: string) => Promise<void>) | undefined
+  /**
+   * 81/82 附件 RPC 归属校验(session/attachment)。缺省视为开启且 unknownOwner='deny'
+   * (与 §3.4 默认值一致);plugin 在 attachmentIsolation.enabled=false 时显式传 false。
+   */
+  readonly attachmentIsolation?: {
+    readonly guardAttachmentRpc: boolean
+    readonly unknownOwner: 'deny' | 'allow'
+  } | undefined
 }
 
 /**
@@ -538,6 +547,58 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       }
       if (sessionId === undefined && workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
         return deniedFrame(rpcId, `路径必须在你的目录 ${root} 之内`)
+      }
+      // 81/82 O5:session/attachment 按账号校验归属(O7:管理员放行并写 allow+admin 审计;
+      // 畸形/缺失 attachment 保持交上游 session/attachment-invalid)。
+      if (name === 'attachment' && deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+        const payload0 = request0 ?? args
+        const attachmentRaw = payload0.attachment ?? (request0 === undefined ? undefined : args.attachment)
+        const attachmentObj = attachmentRaw !== null && typeof attachmentRaw === 'object' && !Array.isArray(attachmentRaw)
+          ? attachmentRaw as Record<string, unknown>
+          : undefined
+        const rawObjectId = attachmentObj?.attachmentId
+        const objectId = isAttachmentId(rawObjectId) ? rawObjectId : undefined
+        if (objectId !== undefined) {
+          const role = deps.store.getUserById(ctx.userId)?.role
+          if (role === 'admin') {
+            deps.audit({
+              kind: 'access.attachment-isolation',
+              account: ctx.account,
+              ok: true,
+              detail: {
+                decision: 'allow',
+                admin: true,
+                surface: 'rpc',
+                objectId,
+                ...(sessionId === undefined ? {} : { sessionId }),
+              },
+            })
+          } else {
+            let owns = false
+            try { owns = deps.store.accountOwnsAttachment(ctx.account, objectId) } catch { owns = false }
+            if (!owns) {
+              let owners: string[] = []
+              try { owners = deps.store.attachmentOwners(objectId) } catch { owners = [] }
+              const unknownOwner = deps.attachmentIsolation?.unknownOwner === 'allow' ? 'allow' : 'deny'
+              if (!(owners.length === 0 && unknownOwner === 'allow')) {
+                deps.audit({
+                  kind: 'access.attachment-isolation',
+                  account: ctx.account,
+                  ok: false,
+                  detail: {
+                    decision: 'deny',
+                    surface: 'rpc',
+                    objectId,
+                    reason: owners.length === 0 ? 'unknown-owner' : 'other-account',
+                    ...(owners.length > 0 ? { ownerAccounts: owners } : {}),
+                    ...(sessionId === undefined ? {} : { sessionId }),
+                  },
+                })
+                return deniedFrame(rpcId, RPC_DENY_REASON)
+              }
+            }
+          }
+        }
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))

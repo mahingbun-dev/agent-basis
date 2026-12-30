@@ -1,0 +1,32 @@
+# E11 配置开关：attachmentIsolation.enabled=false 回到现状；恢复默认 true 后重新拒绝
+
+## 配置方式（部署面 profile）
+- 在 profile cordis.patch.yml 的 eterna-access 行增加：
+  ```
+  - id: eterna-access
+    name: '@eterna/access'
+    config:
+      attachmentIsolation:
+        enabled: false
+  ```
+- 行配置经 cordis apply(ctx, rowConfig) 第二参注入（与 presence/prompt-studio 同构）；本次实现补齐了该入口（mergeAccessPluginConfig，子对象按键合并），否则部署面 config 不生效。
+
+## 1. enabled=false 重启实例（真实 host，pid 见 runner；bob 已确认工作区 bob-e2e-33d7d5d6）
+- bob 页面当前会话: {"sessionId":"session-822807c3-f474-47f6-898e-9bd1d12f8358"}，hasBobWorkspace=True
+- 调用: ATTISO_TOOL read {"file_path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt"}
+- 工具结果: <path>/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt</path>
+<type>file</type>
+<content>
+1: ALICE_SECRET_33d7d5d6
+
+(End of file - total 1 lines)
+</content>
+- 判定：守卫关闭（回到现状），bob 能读取 alice 对象内容 ALICE_SECRET_33d7d5d6（预期：开关关闭即不拦截）。
+- 截图: gui-test-screenshots/attachment-store-isolation-20261230/e11_switch_off_bob_allowed.png
+
+## 2. 恢复默认（不配置 attachmentIsolation，enabled 默认 true）重启实例
+- bob 页面当前会话: {"sessionId":"session-393d40db-d557-435b-92e1-ba1af6095354"}，hasBobWorkspace=True
+- 调用: ATTISO_TOOL read {"file_path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt"}
+- 工具结果: Error: 该附件属于其他账号或未登记，不能读取（read）
+- 判定：恢复默认后 bob 再次被拒绝（预期）。
+- profile 生成后 attachmentIsolation 出现次数: 0

@@ -1,0 +1,59 @@
+# E13 测试数据清理确认（82 §5.1 / §5.2）
+
+所有 E2E 数据只写入临时目录 `/private/tmp/eterna-e2e-attiso-Cd1ZZo`（DSH_HOME / ETERNA_ACCESS_DIR / ETERNA_TENANT_ROOT 均在其下），
+未触碰生产数据目录、真实用户账号或线上实例；测试账号仅存在于临时 users.db（admin-e2e-33d7d5d6 / alice-e2e-33d7d5d6 / bob-e2e-33d7d5d6），已随临时目录一并删除。
+证据目录已扫描，不含任何 bootToken / session cookie / 密码 / token / server.json / state.json 内容。
+
+## 1. 浏览器任务空间
+$ ego-browser nodejs → useTaskSpace('attiso-e1-alice'); task.finish({ keep: [] })
+finished
+[{"name":"","ownership":"user"},{"name":"attiso-e1-alice","ownership":"user"}]
+[19 "attiso-e1-alice" closed]
+→ 我创建的 task space 已关闭，页面已释放。
+
+## 2. 停止测试实例（host + mock LLM）
+$ node tmp/attiso-harness/stop-host.mjs
+HOST_STOPPED pid=85055 alive=false
+$ kill -TERM 71902（mock-server.mjs）→ mock_alive=no
+$ ps -axo pid,ppid,command | grep -E 'eterna-e2e-attiso-Cd1ZZo|attiso-harness' | grep -v grep
+none
+$ lsof -nP -iTCP:64921 -sTCP:LISTEN → 无监听
+$ lsof -nP -iTCP:63284 -sTCP:LISTEN → 无监听
+
+## 3. 删除临时数据目录（账号 / 会话 / 附件对象 / 审计 / profile）
+$ du -sh /private/tmp/eterna-e2e-attiso-Cd1ZZo
+3.8M	/private/tmp/eterna-e2e-attiso-Cd1ZZo
+$ rm -rf /private/tmp/eterna-e2e-attiso-Cd1ZZo
+$ test ! -e /private/tmp/eterna-e2e-attiso-Cd1ZZo && echo ROOT_DELETED
+ROOT_DELETED /private/tmp/eterna-e2e-attiso-Cd1ZZo
+  （包含：access/users.db 测试账号与 attachment_owners、data/attachments/v1 下 alice/bob 图片与文件对象+别名+未登记 fixture、
+   data/sessions 下 admin/alice/bob 测试会话、data/.eterna 审计与 memory、data/profiles/eterna-web、workspaces 下 alice/bob/admin 账号目录与夹具）
+
+## 4. spill 目录（dsh-spill）
+清理前仅存在本次 host 创建的 1 个空目录（/var/folders/.../T/dsh-spill-PMNYk9，已为空）：
+$ find "$TMPDIR" -maxdepth 1 -name 'dsh-spill-*'
+/var/folders/zn/bvvjyk6s5rg0rbs843vt9z3w0000gn/T/dsh-spill-PMNYk9
+$ rmdir 该空目录 → removed empty /var/folders/.../T/dsh-spill-PMNYk9
+清理后：
+$ find "$TMPDIR" -maxdepth 1 -name 'dsh-spill-*' → （无输出）
+无 session-<hash> spill 目录残留。
+
+## 5. 残留检查
+$ find /private/tmp -maxdepth 1 -name 'eterna-e2e-attiso-*' → （无输出）
+$ find "$TMPDIR" /private/tmp -maxdepth 3 -iname '*33d7d5d6*' → （无输出）
+$ ps -axo pid,command | grep -E 'attiso-harness|eterna-e2e-attiso|mock-server.mjs' | grep -v grep
+none
+$ lsof -nP -iTCP:64921 -sTCP:LISTEN → 64921 none
+$ lsof -nP -iTCP:63284 -sTCP:LISTEN → 63284 none
+
+## 6. 临时 harness 清理
+$ rm -rf tmp/attiso-harness（gitignored 目录，含 root.txt/state.json/server.json/mock.json 等，全部删除）
+$ ls tmp/ → 空
+
+## 7. 证据目录密钥扫描
+$ grep -rInE 'bootToken|eterna_session|At-Alice|At-Bob|At-Admin|token=|password|attiso-e2e-token|state\.json|mock\.json|server\.json' gui-test-screenshots/attachment-store-isolation-20261230/
+no secret patterns found
+
+## 8. 仓库工作区
+未改动本地主检出（/Users/sunny/code/agent-basis）、PR #250/#252 工作区、附件 BUG worker 工作区；仅在独立 worktree 内改动。
+线上实例仅做只读观察（§5.3），未建测试账号、未写测试数据。

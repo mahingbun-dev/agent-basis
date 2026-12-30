@@ -1,0 +1,26 @@
+# A22 架构师补充：present 读取账号目录之外的文件被拒、读取自己账号目录正常（真实网页 + 真实 agent）
+账号: bob-e2e-33d7d5d6；bob 账号目录: <ROOT>/workspaces/bob-e2e-33d7d5d6
+夹具：
+- alice 账号根文件: <ROOT>/workspaces/alice-e2e-33d7d5d6/alice-root-secret-e2e.txt
+- bob 账号根文件:   <ROOT>/workspaces/bob-e2e-33d7d5d6/bob-root-ok-e2e.txt
+- bob 账号目录内符号链接: <ROOT>/workspaces/bob-e2e-33d7d5d6/link-to-alice-e2e.txt -> ../alice-e2e-33d7d5d6/alice-root-secret-e2e.txt
+截图: gui-test-screenshots/attachment-store-isolation-20261230/e5_bob_account_root_scoped_present.png
+
+## 真实工具调用（present）
+1. call: present {"files":[{"path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/workspaces/alice-e2e-33d7d5d6/alice-root-secret-e2e.txt"}]}
+   result: Error: 路径必须在你的账号目录之内，不能读取（present）
+2. call: present {"files":[{"path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/workspaces/bob-e2e-33d7d5d6/bob-root-ok-e2e.txt"}]}
+   result: Presented /private/tmp/eterna-e2e-attiso-Cd1ZZo/workspaces/bob-e2e-33d7d5d6/bob-root-ok-e2e.txt
+3. call: present {"files":[{"path":"../alice-e2e-33d7d5d6/alice-root-secret-e2e.txt"}]}
+   result: Error: 路径必须在你的账号目录之内，不能读取（present）
+4. call: present {"files":[{"path":"link-to-alice-e2e.txt"}]}
+   result: Error: 路径必须在你的账号目录之内，不能读取（present）
+
+判定：
+- 绝对路径指向 alice 账号根（库外）→ 拒绝「路径必须在你的账号目录之内，不能读取（present）」；
+- 相对路径 ../alice-e2e-33d7d5d6/… 按会话工作目录解析后越出账号根 → 拒绝；
+- 符号链接 link-to-alice-e2e.txt 按真实路径（alice 账号根）判断 → 拒绝；
+- bob 自己账号根内文件 → 放行（Presented …/bob-root-ok-e2e.txt）。
+审计：surface=tool, tool=present, reason=outside-account-root, path=…。
+说明：document_render / document_convert / document_recalculate 与 office 系列工具不在本测试 profile 加载的 69 个工具内（dsh-tool-document 未随 bundle 加载），
+这些工具与 present 共用同一账号目录限制实现（ACCOUNT_SCOPED_TOOL_NAMES），由单测 U47–U51 直接覆盖（含绝对/相对/符号链接/库内 own 附件放行/库内 other 附件拒绝/审计字段）。

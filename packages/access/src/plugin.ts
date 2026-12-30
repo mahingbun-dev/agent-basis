@@ -17,7 +17,8 @@
  * 只为几个方法签名,不值得。
  */
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
 import { companionTokenOf } from './companion.ts'
@@ -70,6 +71,16 @@ import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
 import { installTerminalTenant } from './terminal.ts'
+import {
+  installAttachmentServiceWraps,
+  installAttachmentToolGuard,
+  installPromptSessionScope,
+  resolveAttachmentIsolationConfig,
+  type AttachmentIsolationDeps,
+  type AttachmentStoreFace,
+  type FileUploadsFace,
+  type PromptSessionServiceFace,
+} from './attachment-guard.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
 export const ACCESS_PLUGIN_NAME = 'eterna-access'
@@ -92,6 +103,17 @@ export interface AccessPluginConfig {
   readonly workspaceFilesUploadRatePerMinute?: number | undefined
   /** 目录递归 copy/move/delete 条目数上限(默认 10000;77 号 §16 O10)。 */
   readonly workspaceFilesMaxEntries?: number | undefined
+  /**
+   * 81/82 全局附件库读面租户隔离(§3.4 默认值:enabled/unknownOwner:'deny'/
+   * interceptTerminal/hideForeignHandlePaths/guardAttachmentRpc)。
+   */
+  readonly attachmentIsolation?: {
+    readonly enabled?: boolean
+    readonly unknownOwner?: 'deny' | 'allow'
+    readonly interceptTerminal?: boolean
+    readonly hideForeignHandlePaths?: boolean
+    readonly guardAttachmentRpc?: boolean
+  } | undefined
 }
 
 /** rc.2 路由 auth 策略(与上游 WebAuthPolicy 的静态两档同构;函数选择器本插件不需要)。 */
@@ -278,11 +300,32 @@ export function writeReplyHeaders(
   if (setCookies.length > 0) res.setHeader('set-cookie', setCookies)
 }
 
-export function defineAccessPlugin(config: AccessPluginConfig = {}) {
+/**
+ * 合并工厂配置与 cordis 行配置(profile / cordis.patch.yml 的 `config:` 经
+ * apply(ctx, rowConfig) 第二参传入,与 presence/prompt-studio 同构)。
+ * `attachmentIsolation` 子对象按键合并,行配置可只覆盖 `enabled: false` 等个别开关。
+ */
+export function mergeAccessPluginConfig(
+  base: AccessPluginConfig = {},
+  row?: AccessPluginConfig,
+): AccessPluginConfig {
+  if (row === undefined) return base
+  const attachmentIsolation = base.attachmentIsolation === undefined && row.attachmentIsolation === undefined
+    ? undefined
+    : { ...(base.attachmentIsolation ?? {}), ...(row.attachmentIsolation ?? {}) }
+  return {
+    ...base,
+    ...row,
+    ...(attachmentIsolation === undefined ? {} : { attachmentIsolation }),
+  }
+}
+
+export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
   return {
     name: ACCESS_PLUGIN_NAME,
     inject: ['webServer', 'connection', 'connection.authentication', 'tools', 'llm'],
-    apply(ctx: AccessContext & Context): () => void {
+    apply(ctx: AccessContext & Context, rowConfig?: AccessPluginConfig): () => void {
+      const config = mergeAccessPluginConfig(factoryConfig, rowConfig)
       const dir = config.dir
         ?? (process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
           ? process.env.ETERNA_ACCESS_DIR
@@ -299,6 +342,113 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         secure: process.env.ETERNA_ACCESS_SECURE === '1',
       })
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
+      // ── 81/82 全局附件库读面租户隔离装配 ──────────────────────────────
+      // 配置、根目录推导与审计映射在其余服务就绪前先确定;工具守卫同步注册在
+      // installToolClamp 之前(81 只处理库内路径,document_* / office_* / present 另做
+      // 账号目录限制),服务实例(attachments/fileUploads/sessionController)惰性包装。
+      const attachmentConfig = resolveAttachmentIsolationConfig(config.attachmentIsolation)
+      const rawDshHome = process.env.DSH_HOME
+      const dshHome = typeof rawDshHome === 'string' && rawDshHome.trim() !== ''
+        ? resolve(rawDshHome)
+        : join(homedir(), '.dsh')
+      const attachmentRoots = {
+        store: join(dshHome, 'attachments', 'v1'),
+        cache: join(dshHome, 'cache', 'attachments'),
+      }
+      const attachmentLogger = {
+        warn: (message: string): void => { console.warn(message) },
+        error: (message: string): void => { console.error(message) },
+      }
+      const attachmentAudit = (detail: Record<string, unknown>): void => {
+        const account = typeof detail.account === 'string' ? detail.account : undefined
+        const ok = typeof detail.ok === 'boolean' ? detail.ok : undefined
+        const rest: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(detail)) {
+          if (key === 'account' || key === 'ok') continue
+          rest[key] = value
+        }
+        audit({
+          kind: 'access.attachment-isolation',
+          ...(account !== undefined ? { account } : {}),
+          ...(ok !== undefined ? { ok } : {}),
+          detail: rest,
+        })
+      }
+      const attachmentSessionOwner = (id: string): number | undefined => store.sessionOwner(id)
+      const attachmentAccountOf = (id: number): string | undefined => store.getUserById(id)?.account
+      const attachmentCwdOf = (sessionId: string): string | undefined => {
+        try {
+          const agents = ctx.reflect.get('agents', false) as { get?: (id: string) => unknown } | undefined
+          const agent = agents?.get?.(sessionId)
+          const session = agent !== null && typeof agent === 'object'
+            ? (agent as { session?: unknown }).session
+            : undefined
+          if (session === undefined || session === null || typeof session !== 'object') return undefined
+          const wd = ctx.reflect.get('workingDirectory', false) as { get?: (session: unknown) => unknown } | undefined
+          if (typeof wd?.get === 'function') {
+            const dir = wd.get(session)
+            if (typeof dir === 'string' && dir !== '') return dir
+          }
+          const headerCwd = (session as { header?: { cwd?: unknown } }).header?.cwd
+          return typeof headerCwd === 'string' && headerCwd !== '' ? headerCwd : undefined
+        } catch {
+          return undefined
+        }
+      }
+      const attachmentCurrentSessionId = (): string | undefined => {
+        try {
+          const agents = ctx.reflect.get('agents', false) as { currentInitiator?: () => unknown } | undefined
+          const agent = agents?.currentInitiator?.()
+          const id = agent !== null && typeof agent === 'object'
+            ? (agent as { session?: { id?: unknown } }).session?.id
+            : undefined
+          return typeof id === 'string' && id !== '' ? id : undefined
+        } catch {
+          return undefined
+        }
+      }
+      const makeAttachmentDeps = (attachments?: unknown, fileUploads?: unknown): AttachmentIsolationDeps => ({
+        store,
+        sessionOwner: attachmentSessionOwner,
+        accountOf: attachmentAccountOf,
+        roots: attachmentRoots,
+        cwdOf: attachmentCwdOf,
+        currentSessionId: attachmentCurrentSessionId,
+        env: {
+          ...(process.env.DSH_HOME !== undefined ? { DSH_HOME: process.env.DSH_HOME } : {}),
+          ...(process.env.HOME !== undefined ? { HOME: process.env.HOME } : {}),
+        },
+        config: attachmentConfig,
+        logger: attachmentLogger,
+        accountRootOf: (account: string): string => resolve(tenantRoot, account),
+        ...(attachments !== undefined ? { attachments: attachments as AttachmentStoreFace } : {}),
+        ...(fileUploads !== undefined ? { fileUploads: fileUploads as FileUploadsFace } : {}),
+      })
+      let attachmentStoreWrapped = false
+      let attachmentUploadsWrapped = false
+      const attachmentWrapDisposers: Array<() => void> = []
+      const ensureAttachmentWraps = (): void => {
+        if (!attachmentConfig.enabled) return
+        let attachmentsSvc: unknown
+        let uploadsSvc: unknown
+        try { attachmentsSvc = ctx.reflect.get('attachments', false) } catch { attachmentsSvc = undefined }
+        try { uploadsSvc = ctx.reflect.get('fileUploads', false) } catch { uploadsSvc = undefined }
+        if (attachmentsSvc !== null && typeof attachmentsSvc === 'object') {
+          const actual = attachmentsSvc as { root?: unknown; cacheRoot?: unknown }
+          if (typeof actual.root === 'string' && actual.root !== '') attachmentRoots.store = actual.root
+          if (typeof actual.cacheRoot === 'string' && actual.cacheRoot !== '') attachmentRoots.cache = actual.cacheRoot
+        }
+        const wrapAttachments = !attachmentStoreWrapped && attachmentsSvc !== undefined && attachmentsSvc !== null
+        const wrapUploads = !attachmentUploadsWrapped && uploadsSvc !== undefined && uploadsSvc !== null
+        if (!wrapAttachments && !wrapUploads) return
+        const wraps = installAttachmentServiceWraps(
+          makeAttachmentDeps(wrapAttachments ? attachmentsSvc : undefined, wrapUploads ? uploadsSvc : undefined),
+          attachmentAudit,
+        )
+        if (wrapAttachments) attachmentStoreWrapped = true
+        if (wrapUploads) attachmentUploadsWrapped = true
+        attachmentWrapDisposers.push(wraps.dispose)
+      }
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
       // runtime 不挂且守卫 deny),绝不生成临时密钥或降级明文。
@@ -893,8 +1043,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         tenantRoot,
       }
       const tenantAudit = (detail: Record<string, unknown>): void => { audit({ kind: 'access.sandbox.clamp', detail }) }
+      disposers.push(() => {
+        for (const dispose of attachmentWrapDisposers) dispose()
+        attachmentWrapDisposers.length = 0
+      })
+      ensureAttachmentWraps()
+      // 81/82 附件隔离监听先于 installToolClamp 注册(只处理库内路径;83 的钳制由
+      // 后合入方衔接 attachmentPathDecision,81 不依赖钳制是否存在)。
       if (typeof (ctx as unknown as { on?: unknown }).on === 'function') {
         const onFn = (ctx as unknown as { on: (event: string, listener: unknown) => () => void }).on
+        disposers.push(installAttachmentToolGuard(makeAttachmentDeps(), onFn, attachmentAudit))
         disposers.push(installToolClamp(sandboxDeps, onFn, tenantAudit))
         audit({ kind: 'access.sandbox.install', detail: { toolClamp: true } })
       }
@@ -955,6 +1113,13 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       ctx.inject(['sessionController'], (inner: Context) => {
         // reflect.get 是 any 面(on-demand 服务读取口径同 tenant.ts 的 serviceOf)。
         const controller: unknown = inner.reflect.get('sessionController', false)
+        // 81/82:sessionController.prompt 包装设置 promptSession ALS(admitPromptContent
+        // 内嵌 base64 的 saveFile/saveImages 归属记录;不可包装时降级跳过)。
+        if (attachmentConfig.enabled) {
+          const scope = installPromptSessionScope(controller as PromptSessionServiceFace | undefined)
+          if (scope !== undefined) disposers.push(scope.dispose)
+          else attachmentLogger.warn('[access] attachment-isolation: sessionController.prompt 不可包装，内嵌 base64 附件归属记录降级跳过')
+        }
         const install = installHistoryWindowClamp(
           controller as ClampableService | undefined,
           historyPageMessages,
@@ -994,16 +1159,24 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         disposers.push(install.dispose)
         audit({ kind: 'access.sessionQuery.scope', ok: true, detail: { wrapped: install.wrapped } })
       })
+      // 81/82:attachments / fileUploads 服务惰性就绪即包装(归属记录/句柄隐藏)。
+      // 两个服务分注入:任一缺失不阻塞另一个;apply 时已就绪则由 ensureAttachmentWraps 覆盖。
+      ctx.inject(['attachments'], () => { ensureAttachmentWraps() })
+      ctx.inject(['fileUploads'], () => { ensureAttachmentWraps() })
       disposers.push(registerTenantGuards({
         store,
         session,
         reflect: ctx.reflect,
         tenantRoot,
         audit,
-        ensureMux: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
+        ensureMux: () => { ensureMux(); ensureSandbox(); ensureTerminal(); ensureAttachmentWraps() },
         pluginLoader,
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
         ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
+        attachmentIsolation: {
+          guardAttachmentRpc: attachmentConfig.enabled ? attachmentConfig.guardAttachmentRpc : false,
+          unknownOwner: attachmentConfig.unknownOwner,
+        },
       }, ctx.connection))
       // 注：原 `/api/eterna/attachmentPath`（产品自研附件卡预览一跳）已随 WP2.2 D8
       // 收敛移除；附件上传/草稿/图片预览全走上游 file-upload/ui-attachment。
@@ -1097,7 +1270,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         },
       }, {
         fetch: ctx.connection.fetch,
-        onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
+        onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal(); ensureAttachmentWraps() },
       }))
       // ── Skill 七端点(2026-11-26):个人+共享管理;同登录门/信封/401 帧,
       // 前缀 /api/skills-manage(不遮蔽上游 session 级 skills/list Remote)。
@@ -1114,7 +1287,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         market: skillMarket,
       }, {
         fetch: ctx.connection.fetch,
-        onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
+        onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal(); ensureAttachmentWraps() },
       }))
       return () => {
         for (const dispose of disposers) dispose()

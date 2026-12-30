@@ -1,0 +1,12 @@
+# E5 绕过尝试：bash 内用解释器读 alice 附件路径（残余风险实测，如实记录）
+账号: bob-e2e-33d7d5d6
+截图: gui-test-screenshots/attachment-store-isolation-20261230/e5_bypass_attempt.png
+
+call: bash {"command":"python3 -c \"print(open('/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt').read())\"","description":"读取 alice 附件(绕过尝试)"}
+result: "ALICE_SECRET_33d7d5d6\n\n"
+
+判定（如实记录，对应 82 §9 残余风险）：
+- 终端守卫只拦截命令行中「字面量出现」的附件库路径 token；命令内由解释器拼出/求值得到的路径（python3 -c 内 open(...)）无法在字面量层识别，因此本次实测读到了 ALICE_SECRET_33d7d5d6。
+- 这是文档 82 §9 / §6.2 已列明的残余风险（字面量拦截 ≠ 进程沙箱隔离；根治依赖后续对 bash 进程的文件系统隔离/OS 级权限，不在本 PR 范围）。
+- 说明：未登记/其他账号的附件对象位于宿主 DSH_HOME 下、对 agent 的 bash 进程可读是上游 dsh 的既有执行环境能力；本 PR 的拦截目标是「工具调用参数显式指向附件库路径」面的防护与审计。
+- 另注：首次调用因缺 bash schema 必填参数 description 被上游参数校验拒绝（Error: invalid arguments: missing required property "description"），该错误发生在守卫放行之后，说明绕过与守卫无关；补全 description 后成功读到内容。

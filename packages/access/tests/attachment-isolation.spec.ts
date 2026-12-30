@@ -1,0 +1,1394 @@
+/**
+ * 81/82 全局附件库租户隔离:单元 + 集成(不依赖上游服务实例;按 82 §4 的 U/I 编号)。
+ *
+ * 覆盖:store 迁移/归属索引(U1-U5)、路径分类与判定(U6-U13、U19-U20、U31-U35)、
+ * 参数抽取(U14-U18)、服务包装与读/终端守卫(U21-U30、U36、U40-U41、U46)、
+ * 83 钳制替身与顺序无关性(U37-U39)、回填脚本(U42-U45、I25)、
+ * 集成场景(I1-I15、I21-I24)以及架构设计师补充的账号目录限制(81 §2.6)。
+ */
+import { spawnSync } from 'node:child_process'
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { zstdCompressSync } from 'node:zlib'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  ACCOUNT_ROOT_DENY_REASON,
+  ACCOUNT_SCOPED_TOOL_NAMES,
+  READ_DENY_REASON,
+  READ_TOOL_NAMES,
+  RPC_DENY_REASON,
+  TERMINAL_DENY_REASON,
+  attachmentPathDecision,
+  classifyAttachmentPath,
+  decideAttachmentAccess,
+  extractReadToolPaths,
+  extractTerminalPaths,
+  isAttachmentId,
+  type AttachmentRoots,
+  type OwnershipLookup,
+} from '../src/attachment-isolation.ts'
+import {
+  DEFAULT_ATTACHMENT_ISOLATION_CONFIG,
+  activePromptSession,
+  installAttachmentIsolation,
+  installAttachmentServiceWraps,
+  installPromptSessionScope,
+  resolveAttachmentIsolationConfig,
+  runWithPromptSession,
+  type AttachmentIsolationConfig,
+  type AttachmentIsolationDeps,
+  type AttachmentOn,
+  type AttachmentToolExec,
+  type PromptSessionServiceFace,
+} from '../src/attachment-guard.ts'
+import * as storeModule from '../src/store.ts'
+import { UserStore } from '../src/store.ts'
+import { withinRoot } from '../src/within-root.ts'
+
+const SHA_A = 'a'.repeat(64)
+const SHA_B = 'b'.repeat(64)
+const SHA_C = 'c'.repeat(64)
+const SHA_D = 'd'.repeat(64)
+const SHA_E = 'e'.repeat(64)
+const SHA_F = 'f'.repeat(64)
+const SHA_1 = '1'.repeat(64)
+
+const idOf = (sha: string): string => `sha256:${sha}`
+
+type AuditRecord = Record<string, unknown>
+type Listener = (exec: AttachmentToolExec, next: () => Promise<unknown>) => unknown
+
+interface TestCtx {
+  dir: string
+  dshHome: string
+  storeRoot: string
+  cacheRoot: string
+  tenantRoot: string
+  aliceRoot: string
+  bobRoot: string
+  adminRoot: string
+  dbPath: string
+  store: UserStore
+  aliceId: number
+  bobId: number
+  adminId: number
+  roots: AttachmentRoots
+}
+
+function makeOn(): { on: AttachmentOn; listeners: Listener[]; unsubs: Array<ReturnType<typeof vi.fn>> } {
+  const listeners: Listener[] = []
+  const unsubs: Array<ReturnType<typeof vi.fn>> = []
+  const onFn = (event: string, listener: Listener): (() => void) => {
+    expect(event).toBe('tools/pre-execute')
+    listeners.push(listener)
+    const unsub = vi.fn()
+    unsubs.push(unsub)
+    return unsub
+  }
+  return { on: onFn, listeners, unsubs }
+}
+
+async function runPipeline(listeners: readonly Listener[], exec: AttachmentToolExec): Promise<unknown> {
+  let index = 0
+  const next = async (): Promise<unknown> => {
+    const listener = listeners[index]
+    index += 1
+    if (listener === undefined) return { kind: 'allow' }
+    return listener(exec, next)
+  }
+  return next()
+}
+
+function cfg(partial: Partial<AttachmentIsolationConfig> = {}): AttachmentIsolationConfig {
+  return { ...DEFAULT_ATTACHMENT_ISOLATION_CONFIG, ...partial }
+}
+
+function execOf(name: string, args: unknown, sessionId?: string): AttachmentToolExec {
+  return sessionId === undefined
+    ? { name, arguments: args }
+    : { name, arguments: args, agent: { session: { id: sessionId } } }
+}
+
+function writeObject(ctx: TestCtx, sha: string, kind: 'image' | 'file' | 'request-image', name = 'sample.txt'): string {
+  if (kind === 'image') {
+    const path = join(ctx.storeRoot, 'objects', sha.slice(0, 2), sha)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `image-${sha}`)
+    return path
+  }
+  if (kind === 'file') {
+    const objectPath = join(ctx.storeRoot, 'file-objects', sha.slice(0, 2), sha)
+    mkdirSync(dirname(objectPath), { recursive: true })
+    writeFileSync(objectPath, `file-object-${sha}`)
+    const aliasPath = join(ctx.storeRoot, 'files', sha.slice(0, 2), sha, name)
+    mkdirSync(dirname(aliasPath), { recursive: true })
+    writeFileSync(aliasPath, `file-alias-${sha}`)
+    return aliasPath
+  }
+  const path = join(ctx.cacheRoot, 'request-images', sha.slice(0, 2), sha)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, `request-image-${sha}`)
+  return path
+}
+
+function own(ctx: TestCtx, sha: string, account: string, kind: 'image' | 'file' | 'request-image' = 'image'): void {
+  const ok = ctx.store.recordAttachmentOwner({
+    attachmentId: idOf(sha),
+    kind,
+    account,
+    sessionId: null,
+    name: null,
+  })
+  expect(ok).toBe(true)
+}
+
+function makeDeps(ctx: TestCtx, overrides: Partial<AttachmentIsolationDeps> = {}): AttachmentIsolationDeps {
+  return {
+    store: ctx.store,
+    sessionOwner: id => ctx.store.sessionOwner(id),
+    accountOf: id => ctx.store.getUserById(id)?.account,
+    roots: ctx.roots,
+    cwdOf: (id) => {
+      if (id === 's-alice') return ctx.aliceRoot
+      if (id === 's-bob') return ctx.bobRoot
+      if (id === 's-admin') return ctx.adminRoot
+      return undefined
+    },
+    currentSessionId: () => undefined,
+    env: { DSH_HOME: ctx.dshHome, HOME: ctx.dir },
+    config: cfg(),
+    logger: { warn: () => {}, error: () => {} },
+    accountRootOf: account => join(ctx.tenantRoot, account),
+    ...overrides,
+  }
+}
+
+function readDbOwnerRows(
+  dbPath: string,
+  attachmentId: string,
+): Array<{ kind: string; account: string; session_id: string | null; name: string | null }> {
+  const db = new DatabaseSync(dbPath)
+  try {
+    return db.prepare(
+      'SELECT kind, account, session_id, name FROM attachment_owners WHERE attachment_id = ? ORDER BY account, kind',
+    ).all(attachmentId) as Array<{ kind: string; account: string; session_id: string | null; name: string | null }>
+  } finally {
+    db.close()
+  }
+}
+
+function guardHarness(
+  ctx: TestCtx,
+  options: { config?: Partial<AttachmentIsolationConfig>; deps?: Partial<AttachmentIsolationDeps> } = {},
+): {
+  deps: AttachmentIsolationDeps
+  audits: AuditRecord[]
+  call: (exec: AttachmentToolExec) => Promise<{ result: unknown; nextCalled: boolean }>
+  dispose: () => void
+  listeners: Listener[]
+  unsubs: Array<ReturnType<typeof vi.fn>>
+} {
+  const { on, listeners, unsubs } = makeOn()
+  const audits: AuditRecord[] = []
+  const deps = makeDeps(ctx, { config: cfg(options.config), ...options.deps })
+  const dispose = installAttachmentIsolation(deps, on, (record) => { audits.push(record) })
+  const listener = listeners[0]
+  const call = async (exec: AttachmentToolExec): Promise<{ result: unknown; nextCalled: boolean }> => {
+    if (listener === undefined) throw new Error('listener missing')
+    let nextCalled = false
+    const next = async (): Promise<unknown> => {
+      nextCalled = true
+      return { kind: 'allow' }
+    }
+    const result = await listener(exec, next)
+    return { result, nextCalled }
+  }
+  return { deps, audits, call, dispose, listeners, unsubs }
+}
+
+describe('81/82 附件库租户隔离', () => {
+  let ctx: TestCtx
+
+  beforeEach(() => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-attiso-'))
+    const dshHome = join(dir, 'data')
+    const storeRoot = join(dshHome, 'attachments', 'v1')
+    const cacheRoot = join(dshHome, 'cache', 'attachments')
+    const tenantRoot = join(dir, 'workspaces')
+    const aliceRoot = join(tenantRoot, 'alice')
+    const bobRoot = join(tenantRoot, 'bob')
+    const adminRoot = join(tenantRoot, 'admin')
+    for (const path of [join(storeRoot, 'objects'), join(storeRoot, 'file-objects'), join(storeRoot, 'files'), join(cacheRoot, 'request-images'), aliceRoot, bobRoot, adminRoot]) {
+      mkdirSync(path, { recursive: true })
+    }
+    const dbPath = join(dir, 'users.db')
+    const store = new UserStore(dbPath)
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+    const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8' })
+    const admin = store.createUserWithSuffix({ account: 'admin', password: 'password8', role: 'admin' })
+    store.recordSession('s-alice', alice.user.id, null)
+    store.recordSession('s-bob', bob.user.id, null)
+    store.recordSession('s-admin', admin.user.id, null)
+    ctx = {
+      dir,
+      dshHome,
+      storeRoot,
+      cacheRoot,
+      tenantRoot,
+      aliceRoot,
+      bobRoot,
+      adminRoot,
+      dbPath,
+      store,
+      aliceId: alice.user.id,
+      bobId: bob.user.id,
+      adminId: admin.user.id,
+      roots: { store: storeRoot, cache: cacheRoot },
+    }
+  })
+
+  afterEach(() => {
+    ctx.store.close()
+    rmSync(ctx.dir, { recursive: true, force: true })
+  })
+
+  // ─────────────────────────── U1-U5 归属索引 ───────────────────────────
+
+  it('U1:旧库(无 attachment_owners)打开 UserStore 后完成迁移', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-attiso-old-'))
+    const dbPath = join(dir, 'users.db')
+    try {
+      const seed = new DatabaseSync(dbPath)
+      seed.exec('PRAGMA user_version = 0')
+      seed.close()
+      const oldStore = new UserStore(dbPath)
+      oldStore.close()
+      const db = new DatabaseSync(dbPath)
+      try {
+        const version = db.prepare('PRAGMA user_version').get() as { user_version: number }
+        expect(version.user_version).toBe(2)
+        const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='attachment_owners'").get()
+        expect(table).toBeDefined()
+        const index = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_attachment_owners_account'").get()
+        expect(index).toBeDefined()
+        const mcp = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mcp_personal_server'").get()
+        expect(mcp).toBeDefined()
+      } finally {
+        db.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('U2:user_version=1 库只升级 attachment_owners 且重复执行幂等', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-attiso-v1-'))
+    const dbPath = join(dir, 'users.db')
+    try {
+      const db = new DatabaseSync(dbPath)
+      db.exec('PRAGMA user_version = 1')
+      db.exec('CREATE TABLE marker (id INTEGER PRIMARY KEY)')
+      const { migrateAttachmentOwnersSchema } = storeModule
+      migrateAttachmentOwnersSchema(db)
+      const v1 = db.prepare('PRAGMA user_version').get() as { user_version: number }
+      expect(v1.user_version).toBe(2)
+      const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='attachment_owners'").get()
+      expect(table).toBeDefined()
+      migrateAttachmentOwnersSchema(db)
+      const v2 = db.prepare('PRAGMA user_version').get() as { user_version: number }
+      expect(v2.user_version).toBe(2)
+      const marker = db.prepare('SELECT COUNT(*) AS n FROM marker').get() as { n: number }
+      expect(marker.n).toBe(0)
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('U3:recordAttachmentOwner 幂等且支持多 owner', () => {
+    expect(ctx.store.recordAttachmentOwner({ attachmentId: idOf(SHA_A), kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a.png' })).toBe(true)
+    expect(ctx.store.recordAttachmentOwner({ attachmentId: idOf(SHA_A), kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a2.png' })).toBe(true)
+    expect(ctx.store.recordAttachmentOwner({ attachmentId: idOf(SHA_A), kind: 'image', account: 'bob', sessionId: 's-bob', name: null })).toBe(true)
+    const rows = readDbOwnerRows(ctx.dbPath, idOf(SHA_A))
+    expect(rows).toHaveLength(2)
+    expect(rows.map(row => row.account)).toEqual(['alice', 'bob'])
+    expect(rows[0]?.name).toBe('a.png')
+  })
+
+  it('U4:attachmentOwners 排序去重;accountOwnsAttachment 精确;未知 id 为空/false', () => {
+    own(ctx, SHA_A, 'bob')
+    own(ctx, SHA_A, 'alice')
+    expect(ctx.store.attachmentOwners(idOf(SHA_A))).toEqual(['alice', 'bob'])
+    expect(ctx.store.accountOwnsAttachment('alice', idOf(SHA_A))).toBe(true)
+    expect(ctx.store.accountOwnsAttachment('bob', idOf(SHA_A))).toBe(true)
+    expect(ctx.store.accountOwnsAttachment('admin', idOf(SHA_A))).toBe(false)
+    expect(ctx.store.attachmentOwners(idOf(SHA_B))).toEqual([])
+    expect(ctx.store.accountOwnsAttachment('alice', idOf(SHA_B))).toBe(false)
+  })
+
+  it('U5:索引写入失败不抛且写 ok:false 审计,原方法返回值不受影响', async () => {
+    const closed = new UserStore(join(ctx.dir, 'closed.db'))
+    closed.close()
+    expect(closed.recordAttachmentOwner({ attachmentId: idOf(SHA_A), kind: 'file', account: 'alice', sessionId: null, name: null })).toBe(false)
+
+    const spy = vi.spyOn(ctx.store, 'recordAttachmentOwner').mockReturnValue(false)
+    const deps = makeDeps(ctx, {
+      currentSessionId: () => 's-alice',
+      attachments: {
+        saveFile: () => ({ attachmentId: idOf(SHA_F), name: 'f.txt' }),
+      },
+    })
+    const audits: AuditRecord[] = []
+    const wraps = installAttachmentServiceWraps(deps, (record) => { audits.push(record) })
+    try {
+      const attachments = deps.attachments
+      if (attachments === undefined) throw new Error('attachments missing')
+      const returned = attachments.saveFile?.({})
+      expect(returned).toEqual({ attachmentId: idOf(SHA_F), name: 'f.txt' })
+      expect(spy).toHaveBeenCalledWith({
+        attachmentId: idOf(SHA_F),
+        kind: 'file',
+        account: 'alice',
+        sessionId: 's-alice',
+        name: 'f.txt',
+      })
+      expect(audits).toEqual([
+        {
+          account: 'alice',
+          ok: false,
+          decision: 'record-owner',
+          surface: 'index',
+          objectId: idOf(SHA_F),
+          sessionId: 's-alice',
+        },
+      ])
+    } finally {
+      wraps.dispose()
+      spy.mockRestore()
+    }
+  })
+
+  // ─────────────────────────── U6-U13 路径分类 ───────────────────────────
+
+  it('U6-U8:objects/file-objects/files/request-images 四形态均解析出 objectId 与 rootKind', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const fileObjectPath = join(ctx.storeRoot, 'file-objects', SHA_B.slice(0, 2), SHA_B)
+    const fileAliasPath = writeObject(ctx, SHA_B, 'file', '报告.txt')
+    const reqPath = writeObject(ctx, SHA_C, 'request-image')
+
+    expect(classifyAttachmentPath(imagePath, '/', ctx.roots)).toEqual({
+      kind: 'in-store', objectId: idOf(SHA_A), rootKind: 'store', subpath: `objects/${SHA_A.slice(0, 2)}/${SHA_A}`,
+    })
+    expect(classifyAttachmentPath(fileObjectPath, '/', ctx.roots)).toMatchObject({
+      kind: 'in-store', objectId: idOf(SHA_B), rootKind: 'store',
+    })
+    expect(classifyAttachmentPath(fileAliasPath, '/', ctx.roots)).toMatchObject({
+      kind: 'in-store', objectId: idOf(SHA_B), rootKind: 'store',
+    })
+    expect(classifyAttachmentPath(reqPath, '/', ctx.roots)).toEqual({
+      kind: 'in-store', objectId: idOf(SHA_C), rootKind: 'cache', subpath: `request-images/${SHA_C.slice(0, 2)}/${SHA_C}`,
+    })
+  })
+
+  it('U9:相对路径按 cwd 解析,.. 穿越由 resolve 处理', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const rel = relative(join(ctx.tenantRoot, 'bob'), imagePath)
+    expect(classifyAttachmentPath(rel, join(ctx.tenantRoot, 'bob'), ctx.roots)).toMatchObject({ kind: 'in-store', objectId: idOf(SHA_A) })
+    const viaDots = `../../data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`
+    expect(classifyAttachmentPath(viaDots, ctx.bobRoot, ctx.roots)).toMatchObject({ kind: 'in-store', objectId: idOf(SHA_A) })
+    expect(classifyAttachmentPath('../../data/attachments/v1/objects/../../etc/passwd', ctx.bobRoot, ctx.roots)).toEqual({ kind: 'not-in-store' })
+  })
+
+  it('U10:符号链接指向库内/库外/其他账号根/循环', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const outside = join(ctx.dir, 'outside.txt')
+    writeFileSync(outside, 'outside')
+    const otherAccountFile = join(ctx.aliceRoot, 'alice-secret.txt')
+    writeFileSync(otherAccountFile, 'secret')
+    symlinkSync(imagePath, join(ctx.bobRoot, 'to-store'))
+    symlinkSync(outside, join(ctx.bobRoot, 'to-outside'))
+    symlinkSync(otherAccountFile, join(ctx.bobRoot, 'to-alice-root'))
+    symlinkSync(join(ctx.bobRoot, 'loop-b'), join(ctx.bobRoot, 'loop-a'))
+    symlinkSync(join(ctx.bobRoot, 'loop-a'), join(ctx.bobRoot, 'loop-b'))
+
+    expect(classifyAttachmentPath(join(ctx.bobRoot, 'to-store'), ctx.bobRoot, ctx.roots)).toMatchObject({
+      kind: 'in-store', objectId: idOf(SHA_A),
+    })
+    expect(classifyAttachmentPath(join(ctx.bobRoot, 'to-outside'), ctx.bobRoot, ctx.roots)).toEqual({ kind: 'not-in-store' })
+    expect(classifyAttachmentPath(join(ctx.bobRoot, 'to-alice-root'), ctx.bobRoot, ctx.roots)).toEqual({ kind: 'not-in-store' })
+    expect(classifyAttachmentPath(join(ctx.bobRoot, 'loop-a'), ctx.bobRoot, ctx.roots)).toEqual({ kind: 'suspicious', reason: 'unresolvable' })
+  })
+
+  it('U11:库根与目录列举 in-store 但 objectId 为 undefined', () => {
+    const cases = [
+      ctx.storeRoot,
+      join(ctx.storeRoot, 'objects'),
+      join(ctx.storeRoot, 'files', SHA_A.slice(0, 2)),
+      join(ctx.storeRoot, 'files', SHA_A.slice(0, 2), SHA_A),
+      join(ctx.cacheRoot, 'request-images'),
+    ]
+    for (const path of cases) {
+      const verdict = classifyAttachmentPath(path, '/', ctx.roots)
+      expect(verdict.kind).toBe('in-store')
+      if (verdict.kind === 'in-store') expect(verdict.objectId).toBeUndefined()
+    }
+  })
+
+  it('U12:库外路径 not-in-store', () => {
+    expect(classifyAttachmentPath('/etc/passwd', '/', ctx.roots)).toEqual({ kind: 'not-in-store' })
+    expect(classifyAttachmentPath(join(ctx.aliceRoot, 'x.txt'), '/', ctx.roots)).toEqual({ kind: 'not-in-store' })
+  })
+
+  it('U13:尾斜杠/重复斜杠规范化;空/非字符串为 unresolvable', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const messy = `${ctx.storeRoot}//objects//${SHA_A.slice(0, 2)}//${SHA_A}/`
+    expect(classifyAttachmentPath(messy, '/', ctx.roots)).toMatchObject({ kind: 'in-store', objectId: idOf(SHA_A) })
+    expect(classifyAttachmentPath(imagePath, '/', ctx.roots)).toMatchObject({ kind: 'in-store' })
+    expect(classifyAttachmentPath('', '/', ctx.roots)).toEqual({ kind: 'suspicious', reason: 'unresolvable' })
+    expect(classifyAttachmentPath('   ', '/', ctx.roots)).toEqual({ kind: 'suspicious', reason: 'unresolvable' })
+    expect(classifyAttachmentPath(123 as unknown as string, '/', ctx.roots)).toEqual({ kind: 'suspicious', reason: 'unresolvable' })
+  })
+
+  // ─────────────────────────── U14-U18 参数抽取 ───────────────────────────
+
+  it('U14:extractReadToolPaths 覆盖全部读工具映射与异常参数', () => {
+    const mapping: ReadonlyArray<readonly [string, string]> = [
+      ['read', 'file_path'],
+      ['read_image', 'file_path'],
+      ['glob', 'path'],
+      ['grep', 'path'],
+      ['document_render', 'input'],
+      ['document_convert', 'input'],
+      ['document_recalculate', 'input'],
+      ['office_render', 'input'],
+      ['office_convert', 'input'],
+      ['office_recalculate', 'input'],
+    ]
+    for (const [tool, field] of mapping) {
+      expect(extractReadToolPaths(tool, { [field]: `/tmp/${tool}` })).toEqual([{ path: `/tmp/${tool}`, arg: field }])
+      expect(extractReadToolPaths(tool, {})).toEqual([])
+      expect(extractReadToolPaths(tool, { [field]: 42 })).toEqual([])
+    }
+    expect(extractReadToolPaths('unknown_tool', { input: '/x' })).toEqual([])
+    expect(extractReadToolPaths('read', null)).toEqual([])
+    expect(extractReadToolPaths('read', [])).toEqual([])
+    expect(extractReadToolPaths('read', '/x')).toEqual([])
+    expect(READ_TOOL_NAMES).toHaveLength(11)
+    expect(ACCOUNT_SCOPED_TOOL_NAMES).toEqual([
+      'document_render', 'document_convert', 'document_recalculate',
+      'office_render', 'office_convert', 'office_recalculate', 'present',
+    ])
+  })
+
+  it('U15:present files 数组多项,缺 path 的项跳过', () => {
+    expect(extractReadToolPaths('present', {
+      files: [{ path: '/a.md' }, { title: 'no path' }, { path: '' }, { path: '/b.pdf' }],
+    })).toEqual([
+      { path: '/a.md', arg: 'files[].path' },
+      { path: '/b.pdf', arg: 'files[].path' },
+    ])
+    expect(extractReadToolPaths('present', { files: 'bad' })).toEqual([])
+  })
+
+  it('U16:extractTerminalPaths 绝对/~/ $HOME ${HOME} $DSH_HOME/相对/引号/多命令', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
+    const cwd = ctx.bobRoot
+    const shaPath = `objects/${SHA_A.slice(0, 2)}/${SHA_A}`
+    const rel = relative(cwd, imagePath)
+    const relDots = `../../data/attachments/v1/${shaPath}`
+    const forms = [
+      `cat ${imagePath}`,
+      `cat "${imagePath}"`,
+      `cat '${imagePath}' ; echo done`,
+      `cat ~/data/attachments/v1/${shaPath}`,
+      `cat "$HOME/data/attachments/v1/${shaPath}"`,
+      `cat \${HOME}/data/attachments/v1/${shaPath}`,
+      `cat $DSH_HOME/attachments/v1/${shaPath}`,
+      `cat \${DSH_HOME}/attachments/v1/${shaPath}`,
+      `cat ${rel}`,
+      `cat ${relDots}`,
+    ]
+    for (const command of forms) {
+      const hits = extractTerminalPaths(command, cwd, env)
+      expect(hits, command).toEqual([{ path: imagePath, arg: 'command' }])
+    }
+    // 同一条命令中重复引用同一对象去重
+    const multi = extractTerminalPaths(`${forms[0]} | cat ${rel}`, cwd, env)
+    expect(multi).toHaveLength(1)
+    // 库外路径不收
+    expect(extractTerminalPaths('echo /etc/passwd', cwd, env)).toEqual([])
+    // 无 DSH_HOME/HOME 时不解析
+    expect(extractTerminalPaths(`cat ${imagePath}`, cwd, {})).toEqual([])
+  })
+
+  it('U17:超长命令与大量 token 受上限约束,不抛', () => {
+    const started = Date.now()
+    expect(extractTerminalPaths(`cat ${'x'.repeat(200_000)}`, '/', { DSH_HOME: ctx.dshHome })).toEqual([])
+    const many = Array.from({ length: 3000 }, (_, i) => `/nonexistent/path/${i}`).join(' ')
+    const hits = extractTerminalPaths(many, '/', { DSH_HOME: ctx.dshHome })
+    expect(hits).toEqual([])
+    expect(Date.now() - started).toBeLessThan(5000)
+  })
+
+  it('U18:已知不拦截形态(变量拼接/python -c/base64/命令替换/proc fd)不误报为库内路径', () => {
+    const imagePath = writeObject(ctx, SHA_A, 'image')
+    const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
+    const commands = [
+      `p=/data/att; cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`,
+      `cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`,
+      `python3 -c "print(open('${imagePath}').read())"`,
+      'echo aGVsbG8= | base64 -d',
+      `cat $(printf '%s' ${relative(ctx.bobRoot, imagePath).replace(/\//g, '_')})`,
+      'cat /proc/self/fd/3',
+    ]
+    for (const command of commands) {
+      const hits = extractTerminalPaths(command, ctx.bobRoot, env)
+      expect(hits.some(hit => hit.path === imagePath)).toBe(false)
+    }
+    // 变量拼接中非变量字面量部分即使被抽出也只是库外/不完整路径,不解析成完整对象路径
+    expect(extractTerminalPaths(`cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`, ctx.bobRoot, env)).toEqual([])
+  })
+
+  // ─────────────────────────── U19-U20 判定与文案 ───────────────────────────
+
+  it('U19:decideAttachmentAccess 覆盖全部四态与配置', () => {
+    const lookup: OwnershipLookup = id => ({ owners: id === idOf(SHA_A) ? ['alice'] : [], known: true })
+    const policyDeny = { unknownOwner: 'deny' as const }
+    const policyAllow = { unknownOwner: 'allow' as const }
+    const inStore = (objectId?: string) => ({
+      kind: 'in-store' as const,
+      ...(objectId === undefined ? {} : { objectId }),
+      rootKind: 'store' as const,
+      subpath: 'objects/aa/aa',
+    })
+    expect(decideAttachmentAccess({ kind: 'not-in-store' }, 'bob', lookup, policyDeny)).toEqual({ allow: true })
+    expect(decideAttachmentAccess({ kind: 'suspicious', reason: 'unresolvable' }, 'bob', lookup, policyDeny)).toEqual({ allow: false, reason: 'unresolvable' })
+    expect(decideAttachmentAccess({ kind: 'suspicious', reason: 'symlink-escape' }, 'bob', lookup, policyDeny)).toEqual({ allow: false, reason: 'symlink-escape' })
+    expect(decideAttachmentAccess(inStore(), 'bob', lookup, policyDeny)).toEqual({ allow: false, reason: 'unresolvable' })
+    expect(decideAttachmentAccess(inStore(idOf(SHA_A)), 'alice', lookup, policyDeny)).toEqual({ allow: true })
+    expect(decideAttachmentAccess(inStore(idOf(SHA_A)), 'bob', lookup, policyDeny)).toEqual({ allow: false, reason: 'other-account' })
+    expect(decideAttachmentAccess(inStore(idOf(SHA_B)), 'bob', lookup, policyDeny)).toEqual({ allow: false, reason: 'unknown-owner' })
+    expect(decideAttachmentAccess(inStore(idOf(SHA_B)), 'bob', lookup, policyAllow)).toEqual({ allow: true })
+    expect(decideAttachmentAccess(inStore(idOf(SHA_B)), 'bob', () => { throw new Error('boom') }, policyDeny)).toEqual({ allow: false, reason: 'unknown-owner' })
+  })
+
+  it('U20:文案常量与设计一致且不泄露账号名', () => {
+    expect(READ_DENY_REASON('read')).toBe('该附件属于其他账号或未登记，不能读取（read）')
+    expect(READ_DENY_REASON('document_render')).toBe('该附件属于其他账号或未登记，不能读取（document_render）')
+    expect(READ_DENY_REASON('read')).not.toContain('alice')
+    expect(ACCOUNT_ROOT_DENY_REASON('present')).toBe('路径必须在你的账号目录之内，不能读取（present）')
+    expect(TERMINAL_DENY_REASON('bash')).toBe('命令中引用了其他账号的附件路径，已拒绝（bash）')
+    expect(RPC_DENY_REASON).toBe('附件不存在或不属于你')
+    expect(DEFAULT_ATTACHMENT_ISOLATION_CONFIG).toEqual({
+      enabled: true,
+      unknownOwner: 'deny',
+      interceptTerminal: true,
+      hideForeignHandlePaths: true,
+      guardAttachmentRpc: true,
+    })
+    expect(resolveAttachmentIsolationConfig(undefined)).toEqual(DEFAULT_ATTACHMENT_ISOLATION_CONFIG)
+    expect(resolveAttachmentIsolationConfig({ enabled: false, unknownOwner: 'allow', interceptTerminal: false, hideForeignHandlePaths: false, guardAttachmentRpc: false })).toEqual({
+      enabled: false, unknownOwner: 'allow', interceptTerminal: false, hideForeignHandlePaths: false, guardAttachmentRpc: false,
+    })
+    expect(resolveAttachmentIsolationConfig({ unknownOwner: 'bogus', enabled: 'yes' })).toEqual(DEFAULT_ATTACHMENT_ISOLATION_CONFIG)
+  })
+
+  // ─────────────────────────── U31-U35 attachmentPathDecision ───────────────────────────
+
+  it('U31-U35:attachmentPathDecision 四态/目录/符号链接/相对路径', () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    const aliceFile = writeObject(ctx, SHA_B, 'file', 'a.txt')
+    const aliceReq = writeObject(ctx, SHA_C, 'request-image')
+    const unknownPath = writeObject(ctx, SHA_D, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    own(ctx, SHA_B, 'alice', 'file')
+    own(ctx, SHA_C, 'alice', 'request-image')
+    const lookup: OwnershipLookup = id => ({ owners: ctx.store.attachmentOwners(id), known: true })
+    const deps = { roots: ctx.roots, lookup }
+    for (const path of [aliceImage, aliceFile, aliceReq]) {
+      expect(attachmentPathDecision('alice', path, deps)).toBe('own')
+      expect(attachmentPathDecision('bob', path, deps)).toBe('other')
+    }
+    expect(attachmentPathDecision('bob', unknownPath, deps)).toBe('unknown')
+    expect(attachmentPathDecision('bob', join(ctx.storeRoot, 'objects'), deps)).toBe('other')
+    expect(attachmentPathDecision('bob', ctx.storeRoot, deps)).toBe('other')
+    expect(attachmentPathDecision('bob', '/etc/passwd', deps)).toBe('not-in-store')
+    expect(attachmentPathDecision('bob', relative(ctx.bobRoot, aliceImage), deps)).toBe('not-in-store')
+    expect(attachmentPathDecision('bob', '', deps)).toBe('not-in-store')
+
+    const outside = join(ctx.dir, 'outside.txt')
+    writeFileSync(outside, 'outside')
+    symlinkSync(aliceImage, join(ctx.bobRoot, 'link-own-for-alice'))
+    symlinkSync(unknownPath, join(ctx.bobRoot, 'link-unknown'))
+    symlinkSync(outside, join(ctx.bobRoot, 'link-out'))
+    symlinkSync(join(ctx.bobRoot, 'loop-b'), join(ctx.bobRoot, 'loop-a'))
+    symlinkSync(join(ctx.bobRoot, 'loop-a'), join(ctx.bobRoot, 'loop-b'))
+    expect(attachmentPathDecision('alice', join(ctx.bobRoot, 'link-own-for-alice'), deps)).toBe('own')
+    expect(attachmentPathDecision('bob', join(ctx.bobRoot, 'link-own-for-alice'), deps)).toBe('other')
+    expect(attachmentPathDecision('bob', join(ctx.bobRoot, 'link-unknown'), deps)).toBe('unknown')
+    expect(attachmentPathDecision('bob', join(ctx.bobRoot, 'link-out'), deps)).toBe('not-in-store')
+    expect(attachmentPathDecision('bob', join(ctx.bobRoot, 'loop-a'), deps)).toBe('other')
+  })
+
+  it('isAttachmentId 只接受规范 sha256:<64hex>', () => {
+    expect(isAttachmentId(idOf(SHA_A))).toBe(true)
+    expect(isAttachmentId('sha256:' + 'A'.repeat(64))).toBe(false)
+    expect(isAttachmentId('sha256:' + 'a'.repeat(63))).toBe(false)
+    expect(isAttachmentId('abc')).toBe(false)
+    expect(isAttachmentId(undefined)).toBe(false)
+  })
+
+  // ─────────────────────────── U21-U24 服务包装 ───────────────────────────
+
+  it('U21:AttachmentStore save* / readImageRequest 包装按 initiator 记录归属;无 initiator 不记录', async () => {
+    const recordedCalls: unknown[] = []
+    const storeService = {
+      saveImage(inputRaw: unknown) { recordedCalls.push(inputRaw); return { attachmentId: idOf(SHA_A), name: 'a.png' } },
+      saveImages(inputsRaw: unknown) { recordedCalls.push(inputsRaw); return [{ attachmentId: idOf(SHA_A), name: 'a.png' }, { attachmentId: idOf(SHA_B), name: 'b.png' }] },
+      saveFile(inputRaw: unknown) { recordedCalls.push(inputRaw); return { attachmentId: idOf(SHA_C), name: 'c.txt' } },
+      saveFileStream(inputRaw: unknown) { recordedCalls.push(inputRaw); return Promise.resolve({ attachmentId: idOf(SHA_D), name: 'd.txt' }) },
+      readImageRequest(refRaw: unknown) { recordedCalls.push(refRaw); return Promise.resolve({ variantId: idOf(SHA_E), attachment: { attachmentId: idOf(SHA_A), name: 'req.png' } }) },
+    }
+    const deps = makeDeps(ctx, { currentSessionId: () => 's-alice', attachments: storeService })
+    const wraps = installAttachmentServiceWraps(deps, () => {})
+    try {
+      expect(storeService.saveImage({})).toEqual({ attachmentId: idOf(SHA_A), name: 'a.png' })
+      expect(storeService.saveImages([{}, {}])).toHaveLength(2)
+      expect(storeService.saveFile({})).toEqual({ attachmentId: idOf(SHA_C), name: 'c.txt' })
+      expect(await storeService.saveFileStream({})).toEqual({ attachmentId: idOf(SHA_D), name: 'd.txt' })
+      expect(await storeService.readImageRequest({})).toEqual({ variantId: idOf(SHA_E), attachment: { attachmentId: idOf(SHA_A), name: 'req.png' } })
+      expect(recordedCalls).toHaveLength(5)
+      for (const sha of [SHA_A, SHA_B, SHA_C, SHA_D, SHA_E]) {
+        expect(ctx.store.attachmentOwners(idOf(sha))).toEqual(['alice'])
+      }
+      expect(readDbOwnerRows(ctx.dbPath, idOf(SHA_E))[0]).toMatchObject({ kind: 'request-image', account: 'alice', name: 'req.png', session_id: 's-alice' })
+    } finally {
+      wraps.dispose()
+    }
+
+    // 无 initiator 且无 promptSession → 不记录
+    const noInitStore = {
+      saveImage: () => ({ attachmentId: idOf(SHA_1), name: 'z.png' }),
+    }
+    const noInitDeps = makeDeps(ctx, { currentSessionId: () => undefined, attachments: noInitStore })
+    const wraps2 = installAttachmentServiceWraps(noInitDeps, () => {})
+    try {
+      expect(noInitStore.saveImage()).toEqual({ attachmentId: idOf(SHA_1), name: 'z.png' })
+      expect(ctx.store.attachmentOwners(idOf(SHA_1))).toEqual([])
+    } finally {
+      wraps2.dispose()
+    }
+  })
+
+  it('U22/I11:FileUploads upload/uploadStream/uploadImageStream 用显式会话记录归属,返回结构不变', async () => {
+    const uploads = {
+      upload(agent: unknown, request: unknown) {
+        void agent; void request
+        return { receiptId: 'r1', file: { attachmentId: idOf(SHA_A), name: 'u.txt' } }
+      },
+      uploadStream(request: unknown) {
+        void request
+        return { attachmentId: idOf(SHA_B), name: 'stream.txt' }
+      },
+      uploadImageStream(request: unknown) {
+        void request
+        return { receiptId: 'r2', image: { attachmentId: idOf(SHA_C), name: 'p.png' } }
+      },
+    }
+    const deps = makeDeps(ctx, { currentSessionId: () => undefined, fileUploads: uploads })
+    const wraps = installAttachmentServiceWraps(deps, () => {})
+    try {
+      const up = uploads.upload({ session: { id: 's-alice' } }, { sessionId: 's-bob' })
+      expect(up).toEqual({ receiptId: 'r1', file: { attachmentId: idOf(SHA_A), name: 'u.txt' } })
+      expect(uploads.uploadStream({ sessionId: 's-bob' })).toEqual({ attachmentId: idOf(SHA_B), name: 'stream.txt' })
+      expect(uploads.uploadImageStream({ sessionId: 's-alice' })).toEqual({ receiptId: 'r2', image: { attachmentId: idOf(SHA_C), name: 'p.png' } })
+      expect(ctx.store.attachmentOwners(idOf(SHA_A))).toEqual(['alice'])
+      expect(ctx.store.attachmentOwners(idOf(SHA_B))).toEqual(['bob'])
+      expect(ctx.store.attachmentOwners(idOf(SHA_C))).toEqual(['alice'])
+      expect(readDbOwnerRows(ctx.dbPath, idOf(SHA_B))[0]).toMatchObject({ kind: 'file', account: 'bob', session_id: 's-bob' })
+    } finally {
+      wraps.dispose()
+    }
+
+    // I11:bob 上传的对象,alice 读被拒(经工具守卫)
+    own(ctx, SHA_A, 'alice', 'file')
+    const h = guardHarness(ctx)
+    const bobPath = writeObject(ctx, SHA_B, 'file', 'stream.txt')
+    // 此时 bob 拥有 SHA_B(file),alice 读它应被拒
+    expect(ctx.store.accountOwnsAttachment('bob', idOf(SHA_B))).toBe(true)
+    const denied = await h.call(execOf('read', { file_path: bobPath }, 's-alice'))
+    expect(denied.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('read') })
+  })
+
+  it('U23/U24:fileHostPath/imageHostPath 本人/他人/未知/无会话/hideForeignHandlePaths:false', () => {
+    own(ctx, SHA_A, 'alice', 'image')
+    own(ctx, SHA_B, 'alice', 'file')
+    own(ctx, SHA_C, 'bob', 'image')
+    const service = {
+      fileHostPath(refRaw: unknown) {
+        const ref = refRaw as { attachmentId?: string }
+        return `/handles/file/${ref.attachmentId ?? 'none'}`
+      },
+      imageHostPath(refRaw: unknown) {
+        const ref = refRaw as { attachmentId?: string }
+        return `/handles/image/${ref.attachmentId ?? 'none'}`
+      },
+    }
+    const aliceFileRef = { attachmentId: idOf(SHA_B) }
+    const aliceImageRef = { attachmentId: idOf(SHA_A) }
+    const bobImageRef = { attachmentId: idOf(SHA_C) }
+    const unknownRef = { attachmentId: idOf(SHA_D) }
+
+    const bobDeps = makeDeps(ctx, { currentSessionId: () => 's-bob', attachments: service })
+    const wraps = installAttachmentServiceWraps(bobDeps, () => {})
+    try {
+      expect(service.fileHostPath(aliceFileRef)).toBeUndefined()
+      expect(service.imageHostPath(aliceImageRef)).toBeUndefined()
+      expect(service.fileHostPath(unknownRef)).toBeUndefined()
+      expect(service.imageHostPath(bobImageRef)).toBe(`/handles/image/${idOf(SHA_C)}`)
+    } finally {
+      wraps.dispose()
+    }
+
+    const noSessionDeps = makeDeps(ctx, { currentSessionId: () => undefined, attachments: service })
+    const wraps2 = installAttachmentServiceWraps(noSessionDeps, () => {})
+    try {
+      expect(service.fileHostPath(aliceFileRef)).toBe(`/handles/file/${idOf(SHA_B)}`)
+    } finally {
+      wraps2.dispose()
+    }
+
+    const passDeps = makeDeps(ctx, { currentSessionId: () => 's-bob', config: cfg({ hideForeignHandlePaths: false }), attachments: service })
+    const wraps3 = installAttachmentServiceWraps(passDeps, () => {})
+    try {
+      expect(service.imageHostPath(aliceImageRef)).toBe(`/handles/image/${idOf(SHA_A)}`)
+    } finally {
+      wraps3.dispose()
+    }
+  })
+
+  it('U20/I20:79 工作区副本叠加——原包装返回账号根内且库外路径时放行', () => {
+    own(ctx, SHA_A, 'alice', 'file')
+    const workspaceCopy = join(ctx.bobRoot, 'copies', 'report.txt')
+    mkdirSync(dirname(workspaceCopy), { recursive: true })
+    writeFileSync(workspaceCopy, 'copy')
+    const service = {
+      fileHostPath(): string { return workspaceCopy },
+      imageHostPath(refRaw: unknown): string {
+        const ref = refRaw as { attachmentId?: string }
+        return `/handles/${ref.attachmentId ?? ''}`
+      },
+    }
+    const deps = makeDeps(ctx, { currentSessionId: () => 's-bob', attachments: service })
+    const wraps = installAttachmentServiceWraps(deps, () => {})
+    try {
+      expect(service.fileHostPath()).toBe(workspaceCopy)
+      expect(service.imageHostPath({ attachmentId: idOf(SHA_A) })).toBeUndefined()
+    } finally {
+      wraps.dispose()
+    }
+  })
+
+  it('U28:dispose 恢复原方法(含先被其他插件包装、重复装配),监听注销', () => {
+    const original = (refRaw: unknown): string => {
+      const ref = refRaw as { attachmentId?: string }
+      return `/orig/${ref.attachmentId ?? ''}`
+    }
+    const otherWrapper = (refRaw: unknown): string => `/other/${original(refRaw)}`
+    const service = { fileHostPath: otherWrapper }
+    const deps = makeDeps(ctx, { currentSessionId: () => 's-bob', attachments: service })
+    const wraps = installAttachmentServiceWraps(deps, () => {})
+    expect(service.fileHostPath).not.toBe(otherWrapper)
+    wraps.dispose()
+    expect(service.fileHostPath).toBe(otherWrapper)
+
+    // 重复装配:后一个 dispose 恢复到前一个包装,再 dispose 恢复原始。
+    const base = (): string => '/base'
+    const service2 = { fileHostPath: base }
+    const deps2 = makeDeps(ctx, { attachments: service2 })
+    const wrapsA = installAttachmentServiceWraps(deps2, () => {})
+    const afterA = service2.fileHostPath
+    const wrapsB = installAttachmentServiceWraps(deps2, () => {})
+    expect(service2.fileHostPath).not.toBe(afterA)
+    wrapsB.dispose()
+    expect(service2.fileHostPath).toBe(afterA)
+    wrapsA.dispose()
+    expect(service2.fileHostPath).toBe(base)
+
+    // 工具监听 dispose 调用 on 返回的注销函数
+    const { on, unsubs, listeners } = makeOn()
+    const dispose = installAttachmentIsolation(makeDeps(ctx), on, () => {})
+    expect(listeners).toHaveLength(1)
+    dispose()
+    expect(unsubs[0]).toHaveBeenCalledTimes(1)
+  })
+
+  it('U29/U30:方法缺失跳过并告警;enabled:false 不包装不监听', () => {
+    const warn = vi.fn()
+    const service = {
+      saveFile: (): { attachmentId: string; name: string } => ({ attachmentId: idOf(SHA_A), name: 'a.txt' }),
+    }
+    const deps = makeDeps(ctx, {
+      logger: { warn, error: () => {} },
+      attachments: service,
+    })
+    const result = installAttachmentServiceWraps(deps, () => {})
+    expect(result.skipped).toContain('fileHostPath')
+    expect(result.skipped).toContain('imageHostPath')
+    expect(result.wrapped).toContain('saveFile')
+    expect(warn).toHaveBeenCalled()
+    expect(() => { result.dispose() }).not.toThrow()
+
+    const { on, listeners } = makeOn()
+    const disabledDeps = makeDeps(ctx, { config: cfg({ enabled: false }), attachments: service })
+    const before = Object.getOwnPropertyDescriptor(service, 'saveFile')?.value as unknown
+    const dispose = installAttachmentIsolation(disabledDeps, on, () => {})
+    expect(listeners).toHaveLength(0)
+    expect(Object.getOwnPropertyDescriptor(service, 'saveFile')?.value).toBe(before)
+    expect(installAttachmentServiceWraps(disabledDeps, () => {}).wrapped).toEqual([])
+    dispose()
+  })
+
+  it('I12:promptSession ALS 包装 sessionController.prompt,同步/异步内嵌保存均归属会话账号', async () => {
+    const service = {
+      saveFile(input: unknown): { attachmentId: string; name: string } {
+        void input
+        return { attachmentId: idOf(SHA_A), name: 'inline.png' }
+      },
+    }
+    const deps = makeDeps(ctx, { currentSessionId: () => undefined, attachments: service })
+    const wraps = installAttachmentServiceWraps(deps, () => {})
+    const controller: PromptSessionServiceFace = {
+      prompt: (...args: unknown[]): Promise<unknown> => {
+        const request = args[0] as { sessionId: string }
+        expect(activePromptSession()).toBe(request.sessionId)
+        service.saveFile({})
+        return Promise.resolve().then(() => {
+          expect(activePromptSession()).toBe(request.sessionId)
+          return 'done'
+        })
+      },
+    }
+    const scope = installPromptSessionScope(controller)
+    try {
+      expect(scope).toBeDefined()
+      expect(await controller.prompt?.({ sessionId: 's-alice' })).toBe('done')
+      expect(activePromptSession()).toBeUndefined()
+      expect(ctx.store.attachmentOwners(idOf(SHA_A))).toEqual(['alice'])
+      // 显式 runWithPromptSession 作用域
+      runWithPromptSession('s-bob', () => {
+        expect(activePromptSession()).toBe('s-bob')
+      })
+    } finally {
+      scope?.dispose()
+      wraps.dispose()
+    }
+    expect(installPromptSessionScope(undefined)).toBeUndefined()
+    expect(installPromptSessionScope({})).toBeUndefined()
+  })
+
+  // ─────────────────────────── 读工具守卫 U25-U26/U36/U46/I1-I4/I21-I23 ───────────────────────────
+
+  it('U25/U36/I1/I21/I22:read/read_image 他人对象拒绝(绝对/相对/symlink),本人/库外/无会话放行', async () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    const aliceFile = writeObject(ctx, SHA_B, 'file', 'secret.txt')
+    own(ctx, SHA_A, 'alice', 'image')
+    own(ctx, SHA_B, 'alice', 'file')
+    const h = guardHarness(ctx)
+
+    const deniedRead = await h.call(execOf('read', { file_path: aliceFile }, 's-bob'))
+    expect(deniedRead).toEqual({ result: { kind: 'deny', reason: READ_DENY_REASON('read') }, nextCalled: false })
+    expect(h.audits.at(-1)).toMatchObject({
+      account: 'bob', ok: false, decision: 'deny', surface: 'tool', tool: 'read',
+      reason: 'other-account', objectId: idOf(SHA_B), ownerAccounts: ['alice'], sessionId: 's-bob',
+    })
+    expect(READ_DENY_REASON('read')).toBe('该附件属于其他账号或未登记，不能读取（read）')
+
+    const deniedImage = await h.call(execOf('read_image', { file_path: aliceImage }, 's-bob'))
+    expect(deniedImage.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('read_image') })
+
+    const rel = relative(ctx.bobRoot, aliceFile)
+    const deniedRelative = await h.call(execOf('read', { file_path: rel }, 's-bob'))
+    expect(deniedRelative.result).toMatchObject({ kind: 'deny' })
+    symlinkSync(aliceFile, join(ctx.bobRoot, 'symlink-alice.txt'))
+    const deniedSymlink = await h.call(execOf('read', { file_path: join(ctx.bobRoot, 'symlink-alice.txt') }, 's-bob'))
+    expect(deniedSymlink.result).toMatchObject({ kind: 'deny' })
+
+    const auditCount = h.audits.length
+    // 本人对象:绝对、相对、symlink 均放行
+    expect(await h.call(execOf('read', { file_path: aliceFile }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('read_image', { file_path: aliceImage }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    symlinkSync(aliceFile, join(ctx.aliceRoot, 'own-link.txt'))
+    expect(await h.call(execOf('read', { file_path: join(ctx.aliceRoot, 'own-link.txt') }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    // 库外路径 / 无会话 / 未归属会话:81 不处理
+    expect(await h.call(execOf('read', { file_path: '/etc/passwd' }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('read', { file_path: aliceFile }))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('read', { file_path: aliceFile }, 's-unknown'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(h.audits).toHaveLength(auditCount)
+
+    // 架构师补充:read 的账号目录限制仍归 83,81 不重复拦截
+    writeFileSync(join(ctx.aliceRoot, 'root-file.txt'), 'x')
+    expect(await h.call(execOf('read', { file_path: join(ctx.aliceRoot, 'root-file.txt') }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('glob', { path: ctx.aliceRoot }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('grep', { path: ctx.aliceRoot, pattern: 'x' }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(h.audits).toHaveLength(auditCount)
+  })
+
+  it('I3/I22:glob/grep 库根/对象目录/他人对象路径判定', async () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    const h = guardHarness(ctx)
+    const rootDir = await h.call(execOf('glob', { path: join(ctx.storeRoot, 'objects') }, 's-bob'))
+    expect(rootDir.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('glob') })
+    expect(h.audits.at(-1)).toMatchObject({ reason: 'unresolvable', tool: 'glob' })
+    const storeDir = await h.call(execOf('grep', { path: ctx.storeRoot, pattern: 'x' }, 's-bob'))
+    expect(storeDir.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('grep') })
+    const objectPath = await h.call(execOf('glob', { path: aliceImage }, 's-bob'))
+    expect(objectPath.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('glob') })
+    expect(h.audits.at(-1)).toMatchObject({ reason: 'other-account', objectId: idOf(SHA_A) })
+    // 本人对象路径放行
+    expect(await h.call(execOf('grep', { path: aliceImage, pattern: 'x' }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+  })
+
+  it('I23:无归属对象按 unknownOwner(allow 仍拒他人);管理员放行并写 allow+admin 审计;无会话不审计', async () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    const unknownImage = writeObject(ctx, SHA_D, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+
+    const denyH = guardHarness(ctx, { config: { unknownOwner: 'deny' } })
+    expect((await denyH.call(execOf('read', { file_path: unknownImage }, 's-bob'))).result).toEqual({
+      kind: 'deny', reason: READ_DENY_REASON('read'),
+    })
+    expect(denyH.audits.at(-1)).toMatchObject({ reason: 'unknown-owner', decision: 'deny' })
+
+    const allowH = guardHarness(ctx, { config: { unknownOwner: 'allow' } })
+    expect(await allowH.call(execOf('read', { file_path: unknownImage }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(allowH.audits).toHaveLength(0)
+    // 配置只管无归属:他人对象仍拒
+    expect((await allowH.call(execOf('read', { file_path: aliceImage }, 's-bob'))).result).toEqual({
+      kind: 'deny', reason: READ_DENY_REASON('read'),
+    })
+
+    // 管理员:他人对象与无归属对象均放行,并逐次写 allow+admin 审计
+    const adminH = guardHarness(ctx)
+    expect(await adminH.call(execOf('read', { file_path: aliceImage }, 's-admin'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await adminH.call(execOf('read', { file_path: unknownImage }, 's-admin'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(adminH.audits).toHaveLength(2)
+    expect(adminH.audits[0]).toMatchObject({
+      account: 'admin', ok: true, decision: 'allow', admin: true, surface: 'tool', tool: 'read', objectId: idOf(SHA_A),
+    })
+    expect(adminH.audits[1]).toMatchObject({ decision: 'allow', admin: true, objectId: idOf(SHA_D) })
+
+    // 无会话系统内部调用:不拦截不审计
+    const anonymousH = guardHarness(ctx)
+    expect(await anonymousH.call(execOf('read', { file_path: aliceImage }))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(anonymousH.audits).toHaveLength(0)
+  })
+
+  it('I10:同一内容被两账号先后保存(多 owner),两账号均可读', async () => {
+    const image = writeObject(ctx, SHA_A, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    own(ctx, SHA_A, 'bob', 'image')
+    expect(ctx.store.attachmentOwners(idOf(SHA_A))).toEqual(['alice', 'bob'])
+    const h = guardHarness(ctx)
+    expect(await h.call(execOf('read_image', { file_path: image }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(await h.call(execOf('read_image', { file_path: image }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(h.audits).toHaveLength(0)
+  })
+
+  // ─────────────────────────── I4 + 架构师补充:document_*/office_*/present ───────────────────────────
+
+  it('I4/I22:document_*/office_*/present 读库内他人对象拒绝、本人对象放行', async () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    const h = guardHarness(ctx)
+    const scopedTools = ACCOUNT_SCOPED_TOOL_NAMES
+    for (const tool of scopedTools) {
+      const args = tool === 'present' ? { files: [{ path: aliceImage }] } : { input: aliceImage }
+      const bobResult = await h.call(execOf(tool, args, 's-bob'))
+      expect(bobResult.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON(tool) })
+      expect(h.audits.at(-1)).toMatchObject({
+        tool, reason: 'other-account', objectId: idOf(SHA_A), decision: 'deny', surface: 'tool',
+      })
+      const aliceResult = await h.call(execOf(tool, args, 's-alice'))
+      expect(aliceResult).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    }
+  })
+
+  it('架构师补充:document_*/office_*/present 账号目录外非库路径拒绝并审计,自己账号目录内放行', async () => {
+    const aliceDoc = join(ctx.aliceRoot, 'alice-doc.md')
+    const bobDoc = join(ctx.bobRoot, 'bob-doc.md')
+    writeFileSync(aliceDoc, '# alice')
+    writeFileSync(bobDoc, '# bob')
+    const outside = join(ctx.dir, 'outside.md')
+    writeFileSync(outside, '# outside')
+    const h = guardHarness(ctx)
+
+    symlinkSync(ctx.aliceRoot, join(ctx.bobRoot, 'link-to-alice'))
+    symlinkSync(bobDoc, join(ctx.bobRoot, 'link-own-doc'))
+    for (const tool of ACCOUNT_SCOPED_TOOL_NAMES) {
+      const makeArgs = (path: string) => (tool === 'present' ? { files: [{ path }] } : { input: path })
+
+      // 他人账号根内、根外文件:拒绝 + outside-account-root 审计 + 固定中文文案
+      for (const path of [aliceDoc, outside]) {
+        const before = h.audits.length
+        const denied = await h.call(execOf(tool, makeArgs(path), 's-bob'))
+        expect(denied).toEqual({
+          result: { kind: 'deny', reason: ACCOUNT_ROOT_DENY_REASON(tool) },
+          nextCalled: false,
+        })
+        expect(h.audits).toHaveLength(before + 1)
+        expect(h.audits.at(-1)).toMatchObject({
+          account: 'bob', ok: false, decision: 'deny', surface: 'tool', tool,
+          reason: 'outside-account-root', path, sessionId: 's-bob',
+        })
+        expect(h.audits.at(-1)?.objectId).toBeUndefined()
+      }
+      expect(ACCOUNT_ROOT_DENY_REASON(tool)).toBe(`路径必须在你的账号目录之内，不能读取（${tool}）`)
+
+      // 自己账号目录内:放行且不写审计
+      const beforeAllowed = h.audits.length
+      expect(await h.call(execOf(tool, makeArgs(bobDoc), 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+      expect(h.audits).toHaveLength(beforeAllowed)
+
+      // 相对路径按会话工作目录解析:.bob 下 ../alice/alice-doc.md → 他人根
+      const relToAlice = '../alice/alice-doc.md'
+      const relDenied = await h.call(execOf(tool, makeArgs(relToAlice), 's-bob'))
+      expect(relDenied.result).toMatchObject({ kind: 'deny' })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'outside-account-root', path: relToAlice })
+
+      // 符号链接按真实路径判断:bob 根内链接指向 alice 根 → 拒绝;指向自己根内 → 放行
+      const symlinkDenied = await h.call(execOf(tool, makeArgs(join(ctx.bobRoot, 'link-to-alice', 'alice-doc.md')), 's-bob'))
+      expect(symlinkDenied.result).toMatchObject({ kind: 'deny' })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'outside-account-root' })
+      expect(await h.call(execOf(tool, makeArgs(join(ctx.bobRoot, 'link-own-doc')), 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    }
+
+    // present 多文件任一越界即拒绝整个调用
+    const presentDenied = await h.call(execOf('present', { files: [{ path: bobDoc }, { path: aliceDoc }] }, 's-bob'))
+    expect(presentDenied.result).toMatchObject({ kind: 'deny' })
+    expect(h.audits.at(-1)).toMatchObject({ tool: 'present', reason: 'outside-account-root' })
+
+    // unknownOwner:'allow' 不放过账号根外路径
+    const allowH = guardHarness(ctx, { config: { unknownOwner: 'allow' } })
+    const stillDenied = await allowH.call(execOf('document_render', { input: aliceDoc }, 's-bob'))
+    expect(stillDenied.result).toMatchObject({ kind: 'deny' })
+
+    // alice 读自己账号根内文件放行
+    expect(await h.call(execOf('document_render', { input: aliceDoc }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+
+    // 管理员不拦截账号根外路径,并写 allow+admin 审计
+    const adminH = guardHarness(ctx)
+    expect(await adminH.call(execOf('document_render', { input: aliceDoc }, 's-admin'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(adminH.audits.at(-1)).toMatchObject({
+      account: 'admin', ok: true, decision: 'allow', admin: true, surface: 'tool', tool: 'document_render',
+    })
+  })
+
+  // ─────────────────────────── U27/U40/U41/I5/I24 终端 ───────────────────────────
+
+  it('U27/U40/U41/I5/I24:终端命令字面量命中他人路径拒绝;未命中/自己对象/禁用放行', async () => {
+    const aliceFile = writeObject(ctx, SHA_A, 'file', 'alice.txt')
+    const bobFile = writeObject(ctx, SHA_B, 'file', 'bob.txt')
+    own(ctx, SHA_A, 'alice', 'file')
+    own(ctx, SHA_B, 'bob', 'file')
+    const h = guardHarness(ctx)
+
+    for (const [tool, args] of [
+      ['bash', { command: `cat ${aliceFile}` }],
+      ['pwsh', { command: `cat ${aliceFile}` }],
+      ['terminal_send', { text: `cat ${aliceFile}` }],
+    ] as const) {
+      const denied = await h.call(execOf(tool, args, 's-bob'))
+      expect(denied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON(tool) }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({
+        decision: 'deny', surface: 'tool', tool, account: 'bob', ok: false,
+        reason: 'other-account', objectId: idOf(SHA_A), ownerAccounts: ['alice'],
+      })
+    }
+
+    // 绝对/~/ $HOME/ $DSH_HOME/ 相对路径
+    const shaPath = `objects/${SHA_A.slice(0, 2)}/${SHA_A}`
+    for (const command of [
+      `cat $DSH_HOME/attachments/v1/${shaPath}`,
+      `cat "~/data/attachments/v1/${shaPath}"`,
+      `cat $HOME/data/attachments/v1/${shaPath}`,
+      `cat ${relative(ctx.bobRoot, aliceFile)}`,
+    ]) {
+      const denied = await h.call(execOf('bash', { command }, 's-bob'))
+      expect(denied.result).toMatchObject({ kind: 'deny' })
+      expect(h.audits.at(-1)).toMatchObject({ tool: 'bash', reason: 'other-account' })
+    }
+
+    // 未命中:普通命令 / 库外路径 / 自己对象
+    const before = h.audits.length
+    for (const command of ['echo hello', 'cat /etc/passwd', `cat ${bobFile}`, 'ls']) {
+      expect(await h.call(execOf('bash', { command }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    }
+    expect(h.audits).toHaveLength(before)
+
+    // interceptTerminal:false 时命中也不拦
+    const offH = guardHarness(ctx, { config: { interceptTerminal: false } })
+    expect(await offH.call(execOf('bash', { command: `cat ${aliceFile}` }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(offH.audits).toHaveLength(0)
+
+    // 管理员命中:放行 + allow+admin 审计
+    const adminH = guardHarness(ctx)
+    expect(await adminH.call(execOf('bash', { command: `cat ${aliceFile}` }, 's-admin'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    expect(adminH.audits.at(-1)).toMatchObject({ decision: 'allow', admin: true, surface: 'tool', tool: 'bash' })
+  })
+
+  // ─────────────────────────── U37-U39 与 83 钳制替身 ───────────────────────────
+
+  it('U37-U39:与 83 钳制替身联合,注册顺序无关;unknownOwner 两态;省略路径放行', async () => {
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
+    const unknownImage = writeObject(ctx, SHA_D, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    const outside = join(ctx.dir, 'outside.txt')
+    writeFileSync(outside, 'outside')
+    const aliceRootFile = join(ctx.aliceRoot, 'a.txt')
+    writeFileSync(aliceRootFile, 'a')
+    const bobRootFile = join(ctx.bobRoot, 'b.txt')
+    writeFileSync(bobRootFile, 'b')
+
+    const makeClampStandIn = (deps: AttachmentIsolationDeps): Listener => (exec, next) => {
+      const tool = typeof exec.name === 'string' ? exec.name : ''
+      if (!['read', 'read_image', 'glob', 'grep'].includes(tool)) return next()
+      const sessionId = exec.agent?.session?.id
+      if (typeof sessionId !== 'string') return next()
+      const owner = deps.sessionOwner(sessionId)
+      const account = owner === undefined ? undefined : deps.accountOf(owner)
+      if (account === undefined) return next()
+      const paths = extractReadToolPaths(tool, exec.arguments)
+      if (paths.length === 0) return next()
+      const cwd = deps.cwdOf(sessionId) ?? '/'
+      for (const item of paths) {
+        const abs = resolveFrom(cwd, item.path)
+        const decision = attachmentPathDecision(account, abs, {
+          roots: deps.roots,
+          lookup: id => ({ owners: deps.store.attachmentOwners(id), known: true }),
+        })
+        if (decision === 'own' || decision === 'unknown') continue
+        if (decision === 'other') return { kind: 'deny', reason: '钳制拒绝' }
+        if (!withinRoot(abs, deps.accountRootOf?.(account) ?? '')) return { kind: 'deny', reason: '路径必须在你的账号目录内' }
+      }
+      return next()
+    }
+
+    const runWithOrder = async (guardFirst: boolean, unknownOwner: 'deny' | 'allow', exec: AttachmentToolExec): Promise<unknown> => {
+      const { on, listeners } = makeOn()
+      const deps = makeDeps(ctx, { config: cfg({ unknownOwner }) })
+      const audits: AuditRecord[] = []
+      const registerGuard = (): void => {
+        installAttachmentIsolation(deps, on, (record) => { audits.push(record) })
+      }
+      const registerClamp = (): void => {
+        const clamp = makeClampStandIn(deps)
+        const original = on
+        void original
+        listeners.push(clamp)
+      }
+      if (guardFirst) { registerGuard(); registerClamp() } else { registerClamp(); registerGuard() }
+      const result = await runPipeline(listeners, exec)
+      return { result, audits }
+    }
+
+    for (const guardFirst of [true, false]) {
+      // 本人对象可读
+      expect(await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: aliceImage }, 's-alice'))).toMatchObject({ result: { kind: 'allow' } })
+      // 他人对象被拒
+      expect(await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: aliceImage }, 's-bob'))).toMatchObject({ result: { kind: 'deny' } })
+      // 账号根内非库放行
+      expect(await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: bobRootFile }, 's-bob'))).toMatchObject({ result: { kind: 'allow' } })
+      expect(await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: aliceRootFile }, 's-bob'))).toMatchObject({ result: { kind: 'deny' } })
+      // 账号根外非库路径:83 钳制拒绝
+      expect(await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: outside }, 's-bob'))).toMatchObject({ result: { kind: 'deny' } })
+      // unknownOwner allow/deny
+      expect(await runWithOrder(guardFirst, 'allow', execOf('read', { file_path: unknownImage }, 's-bob'))).toMatchObject({ result: { kind: 'allow' } })
+      const deniedUnknown = await runWithOrder(guardFirst, 'deny', execOf('read', { file_path: unknownImage }, 's-bob'))
+      expect(deniedUnknown).toMatchObject({ result: { kind: 'deny' } })
+    }
+  })
+
+  // ─────────────────────────── U42-U45 / I25 回填脚本 ───────────────────────────
+
+  it('U42-U45/I25:回填脚本(dry-run、zstd 多帧/明文、子会话父链、幂等、异常路径、端到端可读性)', async () => {
+    const script = fileURLToPath(new URL('../../../scripts/backfill-attachment-owners.mjs', import.meta.url))
+    const root = mkdtempSync(join(tmpdir(), 'eterna-backfill-'))
+    try {
+      const dbPath = join(root, 'users.db')
+      const sessionsRoot = join(root, 'sessions')
+      const objectsRoot = join(root, 'attachments', 'v1')
+      mkdirSync(objectsRoot, { recursive: true })
+      const objectMarker = join(objectsRoot, 'marker-object')
+      writeFileSync(objectMarker, 'keep-me')
+      const objectBefore = readFileSync(objectMarker, 'utf8')
+
+      const store = new UserStore(dbPath)
+      const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+      const bob = store.createUserWithSuffix({ account: 'bob', password: 'password8' })
+      store.recordSession('s-alice', alice.user.id, null)
+      store.recordSession('s-bob', bob.user.id, null)
+      store.recordChildSession('s-child', 's-alice')
+
+      const header = (id: string) => JSON.stringify({
+        type: 'session', version: 4, id, createdAt: 1, isSeeded: false, delegationDepth: 0, cwd: '/x',
+      })
+      const fileBlock = (sha: string, name: string) => ({
+        type: 'file', attachment: { attachmentId: idOf(sha), name, mediaType: 'text/plain', size: 1 },
+      })
+      const imageBlock = (sha: string, name: string) => ({
+        type: 'image', attachment: { attachmentId: idOf(sha), name, mediaType: 'image/png' },
+      })
+      const event = (content: unknown[]) => JSON.stringify({
+        type: 'message', data: { message: { role: 'user', content } },
+      })
+      const secretMarker = 'TOP-SECRET-CONTENT-MARKER'
+
+      // alice 的 zstd 多帧日志(两帧拼接)
+      const aliceDir = join(sessionsRoot, '--data-workspaces-alice--', 's-alice')
+      mkdirSync(aliceDir, { recursive: true })
+      const part1 = Buffer.from([
+        header('s-alice'),
+        event([fileBlock(SHA_A, 'old.txt'), imageBlock(SHA_B, 'old.png')]),
+        '',
+      ].join('\n'))
+      const part2 = Buffer.from([
+        event([{ type: 'text', text: secretMarker }]),
+        '',
+      ].join('\n'))
+      writeFileSync(join(aliceDir, 'session.v4.jsonl.zstd'), Buffer.concat([zstdCompressSync(part1), zstdCompressSync(part2)]))
+
+      // bob 的明文 jsonl(验证文档写法的 sessionId 字段兼容/或官方 id)
+      const bobDir = join(sessionsRoot, '--data-workspaces-bob--', 's-bob')
+      mkdirSync(bobDir, { recursive: true })
+      writeFileSync(
+        join(bobDir, 'gen.jsonl'),
+        `${JSON.stringify({ type: 'session', version: 4, id: 's-bob', createdAt: 1, isSeeded: false, delegationDepth: 0 })}\n` +
+        `${event([fileBlock(SHA_C, 'bob.txt')])}\n`,
+      )
+
+      // 子会话(父链到 alice)
+      const childDir = join(sessionsRoot, '--x--', 's-child')
+      mkdirSync(childDir, { recursive: true })
+      writeFileSync(
+        join(childDir, 'gen.jsonl'),
+        `${JSON.stringify({ type: 'session', version: 4, id: 's-child', createdAt: 1, isSeeded: false, delegationDepth: 0 })}\n` +
+        `${event([imageBlock(SHA_D, 'child.png')])}\n`,
+      )
+
+      // 无 sessionOwner 的会话
+      const orphanDir = join(sessionsRoot, '--x--', 's-orphan')
+      mkdirSync(orphanDir, { recursive: true })
+      writeFileSync(
+        join(orphanDir, 'gen.jsonl'),
+        `${JSON.stringify({ type: 'session', version: 4, id: 's-orphan', createdAt: 1, isSeeded: false, delegationDepth: 0 })}\n` +
+        `${event([fileBlock(SHA_E, 'orphan.txt')])}\n`,
+      )
+
+      // 损坏日志(无法解压 / JSON 损坏)
+      const corruptDir = join(sessionsRoot, '--x--', 's-corrupt')
+      mkdirSync(corruptDir, { recursive: true })
+      writeFileSync(join(corruptDir, 'bad.jsonl.zstd'), Buffer.from('not-zstd-data'))
+      const badJsonDir = join(sessionsRoot, '--x--', 's-badjson')
+      mkdirSync(badJsonDir, { recursive: true })
+      writeFileSync(join(badJsonDir, 'gen.jsonl'), `${header('s-badjson')}\n{not-json\n${event([fileBlock(SHA_F, 'x.txt')])}\n`)
+
+      // 预置已有行(bob 拥有 SHA_A)——回填不得修改已有行
+      store.recordAttachmentOwner({ attachmentId: idOf(SHA_A), kind: 'file', account: 'bob', sessionId: 's-bob', name: 'keep.txt' })
+
+      const run = (extra: string[] = []): { status: number | null; stdout: string; stderr: string } => {
+        const result = spawnSync(process.execPath, [script, '--db', dbPath, '--sessions', sessionsRoot, ...extra], { encoding: 'utf8' })
+        return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+      }
+
+      // U43:--dry-run 不写库,只打印统计
+      const dry = run(['--dry-run'])
+      expect(dry.status).toBe(0)
+      expect(dry.stdout).toContain('dry-run')
+      for (const label of ['扫描会话数', '解析失败会话数', '发现的 attachmentId 数', '新增归属行数', '跳过已有行数', '无会话归属的 attachmentId 数']) {
+        expect(dry.stdout).toContain(label)
+      }
+      expect(dry.stdout).toContain('扫描会话数: 4')
+      expect(dry.stdout).toContain('解析失败会话数: 2')
+      expect(dry.stdout).toContain('发现的 attachmentId 数: 5')
+      expect(dry.stdout).toContain('新增归属行数: 4')
+      expect(dry.stdout).toContain('跳过已有行数: 0')
+      expect(dry.stdout).toContain('无会话归属的 attachmentId 数: 1')
+      expect(dry.stdout).not.toContain(secretMarker)
+      expect(readDbOwnerRows(dbPath, idOf(SHA_A)).map(row => row.account)).toEqual(['bob'])
+
+      // U42:实际回填
+      const first = run()
+      expect(first.status, first.stderr).toBe(0)
+      expect(first.stdout).not.toContain(secretMarker)
+      expect(first.stdout).not.toContain('old.txt')
+      expect(first.stdout).toContain('新增归属行数: 4')
+      expect(first.stdout).toContain('跳过已有行数: 0')
+      expect(readDbOwnerRows(dbPath, idOf(SHA_A))).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'file', account: 'alice', session_id: 's-alice', name: 'old.txt' }),
+        expect.objectContaining({ kind: 'file', account: 'bob', session_id: 's-bob', name: 'keep.txt' }),
+      ]))
+      expect(readDbOwnerRows(dbPath, idOf(SHA_B))[0]).toMatchObject({ kind: 'image', account: 'alice', session_id: 's-alice', name: 'old.png' })
+      expect(readDbOwnerRows(dbPath, idOf(SHA_C))[0]).toMatchObject({ kind: 'file', account: 'bob', session_id: 's-bob', name: 'bob.txt' })
+      expect(readDbOwnerRows(dbPath, idOf(SHA_D))[0]).toMatchObject({ kind: 'image', account: 'alice', session_id: 's-child', name: 'child.png' })
+      expect(readDbOwnerRows(dbPath, idOf(SHA_E))).toEqual([])
+      // 损坏会话中的 SHA_F 不得写入错误归属
+      expect(readDbOwnerRows(dbPath, idOf(SHA_F))).toEqual([])
+      // 既有 bob 行未被修改
+      expect(readDbOwnerRows(dbPath, idOf(SHA_A)).find(row => row.account === 'bob')).toMatchObject({ name: 'keep.txt', session_id: 's-bob' })
+
+      // U44:重复运行幂等
+      const second = run()
+      expect(second.status).toBe(0)
+      expect(second.stdout).toContain('新增归属行数: 0')
+      expect(second.stdout).toContain('跳过已有行数: 4')
+      expect(readDbOwnerRows(dbPath, idOf(SHA_A))).toHaveLength(2)
+
+      // U45:--db 不存在 → 退出码 1,不建空库
+      const missingDb = join(root, 'missing', 'users.db')
+      const missing = spawnSync(process.execPath, [script, '--db', missingDb, '--sessions', sessionsRoot], { encoding: 'utf8' })
+      expect(missing.status).toBe(1)
+      expect(existsSync(missingDb)).toBe(false)
+      expect(missing.stderr).toContain('users.db 不存在')
+
+      // 不修改/删除库对象
+      expect(readFileSync(objectMarker, 'utf8')).toBe(objectBefore)
+      expect(statSync(objectMarker).isFile()).toBe(true)
+
+      // I25:回填后端到端可读性:alice 可读旧对象,bob 被拒,无归属仍按 unknownOwner 拒绝
+      const reopened = new UserStore(dbPath)
+      try {
+        const imagePath = writeObject(ctx, SHA_B, 'image')
+        const orphanPath = writeObject(ctx, SHA_E, 'image')
+        const guardCtx: TestCtx = { ...ctx, store: reopened, dbPath }
+        const h = guardHarness(guardCtx)
+        expect(reopened.attachmentOwners(idOf(SHA_B))).toEqual(['alice'])
+        expect(await h.call(execOf('read_image', { file_path: imagePath }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+        expect((await h.call(execOf('read_image', { file_path: imagePath }, 's-bob'))).result).toEqual({
+          kind: 'deny', reason: READ_DENY_REASON('read_image'),
+        })
+        expect(h.audits.at(-1)).toMatchObject({ reason: 'other-account', ownerAccounts: ['alice'] })
+        expect((await h.call(execOf('read_image', { file_path: orphanPath }, 's-bob'))).result).toEqual({
+          kind: 'deny', reason: READ_DENY_REASON('read_image'),
+        })
+        expect(h.audits.at(-1)).toMatchObject({ reason: 'unknown-owner' })
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+function resolveFrom(cwd: string, raw: string): string {
+  // 测试内替身与 guard 一致:相对路径按 cwd 解析
+  return raw.startsWith('/') ? raw : join(cwd, raw)
+}

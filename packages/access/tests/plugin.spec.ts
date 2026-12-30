@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
-import { provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
+import { defineAccessPlugin, mergeAccessPluginConfig, provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
 import { UserStore } from '../src/store.ts'
 
 describe('登录开通 provisionTenantWorkspace', () => {
@@ -128,5 +128,29 @@ describe('writeReplyHeaders(Set-Cookie 多值聚合)', () => {
       [['content-type', 'application/json'], ['cache-control', 'no-store']],
     )
     expect(seen).toEqual([['content-type', 'application/json'], ['cache-control', 'no-store']])
+  })
+})
+
+
+describe('插件行配置注入(cordis apply 第二参)', () => {
+  it('attachmentIsolation 子对象按键合并:行配置只覆盖 enabled:false,其余保持工厂值/默认', () => {
+    const merged = mergeAccessPluginConfig(
+      { dir: '/data/access', attachmentIsolation: { unknownOwner: 'allow', interceptTerminal: false } },
+      { attachmentIsolation: { enabled: false } },
+    )
+    expect(merged.dir).toBe('/data/access')
+    expect(merged.attachmentIsolation).toEqual({ unknownOwner: 'allow', interceptTerminal: false, enabled: false })
+  })
+
+  it('无行配置时原样返回;行配置其它字段浅合并', () => {
+    const base = { dir: '/base', attachmentIsolation: { enabled: true } }
+    expect(mergeAccessPluginConfig(base, undefined)).toBe(base)
+    expect(mergeAccessPluginConfig(base, { dir: '/row' })).toEqual({ dir: '/row', attachmentIsolation: { enabled: true } })
+    expect(mergeAccessPluginConfig(undefined, { attachmentIsolation: { enabled: false } }))
+      .toEqual({ attachmentIsolation: { enabled: false } })
+  })
+
+  it('defineAccessPlugin().apply 声明第二参 rowConfig(cordis 行配置入口)', () => {
+    expect(defineAccessPlugin().apply.length).toBeGreaterThanOrEqual(2)
   })
 })

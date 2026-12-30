@@ -218,6 +218,36 @@ export function migrateMcpPersonalSchema(db: DatabaseSync): void {
   }
 }
 
+/**
+ * 81/82 全局附件库租户隔离:归属索引表迁移。user_version 门闩(0→1→2),
+ * 旧库重开幂等;在 migrateMcpPersonalSchema 之后调用(旧库 0 先升 1 再升 2)。
+ * 只增表/索引,不修改既有表与附件库对象。迁移失败抛错(fail-loud)。
+ */
+export const ATTACHMENT_OWNERS_SCHEMA_VERSION = 2
+
+export function migrateAttachmentOwnersSchema(db: DatabaseSync): void {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
+  if ((row?.user_version ?? 0) >= ATTACHMENT_OWNERS_SCHEMA_VERSION) return
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS attachment_owners (
+      attachment_id TEXT NOT NULL,
+      kind          TEXT NOT NULL,
+      account       TEXT NOT NULL,
+      session_id    TEXT,
+      name          TEXT,
+      first_seen_at INTEGER NOT NULL,
+      PRIMARY KEY (attachment_id, account, kind)
+    )`)
+    db.exec('CREATE INDEX IF NOT EXISTS idx_attachment_owners_account ON attachment_owners(account, attachment_id)')
+    db.exec(`PRAGMA user_version = ${ATTACHMENT_OWNERS_SCHEMA_VERSION}`)
+    db.exec('COMMIT')
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* BEGIN 即失败时事务不存在 */ }
+    throw error
+  }
+}
+
 export interface CreateUserInput {
   readonly account: string
   readonly password: string
@@ -391,6 +421,8 @@ export class UserStore {
     migrateSessionsThinkingBias(this.db)
     // B14(2026-11-20):MCP 个人层两表(user_version 门闩;旧库升级幂等)
     migrateMcpPersonalSchema(this.db)
+    // 81/82(2026-12-30):附件归属索引表(user_version 1→2;旧库升级幂等)
+    migrateAttachmentOwnersSchema(this.db)
   }
 
   close(): void {
@@ -544,13 +576,15 @@ export class UserStore {
    * FOREIGN KEY constraint failed → 500。 */
   deleteUser(id: number, actorId: number): void {
     if (id === actorId) throw new SelfDeleteError('不能删除自己的账号')
-    const row = this.db.prepare('SELECT role FROM users WHERE id = ?').get(id) as { role: string } | undefined
+    const row = this.db.prepare('SELECT role, account FROM users WHERE id = ?').get(id) as { role: string; account: string } | undefined
     if (row === undefined) throw new UserNotFoundError(`用户 ${id} 不存在`)
     if (row.role === 'admin') {
       const admins = this.db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get() as { n: number }
       if (admins.n <= 1) throw new LastAdminError('最后一个管理员不可删除')
     }
     this.db.prepare('DELETE FROM sessions WHERE owner_id = ?').run(id)
+    // 81/82 O11:删账号只删归属记录,不删附件库对象(与 83 O-ISO-3 一致)
+    this.db.prepare('DELETE FROM attachment_owners WHERE account = ?').run(row.account)
     this.db.prepare('DELETE FROM workspaces WHERE owner_id = ?').run(id)
     this.db.prepare('DELETE FROM user_plugins WHERE user_id = ?').run(id)
     this.db.prepare('DELETE FROM approvals WHERE requester_id = ?').run(id)
@@ -641,6 +675,64 @@ export class UserStore {
       | undefined
     if (direct !== undefined) return direct.owner_id
     return this.ownerOfAncestor(sessionId, 32)
+  }
+
+  // ── 81/82 附件归属索引(attachment_owners;读工具守卫/RPC/句柄隐藏的判定源) ──
+
+  /**
+   * 记录一个附件对象的归属(INSERT OR IGNORE:幂等,已有行不动;同一对象可多账号多行)。
+   * 写失败(只读库/锁/迁移缺失)返回 false 不抛——归属记录失败不得阻断上传/工具主路径。
+   */
+  recordAttachmentOwner(row: {
+    attachmentId: string
+    kind: 'image' | 'file' | 'request-image'
+    account: string
+    sessionId: string | null
+    name: string | null
+  }): boolean {
+    try {
+      this.db.prepare(
+        'INSERT OR IGNORE INTO attachment_owners (attachment_id, kind, account, session_id, name, first_seen_at) ' +
+        'VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(row.attachmentId, row.kind, row.account, row.sessionId, row.name, Date.now())
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 某附件对象的全部归属账号(去重、按 account 排序)。 */
+  attachmentOwners(attachmentId: string): string[] {
+    try {
+      const rows = this.db.prepare(
+        'SELECT DISTINCT account FROM attachment_owners WHERE attachment_id = ? ORDER BY account',
+      ).all(attachmentId) as Array<{ account: string }>
+      return rows.map(row => row.account)
+    } catch {
+      return []
+    }
+  }
+
+  /** 该账号是否拥有该附件对象(任一 kind 命中即真)。 */
+  accountOwnsAttachment(account: string, attachmentId: string): boolean {
+    try {
+      const row = this.db.prepare(
+        'SELECT 1 AS ok FROM attachment_owners WHERE attachment_id = ? AND account = ? LIMIT 1',
+      ).get(attachmentId, account) as { ok: number } | undefined
+      return row !== undefined
+    } catch {
+      return false
+    }
+  }
+
+  /** O11:删除该账号的全部归属记录(不删附件库对象);返回删除行数。 */
+  deleteAttachmentOwnersByAccount(account: string): number {
+    try {
+      const result = this.db.prepare('DELETE FROM attachment_owners WHERE account = ?').run(account)
+      return Number(result.changes)
+    } catch {
+      return 0
+    }
   }
 
   /**
