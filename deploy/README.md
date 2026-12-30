@@ -221,12 +221,14 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 
 **单租户兼容回退**（仅单账号部署；设计 84 §8.1「隔离② 回退」）：
 
-1. 在 `.env` 设 `ETERNA_TASKS_REALM=<主账号>`（如 `Mr.Ma`），确认账号名合法；
+1. 在 `.env` 设 `ETERNA_TASKS_REALM=<主账号>`（如 `Mr.Ma`；**须与该登录账号名一致**），确认账号名合法；
 2. `bash deploy/pre-restart-check.sh`（活动会话会中断）并 `bash deploy/backup-data.sh`；
 3. `docker compose up -d` 重启容器，`bash deploy/verify.sh`；
-4. 验证已登录账号任务设置/会话角色 200 且只落一个 realm 库。
+4. 验证固定账号（若其角色为 admin，或另有 admin 账号）的任务设置/会话角色接口返回 200 且只落一个 realm 库；**其他账号的任务设置/会话角色预期 403**（无 Webchat 入口）。
 
-> ⚠️ 固定 realm 是临时单租户回退：**多账号部署下会串号**（所有账号共用同一任务库），
+> ⚠️ 固定 realm 是临时单租户回退，**仅限单账号部署**：多账号部署下其他账号的任务设置/角色
+> 会被 403 且无 Webchat 入口，但 `adviser` 工单工具（任意登录用户的参谋会话都读固定 realm
+> 的 `snapshot()`）与 admin 工作台仍可读固定 realm 数据，工单读面仍会**串号**（共用同一任务库）。
 > 恢复多账号路由时把 `ETERNA_TASKS_REALM=` 清空并重启；不要在已生成多账号独立库后又
 > 改回固定 realm 长期运行。
 

@@ -14,7 +14,7 @@
 # 不重述，此段为唯一正文差）；
 # base 清单对同步（模板独有 10 行）仍按 40 号 §9 Q1 走独立 PR，不在本文件先行。
 # 2026-11-19 super 收尾（A5 契约）：super 专属块注释刷新为四行已落地事实；eterna-tasks
-# 行原补 config.realm=admin 与容器模板同款对齐；隔离②（2026-12-30）起移除写死 realm，
+# 行原补 config.realm=Mr.Ma（历史部署账号，旧注释误记为 admin）与容器模板同款对齐；隔离②（2026-12-30）起移除写死 realm，
 # 改由 access 账号目录按登录账号 realm 路由（行内 config 的机器比对口径见
 # tools/packctl/src/form.ts 头注演进项）。
 # Eterna enterprise Web 档（eterna-web）：dsh-base + dsh-web-app 之上的企业裁切层。

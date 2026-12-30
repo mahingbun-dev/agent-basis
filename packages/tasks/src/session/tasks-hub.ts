@@ -25,8 +25,8 @@ import { AccountRuntimeManager, type AccountRuntimeHandle, type AccountRuntimeSt
 export interface AccountRuntimePort extends AccountRuntimeHandle {
   /** 本账号的 orchestrator 主会话 id(未引导时 undefined;分面谓词与 webchat 分派用)。 */
   readonly masterId: string | undefined
-  /** 关停(账号显式回收或进程关闭时由管理器和 hub 调用)。 */
-  dispose(): void
+  /** 关停(账号显式回收或进程关闭时由管理器和 hub 调用;可异步,管理器和 hub 串行 await)。 */
+  dispose(): void | Promise<void>
 }
 
 /**
@@ -72,10 +72,12 @@ export interface TasksHubView {
  * ## 生命周期
  * - 懒建:首个工具调用/首条 webchat 消息时按账号建;
  * - 并发共享 in-flight(`AccountRuntimeManager` 语义,绝不双建);
- * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置),之后可重建;
- * - 闲置/容量回收(`idleMs`/`maxRealms`,LRU)跳过 pinned(活动账号,§5.2 约束 3);
- * - 进程关闭 `dispose()`:按创建逆序**全量**回收(含活动账号——关停必须关库,
- *   与单账号形态一致;「活动期间禁止逐出」约束的是闲置/容量回收)。
+ * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置,串行 await dispose 完成),之后可重建;
+ * - 闲置/容量回收(`idleMs`/`maxRealms`,LRU)跳过 pinned(活动账号,§5.2 约束 3),
+ *   逐个串行 await dispose(先停新活,再等写入排空,最后关库);
+ * - 进程关闭 `dispose()`:按创建逆序**全量**回收(含活动账号——串行 await 每个
+ *   runtime 的 dispose,关停必须关库,与单账号形态一致;「活动期间禁止逐出」约束的是
+ *   闲置/容量回收)。
  */
 export class TasksHub<Runtime extends AccountRuntimePort> {
   readonly #manager: AccountRuntimeManager<Runtime>

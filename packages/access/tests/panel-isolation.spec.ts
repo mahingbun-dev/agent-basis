@@ -10,10 +10,12 @@
  * - /api/loopPrompt/*(13 端点):非 admin 一律 tenant/denied,admin 直调网关方法
  *   (args.input 语义与网关 SRC 派发一致)。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { hashPassword } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
@@ -269,4 +271,55 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
     expect(keys).toContain('bob@' + join(dir, 'workspaces', 'bob'))
     expect(new Set(keys.map(k => k.split('@')[1])).size).toBe(keys.length)
   })
+  it('存量 .. 账号请求 /api/eternaMemory/*:全部 tenant/denied 且零触达账号面、不建越界目录', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('password8'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    store.recordSession('s-legacy', legacyId, null)
+    const calls: string[] = []
+    services['eterna-memory-accounts'] = {
+      viewForAccount: () => { calls.push('view'); return {} },
+      reviewForAccount: () => { calls.push('review'); return null },
+      recordCorrectionFor: () => { calls.push('correction') },
+    }
+    const cookie = cookieFor(legacyId)
+    const handlerCache = routes
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const invoke = async (path: string, payloadArgs: Record<string, unknown>) => {
+        const handler = handlerCache.get(path)
+        if (handler === undefined) throw new Error(`route not registered: ${path}`)
+        const response = await handler.fetch(new Request(`http://app.local${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({ type: 'client-request', rpcId: 'g-legacy', method: path.slice(5), payload: { args: payloadArgs } }),
+        }))
+        return (JSON.parse(await response.text()) as { result: { ok?: boolean; error?: { code?: string; message?: string } } }).result
+      }
+      for (const [path, args] of [
+        ['/api/eternaMemory/accountSnapshot', {}],
+        ['/api/eternaMemory/review', { id: 1, decision: 'approved' }],
+        ['/api/eternaMemory/reviewBatch', { ids: [1], decision: 'approved' }],
+        ['/api/eternaMemory/trackCorrection', { section: 'user', keyHint: 'k' }],
+      ] as const) {
+        const out = await invoke(path, args)
+        expect(out.ok, path).toBe(false)
+        expect(out.error?.code, path).toBe('tenant/denied')
+      }
+      expect(calls).toEqual([])
+      // tenantRoot=dir/workspaces;.. 账号父目录 dir 下不得出现 .eterna/NOTES
+      expect(existsSync(join(dir, '.eterna'))).toBe(false)
+      expect(existsSync(join(dir, 'NOTES'))).toBe(false)
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('/api/eternaMemory 拒绝非法账号'))).toBe(true)
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
 })

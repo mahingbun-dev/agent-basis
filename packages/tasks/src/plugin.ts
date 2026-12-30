@@ -174,6 +174,35 @@ export function resolveMaxRealms(
 /** pass 周期(28 号 §8-3「pass 周期(2s)刷新」,24a C6 拍板采纳后者;清单/时钟秒级延迟无害)。 */
 export const PASS_INTERVAL_MS = 2000
 
+/** dispose 时等待 effects drain 的上限 ms(超时记日志后继续关停,不无限阻塞宿主)。 */
+export const DISPOSE_EFFECTS_DRAIN_TIMEOUT_MS = 10_000
+/** dispose 时等待 executor shutdown 的上限 ms(同样有界;超时后仍释放本地订阅)。 */
+export const DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS = 12_000
+
+/**
+ * 有界等待一个关停 Promise:完成即返回;超时记录警告后放行(不无限阻塞关停链),
+ * 失败记录警告后继续(关停不得因单个组件异常半途而废)。
+ */
+const awaitWithin = async (promise: Promise<unknown>, ms: number, label: string): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[tasks] 关停等待超时(${label} > ${ms}ms),继续执行后续关停步骤`)
+          resolve()
+        }, ms)
+        timer.unref()
+      }),
+    ])
+  } catch (error) {
+    console.warn(`[tasks] 关停步骤异常(${label}):${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 /**
  * 官方 `schedule` 桥接开关(WP2.9 / D9,2026-12-16)。
  *
@@ -702,8 +731,8 @@ export interface TasksWorld {
   realms(): readonly string[]
   /** ★隔离②:显式逐出某 realm(关 sqlite + 释放 runtime;供隔离③删账号/迁移);返回是否逐出了在池项。 */
   evict(realm: string): Promise<boolean>
-  /** 关停:装配逆序回放(34 §4-E「关停配逆」);幂等。 */
-  dispose(): void
+  /** 关停:装配逆序回放(34 §4-E「关停配逆」);幂等;等待 effects drain/executor shutdown(有界)后再关库。 */
+  dispose(): Promise<void>
 }
 
 /** createTasks() 装配产物:TasksWorld 服务面 + 组件句柄(测试与 glue 深消费用)。 */
@@ -889,9 +918,11 @@ export class BoundaryCompaction {
  * 即抛错不开库(23 号 §3.1「宁可拒一次,不可跨租户写」;realm.ts 头注同款铁律)——缺省派生
  * (defaultTasksDirOf)的部署指名 realm 由 Store 引导自建目录,不在此闸内。
  *
- * 关停语义:'effects' 步的关停为 fire-and-forget drain(宿主 disposer 不可 await,
- * audit/memory 插件同款)——在跑 attempt 的落库可能因 store 随后关闭而失败,行已持久、
- * 下次 start 重派(effects-resume 语义;34 §2.3「drain 留行等下次 start」)。
+ * 关停语义:各步可返回 Promise,`dispose()` 按装配逆序**串行 await** 每步完成后再进入
+ * 下一步——`effects` 步有界等待 `drain()`(在跑 attempt 落库后再继续;超时记日志但不
+ * 无限阻塞)、`executor` 步有界等待 `shutdown()` 后再释放 session/事件订阅,最后才执行
+ * `store` 步关库(避免在飞写入撞上已关 SQLite;drain 超时未落的行仍持久,下次 start
+ * 重派,effects-resume 语义;34 §2.3「drain 留行等下次 start」)。
  * @throws 当注入的 dirOf 解析失败(fail-closed,23 号 §3.1)或 Store 开库失败时。
  */
 export function createTasks(options: TasksOptions = {}): TasksRuntime {
@@ -924,13 +955,14 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   const boot: string[] = []
   /** 关停执行序记录(= 逆序回放)。 */
   const shutdownLog: string[] = []
-  /** 各装配步的关停回调(登记序 = 启动序;dispose 逆序回放)。 */
-  const steps: { name: string; stop: () => void }[] = []
-  const begin = (name: string, stop: () => void = (): void => {}): void => {
+  /** 各装配步的关停回调(登记序 = 启动序;dispose 逆序回放;可返回 Promise 以等待排空/关闭)。 */
+  const steps: { name: string; stop: () => void | Promise<void> }[] = []
+  const begin = (name: string, stop: () => void | Promise<void> = (): void => {}): void => {
     boot.push(name)
     steps.push({ name, stop })
   }
   let disposed = false
+  let disposePromise: Promise<void> | undefined
   /**
    * 领域事件多播分发(38 号 T15 订阅面的装配实现):装配位 onEvent(TasksOptions,
    * 既有接口位)先达;subscribe() 的订阅方随 Set 迭代序后达。订阅方异常就地吞没——
@@ -976,7 +1008,9 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   // ── ② effects:持久副作用队列(本步内 start;handler 由 outbox 等随后注册时 kick 重派)──
   const effects = new Effects(store, board, nowMs)
   effects.start()
-  begin('effects', (): void => { void effects.drain().catch(() => { /* 关停竞态的错误不阻宿主 */ }) })
+  begin('effects', async (): Promise<void> => {
+    await awaitWithin(effects.drain(), DISPOSE_EFFECTS_DRAIN_TIMEOUT_MS, 'effects drain')
+  })
 
   // ── ③ outbox:回执投递(channels 适配器端口注入;缺省自宿主 ctx 派生,无 channels 服务保持挂起)──
   const outbox = new Outbox({
@@ -1213,12 +1247,12 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     // install():agent/status、agent/inbox/claimed、session/event、agent/error 四类宿主事件
     // 订阅(34 §2.4 dsh 行;A0 评审 §4 逐签名钉住,tests/types.seam-pin.ts);resume():
     // 宿主重启对账(在跑 assignmentInterrupted + pending 重排,A0 处置 D3)。关停:限时
-    // 停后台工作(shutdown fire-and-forget,同 effects 步口径)、退订事件与 session 面配逆。
+    // 先有界 await shutdown(等后台工作收口),再退订事件与释放 session 面(配逆)。
     const wiredExecutor = dshExecutor, wiredSessions = sessions
     wiredExecutor.install()
     wiredExecutor.resume()
-    begin('executor', (): void => {
-      void wiredExecutor.shutdown().catch(() => { /* 关停竞态的错误不阻宿主(effects 步同款) */ })
+    begin('executor', async (): Promise<void> => {
+      await awaitWithin(wiredExecutor.shutdown(), DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS, 'executor shutdown')
       wiredExecutor.dispose()
       wiredSessions.dispose()
       // master 引导健康项随 executor 步配逆注销(认领制:不释放则集合恒占位);未认领时为 no-op。
@@ -1325,19 +1359,27 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     workspaceRoot: store.workspaceDir,
     ...(options.modelPolicy === undefined ? {} : { share: options.modelPolicy }),
   })
-  const disposeRuntime = (): void => {
-    if (disposed) return
+  const disposeRuntime = (): Promise<void> => {
+    if (disposePromise !== undefined) return disposePromise
     disposed = true
     // 宿主生命周期先行中止:在跑的 Sessions.prompt/投递拒绝继续(lifetime.throwIfAborted)。
     lifetime.abort()
     // 订阅面收口:退订全部(关停后不再有多播;订阅方持有退订闭包亦为 no-op)。
     eventListeners.clear()
-    // 关停配逆(34 §4-E):按装配登记逆序回放;每步执行后记入 shutdown 序。
-    for (const step of [...steps].reverse()) {
-      step.stop()
-      shutdownLog.push(step.name)
-    }
-    self.release()
+    disposePromise = (async (): Promise<void> => {
+      // 关停配逆(34 §4-E):按装配登记逆序回放,每步**串行 await** 完成后记入 shutdown 序。
+      // effects/executor 步等待排空有界;store 步(关 SQLite)登记在最早,故最后执行。
+      for (const step of [...steps].reverse()) {
+        try {
+          await step.stop()
+        } catch (error) {
+          console.warn(`[tasks] 关停步 ${step.name} 失败:${error instanceof Error ? error.message : String(error)}`)
+        }
+        shutdownLog.push(step.name)
+      }
+      self.release()
+    })()
+    return disposePromise
   }
   const runtime: TasksRuntime = {
     id: TASKS_SERVICE_ID,
@@ -1388,10 +1430,10 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
       return account === realm ? realm : undefined
     },
     realms: (): readonly string[] => [realm],
-    evict: (target: string): Promise<boolean> => {
-      if (target !== realm || disposed) return Promise.resolve(false)
-      disposeRuntime()
-      return Promise.resolve(true)
+    evict: async (target: string): Promise<boolean> => {
+      if (target !== realm || disposed) return false
+      await disposeRuntime()
+      return true
     },
     dispose: disposeRuntime,
   }
@@ -1432,13 +1474,13 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
     // 宿主服务面注册晚于插件 apply 的时序问题由机制原生解决,替代手写重试定时器。
     inject: ['sessionController', 'workspaceRegistry', 'permissionPresets',
       'sessionPersistence', 'agents', 'tools', 'systemPrompt'],
-    apply(ctx: Context, rowConfig?: Partial<TasksPluginConfig>): () => void {
+    apply(ctx: Context, rowConfig?: Partial<TasksPluginConfig>): () => void | Promise<void> {
       // ★延迟引导(2026-11-18 实测修复):apply 时点宿主 session 服务面(sessionController 等)
       // 可能尚未注册——sessionHostFromContext 得 undefined → StubExecutor 装配、masterId 恒
       // 缺席、webchat 入口不装(出票端到端实测阻断点)。改为有界重试引导:2s×45(≈90s 窗口),
       // 解析成功即整栈装配;stopped 防关停竞态;显式 config.sessionHost 无需等待。
       let stopped = false
-      let disposeTasks: (() => void) | undefined
+      let disposeTasks: (() => void | Promise<void>) | undefined
       let disposeHealth: (() => void) | undefined
       /** 暴露未装配健康项(覆盖旧值);装配成功或插件关停时撤销。 */
       const provideUnassembledHealth = (detail: string): void => {
@@ -1763,19 +1805,19 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         // 关停配逆(34 §4-E):先撤 webchat 入口订阅面与 section 注入面、ctx 服务(反注册面),
         // 再按装配逆序回放组件关停;装配配逆移交外层 disposer(stopped/disposeTasks 闭包态,
         // bootTasks 无返回值)。
-        disposeTasks = () => {
+        disposeTasks = async (): Promise<void> => {
           disposeWebchat?.()
           webchatHealth?.release()
           disposeSection?.()
           disposeService()
-          runtime.dispose()
+          await runtime.dispose()
         }
       }
       bootTasks()
-      return (): void => {
+      return async (): Promise<void> => {
         stopped = true
-        disposeTasks?.()
         clearUnassembledHealth()
+        await disposeTasks?.()
       }
     },
   }

@@ -224,6 +224,25 @@ describe('任务设置路由(access)', () => {
     expect(auditEvents.some(event => event.kind === 'access.tasks.realm' && event.detail?.['code'] === 'not-loaded')).toBe(true)
   })
 
+  it('ensure 失败:directory-unavailable → 503「任务内核未就绪」(不误报账号未开通)并审计', async () => {
+    const failure = Object.assign(new Error('账号目录读取失败,无法解析 realm「worker1」(fail-closed):IO 错误'), {
+      code: 'directory-unavailable', realm: 'worker1', name: 'TasksRealmFailure',
+    })
+    face = {
+      ensure: async () => { throw failure },
+      roles: () => ROLES,
+      read: () => VIEW,
+      save: () => saveResult,
+    }
+    const reply = await get('/access/api/tasks/session-roles', userCookie)
+    expect(reply.status).toBe(503)
+    expect(bodyOf(reply)['error']).toBe('任务内核未就绪')
+    expect(reply.body).not.toContain('IO 错误')
+    expect(roleRealms).toEqual([])
+    expect(auditEvents.some(event => event.kind === 'access.tasks.realm'
+      && event.detail?.['code'] === 'directory-unavailable')).toBe(true)
+  })
+
   it('ensure 失败:AccountRuntimeError → 503「任务内核未就绪」并审计;泛化异常仍上抛(500 可观测)', async () => {
     face = {
       ensure: async () => {

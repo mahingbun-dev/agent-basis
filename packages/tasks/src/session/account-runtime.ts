@@ -17,17 +17,20 @@
  * - 回收口径(60 号 §5.2 约束 3/4:活动期间禁止逐出):闲置回收(`idleMs`)与容量回收
  *   (`maxRealms`,LRU)**都跳过 pinned 实例**——活动判定(open Assignment/未结算 Effects/
  *   活跃 SSE)由装配面经 `pinned` 端口给出(生产由 `multi-plugin` 按 runtime 自身状态判定);
- *   回收 = 清理订阅 → `runtime.dispose()`(createTasks 的 dispose 内含 effects drain);
- * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置,不看 pinned);进程关闭
- *   `disposeAll()`:缺省跳过 pinned,装配面在进程关闭时应传 `{ includePinned: true }`
- *   做全量回收(关停必须关库,与单账号形态一致)。
+ *   回收 = 清理订阅 → 从在册表摘除(阻止同 realm 新组装)→ `await runtime.dispose()`
+ *   (createTasks 的 dispose 内含 effects drain 与 executor shutdown 的有界等待)→ 关 sqlite;
+ * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置,不看 pinned,但同样**串行 await**
+ *   在飞装配收敛与 dispose 完成);进程关闭 `disposeAll()`:缺省跳过 pinned,装配面在进程
+ *   关闭时应传 `{ includePinned: true }` 做全量回收(串行 await 每个 runtime 的 dispose,
+ *   关停必须关库,与单账号形态一致)。
  */
 import type { AccountContext } from './account.ts'
 
 /** 一个账号的 runtime 实例(形状由工厂决定;管理器只当黑盒持有)。 */
 export interface AccountRuntimeHandle {
   readonly realm: string
-  dispose(): void
+  /** 关停实例:可异步完成(createTasks 等待 effects drain 与 executor shutdown 后再关库)。 */
+  dispose(): void | Promise<void>
 }
 
 /** 管理器状态面(观测与探针;不含实例内部)。 */
@@ -86,12 +89,19 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
   readonly #lastUsedAt = new Map<string, number>()
   readonly #cleanups = new Map<string, () => void>()
   readonly #evictions = new Map<string, Promise<boolean>>()
+  /** 每 realm 进行中的 dispose Promise:同 realm 新组装必须等它收敛后再建。 */
+  readonly #disposals = new Map<string, Promise<void>>()
   readonly #evicting = new Set<string>()
   readonly #evictedInFlight = new Set<string>()
   readonly #maxRealms: number
   readonly #idleMs: number
   readonly #now: () => number
   #disposed = false
+
+  /** 统一关停态断言(方法内读取避免 TS 跨 await 收窄误判)。 */
+  #assertOpen(): void {
+    if (this.#disposed) throw new Error('账号 runtime 管理器已关闭')
+  }
 
   /** 观测回调(异常吞掉:回收失败不得连带宿主关停失败)。 */
   #notify(realm: string): void {
@@ -124,8 +134,23 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
     }
   }
 
-  /** 从在册表移除并销毁一个 runtime(退订清理 → dispose → 通知)。 */
-  #removeRuntime(realm: string, runtime: Runtime): void {
+  /** 等待并吞掉一个 runtime 的 dispose 错误(观测异常不外溢,关停不得半途而废)。 */
+  async #disposeHandle(realm: string, runtime: Runtime): Promise<void> {
+    try {
+      await runtime.dispose()
+    } catch (error) {
+      console.warn(`[tasks] 账号 runtime「${realm}」dispose 失败:${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * 从在册表移除并销毁一个 runtime(清理订阅 → await dispose → 通知)。
+   *
+   * 在册表摘除、订阅清理同步完成(先停新活:同 realm 的 forAccount 会看到
+   * `#disposals` 并等回收结束后再重建);dispose 可异步(等待写入排空),并以
+   * `#disposals` 登记,确保同 realm 不会并发/重入 dispose。
+   */
+  #removeRuntime(realm: string, runtime: Runtime): Promise<void> {
     this.#runtimes.delete(realm)
     this.#accounts.delete(realm)
     this.#lastUsedAt.delete(realm)
@@ -136,29 +161,46 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
     if (cleanup !== undefined) {
       try { cleanup() } catch { /* 订阅清理异常不外溢 */ }
     }
-    runtime.dispose()
-    this.#notify(realm)
+    const disposal = (async (): Promise<void> => {
+      await this.#disposeHandle(realm, runtime)
+      this.#notify(realm)
+    })().finally(() => {
+      if (this.#disposals.get(realm) === disposal) this.#disposals.delete(realm)
+    })
+    this.#disposals.set(realm, disposal)
+    return disposal
   }
 
-  /** 惰性闲置回收:超过 idleMs 未使用且非 pinned 的实例(跳过本次访问中的 realm)。 */
-  #reapIdle(now: number, keepRealm: string): void {
+  /** 惰性闲置回收候选(同步计算,供调用方决定是否需要 await,避免无谓让出微任务)。 */
+  #idleCandidates(now: number, keepRealm: string): string[] {
     const expired: string[] = []
-    for (const realm of this.#order) {
+    for (const realm of [...this.#order]) {
       if (realm === keepRealm) continue
+      if (this.#evicting.has(realm) || this.#disposals.has(realm)) continue
       const last = this.#lastUsedAt.get(realm)
       if (last === undefined || now - last <= this.#idleMs) continue
       const runtime = this.#runtimes.get(realm)
       if (runtime === undefined || this.#isPinned(realm, runtime)) continue
       expired.push(realm)
     }
-    for (const realm of expired) {
+    return expired
+  }
+
+  /** 串行 await 回收候选实例(先停新活,再等各自 dispose 完成)。 */
+  async #reapCandidates(realms: readonly string[]): Promise<void> {
+    for (const realm of realms) {
       const runtime = this.#runtimes.get(realm)
-      if (runtime !== undefined) this.#removeRuntime(realm, runtime)
+      if (runtime !== undefined) await this.#removeRuntime(realm, runtime)
     }
   }
 
-  /** 容量回收:池超过上限时按 LRU(最久未使用且非 pinned)回收。 */
-  #evictOverCap(keepRealm: string): void {
+  /** 惰性闲置回收:超过 idleMs 未使用且非 pinned 的实例(跳过本次访问中的 realm);串行 await。 */
+  async #reapIdle(now: number, keepRealm: string): Promise<void> {
+    await this.#reapCandidates(this.#idleCandidates(now, keepRealm))
+  }
+
+  /** 容量回收:池超过上限时按 LRU(最久未使用且非 pinned)回收;串行 await。 */
+  async #evictOverCap(keepRealm: string): Promise<void> {
     while (this.#runtimes.size > this.#maxRealms) {
       let candidate: string | undefined
       let oldest = Number.POSITIVE_INFINITY
@@ -174,7 +216,7 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
       }
       if (candidate === undefined) break
       const runtime = this.#runtimes.get(candidate)
-      if (runtime !== undefined) this.#removeRuntime(candidate, runtime)
+      if (runtime !== undefined) await this.#removeRuntime(candidate, runtime)
     }
   }
 
@@ -191,14 +233,14 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
       }
       runtime = await this.#options.create(account)
       if (this.#disposed) {
-        // 关闭竞态:建出来即关(不把实例留在无人管理的状态)。
-        runtime.dispose()
+        // 关闭竞态:建出来即关(等待 dispose 完成后才判失败,不把实例留在无人管理的状态)。
+        await this.#disposeHandle(account.realm, runtime)
         runtime = undefined
         throw new Error('账号 runtime 管理器已关闭')
       }
       if (this.#evicting.has(account.realm)) {
         // 回收竞态:建出即关,不登记(否则会留下刚被逐出的实例)。
-        runtime.dispose()
+        await this.#disposeHandle(account.realm, runtime)
         runtime = undefined
         this.#evictedInFlight.add(account.realm)
         throw new Error(`账号 runtime「${account.realm}」在装配期间被回收(fail-closed)`)
@@ -215,8 +257,8 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
         cleanup = undefined
       }
       if (typeof cleanup === 'function') this.#cleanups.set(account.realm, cleanup)
-      this.#reapIdle(now, account.realm)
-      this.#evictOverCap(account.realm)
+      await this.#reapIdle(now, account.realm)
+      await this.#evictOverCap(account.realm)
       return runtime
     } catch (error) {
       throw error instanceof AccountRuntimeError ? error : new AccountRuntimeError(account.realm, error)
@@ -233,24 +275,42 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
    */
   async forAccount(account: AccountContext): Promise<Runtime> {
     for (;;) {
-      if (this.#disposed) throw new Error('账号 runtime 管理器已关闭')
+      this.#assertOpen()
       // 与回收互斥:该 realm 正在回收时等它收敛后再判定(不把刚回收的实例交回调用方)。
       const evicting = this.#evictions.get(account.realm)
       if (evicting !== undefined) {
         try { await evicting } catch { /* 回收结果不阻断后续重试 */ }
         continue
       }
+      const disposing = this.#disposals.get(account.realm)
+      if (disposing !== undefined) {
+        try { await disposing } catch { /* dispose 错误已在回收侧记录;等待收敛后可重建 */ }
+        continue
+      }
       const existing = this.#runtimes.get(account.realm)
       if (existing !== undefined) {
         const now = this.#now()
         this.#lastUsedAt.set(account.realm, now)
-        this.#reapIdle(now, account.realm)
+        const idle = this.#idleCandidates(now, account.realm)
+        if (idle.length > 0) {
+          await this.#reapCandidates(idle)
+          this.#assertOpen()
+          if (this.#runtimes.get(account.realm) === existing) return existing
+          continue
+        }
         return existing
       }
       const building = this.#inflight.get(account.realm)
       if (building !== undefined) return building
       const now = this.#now()
-      this.#reapIdle(now, account.realm)
+      const idle = this.#idleCandidates(now, account.realm)
+      if (idle.length > 0) {
+        await this.#reapCandidates(idle)
+        // await 后重新判定:回收/关闭/并发装配可能已在等待期间发生。
+        continue
+      }
+      this.#assertOpen()
+      if (this.#evictions.has(account.realm) || this.#disposals.has(account.realm)) continue
       const pending = this.#build(account)
       this.#inflight.set(account.realm, pending)
       return pending
@@ -279,8 +339,13 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
       if (this.#evictedInFlight.delete(realm)) reclaimed = true
       const runtime = this.#runtimes.get(realm)
       if (runtime !== undefined) {
-        this.#removeRuntime(realm, runtime)
+        await this.#removeRuntime(realm, runtime)
         reclaimed = true
+      }
+      // 若该 realm 另有进行中的回收(如 disposeAll),等它收敛后再返回。
+      const disposing = this.#disposals.get(realm)
+      if (disposing !== undefined) {
+        try { await disposing } catch { /* 错误已在回收侧记录 */ }
       }
       return reclaimed
     } finally {
@@ -316,7 +381,7 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
    * dispose」:关停必须把每个账号的库句柄与后台执行一并收掉,与单账号形态一致;
    * 「活动期间禁止逐出」约束的是闲置/容量回收,不是进程关闭)。
    */
-  disposeAll(options: { readonly includePinned?: boolean } = {}): Promise<{
+  async disposeAll(options: { readonly includePinned?: boolean } = {}): Promise<{
     readonly disposed: readonly string[]
     readonly pinned: readonly string[]
   }> {
@@ -328,12 +393,15 @@ export class AccountRuntimeManager<Runtime extends AccountRuntimeHandle> {
       const runtime = this.#runtimes.get(realm)
       if (runtime === undefined) continue
       if (!includePinned && this.#isPinned(realm, runtime)) { pinned.push(realm); continue }
-      this.#removeRuntime(realm, runtime)
+      // 串行 await:一个账号先排空写入并关库,再回收下一个(不并发关多个库)。
+      await this.#removeRuntime(realm, runtime)
       disposed.push(realm)
     }
-    // 同步实现包装成 Promise:回收本身是同步的(dispose 是同步契约),但调用方(宿主
-    // 关停序列)统一按异步处理;保留 Promise 形态以免未来引入异步回收时改签名。
-    return Promise.resolve({ disposed, pinned })
+    // 已在飞(先于 disposeAll 启动)的回收同样等待收敛。
+    for (const disposal of [...this.#disposals.values()]) {
+      try { await disposal } catch { /* 错误已在回收侧记录 */ }
+    }
+    return { disposed, pinned }
   }
 
   /** 已关闭状态(关停后 forAccount 拒绝;探针可读)。 */

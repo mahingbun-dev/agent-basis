@@ -132,28 +132,72 @@ describe('模型策略端点(access)', () => {
     expect(saved.at(-1)?.workspaceRoot).toBe(join(dir, 'worker1'))
   })
 
-  it('请求带 realm 参数必须等于登录账号(否则 403,不触达数据面)', async () => {
-    const okRead = await post('read', { realm: 'worker1' }, userCookie)
-    expect(okRead.status).toBe(200)
-    expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
-    const crossRead = await post('read', { realm: 'Mr.Ma' }, userCookie)
-    expect(crossRead.status).toBe(403)
-    expect(bodyOf(crossRead)['ok']).toBe(false)
-    const before = saved.length
-    const crossSave = await post('save', { realm: 'Mr.Ma', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
-    expect(crossSave.status).toBe(403)
-    expect(saved.length).toBe(before)
-    const okSave = await post('save', { realm: 'worker1', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
-    expect(okSave.status).toBe(200)
-    const queryCross = await handleModelPolicyRequest(deps, req({
-      method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, query: 'realm=Mr.Ma',
-      body: Buffer.from('{}'),
-    }))
-    expect(queryCross.status).toBe(403)
-    const adminCross = await post('read', { realm: 'worker1' }, adminCookie)
-    expect(adminCross.status).toBe(403)
-    const adminOk = await post('read', { realm: 'Mr.Ma' }, adminCookie)
-    expect(adminOk.status).toBe(200)
+  it('请求带 realm 参数必须等于登录账号(否则 403,不触达数据面);跨账号 403 留结构化日志+审计', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const okRead = await post('read', { realm: 'worker1' }, userCookie)
+      expect(okRead.status).toBe(200)
+      expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+      const readsBefore = readRoots.length
+      const eventsBefore = auditEvents.length
+      const crossRead = await post('read', { realm: 'Mr.Ma' }, userCookie)
+      expect(crossRead.status).toBe(403)
+      expect(bodyOf(crossRead)['ok']).toBe(false)
+      expect(bodyOf(crossRead)['error']).toBe('无权访问其他账号的模型策略')
+      expect(crossRead.headers.find(([name]) => name === 'cache-control')?.[1]).toBe('no-store')
+      expect(readRoots).toHaveLength(readsBefore)
+      const bodyDenied = auditEvents.slice(eventsBefore).at(-1)
+      expect(bodyDenied).toMatchObject({
+        kind: 'access.model-policy.denied', account: 'worker1', ok: false,
+        detail: { action: 'realm', reason: 'cross-account', source: 'body', requestedRealm: 'Mr.Ma' },
+      })
+      const bodyLogs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
+      expect(bodyLogs.some(line => line.includes('[eterna-access] model-policy cross-account denied')
+        && line.includes('"account":"worker1"') && line.includes('"realm":"Mr.Ma"')
+        && line.includes('"reason":"cross-account"') && line.includes('"source":"body"'))).toBe(true)
+
+      const before = saved.length
+      const crossSave = await post('save', { realm: 'Mr.Ma', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+      expect(crossSave.status).toBe(403)
+      expect(saved.length).toBe(before)
+      const okSave = await post('save', { realm: 'worker1', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+      expect(okSave.status).toBe(200)
+
+      // 查询串 realm 同样 403 + 日志/审计(source=query),不触达数据面也不透露目标是否存在。
+      const queryEventsBefore = auditEvents.length
+      const queryCross = await handleModelPolicyRequest(deps, req({
+        method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, query: 'realm=other-ghost',
+        origin: 'http://localhost:3210', contentType: 'application/json', body: Buffer.from('{}'),
+      }))
+      expect(queryCross.status).toBe(403)
+      expect(readRoots).toHaveLength(readsBefore)
+      expect(auditEvents.slice(queryEventsBefore).at(-1)).toMatchObject({
+        kind: 'access.model-policy.denied', account: 'worker1', ok: false,
+        detail: { action: 'realm', reason: 'cross-account', source: 'query', requestedRealm: 'other-ghost' },
+      })
+      const queryLogs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
+      expect(queryLogs.some(line => line.includes('[eterna-access] model-policy cross-account denied')
+        && line.includes('"source":"query"') && line.includes('other-ghost'))).toBe(true)
+
+      // 超长 realm 截断后再落日志/审计(不把超长串写进去)。
+      const longRealm = 'x'.repeat(100)
+      const longEventsBefore = auditEvents.length
+      const longCross = await post('read', { realm: longRealm }, userCookie)
+      expect(longCross.status).toBe(403)
+      const truncated = `${longRealm.slice(0, 64)}…`
+      const longDenied = auditEvents.slice(longEventsBefore).at(-1)
+      expect(longDenied).toMatchObject({
+        kind: 'access.model-policy.denied', detail: { requestedRealm: truncated },
+      })
+      expect(JSON.stringify(longDenied)).not.toContain(longRealm)
+
+      const adminCross = await post('read', { realm: 'worker1' }, adminCookie)
+      expect(adminCross.status).toBe(403)
+      const adminOk = await post('read', { realm: 'Mr.Ma' }, adminCookie)
+      expect(adminOk.status).toBe(200)
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 
   it('A/B 各自工作区(互不可见)', async () => {

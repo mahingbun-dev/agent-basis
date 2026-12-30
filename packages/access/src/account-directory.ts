@@ -15,9 +15,8 @@
  */
 import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { ACCOUNT_PATTERN } from './password.ts'
 import type { UserStore } from './store.ts'
-import { withinRoot } from './within-root.ts'
+import { validatedUserRoot, WorkspaceRootError } from './tenant.ts'
 
 /** 账号上下文(tasks `AccountContext` 的结构同形;access 不 import tasks)。 */
 export interface AccountContextShape {
@@ -62,25 +61,22 @@ function isDirectory(path: string): boolean {
  * @returns 服务面(纯读;每次调用现查台账,不做缓存——台账在登录/删号时会变)。
  */
 export function createAccountDirectory(deps: AccountDirectoryDeps): AccountDirectoryService {
-  const base = resolve(deps.tenantRoot)
   const rejected = new Set<string>()
   /**
    * 账号目录只暴露规范账号且在 tenantRoot 内的目录。存量不合规账号(如 `..`/`_x`)
    * 在此 fail-closed 跳过(只记一次日志),不阻塞也不影响其他合规账号的枚举。
    */
   const rootOf = (account: string): string | undefined => {
-    const reason = !ACCOUNT_PATTERN.test(account) ? '账号不符合规范白名单'
-      : resolve(base, account) === base ? '解析路径等于账号根'
-        : !withinRoot(resolve(base, account), base) ? '解析路径越出账号根'
-          : undefined
-    if (reason !== undefined) {
+    try {
+      return validatedUserRoot(resolve(deps.tenantRoot), account)
+    } catch (error) {
+      if (!(error instanceof WorkspaceRootError)) throw error
       if (!rejected.has(account)) {
         rejected.add(account)
-        console.error(`[eterna-access] 账号目录忽略非法账号: account=${JSON.stringify(account)} reason=${reason}`)
+        console.error(`[eterna-access] 账号目录忽略非法账号: account=${JSON.stringify(account)} reason=${error.message}`)
       }
       return undefined
     }
-    return resolve(base, account)
   }
   return {
     list: () => {

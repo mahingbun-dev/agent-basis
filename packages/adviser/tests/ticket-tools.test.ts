@@ -349,6 +349,29 @@ describe('B6 多账号聚合形态可观测告警(adviser_tickets 不注册不�
     }
   })
 
+  it('snapshot() 抛错:ticketToolHealth=warning,不注册工具,同一宿主两次 register 仅 warn 一次', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const hostCtx = hostCtxWith({ snapshot: () => { throw new Error('db locked') } })
+      const health = ticketToolHealth(hostCtx)
+      expect(health).toMatchObject({ component: ADVISER_TICKETS_TOOL_NAME, state: 'warning' })
+      expect(health.detail).toContain('snapshot() 当前不可用')
+      const first = fakeTools()
+      const second = fakeTools()
+      registerTicketTool(hostCtx, { tools: first.tools } as never, { id: 'a1' })
+      registerTicketTool(hostCtx, { tools: second.tools } as never, { id: 'a2' })
+      expect(first.registered).toHaveLength(0)
+      expect(second.registered).toHaveLength(0)
+      expect(warn).toHaveBeenCalledOnce()
+      const line = String(warn.mock.calls[0]?.[0])
+      expect(line).toContain('[adviser]')
+      expect(line).toContain('snapshot() 当前不可用')
+      expect(line).toContain('adviser_tickets 不注册')
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
   it('base 形态 tasks 缺席:不告警(预期优雅缺席)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {

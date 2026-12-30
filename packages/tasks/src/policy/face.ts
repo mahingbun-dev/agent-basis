@@ -60,9 +60,10 @@ export type TasksSettingsSaveResult =
  * 设置面 realm 拒绝的类别(调用方按 `code` 做 HTTP 映射——不靠正则匹配消息文本)。
  * - `invalid-realm`:realm 缺席或不符合账号名白名单(请求本身不合法,fail-closed);
  * - `unknown-account`:账号不在账号目录(未开通/已移除/存量不合规账号,fail-closed);
- * - `not-loaded`:runtime 当前未装载且本次调用不走按需装配(如 ensure 之后又被回收)。
+ * - `not-loaded`:runtime 当前未装载且本次调用不走按需装配(如 ensure 之后又被回收);
+ * - `directory-unavailable`:账号目录读取失败(瞬时/IO 异常),不能判定账号是否开通(503 内核未就绪)。
  */
-export type TasksRealmFailureCode = 'invalid-realm' | 'unknown-account' | 'not-loaded'
+export type TasksRealmFailureCode = 'invalid-realm' | 'unknown-account' | 'not-loaded' | 'directory-unavailable'
 
 /** 设置面的 realm 拒绝(多账号聚合面抛出;单账号面沿用普通 Error「realm 不匹配」)。 */
 export class TasksRealmFailure extends Error {
@@ -100,7 +101,8 @@ export interface TasksSettingsFace {
    * 新开通或被闲置回收)在此按需装配并**等到装配完成**——调用方 await 之后 read/roles/save
    * 必然落在已装载的 runtime 上;账号在装配中则共享同一次装配,不被其它账号的预热阻塞。
    * realm 缺席/非法抛 `TasksRealmFailure('invalid-realm')`,账号不在目录抛
-   * `('unknown-account')`,装配失败抛 `AccountRuntimeError`(均 fail-closed,不回落别的账号)。
+   * `('unknown-account')`,目录读取失败抛 `('directory-unavailable')`,装配失败抛
+   * `AccountRuntimeError`(均 fail-closed,不回落别的账号)。
    * 单账号面不实现(调用方视为无需按需装配)。
    */
   ensure?(realm?: string): Promise<void>

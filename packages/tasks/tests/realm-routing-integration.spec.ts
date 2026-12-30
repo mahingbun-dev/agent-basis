@@ -166,7 +166,7 @@ describe('隔离② A1:新账号冷启动经 HTTP 路由按需装配(真实 acce
       contentType: 'application/json', body: Buffer.from(JSON.stringify({ account, password })),
     })))
 
-    let pluginDispose: (() => void) | undefined
+    let pluginDispose: (() => void | Promise<void>) | undefined
     let worldDispose: Promise<unknown> | undefined
     try {
       // 1) 启动前:alice 登录并开通(生产登录开通路径),等异步开通落定
@@ -273,7 +273,7 @@ describe('隔离② A1:新账号冷启动经 HTTP 路由按需装配(真实 acce
     } finally {
       if (tasksWorld !== undefined) worldDispose = tasksWorld.dispose()
       if (worldDispose !== undefined) await worldDispose.catch(() => {})
-      pluginDispose?.()
+      await pluginDispose?.()
       store.close()
     }
   })

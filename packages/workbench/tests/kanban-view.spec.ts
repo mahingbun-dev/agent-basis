@@ -121,8 +121,8 @@ describe('M4 实接:tasks 引擎真值源 → 看板卡(ticketCardsOf;30 号 §2
     root = makeTenantRoot()
     runtime = bootTasks(root)
   })
-  afterEach(() => {
-    runtime.dispose()
+  afterEach(async () => {
+    await runtime.dispose()
     dropTenantRoot(root)
   })
 
@@ -167,8 +167,8 @@ describe('M4 实接:冲突三指标计数(conflictSection;27 号 D2 计数暴露
     root = makeTenantRoot()
     runtime = bootTasks(root)
   })
-  afterEach(() => {
-    runtime.dispose()
+  afterEach(async () => {
+    await runtime.dispose()
     dropTenantRoot(root)
   })
 

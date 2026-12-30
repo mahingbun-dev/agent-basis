@@ -91,7 +91,7 @@ export type McpResolvedTransport =
     readonly command: string
     readonly args: readonly string[]
     readonly env: Readonly<Record<string, string>>
-    /** 子进程工作目录(用户根;probe 与 runtime 同口径,缺省 process.cwd())。 */
+    /** 子进程工作目录(用户根;probe 与 runtime 同口径,必填,绝不回退 process.cwd())。 */
     readonly cwd?: string
   }
   | {
@@ -146,7 +146,7 @@ export interface McpPersonalDeps {
   readonly reservedServerNames?: (() => readonly string[]) | undefined
   /** 连接测试(生产由 bootstrap 注入 dsh-mcp-client probeServer)。 */
   readonly probe?: McpProbeFn | undefined
-  /** stdio 工作目录(用户根;可缺席=process.cwd())。 */
+  /** stdio 工作目录(用户根;可缺席=stdio 一律拒绝,绝不回退 process.cwd())。 */
   readonly cwdOf?: ((userId: number) => string | undefined) | undefined
 }
 
@@ -419,6 +419,8 @@ export function resolveMcpTransport(
   if (row.transport === 'stdio') {
     const catalog = catalogEntryOf(config, row.catalogId)
     if (catalog === undefined || row.command === undefined || catalog.command !== row.command) return undefined
+    // B-1:stdio 必须有经校验的账号工作区根;缺失/非法一律拒绝(调用方已有解析面不再回退 cwd)。
+    if (options.cwd === undefined || options.cwd === '') return undefined
     const env: Record<string, string> = {}
     for (const name of catalog.envSchema) {
       const value = secretOf(envSecretRef(name))
@@ -430,7 +432,7 @@ export function resolveMcpTransport(
       command: catalog.command,
       args: [...(row.args ?? catalog.args)],
       env,
-      ...(options.cwd === undefined || options.cwd === '' ? {} : { cwd: options.cwd }),
+      cwd: options.cwd,
     }
   }
   if (row.url === undefined) return undefined
@@ -692,6 +694,12 @@ export function registerMcpPersonalRoutes(deps: McpPersonalDeps, register: McpPe
     let resolvedArgs: readonly string[] | undefined
     let url: string | undefined
     if (transport === 'stdio') {
+      // B-1:账号工作区根解析失败(存量非法账号/解析器拒收)直接拒绝,不落库也不 spawn。
+      const cwd = deps.cwdOf?.(caller.userId)
+      if (cwd === undefined || cwd === '') {
+        auditDeny(caller, 'upsert', 'cwd', { name })
+        return deniedFrame(rpcId, '账号工作区根不可用,禁止配置 stdio MCP')
+      }
       catalogId = firstString(request, 'catalogId')
       const catalog = catalogEntryOf(config, catalogId)
       if (catalog === undefined) {
@@ -877,7 +885,17 @@ export function registerMcpPersonalRoutes(deps: McpPersonalDeps, register: McpPe
       const blob = store.getMcpSecret(caller.userId, ref)
       return blob === undefined ? undefined : decryptMcpSecret(deps.masterKey as Buffer, blob)
     }
-    const resolved = resolveMcpTransport(row, config, secretOf, { cwd: deps.cwdOf?.(caller.userId) })
+    if (row.transport === 'stdio') {
+      // B-1:probe 前显式校验账号工作区根;失败不进入 probe/spawn,留审计。
+      const cwd = deps.cwdOf?.(caller.userId)
+      if (cwd === undefined || cwd === '') {
+        auditDeny(caller, 'probe', 'cwd', { name: row.name, transport: row.transport })
+        return deniedFrame(rpcId, '账号工作区根不可用,拒绝探测 stdio MCP')
+      }
+    }
+    const resolved = resolveMcpTransport(row, config, secretOf, {
+      ...(row.transport === 'stdio' ? { cwd: deps.cwdOf?.(caller.userId) } : {}),
+    })
     if (resolved === undefined) {
       auditDeny(caller, 'probe', 'transport', { name: row.name, transport: row.transport })
       return deniedFrame(rpcId, '条目配置不完整(目录/密钥缺失)')

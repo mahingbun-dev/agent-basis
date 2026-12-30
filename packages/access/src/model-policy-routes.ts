@@ -20,7 +20,7 @@ import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
 import { classifyModelCapability, readHostModelCatalog } from './model-catalog.ts'
-import { WorkspaceRootError, userRootFor } from './tenant.ts'
+import { validatedUserRoot, WorkspaceRootError } from './tenant.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
 export const MODEL_POLICY_ROUTE_PREFIX = '/access/api/model-policy/'
@@ -218,14 +218,15 @@ function catalogGroupsOf(groups: readonly unknown[]): CatalogGroupView[] {
 
 /**
  * 账号工作区根(与 tenant.ts 登录开通同一布局:<tenantRoot>/<account>)。
- * 不合规/越界账号 fail-closed:落结构化日志与审计,返回 undefined(路由回 503),
- * 不回显内部路径或其它账号信息。userRootFor 自身已做白名单与 withinRoot 钳制。
+ * 只校验不建目录;不合规/越界账号 fail-closed:落结构化日志与审计,返回 undefined
+ * (路由回 503),不回显内部路径或其它账号信息。validatedUserRoot 已做白名单与
+ * withinRoot 钳制。
  */
 function workspaceOf(deps: AccessDeps, account: string, ip: string): string | undefined {
   const tenantRoot = deps.tenantRoot
   if (tenantRoot === undefined) return undefined
   try {
-    return userRootFor(tenantRoot, account)
+    return validatedUserRoot(tenantRoot, account)
   } catch (error) {
     if (!(error instanceof WorkspaceRootError)) throw error
     console.error('[eterna-access] model-policy 拒绝账号工作区', JSON.stringify({
@@ -252,11 +253,40 @@ function bodyObject(body: Record<string, unknown> | undefined, key: string): Rec
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
+function displayRealm(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string') return value.length > 64 ? `${value.slice(0, 64)}…` : value
+  return `(${typeof value})`
+}
+
 /** 请求声明的 realm(体或查询串)必须等于登录账号;未声明按登录账号路由。 */
-function realmParamMismatch(req: AccessRequest, body: Record<string, unknown> | undefined, account: string): boolean {
-  if (body !== undefined && Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== account) return true
+function realmParamMismatch(req: AccessRequest, body: Record<string, unknown> | undefined, account: string):
+  { readonly source: 'body' | 'query'; readonly requested: unknown } | undefined {
+  if (body !== undefined && Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== account) {
+    return { source: 'body', requested: body.realm }
+  }
   const params = new URLSearchParams(req.query ?? '')
-  return params.has('realm') && params.get('realm') !== account
+  if (params.has('realm')) {
+    const value = params.get('realm')
+    if (value !== account) return { source: 'query', requested: value }
+  }
+  return undefined
+}
+
+/** 跨账号/跨 realm 参数访问 → 403 + 日志 + 审计(响应不透露目标账号状态)。 */
+function denyModelPolicyCrossAccount(
+  deps: AccessDeps, user: { readonly account: string }, ip: string,
+  mismatch: { readonly source: 'body' | 'query'; readonly requested: unknown },
+): AccessReply {
+  const requested = displayRealm(mismatch.requested)
+  console.error('[eterna-access] model-policy cross-account denied', JSON.stringify({
+    account: user.account, realm: requested, reason: 'cross-account', source: mismatch.source,
+  }))
+  deps.audit({
+    kind: 'access.model-policy.denied', account: user.account, ip, ok: false,
+    detail: { action: 'realm', reason: 'cross-account', source: mismatch.source, requestedRealm: requested },
+  })
+  return reject(403, '无权访问其他账号的模型策略')
 }
 
 /**
@@ -275,7 +305,8 @@ export async function handleModelPolicyRequest(deps: AccessDeps, req: AccessRequ
   const user = requireUserSafe(deps, req)
   if (user === undefined) return reject(401, '未登录')
   const body = bodyOf(req)
-  if (realmParamMismatch(req, body, user.account)) return reject(403, '无权访问其他账号的模型策略')
+  const mismatch = realmParamMismatch(req, body, user.account)
+  if (mismatch !== undefined) return denyModelPolicyCrossAccount(deps, user, ip, mismatch)
   const face = deps.modelPolicy?.()
   if (face === undefined) return reject(503, '任务内核未就绪')
   const workspaceRoot = workspaceOf(deps, user.account, ip)

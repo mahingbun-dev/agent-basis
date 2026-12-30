@@ -71,7 +71,7 @@ const testScope: SourceScope = {
     source === SOURCE ? { listened: true, observed: true, row: 'main' } : { listened: false, reason: 'not_listened' },
 }
 
-it('装配按 store→effects→outbox→engine→assessor→executor→sources 启动,关停配逆(34 §4-E)', () => {
+it('装配按 store→effects→outbox→engine→assessor→executor→sources 启动,关停配逆(34 §4-E)', async () => {
   const dir = openRealm()
   const runtime = boot()
 
@@ -100,11 +100,11 @@ it('装配按 store→effects→outbox→engine→assessor→executor→sources 
   expect(runtime.health().state).toBe('ready')
   expect(Object.keys(runtime.health().components)).toEqual(expect.arrayContaining(['tasks', 'reply']))
 
-  runtime.dispose()
+  await runtime.dispose()
   // 关停配逆(34 §4-E 判据原文):shutdown 序 = boot 逆序
   expect(runtime.shutdown).toEqual([...BOOT_ORDER].reverse())
   // 幂等:二次 dispose 不再回放
-  runtime.dispose()
+  await runtime.dispose()
   expect(runtime.shutdown).toEqual([...BOOT_ORDER].reverse())
 })
 
@@ -141,16 +141,16 @@ it('channels 投递面自宿主 ctx 派生(A1):ctx 带 channels 服务 fixture �
     expect(runtime.store.receipts.get(reply.id)?.status).toBe('sent')
     expect(transport.sent[0]?.recipient).toBe('fs-user-1')
   } finally {
-    dispose()
+    await dispose()
     service.close()
   }
 })
 
-it('关停收口:store 关闭、tasks 健康项注销、stats 面停用;关停在关停序内执行', () => {
+it('关停收口:store 关闭、tasks 健康项注销、stats 面停用;关停在关停序内执行', async () => {
   openRealm()
   const runtime = boot()
   const { engine, store } = runtime
-  runtime.dispose()
+  await runtime.dispose()
   // store 已随 router 池关闭(逆序回放的末位):Engine 命令落到已关闭句柄即抛
   expect(() => engine.receive(humanTrigger('1', '你好'))).toThrow()
   expect(existsSync(store.path)).toBe(true) // 数据文件保留(下次 start 重派/effects-resume 语义)
@@ -168,15 +168,15 @@ it('fail-closed:注入的 dirOf 解析失败不开库、不隐式建目录(realm
   expect(existsSync(join(root, 'ghost'))).toBe(false)
 })
 
-it('缺省 realm:部署指名的工作区由 Store 引导自建,库路径派生自 workspaces/<realm>/(34 §4-C)', () => {
+it('缺省 realm:部署指名的工作区由 Store 引导自建,库路径派生自 workspaces/<realm>/(34 §4-C)', async () => {
   const runtime = boot(DEFAULT_TASKS_REALM)
   expect(runtime.store.path).toBe(join(root, DEFAULT_TASKS_REALM, '.eterna', 'tasks.sqlite3'))
   expect(existsSync(join(root, DEFAULT_TASKS_REALM, '.eterna', 'tasks.sqlite3'))).toBe(true)
   expect(runtime.health().state).toBe('ready')
-  runtime.dispose()
+  await runtime.dispose()
 })
 
-it('engine 全链经装配走通:trigger→Eval→accept→工单开出→stub executor 记账(★A19/A22 替换点)', () => {
+it('engine 全链经装配走通:trigger→Eval→accept→工单开出→stub executor 记账(★A19/A22 替换点)', async () => {
   openRealm()
   const runtime = boot('alice', { scope: testScope })
   // realm 内名单(fixture 同款口径):test Source 上的人消息成为显式请求
@@ -226,10 +226,10 @@ it('engine 全链经装配走通:trigger→Eval→accept→工单开出→stub e
   expect(runtime.stats().tickets).toMatchObject({ open: 1, active: 1, total: 1 })
   expect(runtime.stats().triggers.total).toBe(1)
   expect(runtime.stats().policy.rules).toBe(0)
-  runtime.dispose()
+  await runtime.dispose()
 })
 
-it('缺省 SourceScope 真实现(三断点③):webchat 主会话 listened,余一律 filtered 落库不进 Eval', () => {
+it('缺省 SourceScope 真实现(三断点③):webchat 主会话 listened,余一律 filtered 落库不进 Eval', async () => {
   openRealm()
   // masterId 经 config 注入(引导解析第一序;三断点①),缺省 scope 面即 webchatMasterScope。
   const runtime = boot('alice', { masterId: 'orchestrator-main' })
@@ -257,7 +257,7 @@ it('缺省 SourceScope 真实现(三断点③):webchat 主会话 listened,余一
     meta: { sessionId: 'someone-else', messageId: 'm-2' },
   })
   expect(runtime.engine.receive(stranger)).toBe('filtered')
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 it('行配置固定 realm 优先于 eternaAccounts 账号目录:仍按单账号形态装配,不建 default 伪账号目录', async () => {
@@ -277,7 +277,7 @@ it('行配置固定 realm 优先于 eternaAccounts 账号目录:仍按单账号�
     expect(tasks.stats().realm).toBe('Mr.Ma')
     expect(existsSync(join(root, 'default', '.eterna', 'tasks.sqlite3'))).toBe(false)
   } finally {
-    dispose()
+    await dispose()
   }
 })
 
@@ -300,14 +300,14 @@ it('无固定 realm 且 eternaAccounts 一直不就绪:不装配、告警可观�
     expect(health!.health().state).toBe('error')
     expect(existsSync(join(root, 'default', '.eterna', 'tasks.sqlite3'))).toBe(false)
   } finally {
-    dispose()
+    await dispose()
   }
   // 关停后未装配健康项撤除,不残留错误态
   expect(ctx.tasksHealth).toBeUndefined()
   expect(error).not.toHaveBeenCalled()
 })
 
-it('插件形态:apply(ctx) 以 TASKS_SERVICE_ID provide ctx.tasks 服务,disposer 先撤服务再逆序关停', () => {
+it('插件形态:apply(ctx) 以 TASKS_SERVICE_ID provide ctx.tasks 服务,disposer 先撤服务再逆序关停', async () => {
   openRealm()
   const ctx = new Context()
   const plugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000 })
@@ -328,9 +328,9 @@ it('插件形态:apply(ctx) 以 TASKS_SERVICE_ID provide ctx.tasks 服务,dispos
   expect(PASS_INTERVAL_MS).toBe(2000)
 
   // 关停配逆:先撤服务(ctx.tasks 摘除),装配逆序回放(audit/governance disposer 形态)
-  dispose()
+  await dispose()
   expect(ctx.tasks).toBeUndefined()
-  expect(tasks!.shutdown).toEqual([...BOOT_ORDER].reverse())
+  await vi.waitFor(() => { expect(tasks!.shutdown).toEqual([...BOOT_ORDER].reverse()) })
 })
 
 // ── A22 真实执行面接线(35 号 A22;34 号 §2.4/§2.5;A0 评审 §5-C11 宿主面)──────────────
@@ -456,7 +456,7 @@ it('A22 真实执行面接线:sessionHost 注入即 DshExecutor+Sessions 替换�
     // assignment 已启动(执行面经 lazy engine getter 回报 Engine——接线闭环)
     expect(ticket?.assignments.at(-1)?.state).toBe('running')
   }
-  finally { runtime.dispose() }
+  finally { await runtime.dispose() }
 })
 
 // ── ★角色模型播种的装配接线(46 号;A25 role-models 消费端)─────────────────────────
@@ -491,7 +491,7 @@ it('46 号角色模型播种:settings.eval.model/executor.model 经装配 roleMo
     await runtime.sessions!.ensure(masterId, cwd, MASTER_SESSION_TITLE, 'orchestrator')
     expect(fake.selections.get(masterId)).toEqual(evalModel)
   }
-  finally { runtime.dispose() }
+  finally { await runtime.dispose() }
 })
 
 it('60 号 §10.3:账号模型策略优先于部署设置里的旧手填模型(eval.model/executor.model 作回落)', async () => {
@@ -530,11 +530,11 @@ it('60 号 §10.3:账号模型策略优先于部署设置里的旧手填模型(e
       policy.reload()
       await runtime.sessions!.ensure('worker-103b', cwd, '工单标题', 'worker')
       expect(fake.selections.get('worker-103b')).toEqual(legacyWorker)
-    } finally { runtime.dispose() }
+    } finally { await runtime.dispose() }
   } finally { rmSync(policyRoot, { recursive: true, force: true }) }
 })
 
-it('master 引导·解析序:config.masterId → KV 既有约定 → 约定派生 orchestrator-<realm>;解析结果写 KV 并经 health/stats 暴露', () => {
+it('master 引导·解析序:config.masterId → KV 既有约定 → 约定派生 orchestrator-<realm>;解析结果写 KV 并经 health/stats 暴露', async () => {
   openRealm()
   // 第一序:config 显式注入原样采信并写 KV(无宿主 session 面也落 KV——重启可复得)。
   const first = boot('alice', { masterId: 'orchestrator-main' })
@@ -543,13 +543,13 @@ it('master 引导·解析序:config.masterId → KV 既有约定 → 约定派�
   expect(first.health().masterId).toBe('orchestrator-main')
   expect(first.stats().masterId).toBe('orchestrator-main')
   expect(first.executor instanceof StubExecutor).toBe(true)
-  first.dispose()
+  await first.dispose()
 
   // 第二序:config 缺席时自 KV 复得既有约定(重启后同一主会话;不重新派生)。
   const second = boot('alice')
   expect(second.masterId).toBe('orchestrator-main')
   expect(second.store.get(KV.master.session)).toBe('orchestrator-main')
-  second.dispose()
+  await second.dispose()
 
   // 第三序:宿主 session 面在场且 config/KV 皆缺席 → 确定性约定派生 `orchestrator-<realm>`,
   // 并经 Sessions.ensure 确保主会话存在(SA runtime.ts:210 同构;resolveAgent 已有即复用)。
@@ -564,16 +564,16 @@ it('master 引导·解析序:config.masterId → KV 既有约定 → 约定派�
     expect(third.masterId).toBe('orchestrator-alice')
     expect(third.store.get(KV.master.session)).toBe('orchestrator-alice')
     // 主会话经真实宿主 session 面建立(扩展点:fire-and-forget 的 ensure 待落定)。
-    return vi.waitFor(() => {
+    await vi.waitFor(() => {
       expect(fake.agentIds).toContain('orchestrator-alice')
       expect(fake.renamed.get('orchestrator-alice')).toBe(MASTER_SESSION_TITLE)
       expect(fake.permissions.get('orchestrator-alice')).toBe('workspace-write')
       expect(third.health().components.master?.state).toBe('ready')
-    }).then(() => { third.dispose() })
-  } catch (error) { third.dispose(); throw error }
+    })
+  } finally { await third.dispose() }
 })
 
-it('sessionHost 自宿主 ctx 派生(三断点④):五服务齐全即真实 DshExecutor;任一缺席回落 StubExecutor', () => {
+it('sessionHost 自宿主 ctx 派生(三断点④):五服务齐全即真实 DshExecutor;任一缺席回落 StubExecutor', async () => {
   openRealm()
   // 齐全:defineTasksPlugin 未显式注入 config.sessionHost,自 ctx 反射读取服务束派生
   // (服务名 = DSH 0.2.2-rc.1 实测键:sessionController/workspaceRegistry/
@@ -596,27 +596,25 @@ it('sessionHost 自宿主 ctx 派生(三断点④):五服务齐全即真实 DshE
     // 约定派生的主会话:宿主 session 面在场 → masterId 就绪(三断点①在该形态下恒成立)。
     expect(runtime.masterId).toBe('orchestrator-alice')
     // worker session 经派生出的宿主面真实建立(worker-<ticketId>,cwd = R4 目录)。
-    return (async () => {
-      await vi.waitFor(() => { expect(fake.agentIds).toContain('orchestrator-alice') })
-      // 主会话建会话请求即带 orchestrator preset(53 号 §4-P0 探针断言面)。
-      expect(fake.selectedPresets.get('orchestrator-alice')).toBe(ORCHESTRATOR_PRESET_ID)
-      runtime.store.saveSettings({ policy: { sources: { [SOURCE]: { allowed: [{ id: MEMBER, name: 'Alice' }] } } } })
-      const trigger = humanTrigger('1', '@bot 修复登录回归')
-      expect(runtime.engine.receive(trigger)).toBe('stored')
-      runtime.pass()
-      const candidate = runtime.engine.candidate(trigger.id)
-      expect(candidate).toBeDefined()
-      runtime.engine.candidateDelivered(candidate!.evalId)
-      const decision = runtime.engine.decide(trigger.id, {
-        kind: 'accept', title: '修复登录回归', scope: 'Do the work described by the request.', reason: 'explicit request',
-        delegation: { objective: 'Fix it.', outputFormat: 'Patch.', toolGuidance: 'Tools.', taskBoundaries: 'Defect only.' },
-      })
-      await runtime.effects.idle()
-      expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!, 'alice'))
-      // worker 建会话请求即带 worker preset(53 号 §4-P0 探针断言面)。
-      expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!, 'alice'))).toBe(WORKER_PRESET_ID)
-    })().finally(() => { dispose() })
-  } catch (error) { dispose(); throw error }
+    await vi.waitFor(() => { expect(fake.agentIds).toContain('orchestrator-alice') })
+    // 主会话建会话请求即带 orchestrator preset(53 号 §4-P0 探针断言面)。
+    expect(fake.selectedPresets.get('orchestrator-alice')).toBe(ORCHESTRATOR_PRESET_ID)
+    runtime.store.saveSettings({ policy: { sources: { [SOURCE]: { allowed: [{ id: MEMBER, name: 'Alice' }] } } } })
+    const trigger = humanTrigger('1', '@bot 修复登录回归')
+    expect(runtime.engine.receive(trigger)).toBe('stored')
+    runtime.pass()
+    const candidate = runtime.engine.candidate(trigger.id)
+    expect(candidate).toBeDefined()
+    runtime.engine.candidateDelivered(candidate!.evalId)
+    const decision = runtime.engine.decide(trigger.id, {
+      kind: 'accept', title: '修复登录回归', scope: 'Do the work described by the request.', reason: 'explicit request',
+      delegation: { objective: 'Fix it.', outputFormat: 'Patch.', toolGuidance: 'Tools.', taskBoundaries: 'Defect only.' },
+    })
+    await runtime.effects.idle()
+    expect(fake.agentIds).toContain(workerSessionId(decision.ticketId!, 'alice'))
+    // worker 建会话请求即带 worker preset(53 号 §4-P0 探针断言面)。
+    expect(fake.selectedPresets.get(workerSessionId(decision.ticketId!, 'alice'))).toBe(WORKER_PRESET_ID)
+  } finally { await dispose() }
 })
 
 it('compaction 端口自宿主 ctx 派生(53 号 §4-P3;F3 复审修复的生产派生路径):defineTasksPlugin 未注入 config.compaction,boot 后派生现读面接线,工单终态即经宿主 compaction 服务 compactNow', async () => {
@@ -657,7 +655,7 @@ it('compaction 端口自宿主 ctx 派生(53 号 §4-P3;F3 复审修复的生产
     expect(compactNow.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ id: 'orchestrator-alice' }))
     // F3 修复前该路径在「boot 时 compaction 服务已就绪」的快序宿主上碰巧可达;本用例钉住
     // 「派生面接线 + 触发时现读」语义,晚挂载自愈分支见 compaction-boundary.spec。
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
 it('sessionHostFromContext 派生束自带角色 presets(53 号 §4-P0):五服务齐全即返回双角色常量(与 cordis.patch.yml config.id 交叉钉住)', () => {
@@ -672,7 +670,7 @@ it('sessionHostFromContext 派生束自带角色 presets(53 号 §4-P0):五服�
   expect(derived!.presets).toEqual({ orchestrator: ORCHESTRATOR_PRESET_ID, worker: WORKER_PRESET_ID })
 })
 
-it('sessionHost 派生 fail-closed:宿主仅提供部分服务(缺 agents/sessionPersistence)即回落 stub,不造桩', () => {
+it('sessionHost 派生 fail-closed:宿主仅提供部分服务(缺 agents/sessionPersistence)即回落 stub,不造桩', async () => {
   openRealm()
   const ctx = new Context()
   // 只给 sessionController + workspaceRegistry + permissionPresets;sessionPersistence 与
@@ -692,5 +690,5 @@ it('sessionHost 派生 fail-closed:宿主仅提供部分服务(缺 agents/sessio
     // 未派生 → 无从派生约定主会话(不猜),webchat 入口不装。
     expect(runtime.masterId).toBeUndefined()
     expect(runtime.health().components.webchat).toBeUndefined()
-  } finally { dispose() }
+  } finally { await dispose() }
 })

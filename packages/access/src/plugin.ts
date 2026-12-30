@@ -51,6 +51,7 @@ import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -302,6 +303,23 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         secure: process.env.ETERNA_ACCESS_SECURE === '1',
       })
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
+      // 个人 MCP stdio cwd 统一安全解析(B-1):invalid 账号(`..`/`_x` 等)→ undefined +
+      // 一次日志;runtime/probe 入口对 undefined 显式拒绝,绝不回退 process.cwd()。
+      const rejectedMcpAccounts = new Set<string>()
+      const personalMcpCwdOf = (userId: number): string | undefined => {
+        const account = store.getUserById(userId)?.account
+        if (account === undefined) return undefined
+        try {
+          return validatedUserRoot(tenantRoot, account)
+        } catch (error) {
+          if (!(error instanceof WorkspaceRootError)) throw error
+          if (!rejectedMcpAccounts.has(account)) {
+            rejectedMcpAccounts.add(account)
+            console.error(`[eterna-access] 个人 MCP 拒绝非法账号工作区根: account=${JSON.stringify(account)} reason=${error.message}`)
+          }
+          return undefined
+        }
+      }
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
       // runtime 不挂且守卫 deny),绝不生成临时密钥或降级明文。
@@ -340,13 +358,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         store,
         sessionOwnerOf: (id: string) => store.sessionOwner(id),
         logger: { warn: (message: string) => { console.warn(message) } },
+        audit,
         config: mcpPersonalConfig,
         masterKey: mcpMasterKey,
-        // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径)。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
-        },
+        // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径,经白名单校验)。
+        cwdOf: personalMcpCwdOf,
         // 生命周期缺口(2026-11-20):agent/created 早于 access 账本写入,首次挂载
         // 解析不出归属;create 记账后用 sessionId 回查 live Agent 补挂。
         agentsOf: (sessionId: string) => {
@@ -1038,9 +1054,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         })
       }
       // ── 账号目录服务(60 号 WP8,2026-12-01):tasks 多账号形态的账号真值来源。
-      // tasks 侧经反射键 `eternaAccounts` 读取(session/account-directory.ts),在位即
-      // 自动从单账号切多账号——同一 super 模板行在两形态通用,部署面无需改装配。
-      // 不在位时 tasks 走单账号老路(逐字不变):「单账号部署没有该服务」就是判据。
+      // tasks 侧经反射键 `eternaAccounts` 读取(session/account-directory.ts):在位时
+      // 自动切多账号;缺席且无固定 realm 时 tasks 保持未装配(fail-closed,health 暴露,
+      // 等待该服务);仅显式配置固定 realm/sessionHost 才走单账号。
       try {
         const disposeAccounts = ctx.provide('eternaAccounts', createAccountDirectory({ store, tenantRoot }))
         if (typeof disposeAccounts === 'function') disposers.push(disposeAccounts)
@@ -1096,11 +1112,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         runtime: mcpRuntime,
         reservedServerNames,
         probe: createMcpClientProbe(ctx, { timeoutMs: MCP_PERSONAL_PROBE_TIMEOUT_MS }),
-        // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
-        },
+        // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd(经白名单校验)。
+        cwdOf: personalMcpCwdOf,
       }, {
         fetch: ctx.connection.fetch,
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },

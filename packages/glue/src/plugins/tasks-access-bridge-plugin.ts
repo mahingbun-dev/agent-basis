@@ -161,7 +161,8 @@ export function defineTasksAccessBridgePlugin(options: TasksAccessBridgeOptions 
  *
  * 删除账号后目录不再列出该账号(跳过,不报错;归属行由隔离③清理面处理);
  * 仍列出但不在用户表 → 视为部署不对齐,只报一次 console.error;枚举调用失败 →
- * 首次报一次、恢复成功后清零(轮询不刷屏);新账号登记后按需预热其任务 runtime。
+ * 首次报一次、恢复成功后清零(轮询不刷屏);查询失败与登记失败各自独立去重
+ * (查询恢复后若登记再失败仍会打日志);新账号登记后按需预热其任务 runtime。
  */
 function applyMultiAccount(
   runtime: TasksBridgeFace,
@@ -175,7 +176,10 @@ function applyMultiAccount(
   // 枚举失败去重:首次失败报一次,恢复成功后清零(下次再失败可再报一次)——轮询不刷屏。
   let enumerateFailureReported = false
   const reportedMissing = new Set<string>()
-  const reportedFailure = new Set<string>()
+  /** `userIdByAccount` 查询失败去重(与登记失败分开,各自成功时清除)。 */
+  const reportedLookupFailure = new Set<string>()
+  /** `sessionOwner/recordSession` 登记失败去重(与查询失败分开,各自成功时清除)。 */
+  const reportedRegisterFailure = new Set<string>()
   const reportedUnresolved = new Set<string>()
   const reportedWarmFailure = new Set<string>()
   const reportedUnsafe = new Set<string>()
@@ -234,9 +238,10 @@ function applyMultiAccount(
     let userId: number | undefined
     try {
       userId = store.userIdByAccount(realm)
+      reportedLookupFailure.delete(realm)
     } catch (error) {
-      if (!reportedFailure.has(realm)) {
-        reportedFailure.add(realm)
+      if (!reportedLookupFailure.has(realm)) {
+        reportedLookupFailure.add(realm)
         console.error(`[eterna-tasks-access-bridge] 账号「${realm}」userIdByAccount 查询失败,跳过主会话归属登记`, error)
       }
       return { registered: false }
@@ -277,16 +282,16 @@ function applyMultiAccount(
     try {
       // 幂等:行已在且归属正确 → 不写。
       if (store.sessionOwner(masterId) === userId) {
-        reportedFailure.delete(realm)
+        reportedRegisterFailure.delete(realm)
         return { registered: false }
       }
       store.recordSession(masterId, userId, null)
-      reportedFailure.delete(realm)
+      reportedRegisterFailure.delete(realm)
       logger?.info?.(`[eterna-tasks-access-bridge] 主会话 ${masterId} 已登记归属账号「${realm}」(id=${userId})`)
       return { registered: true }
     } catch (error) {
-      if (!reportedFailure.has(realm)) {
-        reportedFailure.add(realm)
+      if (!reportedRegisterFailure.has(realm)) {
+        reportedRegisterFailure.add(realm)
         console.error(`[eterna-tasks-access-bridge] 账号「${realm}」主会话归属登记失败`, error)
       }
       return { registered: false }

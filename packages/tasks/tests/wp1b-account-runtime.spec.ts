@@ -15,7 +15,7 @@ const ctx = (realm: string, ownerId = 1): AccountContext => ({
 class FakeRuntime implements AccountRuntimeHandle {
   disposed = false
   constructor(readonly realm: string) {}
-  dispose(): void { this.disposed = true }
+  dispose(): void | Promise<void> { this.disposed = true }
 }
 
 describe('forAccount:懒建 + 并发共享 in-flight', () => {
@@ -130,6 +130,28 @@ describe('disposeAccount / disposeAll', () => {
     expect(manager.realms()).toEqual([])
   })
 
+  it('disposeAll 串行 await 每个 runtime 的异步 dispose(逆序)', async () => {
+    const events: string[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        runtime.dispose = async () => {
+          events.push(`start:${account.realm}`)
+          await new Promise(resolve => setTimeout(resolve, 5))
+          runtime.disposed = true
+          events.push(`end:${account.realm}`)
+        }
+        return runtime
+      },
+    })
+    await manager.forAccount(ctx('alice'))
+    await manager.forAccount(ctx('bob'))
+    const result = await manager.disposeAll({ includePinned: true })
+    expect(result.disposed).toEqual(['bob', 'alice'])
+    expect(events).toEqual(['start:bob', 'end:bob', 'start:alice', 'end:alice'])
+    expect(manager.realms()).toEqual([])
+  })
+
   it('关停后 forAccount 拒绝;in-flight 建出的实例当场回收', async () => {
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -217,7 +239,7 @@ describe('池上限(LRU)与闲置回收', () => {
       create: (account) => {
         const runtime = new FakeRuntime(account.realm)
         const original = runtime.dispose.bind(runtime)
-        runtime.dispose = () => { disposed.push(account.realm); original() }
+        runtime.dispose = () => { disposed.push(account.realm); return original() }
         return runtime
       },
       maxRealms: 2,
@@ -262,6 +284,63 @@ describe('池上限(LRU)与闲置回收', () => {
     now = 1_400
     await manager.forAccount(ctx('c'))
     expect(b.disposed).toBe(true)
+  })
+
+  it('LRU 回收跳过 pinned 账号,改逐出下一个非 pinned;解除 pin 后可回收', async () => {
+    let now = 100
+    let pinnedRealm: string | undefined = 'a'
+    const disposed: string[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        const original = runtime.dispose.bind(runtime)
+        runtime.dispose = () => { disposed.push(account.realm); return original() }
+        return runtime
+      },
+      pinned: (_account, runtime) => runtime.realm === pinnedRealm,
+      maxRealms: 2,
+      now: () => now,
+    })
+    await manager.forAccount(ctx('a'))
+    now = 110
+    await manager.forAccount(ctx('b'))
+    now = 120
+    // 池超限:keep c;a 最旧但 pinned → 跳过,逐出 b。
+    await manager.forAccount(ctx('c'))
+    expect([...manager.realms()].sort()).toEqual(['a', 'c'])
+    expect(disposed).toEqual(['b'])
+    // 解除 pin:新建 d 时 a(最旧且非 pinned)被逐出。
+    pinnedRealm = undefined
+    now = 130
+    await manager.forAccount(ctx('d'))
+    expect([...manager.realms()].sort()).toEqual(['c', 'd'])
+    expect(disposed).toEqual(['b', 'a'])
+  })
+
+  it('闲置回收跳过 pinned 账号;解除 pin 后再次触发可回收', async () => {
+    let now = 1_000
+    let pinnedRealm: string | undefined = 'a'
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: account => new FakeRuntime(account.realm),
+      pinned: (_account, runtime) => runtime.realm === pinnedRealm,
+      idleMs: 100,
+      now: () => now,
+    })
+    const a = await manager.forAccount(ctx('a'))
+    now = 1_050
+    const b = await manager.forAccount(ctx('b'))
+    now = 1_200
+    // 访问 b 触发惰性回收:a 已闲置但 pinned → 保留。
+    await manager.forAccount(ctx('b'))
+    expect(a.disposed).toBe(false)
+    expect(manager.get('a')).toBe(a)
+    // 解除 pin 后再次触发:闲置的 a 被回收。
+    pinnedRealm = undefined
+    now = 1_210
+    await manager.forAccount(ctx('b'))
+    expect(a.disposed).toBe(true)
+    expect(manager.get('a')).toBeUndefined()
+    expect(b.disposed).toBe(false)
   })
 
   it('evict 与并发装配竞态:等 in-flight 收敛,建出实例立即回收不残留', async () => {

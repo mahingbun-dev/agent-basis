@@ -228,6 +228,44 @@ describe('memory 插件多租户路由(config.routing per-account)', () => {
     }
   })
 
+  it('存量非法账号(..):账号路由面 fail-closed,写入拒绝且不在 tenantRoot 父目录建 .eterna/NOTES', async () => {
+    const harness = makePluginHarness()
+    seedAccess()
+    const access = new DatabaseSync(join(dir, 'access', 'users.db'))
+    try {
+      access.prepare('INSERT INTO users VALUES (3, ?)').run('..')
+      access.prepare('INSERT INTO sessions VALUES (?, 3)').run('sess-evil')
+    } finally {
+      access.close()
+    }
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const dispose = applyPlugin(harness)
+    try {
+      type AccountsFaceProbe = {
+        accountOfUser(id: number): string | undefined
+        memoryForAccount(account: string): unknown
+        dbPathForAccount(account: string): string | undefined
+      }
+      const face = harness.service('eterna-memory-accounts') as AccountsFaceProbe | undefined
+      expect(face?.accountOfUser(3)).toBe('..')
+      expect(face?.dbPathForAccount('..')).toBeUndefined()
+      expect(face?.memoryForAccount('..')).toBeUndefined()
+      const outcome = await writeTool(harness).execute(
+        { subject: 'user', key: 'evil-key', content: '越界内容', kind: 'semantic', explicit: true },
+        execOf('sess-evil'),
+      )
+      expect(outcome).toMatchObject({ ok: false, blocked: 'account' })
+      // tenantRoot=dir/workspaces;.. 的父目录=dir:不得出现 .eterna / NOTES
+      expect(existsSync(join(dir, '.eterna'))).toBe(false)
+      expect(existsSync(join(dir, 'NOTES'))).toBe(false)
+      expect(existsSync(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))).toBe(false)
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('[eterna-memory] 拒绝非法账号工作区根'))).toBe(true)
+    } finally {
+      dispose()
+      errorSpy.mockRestore()
+    }
+  })
+
   it('域注册表按账号分库(23 号 §3.2):会话域解析落账号库、账号间独立、根库不落域', async () => {
     const harness = makePluginHarness()
     seedAccess()

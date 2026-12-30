@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { defineMultiAccountTasksPlugin, type TasksHubWorld } from '../src/multi-plugin.ts'
 import type { AccountContext } from '../src/session/account.ts'
 import { masterSessionId } from '../src/session/sessions.ts'
-import { humanTrigger } from './fixtures/host.ts'
+import { MEMBER, SOURCE, humanTrigger } from './fixtures/host.ts'
 
 /** 临时租户根:每账号工作区目录必须先存在(fail-closed 不开库)。 */
 function tenantRootOf(realms: readonly string[]): { root: string; accounts: AccountContext[]; cleanup: () => void } {
@@ -78,7 +78,7 @@ describe('defineMultiAccountTasksPlugin:单账号回落', () => {
       expect(typeof service?.engine).toBe('object')
       expect(service?.settingsFace).toBeDefined()
       expect(service?.hub).toBeUndefined()
-      dispose()
+      await dispose()
     } finally { cleanup() }
   })
 })
@@ -126,7 +126,7 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
         .rejects.toThrow('当前会话不可用')
       await expect(read!.execute({ resource: 'ticket/t-1/files' }, {}))
         .rejects.toThrow('当前会话不可用')
-      dispose()
+      await dispose()
       expect(sources[0]!.disposed).toBe(true)
       expect(source.getAll()).toEqual([])
     } finally { cleanup() }
@@ -152,7 +152,7 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
       expect(Object.keys(health.accounts).sort()).toEqual(['tasks:alice', 'tasks:bob'])
       expect(health.state).toBe('ready')
       expect(service.hub.view().realms).toEqual(['alice', 'bob'])
-      dispose()
+      await dispose()
     } finally { cleanup() }
   })
 
@@ -186,7 +186,7 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
       expect(rebuilt.realm).toBe('bob')
       expect(service.health().state).toBe('ready')
       expect(service.health().accounts['tasks:bob']).toMatchObject({ state: 'ready' })
-      dispose()
+      await dispose()
     } finally {
       errors.mockRestore()
       cleanup()
@@ -224,7 +224,7 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
         await expect(service.warmAccount(bad), `warmAccount(${JSON.stringify(bad)})`).rejects.toThrow(/非法|未登记/)
       }
       await expect(service.settingsFace.ensure?.()).rejects.toThrow(/必须显式提供/)
-      dispose()
+      await dispose()
     } finally { cleanup() }
   })
 
@@ -258,8 +258,137 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       unsubscribe()
       runtime.engine.receive(humanTrigger('2', 'hello again'))
       expect(events.filter(event => event.type === 'trigger.received')).toHaveLength(1)
-      dispose()
+      await dispose()
     } finally { cleanup() }
+  })
+
+  it('活动工作保护:open 工单/未结算 effect 的账号在 LRU/idle 回收中保留,空闲账号被回收', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tasks-multi-pinned-'))
+    const mk = (realm: string, ownerId: number): AccountContext => {
+      const workspaceRoot = join(root, realm)
+      mkdirSync(workspaceRoot, { recursive: true })
+      return { realm, ownerId, workspaceRoot }
+    }
+    const a = mk('a', 1)
+    const b = mk('b', 2)
+    const c = mk('c', 3)
+    const d = mk('d', 4)
+    const e = mk('e', 5)
+    const list: AccountContext[] = [a, b]
+    const { ctx, provided } = fakeContext()
+    let now = 100
+    try {
+      const plugin = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        maxRealms: 3,
+        idleMs: 50,
+        now: () => now,
+        scope: { scope: () => ({ listened: true, observed: true, row: 'main' as const }) },
+        multiAccount: { accounts: () => list, directory: { accountOfSession: () => undefined } },
+      })
+      const dispose = plugin.apply(ctx)
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['a', 'b']) })
+      const rtA = service.hub.get('a')!
+      const rtB = service.hub.get('b')!
+      // a:开出一张 open 工单(pinned 判据 1)。
+      rtA.store.saveSettings({ policy: { sources: { [SOURCE]: { allowed: [{ id: MEMBER, name: 'Alice' }] } } } })
+      const trigger = humanTrigger('1', '@bot 修复登录回归')
+      expect(rtA.engine.receive(trigger)).toBe('stored')
+      rtA.pass()
+      const candidate = rtA.engine.candidate(trigger.id)
+      expect(candidate).toBeDefined()
+      rtA.engine.candidateDelivered(candidate!.evalId)
+      const decision = rtA.engine.decide(trigger.id, {
+        kind: 'accept', title: '修复登录回归', scope: 'Do the work described by the request.', reason: 'explicit request',
+        delegation: {
+          objective: 'Fix the reported regression.', outputFormat: 'A patch plus a summary.',
+          toolGuidance: 'Use tools.', taskBoundaries: 'Only the reported defect.',
+        },
+      })
+      expect(decision.ticketId).toBeDefined()
+      expect(rtA.stats().tickets.open).toBeGreaterThan(0)
+      // b:未结算 effect 行(notice 无 handler → 保持排队;pinned 判据 2)。
+      rtB.effects.enqueue('notice', 'pinned-notice', { value: {}, summary: 'pinned' })
+      expect(rtB.query('SELECT 1 FROM effect LIMIT 1')).toHaveLength(1)
+
+      // LRU:池上限 3,加入 c、d 后超限;c 最旧且空闲被逐出,a/b 活动保留。
+      list.push(c)
+      await service.warmAccount('c')
+      list.push(d)
+      await service.warmAccount('d')
+      expect(service.hub.get('c')).toBeUndefined()
+      expect(service.hub.get('a')).toBe(rtA)
+      expect(service.hub.get('b')).toBe(rtB)
+      expect(service.hub.get('d')).toBeDefined()
+
+      // idle:推进时钟后加入 e;空闲 d 被回收,a/b 虽闲置但活动仍保留。
+      now = 1_000
+      list.push(e)
+      await service.warmAccount('e')
+      expect(service.hub.get('d')).toBeUndefined()
+      expect(service.hub.get('a')).toBe(rtA)
+      expect(service.hub.get('b')).toBe(rtB)
+      expect(service.hub.get('e')).toBeDefined()
+      await dispose()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('accounts() 抛错:已装载账号仍可用,未装载抛 directory-unavailable(不误报 unknown-account),health 暴露目录错误', async () => {
+    const { accounts, cleanup } = tenantRootOf(['alice'])
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      let failing = false
+      const { ctx, provided } = fakeContext()
+      const plugin = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        multiAccount: {
+          accounts: () => {
+            if (failing) throw new Error('账号目录 IO 失败')
+            return accounts
+          },
+          directory: { accountOfSession: () => undefined },
+        },
+      })
+      const dispose = plugin.apply(ctx)
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['alice']) })
+      expect(service.health().state).toBe('ready')
+
+      failing = true
+      // 已装载 runtime 不依赖目录可读性:ensure 仍 no-op,读写照常。
+      await expect(service.settingsFace.ensure?.('alice')).resolves.toBeUndefined()
+      expect(service.settingsFace.read('alice').realm).toBe('alice')
+
+      // 未装载账号:目录读取失败必须区别于 unknown-account。
+      await expect(service.settingsFace.ensure?.('bob')).rejects.toMatchObject({
+        name: 'TasksRealmFailure', code: 'directory-unavailable', realm: 'bob',
+      })
+      await expect(service.warmAccount('bob')).rejects.toMatchObject({
+        name: 'TasksRealmFailure', code: 'directory-unavailable', realm: 'bob',
+      })
+      const health = service.health()
+      expect(health.state).toBe('error')
+      expect(health.accounts['tasks:directory']).toMatchObject({ state: 'error' })
+      expect(health.accounts['tasks:bob']).toMatchObject({ state: 'error' })
+      expect(String((health.accounts['tasks:bob'] as { detail?: unknown }).detail)).toContain('目录读取失败')
+      // 日志按一次去重,不随请求刷屏。
+      expect(errors.mock.calls.filter(args => String(args[0]).startsWith('[tasks] 账号目录读取失败'))).toHaveLength(1)
+
+      // 目录恢复:健康错误清除,新账号可按需预热。
+      failing = false
+      expect(service.realms()).toContain('alice')
+      const recovered = service.health()
+      expect(recovered.state).toBe('ready')
+      expect(recovered.accounts['tasks:directory']).toBeUndefined()
+      expect(recovered.accounts['tasks:bob']).toBeUndefined()
+      await dispose()
+    } finally {
+      errors.mockRestore()
+      cleanup()
+    }
   })
 
   it('maxRealms/idleMs/now 与 ETERNA_TASKS_MAX_REALMS 在 hub 侧生效', async () => {
@@ -284,7 +413,7 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       await service.warmAccount('c')
       await service.settingsFace.ensure?.('c')
       expect(service.hub.get('b')).toBeUndefined()
-      dispose()
+      await dispose()
 
       // env 优先于 options:ETERNA_TASKS_MAX_REALMS=1 时池上限为 1。
       process.env.ETERNA_TASKS_MAX_REALMS = '1'
@@ -298,7 +427,7 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       const service2 = second.provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
       await vi.waitFor(() => { expect(service2.warm.warmed).toEqual(['a', 'b', 'c']) })
       expect(service2.hub.view().realms).toEqual(['c'])
-      dispose2()
+      await dispose2()
     } finally {
       Reflect.deleteProperty(process.env, 'ETERNA_TASKS_MAX_REALMS')
       cleanup()

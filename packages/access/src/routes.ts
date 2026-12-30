@@ -1235,7 +1235,7 @@ const TASKS_SETTINGS_BLOCK = /^(?:pause|policy|eval|executor|budget|gates|source
 type TasksRouteAction = 'roles' | 'read' | 'save'
 
 interface TasksRealmFailureInfo {
-  readonly code: 'invalid-realm' | 'unknown-account' | 'not-loaded' | 'runtime-error' | 'realm-error'
+  readonly code: 'invalid-realm' | 'unknown-account' | 'not-loaded' | 'directory-unavailable' | 'runtime-error' | 'realm-error'
   readonly realm: string | undefined
   readonly reason: string
 }
@@ -1267,7 +1267,8 @@ function classifyTasksFailure(error: unknown): TasksRealmFailureInfo | undefined
   if (!(error instanceof Error)) return undefined
   const shaped = error as Error & { readonly code?: unknown; readonly realm?: unknown; readonly name?: string }
   const realm = typeof shaped.realm === 'string' ? shaped.realm : undefined
-  if (shaped.code === 'invalid-realm' || shaped.code === 'unknown-account' || shaped.code === 'not-loaded') {
+  if (shaped.code === 'invalid-realm' || shaped.code === 'unknown-account'
+    || shaped.code === 'not-loaded' || shaped.code === 'directory-unavailable') {
     return { code: shaped.code, realm, reason: shaped.message }
   }
   if (shaped.name === 'AccountRuntimeError') {
@@ -1279,7 +1280,10 @@ function classifyTasksFailure(error: unknown): TasksRealmFailureInfo | undefined
   return undefined
 }
 
-/** 503 文案按失败类型区分(账号未开通 / 内核未就绪),绝不回显内部原因或他账号信息。 */
+/**
+ * 503 文案按失败类型区分(账号未开通 / 内核未就绪),绝不回显内部原因或他账号信息。
+ * `directory-unavailable`(账号目录读取失败)归「内核未就绪」,不能误报「账号未开通」。
+ */
 function realmFailureMessage(info: TasksRealmFailureInfo): string {
   return info.code === 'unknown-account' || info.code === 'invalid-realm'
     ? '账号未开通任务内核'

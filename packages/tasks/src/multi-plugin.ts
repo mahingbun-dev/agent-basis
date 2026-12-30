@@ -134,7 +134,7 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
     name: TASKS_PLUGIN_NAME,
     inject: ['sessionController', 'workspaceRegistry', 'permissionPresets',
       'sessionPersistence', 'agents', 'tools', 'systemPrompt'],
-    apply(ctx: Context, rowConfig?: Partial<MultiAccountTasksConfig>): () => void {
+    apply(ctx: Context, rowConfig?: Partial<MultiAccountTasksConfig>): () => void | Promise<void> {
       const merged: MultiAccountTasksConfig = { ...config, ...(rowConfig ?? {}) }
       // WP2.9/D9:装配期先验 scheduleSource(多账号形态也 fail-fast,不等首个账号懒建)。
       assertSupportedScheduleSource(merged.scheduleSource)
@@ -147,7 +147,7 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
         const dispose = ctx.provide(TASKS_SERVICE_ID, fallback)
         const logger = (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
         logger?.info?.(`[tasks] multiAccount 未配置,回落单账号 realm=${fallback.realm}`)
-        return (): void => { dispose(); fallback.dispose() }
+        return async (): Promise<void> => { dispose(); await fallback.dispose() }
       }
       const logger = (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
       const at = (): string => new Date((merged.now ?? (() => Date.now()))()).toISOString()
@@ -155,6 +155,8 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       const listeners = new Set<(event: DomainEvent & { readonly realm: string }) => void>()
       /** 预热/按需装配失败明细(health 暴露原因;账号重建成功即清除)。 */
       const warmFailures = new Map<string, string>()
+      /** 因账号目录读取失败而记入 warmFailures 的 realm(目录恢复读成功即清除这些暂态失败)。 */
+      const directoryWarmFailures = new Set<string>()
       const recordWarmFailure = (realm: string, detail: string): void => {
         warmFailures.set(realm, detail)
         // 失败不得静默吞掉:日志必须带账号 + 原因(便于定位是目录/库/配置哪一层)。
@@ -213,18 +215,30 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       })
       const invalidAccountsReported = new Set<string>()
       const accountsErrorReported = { value: false }
-      const listAccounts = (): readonly AccountContext[] => {
+      /** 最近一次账号目录读取失败原因(成功读取即清除;health 暴露,目录故障不误报成 unknown-account)。 */
+      let directoryFailure: string | undefined
+      type AccountsRead =
+        | { readonly ok: true; readonly accounts: readonly AccountContext[] }
+        | { readonly ok: false; readonly detail: string }
+      const readAccounts = (): AccountsRead => {
         let entries: readonly AccountContext[]
         try {
           entries = multi.accounts?.() ?? []
         } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          directoryFailure = detail
           if (!accountsErrorReported.value) {
             accountsErrorReported.value = true
-            console.error(`[tasks] 账号目录读取失败,本轮跳过多账号路由:${error instanceof Error ? error.message : String(error)}`)
+            console.error(`[tasks] 账号目录读取失败,本轮跳过多账号路由:${detail}`)
           }
-          return []
+          return { ok: false, detail }
         }
         accountsErrorReported.value = false
+        directoryFailure = undefined
+        if (directoryWarmFailures.size > 0) {
+          for (const realm of directoryWarmFailures) warmFailures.delete(realm)
+          directoryWarmFailures.clear()
+        }
         const valid: AccountContext[] = []
         // 目录是外部/宿主结构面,按 unknown 逐项防御校验(不信任其类型声明)。
         const rawEntries: readonly unknown[] = entries
@@ -242,7 +256,11 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
           }
           valid.push(raw as AccountContext)
         }
-        return valid
+        return { ok: true, accounts: valid }
+      }
+      const listAccounts = (): readonly AccountContext[] => {
+        const read = readAccounts()
+        return read.ok ? read.accounts : []
       }
       const knownRealms = (): string[] => {
         const set = new Set<string>()
@@ -268,10 +286,20 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
         }
         return runtime
       }
-      /** 账号目录查找:不在目录(未开通/已移除/存量不合规账号)= 未知账号,fail-closed。 */
+      /**
+       * 账号目录查找:目录读取失败(瞬时/IO 异常)与不在目录(未开通/已移除/存量不合规账号)
+       * 严格区分——前者抛 `directory-unavailable`(503 内核未就绪),后者抛 `unknown-account`。
+       */
       const accountFor = (realm: string | undefined): AccountContext => {
         const name = assertRealmArg(realm)
-        const account = listAccounts().find(entry => entry.realm === name)
+        const read = readAccounts()
+        if (!read.ok) {
+          throw new TasksRealmFailure(
+            'directory-unavailable', name,
+            `账号目录读取失败,无法解析 realm「${name}」(fail-closed):${read.detail}`,
+          )
+        }
+        const account = read.accounts.find(entry => entry.realm === name)
         if (account === undefined) {
           throw new TasksRealmFailure('unknown-account', name, `任务设置面 realm「${name}」未登记或不存在(fail-closed,拒绝跨账号回落)`)
         }
@@ -283,7 +311,36 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
        * 记录(日志带账号与原因,进 health),不缓存失败态——修复后同一账号可重试。
        */
       const ensureRuntime = async (realm: string | undefined): Promise<TasksRuntime> => {
-        const account = accountFor(realm)
+        const name = assertRealmArg(realm)
+        // 已装载 runtime 不依赖账号目录可读性:目录瞬时失败时仍可正常读写已开通账号;
+        // 目录可读时仍走 forAccount 刷新 lastUsed 并触发闲置/LRU 回收(保持既有语义)。
+        const loaded = hub.get(name)
+        if (loaded !== undefined) {
+          warmFailures.delete(name)
+          const read = readAccounts()
+          if (read.ok) {
+            const account = read.accounts.find(entry => entry.realm === name)
+            if (account !== undefined) {
+              try {
+                return await hub.forAccount(account)
+              } catch (error) {
+                recordWarmFailure(name, error instanceof Error ? error.message : String(error))
+                throw error
+              }
+            }
+          }
+          return loaded
+        }
+        let account: AccountContext
+        try {
+          account = accountFor(name)
+        } catch (error) {
+          if (error instanceof TasksRealmFailure && error.code === 'directory-unavailable') {
+            directoryWarmFailures.add(name)
+            recordWarmFailure(name, error.message)
+          }
+          throw error
+        }
         try {
           const runtime = await hub.forAccount(account)
           warmFailures.delete(account.realm)
@@ -358,7 +415,19 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
           if (!isValidRealmName(realm)) {
             throw new TasksRealmFailure('invalid-realm', realm, `账号「${realm}」realm 非法,无法预热任务内核(fail-closed)`)
           }
-          const account = listAccounts().find(entry => entry.realm === realm)
+          // 已装载时交给 ensureRuntime(刷新 LRU / 回收;目录瞬时故障仍返回已装载实例)。
+          if (hub.get(realm) !== undefined) return ensureRuntime(realm)
+          const read = readAccounts()
+          if (!read.ok) {
+            const failure = new TasksRealmFailure(
+              'directory-unavailable', realm,
+              `账号目录读取失败,无法预热任务内核(fail-closed):${read.detail}`,
+            )
+            directoryWarmFailures.add(realm)
+            recordWarmFailure(realm, failure.message)
+            throw failure
+          }
+          const account = read.accounts.find(entry => entry.realm === realm)
           if (account === undefined) {
             throw new TasksRealmFailure('unknown-account', realm, `账号「${realm}」未登记,无法预热任务内核(fail-closed)`)
           }
@@ -376,6 +445,12 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
           const accountsMap: Record<string, unknown> = {}
           let state: 'ready' | 'error' = 'ready'
           const realms = new Set<string>([...hub.view().realms, ...warmFailures.keys()])
+          if (directoryFailure !== undefined) {
+            accountsMap['tasks:directory'] = {
+              state: 'error', detail: `账号目录读取失败:${directoryFailure}`, at: at(), components: {},
+            }
+            state = 'error'
+          }
           for (const realm of realms) {
             const failure = warmFailures.get(realm)
             if (failure !== undefined) {
@@ -449,13 +524,15 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
       // ⑤ 领域事件多播(聚合面:每账号的事件在 onCreate 里带 realm 转发;订阅方异常不外溢)。
       const disposeService = ctx.provide(TASKS_SERVICE_ID, world)
       logger?.info?.(`[tasks] 多账号形态装配完成(boot 预热 ${accounts.length} 个账号)`)
-      return (): void => {
+      return async (): Promise<void> => {
         disposeWebchat?.()
         disposeSection?.()
         disposeTools?.()
         listeners.clear()
         disposeService()
-        void hub.dispose().catch(() => { /* 关停竞态的错误不阻宿主 */ })
+        try {
+          await hub.dispose()
+        } catch { /* 关停竞态的错误不阻宿主 */ }
       }
     },
   }

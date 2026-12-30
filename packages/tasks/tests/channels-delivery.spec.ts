@@ -106,7 +106,7 @@ it('(i) 回执经 channels 结算:组卡→适配器出站→status=sent(A1 验�
     }
     expect(payload.card?.header?.title?.content).toBe('任务回复')
     expect(JSON.stringify(payload.card?.elements)).toContain('已安排修复,稍后回报')
-  } finally { runtime.dispose() }
+  } finally { await runtime.dispose() }
 })
 
 it('(ii) bindings 无绑定:channelAllowed=false → 落 dropped channelIgnored,不出站不丢账', async () => {
@@ -120,7 +120,7 @@ it('(ii) bindings 无绑定:channelAllowed=false → 落 dropped channelIgnored,
     expect(receipt?.status).toBe('dropped')
     expect(receipt?.dropped?.reason).toBe('channelIgnored')
     expect(transport.sent).toHaveLength(0)
-  } finally { runtime.dispose() }
+  } finally { await runtime.dispose() }
 })
 
 it('(iii) 服务缺席:惰性面逐调用按 UNWIRED 语义行事,回执恒 pending 无错误(Later 不计失败)', async () => {
@@ -139,7 +139,7 @@ it('(iii) 服务缺席:惰性面逐调用按 UNWIRED 语义行事,回执恒 pend
     expect(runtime.store.receipts.get(reply.id)?.status).toBe('pending')
     expect(runtime.effects.pending('reply', reply.id)).toBe(true)
     expect(runtime.health().components.reply?.state).toBe('ready')
-  } finally { runtime.dispose() }
+  } finally { await runtime.dispose() }
 })
 
 it('(iv) send 抛 channelGone 类 → 落 dropped channelGone;transient 类原样上抛走退避重试', async () => {
@@ -156,7 +156,7 @@ it('(iv) send 抛 channelGone 类 → 落 dropped channelGone;transient 类原�
     const receipt = runtime.store.receipts.get(reply.id)
     expect(receipt?.status).toBe('dropped')
     expect(receipt?.dropped?.reason).toBe('channelGone')
-  } finally { runtime.dispose() }
+  } finally { await runtime.dispose() }
 
   // 未标记错误(transient)原样上抛:effects 记失败退避重试,回执保持 pending、不落 dropped。
   const transientCtx = new Context()
@@ -172,7 +172,7 @@ it('(iv) send 抛 channelGone 类 → 落 dropped channelGone;transient 类原�
     await transientRuntime.effects.idle('reply')
     expect(transientRuntime.store.receipts.get(reply.id)?.status).toBe('pending')
     expect(transientRuntime.effects.pending('reply', reply.id)).toBe(true)
-  } finally { transientRuntime.dispose() }
+  } finally { await transientRuntime.dispose() }
 })
 
 it('(v) 挂载时序:派生时点服务未 provide → 服务后到即接上(Later 重试吸收,boot 一次性执行不回补)', async () => {
@@ -188,5 +188,5 @@ it('(v) 挂载时序:派生时点服务未 provide → 服务后到即接上(Lat
     // 派生面逐调用现读:服务 provide 后的下一次派发即经 channels 真实结算。
     expect(runtime.store.receipts.get(reply.id)?.status).toBe('sent')
     expect(transport.sent).toHaveLength(1)
-  } finally { runtime.dispose() }
+  } finally { await runtime.dispose() }
 })

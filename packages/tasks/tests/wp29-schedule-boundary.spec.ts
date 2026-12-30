@@ -65,7 +65,7 @@ const openTicket = (runtime: TasksRuntime, triggerId: string, title: string): st
 }
 
 describe('scheduleSource 开关(WP2.9/D9)', () => {
-  it('缺省 off:不桥接官方 schedule,运行时不携带任何官方 schedule Source', () => {
+  it('缺省 off:不桥接官方 schedule,运行时不携带任何官方 schedule Source', async () => {
     mkdirSync(join(root, 'alice'), { recursive: true })
     const runtime = boot('alice')
     try {
@@ -75,7 +75,7 @@ describe('scheduleSource 开关(WP2.9/D9)', () => {
       expect(resolveScheduleSource(undefined, '')).toBe('off')
       expect(assertSupportedScheduleSource(undefined, '')).toBe('off')
     } finally {
-      runtime.dispose()
+      await runtime.dispose()
     }
   })
 
@@ -103,7 +103,7 @@ describe('scheduleSource 开关(WP2.9/D9)', () => {
 })
 
 describe('跨账号任务隔离', () => {
-  it('两账号任务库物理分离、互不可见;perAccountOptions 保留 scheduleSource=off 边界', () => {
+  it('两账号任务库物理分离、互不可见;perAccountOptions 保留 scheduleSource=off 边界', async () => {
     const aliceWorkspace = join(root, 'alice')
     const bobWorkspace = join(root, 'bob')
     mkdirSync(aliceWorkspace, { recursive: true })
@@ -142,8 +142,8 @@ describe('跨账号任务隔离', () => {
       expect(bobRuntime.scheduleSource).toBe('off')
       expect(existsSync(join(root, 'storages'))).toBe(false)
     } finally {
-      aliceRuntime.dispose()
-      bobRuntime.dispose()
+      await aliceRuntime.dispose()
+      await bobRuntime.dispose()
     }
   })
 })

@@ -98,7 +98,7 @@ describe('隔离② fail-closed:缺 realm 上下文不落默认库', () => {
     expect(existsSync(join(root, 'default'))).toBe(false)
   })
 
-  it('无固定 realm + 无账号目录 + 无 inject:不装配、不落默认库、console.error 记录', () => {
+  it('无固定 realm + 无账号目录 + 无 inject:不装配、不落默认库、console.error 记录', async () => {
     const root = makeRoot()
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { ctx, provided } = fakeCtx({ inject: false })
@@ -110,11 +110,11 @@ describe('隔离② fail-closed:缺 realm 上下文不落默认库', () => {
       expect(existsSync(join(root, 'default'))).toBe(false)
       expect(error.mock.calls.some(args => String(args[0]).includes('fail-closed'))).toBe(true)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 
-  it('无固定 realm 时等待 eternaAccounts 就绪后再装配(子 fiber 回调)', () => {
+  it('无固定 realm 时等待 eternaAccounts 就绪后再装配(子 fiber 回调)', async () => {
     const root = makeRoot()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const accounts = openAccounts(root, ['alice', 'bob'])
@@ -135,7 +135,7 @@ describe('隔离② fail-closed:缺 realm 上下文不落默认库', () => {
       expect(world.realmOf('bob')).toBe('bob')
       expect(existsSync(join(root, 'default'))).toBe(false)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 })
@@ -165,7 +165,7 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
       expect(() => runtime.store.settings()).toThrow()
       expect(await runtime.evict('alice')).toBe(false)
     } finally {
-      runtime.dispose()
+      await runtime.dispose()
     }
   })
 
@@ -181,7 +181,7 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
     expect(() => resolveFixedRealm('bad/name', undefined, undefined)).toThrow(/realm 配置非法|非法租户 realm/)
   })
 
-  it('ETERNA_TASKS_REALM 固定单租户:压过行/包配置并忽略账号目录', () => {
+  it('ETERNA_TASKS_REALM 固定单租户:压过行/包配置并忽略账号目录', async () => {
     const root = makeRoot()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     process.env[TASKS_REALM_ENV] = 'alice'
@@ -202,7 +202,7 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
       expect(existsSync(join(root, 'bob', '.eterna', 'tasks.sqlite3'))).toBe(false)
       expect(existsSync(join(root, 'default'))).toBe(false)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 
@@ -234,11 +234,11 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
       expect(existsSync(join(root, 'alice', '.eterna', 'tasks.sqlite3'))).toBe(true)
       expect(existsSync(join(root, 'bob', '.eterna', 'tasks.sqlite3'))).toBe(true)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 
-  it('defineTasksPlugin 行配置 realm 单租户回归(无 env)', () => {
+  it('defineTasksPlugin 行配置 realm 单租户回归(无 env)', async () => {
     const root = makeRoot()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const ctx = new Context()
@@ -252,7 +252,7 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
       expect(existsSync(join(root, 'alice', '.eterna', 'tasks.sqlite3'))).toBe(true)
       expect(existsSync(join(root, 'default'))).toBe(false)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 })
@@ -351,7 +351,7 @@ describe('隔离② 无 realm 配置 + 两账号两 realm:数据分目录互不�
       expect(bobAgain.realm).toBe('bob')
       expect(bobAgain.store.settings().paused).toBe(false)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 
@@ -378,7 +378,7 @@ describe('隔离② 无 realm 配置 + 两账号两 realm:数据分目录互不�
       expect(runtime.realm).toBe('alice')
       expect(existsSync(join(root, 'default'))).toBe(false)
     } finally {
-      dispose()
+      await dispose()
     }
   })
 })
@@ -393,13 +393,13 @@ describe('隔离② realm 池配置(maxRealms/idleMs/env)', () => {
     expect(() => resolveMaxRealms(0, undefined)).toThrow(/maxRealms 配置非法/)
   })
 
-  it('createTasks 接纳 maxRealms/idleMs,非法 maxRealms 装配期拒收', () => {
+  it('createTasks 接纳 maxRealms/idleMs,非法 maxRealms 装配期拒收', async () => {
     const root = makeRoot()
     const runtime = createTasks({ tenantRoot: root, realm: 'alice', maxRealms: 2, idleMs: 1_000, passIntervalMs: 3_600_000 })
     try {
       expect(runtime.realm).toBe('alice')
     } finally {
-      runtime.dispose()
+      await runtime.dispose()
     }
     expect(() => createTasks({ tenantRoot: root, realm: 'alice', maxRealms: 0 })).toThrow(/maxRealms 配置非法/)
   })

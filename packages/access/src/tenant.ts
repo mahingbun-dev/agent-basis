@@ -14,7 +14,8 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
-import { ACCOUNT_PATTERN } from './password.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
+export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
 import {
@@ -142,16 +143,6 @@ function userRoot(ctx: GuardContext): string {
   return userRootFor(ctx.deps.tenantRoot, ctx.account)
 }
 
-/** 账号工作区根被拒(账号不合规范或解析路径越出 tenantRoot)。调用方按 fail-closed 处理。 */
-export class WorkspaceRootError extends Error {
-  readonly account: string
-  constructor(account: string, reason: string) {
-    super(`账号工作区根不可用(${reason})`)
-    this.name = 'WorkspaceRootError'
-    this.account = account
-  }
-}
-
 /**
  * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
  *
@@ -162,14 +153,14 @@ export class WorkspaceRootError extends Error {
  */
 export function userRootFor(tenantRoot: string, account: string): string {
   const base = resolve(tenantRoot)
-  if (!ACCOUNT_PATTERN.test(account)) {
-    console.error(`[eterna-access] 拒绝非法账号工作区根: account=${JSON.stringify(account)} tenantRoot=${JSON.stringify(base)}`)
-    throw new WorkspaceRootError(account, '账号不符合规范白名单')
-  }
-  const root = resolve(base, account)
-  if (root === base || !withinRoot(root, base)) {
-    console.error(`[eterna-access] 拒绝越界账号工作区根: account=${JSON.stringify(account)} tenantRoot=${JSON.stringify(base)} resolved=${JSON.stringify(root)}`)
-    throw new WorkspaceRootError(account, '解析路径越出账号根')
+  let root: string
+  try {
+    root = validatedUserRoot(tenantRoot, account)
+  } catch (error) {
+    if (!(error instanceof WorkspaceRootError)) throw error
+    const reason = error.message.includes('白名单') ? '非法账号工作区根' : '越界账号工作区根'
+    console.error(`[eterna-access] 拒绝${reason}: account=${JSON.stringify(account)} tenantRoot=${JSON.stringify(base)} resolved=${JSON.stringify(resolve(base, account))}`)
+    throw error
   }
   mkdirSync(root, { recursive: true })
   return root
@@ -877,13 +868,29 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     recordCorrectionFor(account: string, section: string, keyHint: string): void
   } | undefined => serviceOf(deps, 'eterna-memory-accounts') as undefined
 
+  /** B-1:记忆端点拒绝存量非法账号(`..`/`_x` 等),校验失败直接 denied,不触达账号目录。 */
+  const rejectInvalidMemoryAccount = (rpcId: string, account: string): Response | undefined => {
+    try {
+      validatedUserRoot(deps.tenantRoot, account)
+      return undefined
+    } catch (error) {
+      if (!(error instanceof WorkspaceRootError)) throw error
+      console.error(`[eterna-access] /api/eternaMemory 拒绝非法账号: account=${JSON.stringify(account)} reason=${error.message}`)
+      return deniedFrame(rpcId, '账号工作区根非法,拒绝访问记忆')
+    }
+  }
+
   register('/api/eternaMemory/accountSnapshot', (rpcId, _args, ctx) => {
+    const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+    if (rejected !== undefined) return rejected
     const face = accountsFaceOf()
     if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))
     return okFrame(rpcId, face.viewForAccount(ctx.account))
   })
 
   register('/api/eternaMemory/review', (rpcId, args, ctx) => {
+    const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+    if (rejected !== undefined) return rejected
     const face = accountsFaceOf()
     if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))
     const id = firstNumber(args, 'id')
@@ -899,6 +906,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 身份仍只来自 cookie → ctx.account;单条异常不拖死整批,结果逐条回报。
   // 上限 200 与账号视图待审窗口一致(客户端的「全选」覆盖当前筛选全部条目)。
   register('/api/eternaMemory/reviewBatch', (rpcId, args, ctx) => {
+    const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+    if (rejected !== undefined) return rejected
     const face = accountsFaceOf()
     if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))
     const decision = firstString(args, 'decision')
@@ -933,6 +942,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   })
 
   register('/api/eternaMemory/trackCorrection', (rpcId, args, ctx) => {
+    const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+    if (rejected !== undefined) return rejected
     const face = accountsFaceOf()
     if (face === undefined) return failureFrame(rpcId, new Error('记忆路由面未挂载(eterna-memory 插件未启用)'))
     const section = firstString(args, 'section')

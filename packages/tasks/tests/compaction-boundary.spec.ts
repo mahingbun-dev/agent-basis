@@ -379,7 +379,7 @@ it('装配接线(busy 口径集成面):两张工单先后终态落定,每边界�
     expect(debugMessages.some(message => message.includes(first))).toBe(true)
     expect(debugMessages.some(message => message.includes(second))).toBe(true)
   }
-  finally { runtime.dispose() }
+  finally { await runtime.dispose() }
 })
 
 it('compaction 服务缺席不接线:端口缺席(压缩组未挂载常态)→ 同链路全绿,零压缩尝试、零压缩日志', async () => {
@@ -402,7 +402,7 @@ it('compaction 服务缺席不接线:端口缺席(压缩组未挂载常态)→ �
     // 不接线:无压缩端口可调,压缩 debug 日志为零(不猜不造桩)。
     expect(debugMessages.filter(message => message.includes('边界压缩'))).toHaveLength(0)
   }
-  finally { runtime.dispose() }
+  finally { await runtime.dispose() }
 })
 
 // ── 派生现读路径装配(F3 复审修复):bootTasks 派生的每触发现读面经 compactionResolve 注入,
@@ -441,5 +441,5 @@ it('派生现读装配(compactionResolve):每触发经现读面调用,工单流�
     expect(compactNow.mock.calls[0]?.[0]).toBe(master)
     expect(debugMessages.some(message => message.includes('忙碌') && message.includes(second))).toBe(true)
   }
-  finally { runtime.dispose() }
+  finally { await runtime.dispose() }
 })

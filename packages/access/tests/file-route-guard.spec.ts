@@ -10,10 +10,12 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
-import { FILE_ROUTE_PATH, installMuxIsolation } from '../src/mux.ts'
+import { FILE_ROUTE_PATH, fileRouteRejection, installMuxIsolation } from '../src/mux.ts'
+import { hashPassword } from '../src/password.ts'
 
 type Admission = { peer?: unknown; rejection?: number }
 
@@ -142,11 +144,17 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('本人登记的工作区(租户根外)文件允许;他人工作区文件 403', () => {
+  it('本人登记的工作区须落在 tenantRoot 内且不等于 tenantRoot;越界工作区文件 403', () => {
     const { connection, isolation } = install()
-    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).peer).toBe('owner-peer')
+    // B-1:租户根外登记的工作区不再放行(fail-closed);租户根内本人根正常放行
+    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).rejection).toBe(403)
     expect(isolation?.authorize(authorizeReq(fileUrl(legacyAliceFile), aliceCookie), 'required'))
-      .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      .toEqual({ kind: 'deny', status: 403 })
+    expect(admitOf(connection)(fileReq(fileUrl(aliceFile), aliceCookie)).peer).toBe('owner-peer')
+    // tenantRoot 本身作为 workspacePath 不能放行整个租户根
+    store.recordWorkspace('w-alice-root', aliceId, tenantRoot)
+    expect(admitOf(connection)(fileReq(fileUrl(join(tenantRoot, 'root', 'x.md')), aliceCookie)).rejection).toBe(403)
+    expect(admitOf(connection)(fileReq(fileUrl(join(tenantRoot, 'root', '..', 'alice', 'notes.md')), aliceCookie)).peer).toBe('owner-peer')
     // bob 读 alice 的租户根/旧工作区 → 403;alice 读 bob 的 → 403
     for (const [label, cookie, target] of [
       ['bob->aliceRoot', bobCookie, aliceFile], ['bob->aliceLegacy', bobCookie, legacyAliceFile],
@@ -159,6 +167,38 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
         .toEqual({ kind: 'deny', status: 403 })
     }
     isolation?.dispose()
+  })
+
+  it('存量 .. 账号(fileRouteRejection):/data/access/users.db 与 /data/workspaces/other/x 均 403 且不读', () => {
+    const dataRoot = join(dir, 'data')
+    const dataTenantRoot = join(dataRoot, 'workspaces')
+    mkdirSync(join(dataRoot, 'access'), { recursive: true })
+    mkdirSync(join(dataRoot, 'workspaces', 'other'), { recursive: true })
+    const usersDb = join(dataRoot, 'access', 'users.db')
+    const otherFile = join(dataRoot, 'workspaces', 'other', 'x')
+    writeFileSync(usersDb, 'db')
+    writeFileSync(otherFile, 'secret')
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId: number
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('password8'), 'user')
+      const row = raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }
+      legacyId = row.id
+    } finally {
+      raw.close()
+    }
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const deps = { store, tenantRoot: dataTenantRoot }
+      expect(fileRouteRejection(deps, legacyId, fileUrl(usersDb))).toBe(403)
+      expect(fileRouteRejection(deps, legacyId, fileUrl(otherFile))).toBe(403)
+      // 合规账号仍可按本人租户根放行
+      expect(fileRouteRejection({ store, tenantRoot: join(dir, 'tenant-root') }, aliceId, fileUrl(aliceFile))).toBeUndefined()
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('拒绝非法账号工作区根') && String(args[0]).includes('".."'))).toBe(true)
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 
   it('宿主绝对路径(/etc/hosts)/无关目录/路径穿越/symlink 逃逸 → 403(admin 也不豁免)', () => {
