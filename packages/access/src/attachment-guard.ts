@@ -1606,7 +1606,7 @@ function wrapDesktopFiles(
       if (!isAdminOf(deps, caller.userId)) {
         deny('admin-only', path === undefined ? {} : { path })
       }
-      // B-1:openVerified 拿到的 absolutePath 必须在打开前物理复核(不依赖最终项 lstat):
+      // B-1:wrapDesktopFiles 内联物理复核拿到的 absolutePath 必须在打开前再次物理解析(不依赖最终项 lstat):
       // 拒绝缺路径/受保护路径/库内路径/库外路径,只允许本人账号根/经重新校验的工作区根内目标。
       if (path === undefined || path.includes('\0')) deny('invalid-path', path === undefined ? {} : { path })
       const home = safeCall(() => deps.env.HOME, undefined)

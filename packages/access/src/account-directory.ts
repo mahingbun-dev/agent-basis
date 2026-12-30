@@ -35,6 +35,8 @@ export interface AccountDirectoryDeps {
    * 让关停更积极,不会造成跨账号影响。真正的活动判据在 tasks 侧的 AccountRuntime。
    */
   readonly pinned?: (realm: string) => boolean
+  /** #262 隔离名单(plugin 接线);隔离账号不进预热面与 ofSession(M-3)。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
 }
 
 /** 账号目录服务面(结构契约见 packages/tasks/src/session/account-directory.ts)。 */
@@ -64,6 +66,16 @@ export function createAccountDirectory(deps: AccountDirectoryDeps): AccountDirec
   // M-3:账号根统一走 validatedUserRoot(拒绝 `..` 等非法账号名/根外 symlink),
   // 失败返回 undefined 并只记一次日志,不再裸 join tenantRoot/account。
   const rootOf = (account: string): string | undefined => {
+    // M-3:隔离账号整体跳过(与非法账号根同口径:返回 undefined + 一次性日志)。
+    if (deps.isAccountQuarantined?.(account) === true) {
+      const reason = 'quarantined'
+      const key = `${account}:${reason}`
+      if (!logged.has(key)) {
+        logged.add(key)
+        console.error(`[eterna-access] 账号目录跳过隔离账号: account=${JSON.stringify(account)} reason=${reason}`)
+      }
+      return undefined
+    }
     try {
       return validatedUserRoot(deps.tenantRoot, account)
     } catch (error) {

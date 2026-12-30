@@ -413,11 +413,21 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
           return undefined
         }
       }
-      // M-3:个人 MCP 工作目录统一走 validatedUserRoot;非法账号返回 undefined 并只记一次日志。
+      // M-3:个人 MCP 工作目录统一走 validatedUserRoot;非法/隔离账号返回 undefined 并只记一次日志。
       const warnedMcpCwdAccounts = new Set<string>()
       const personalMcpCwdOf = (userId: number): string | undefined => {
         const account = store.getUserById(userId)?.account
         if (account === undefined) return undefined
+        if (accountQuarantined(account)) {
+          const key = `${account}:quarantined`
+          if (!warnedMcpCwdAccounts.has(key)) {
+            warnedMcpCwdAccounts.add(key)
+            attachmentLogger.warn(
+              `[access] 个人 MCP 跳过隔离账号: account=${JSON.stringify(account)} reason=quarantined`,
+            )
+          }
+          return undefined
+        }
         try {
           return validatedUserRoot(tenantRoot, account)
         } catch (error) {
@@ -987,7 +997,10 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         const connService = ctx.connection as unknown
         const accessService = ctx.reflect.get('remoteAccess', false)
         muxInstall = installMuxIsolation(
-          { store, session, tenantRoot, isAccountQuarantined: accountQuarantined },
+          {
+            store, session, tenantRoot, isAccountQuarantined: accountQuarantined,
+            audit, clearCookieHeader: () => session.clearCookieHeader(),
+          },
           connService as never,
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
@@ -1273,7 +1286,9 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       // 自动从单账号切多账号——同一 super 模板行在两形态通用,部署面无需改装配。
       // 不在位时 tasks 走单账号老路(逐字不变):「单账号部署没有该服务」就是判据。
       try {
-        const disposeAccounts = ctx.provide('eternaAccounts', createAccountDirectory({ store, tenantRoot }))
+        const disposeAccounts = ctx.provide('eternaAccounts', createAccountDirectory({
+          store, tenantRoot, isAccountQuarantined: accountQuarantined,
+        }))
         if (typeof disposeAccounts === 'function') disposers.push(disposeAccounts)
       } catch (error) {
         audit({

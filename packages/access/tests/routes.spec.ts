@@ -252,6 +252,7 @@ describe('access 路由核心', () => {
     auditEvents.length = 0
     const me = handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie }))
     expect(me.status).toBe(401)
+    expect(cookieOf(me)).toContain('Max-Age=0')
     expect(auditEvents.some(e =>
       e.kind === 'access.session.rejected' && e.account === '..' && (e.detail as { reason?: string } | undefined)?.reason === 'invalid-account-name',
     )).toBe(true)
@@ -295,6 +296,7 @@ describe('access 路由核心', () => {
 
     const me = handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie }))
     expect(me.status).toBe(401)
+    expect(cookieOf(me)).toContain('Max-Age=0')
     expect(auditEvents.some(e =>
       e.kind === 'access.session.rejected' && e.account === 'isolated'
       && (e.detail as { reason?: string } | undefined)?.reason === 'quarantined',

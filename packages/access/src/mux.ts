@@ -64,6 +64,7 @@ import type { UserStore, UserRole } from './store.ts'
 import { withinRoot } from './within-root.ts'
 import { isValidAccountName } from './account-name.ts'
 import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
+import type { AccessAuditEvent } from './audit.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -338,6 +339,20 @@ export function fileRoutePathOf(rawUrl: unknown): string | undefined {
   return value === null || value === '' ? undefined : value
 }
 
+/** M-3:fileRouteRejection 一次性日志去重键(`${account}:${reason}`)。 */
+const loggedFileRouteRejections = new Set<string>()
+
+function logFileRouteRejectionOnce(account: string, reason: string): void {
+  const key = `${account}:${reason}`
+  if (loggedFileRouteRejections.has(key)) return
+  loggedFileRouteRejections.add(key)
+  if (reason === 'quarantined') {
+    console.error(`[eterna-access] /api/file 拒绝隔离账号: account=${account} reason=${reason}`)
+  } else {
+    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${account} reason=${reason}`)
+  }
+}
+
 /** `/api/file` 路径守卫(WP3.3):上游 rc.2 media-references 对已认证连接按绝对
  *  路径直读(ctx.fs),不校验归属——双 cookie 产品账号可读宿主任意文件(WP3.1 §7.1
  *  实测 `/etc/hosts` 302→200)。此处把读面限制在登录用户自己的租户根与本人登记的
@@ -348,6 +363,11 @@ export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: 
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
+  // M-3:隔离账号即使直接进入本函数也显式 403(一次性日志,去重键同非法账号根)。
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    logFileRouteRejectionOnce(user.account, 'quarantined')
+    return 403
+  }
   if (deps.tenantRoot === undefined || deps.tenantRoot === '') return 403
   // M-3(#260 cdc0b902):不得裸 join tenantRoot + account——存量 `..` 账号会越出租户根。
   let userRoot: string
@@ -355,7 +375,7 @@ export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: 
     userRoot = validatedUserRoot(deps.tenantRoot, user.account)
   } catch (error) {
     const reason = error instanceof WorkspaceRootError ? error.message : String(error)
-    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${user.account} reason=${reason}`)
+    logFileRouteRejectionOnce(user.account, reason)
     return 403
   }
   if (withinRoot(target, userRoot)) return undefined
@@ -764,6 +784,14 @@ export interface MuxPolicyDeps {
   readonly tenantRoot?: string
   /** #262 隔离名单(plugin 接线);隔离账号既有会话在 mux 一律 401。 */
   readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  /** M-4 会话拒绝审计出口(plugin 接线 `reportAccessAudit`);缺省不审计。 */
+  readonly audit?: ((event: AccessAuditEvent) => void) | undefined
+  /** M-4 清 cookie 形参(plugin 接线 `session.clearCookieHeader`)。注意:rc.2
+   *  `connection.admit` 的 `PeerAdmission` 只支持 `{ peer }` 或
+   *  `{ rejection: 401 | 403 | 503 }`(client-connection `src/rpc.ts:121-123`),
+   *  没有 Set-Cookie 通道;mux 准入拒绝只能返回 401、不能清 cookie。保留此依赖
+   *  以便上游将来扩展响应通道或插件统一装配口径。 */
+  readonly clearCookieHeader?: (() => string) | undefined
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -803,8 +831,23 @@ interface ServiceHandle {
   registerPolicy?: (kind: string, policy: unknown) => unknown
 }
 
+/** M-4:会话被拒审计(与 routes.userByCookie 同 kind/reason;审计故障不改变准入决策)。 */
+function auditSessionRejected(
+  deps: MuxPolicyDeps,
+  account: string,
+  reason: 'invalid-account-name' | 'quarantined',
+): void {
+  try {
+    deps.audit?.({ kind: 'access.session.rejected', account, detail: { reason } })
+  } catch {
+    // 审计不改变准入决策(与 audit.ts reportAccessAudit 同纪律)。
+  }
+}
+
 /** 解析 mux 升级请求的 eterna 登录态(合法 → userId;否则 undefined 走原 admit)。
- *  双形态兼容:Fetch Request(headers.get)与 node 升级请求(headers.cookie 平面属性)。 */
+ *  双形态兼容:Fetch Request(headers.get)与 node 升级请求(headers.cookie 平面属性)。
+ *  M-4:账号名非法/账号隔离时写 `access.session.rejected` 审计;rc.2 admit 拒绝
+ *  通道不支持 Set-Cookie,故仅 401、不清 cookie。 */
 function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined {
   const headers = (request as { headers?: unknown }).headers
   let cookie: string | undefined
@@ -821,8 +864,14 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
-  if (!isValidAccountName(user.account)) return undefined
-  if (deps.isAccountQuarantined?.(user.account) === true) return undefined
+  if (!isValidAccountName(user.account)) {
+    auditSessionRejected(deps, user.account, 'invalid-account-name')
+    return undefined
+  }
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    auditSessionRejected(deps, user.account, 'quarantined')
+    return undefined
+  }
   return claims.userId
 }
 

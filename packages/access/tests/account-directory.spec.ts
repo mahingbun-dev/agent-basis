@@ -123,4 +123,25 @@ describe('M-3 存量非法账号根', () => {
       errorSpy.mockRestore()
     }
   })
+
+  it('#262 隔离账号:list/ofSession 跳过隔离账号并只记一次日志', () => {
+    const { store, root } = storeWith(['alice', 'isolated'], { 's-isolated': 'isolated' })
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    mkdirSync(join(root, 'isolated'), { recursive: true })
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const directory = createAccountDirectory({
+        store, tenantRoot: root, isAccountQuarantined: account => account === 'isolated',
+      })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-isolated')).toBeUndefined()
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-isolated')).toBeUndefined()
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('account="isolated"'))
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('reason=quarantined'))
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
 })

@@ -398,8 +398,13 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
       break
   }
   if (req.pathname === '/access/api/me' && method === 'GET') {
-    const user = currentUser(deps, req)
-    return user === undefined ? errorReply(401, '未登录') : jsonResponse(200, meView(deps, user))
+    const lookup = lookupCookieUser(deps, req.cookie)
+    if (lookup.kind === 'rejected') {
+      auditCookieRejection(deps, lookup.rejection)
+      // M-4:非法账号名/隔离账号的既有 cookie 直接清掉(无需等前端登出)。
+      return errorReply(401, '未登录', [['set-cookie', deps.session.clearCookieHeader()]])
+    }
+    return lookup.kind === 'user' ? jsonResponse(200, meView(deps, lookup.user)) : errorReply(401, '未登录')
   }
   if (req.pathname === '/access/api/nickname' && method === 'POST') return handleNickname(deps, req, ip)
   if (req.pathname === '/access/api/password' && method === 'POST') return handlePassword(deps, req, ip)
@@ -1508,22 +1513,40 @@ function handlePluginRemove(deps: AccessDeps, req: AccessRequest, ip: string): A
   return jsonResponse(200, { ok: true, plugin: id, removed: true, effectiveAfterRestart: true })
 }
 
-export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
+type CookieRejection = {
+  readonly account: string
+  readonly reason: 'invalid-account-name' | 'quarantined'
+}
+
+type CookieLookup =
+  | { readonly kind: 'user'; readonly user: UserRow }
+  | { readonly kind: 'rejected'; readonly rejection: CookieRejection }
+  | { readonly kind: 'none' }
+
+function lookupCookieUser(deps: AccessDeps, cookie: string | undefined): CookieLookup {
   const claims = deps.session.resolveUser(cookie)
-  if (claims === undefined) return undefined
+  if (claims === undefined) return { kind: 'none' }
   const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
+  if (pwv === undefined || pwv !== claims.passwordVersion) return { kind: 'none' }
   const user = deps.store.getUserById(claims.userId)
-  if (user === undefined) return undefined
+  if (user === undefined) return { kind: 'none' }
   if (!isValidAccountName(user.account)) {
-    deps.audit({ kind: 'access.session.rejected', account: user.account, detail: { reason: 'invalid-account-name' } })
-    return undefined
+    return { kind: 'rejected', rejection: { account: user.account, reason: 'invalid-account-name' } }
   }
   if (deps.isAccountQuarantined?.(user.account) === true) {
-    deps.audit({ kind: 'access.session.rejected', account: user.account, detail: { reason: 'quarantined' } })
-    return undefined
+    return { kind: 'rejected', rejection: { account: user.account, reason: 'quarantined' } }
   }
-  return user
+  return { kind: 'user', user }
+}
+
+function auditCookieRejection(deps: AccessDeps, rejection: CookieRejection): void {
+  deps.audit({ kind: 'access.session.rejected', account: rejection.account, detail: { reason: rejection.reason } })
+}
+
+export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
+  const lookup = lookupCookieUser(deps, cookie)
+  if (lookup.kind === 'rejected') auditCookieRejection(deps, lookup.rejection)
+  return lookup.kind === 'user' ? lookup.user : undefined
 }
 
 function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {

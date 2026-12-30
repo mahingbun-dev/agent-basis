@@ -116,8 +116,27 @@ export function resolvePhysical(input: string, cwd: string = process.cwd()): str
   }
 }
 
-function isFilesystemRoot(path: string): boolean {
-  return parse(path).root === path
+function isFilesystemRoot(path: string, platform: string = process.platform): boolean {
+  if (platform === 'win32') return win32.parse(path).root === path
+  return posix.parse(path).root === path
+}
+
+/**
+ * 已物理解析的路径/根的根内前缀判定(纯函数,供 `withinRoot` 与 win32 单测共用)。
+ * - 根为文件系统根(`/`、`C:\`)显式拒绝;
+ * - 前缀按平台分隔符 `sep` 拼接;win32 比较忽略大小写。
+ */
+export function withinRootResolved(
+  resolved: string,
+  boundary: string,
+  platform: string = process.platform,
+): boolean {
+  if (boundary === '' || isFilesystemRoot(boundary, platform)) return false
+  if (resolved === boundary) return true
+  const separator = platform === 'win32' ? win32.sep : posix.sep
+  const prefix = boundary.endsWith(separator) ? boundary : `${boundary}${separator}`
+  if (platform === 'win32') return resolved.toLowerCase().startsWith(prefix.toLowerCase())
+  return resolved.startsWith(prefix)
 }
 
 /** 上游 displayPath 同步复刻(dsh-util-file-operations/lib/index.js:332-340)。 */
@@ -200,11 +219,7 @@ export function withinRoot(path: string, root: string, cwd: string = process.cwd
   try {
     const resolved = physical(path, cwd).path
     const boundary = physical(root, cwd).path
-    if (boundary === '' || isFilesystemRoot(boundary)) return false
-    if (resolved === boundary) return true
-    const prefix = boundary.endsWith(sep) ? boundary : `${boundary}${sep}`
-    if (process.platform === 'win32') return resolved.toLowerCase().startsWith(prefix.toLowerCase())
-    return resolved.startsWith(prefix)
+    return withinRootResolved(resolved, boundary, process.platform)
   } catch {
     // 解析失败(符号链接成环、缺失段后 `..`、ENOTDIR 等):按越界处理——拒绝是安全方向。
     return false

@@ -302,4 +302,23 @@ describe('B-2:withinRoot / resolvePhysical / resolvePhysicalTarget 物理语义�
     expect(displayPathFor('/root/alice', 'link/../etc', 'posix')).toBe('/root/alice/link/../etc')
     expect(displayPathFor('/root/alice', 'sub/file.txt', 'posix')).toBe('/root/alice/sub/file.txt')
   })
+
+  it('win32 前缀大小写与 resolvePhysicalTarget win32 分支纯函数单测', async () => {
+    const { withinRootResolved, resolvePhysicalTarget, PhysicalPathError } = await import('../src/within-root.ts')
+    // win32 前缀比较忽略大小写 + sep 边界
+    expect(withinRootResolved('C:\\Root\\Sub\\File.txt', 'c:\\root', 'win32')).toBe(true)
+    expect(withinRootResolved('C:\\RootEval\\File.txt', 'c:\\root', 'win32')).toBe(false)
+    // 文件系统根显式拒绝(不会因前缀包含而放行)
+    expect(withinRootResolved('C:\\outside.txt', 'C:\\', 'win32')).toBe(false)
+    // posix 保持大小写敏感
+    expect(withinRootResolved('/root/file.txt', '/root', 'posix')).toBe(true)
+    expect(withinRootResolved('/Root/file.txt', '/root', 'posix')).toBe(false)
+    expect(withinRootResolved('/root-evil/file.txt', '/root', 'posix')).toBe(false)
+    // resolvePhysicalTarget win32 分支:词法 resolve(.. 先折叠),缺失尾返回 display
+    expect(resolvePhysicalTarget('C:\\tenant\\alice', '..\\outside.txt', 'win32')).toEqual({
+      display: 'C:\\tenant\\outside.txt',
+      real: 'C:\\tenant\\outside.txt',
+    })
+    expect(() => resolvePhysicalTarget('C:\\tenant', '   ', 'win32')).toThrow(PhysicalPathError)
+  })
 })
