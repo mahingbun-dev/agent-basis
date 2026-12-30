@@ -19,15 +19,16 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync,
-  statSync, writeFileSync,
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { parseSkillMarkdown, skillNameIssue, SkillFormatError, SKILL_DESCRIPTION_MAX, SKILL_NAME_MAX, type ParsedSkillMarkdown } from './skill-format.ts'
 import {
   readSkillZip, SKILL_ZIP_MAX_BYTES, SKILL_ZIP_MAX_ENTRIES, SKILL_ZIP_MAX_ENTRY_BYTES, SKILL_ZIP_MAX_UNCOMPRESSED,
 } from './skill-zip.ts'
 import { withinRoot } from './within-root.ts'
+import { validatedUserRoot } from './account-root.ts'
 
 export type SkillScope = 'personal' | 'shared'
 
@@ -89,12 +90,30 @@ export interface SkillStoreDeps {
 }
 
 /** 默认/当前 meta 读取结果。 */
+function readFileNoFollow(path: string, maxBytes: number): Buffer | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > maxBytes) return undefined
+    const buffer = Buffer.alloc(stat.size)
+    const read = stat.size === 0 ? 0 : readSync(fd, buffer, 0, buffer.length, 0)
+    return buffer.subarray(0, read)
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* 关闭失败不影响读取结果 */ }
+    }
+  }
+}
+
 function readMeta(dir: string): SkillMeta {
   const path = join(dir, '.skill-meta.json')
   try {
-    const stat = lstatSync(path)
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > SKILL_META_MAX) return {}
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    const raw = readFileNoFollow(path, SKILL_META_MAX)
+    if (raw === undefined) return {}
+    const parsed: unknown = JSON.parse(raw.toString('utf8'))
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
     const row = parsed as Record<string, unknown>
     return {
@@ -161,9 +180,10 @@ function realFile(path: string): boolean {
 function readHead(path: string, maxBytes: number): string | undefined {
   let fd: number | undefined
   try {
-    fd = openSync(path, 'r')
-    const size = lstatSync(path).size
-    const buffer = Buffer.alloc(Math.min(size, maxBytes))
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return undefined
+    const buffer = Buffer.alloc(Math.min(stat.size, maxBytes))
     const read = buffer.length === 0 ? 0 : readSync(fd, buffer, 0, buffer.length, 0)
     return buffer.subarray(0, read).toString('utf8')
   } catch {
@@ -293,14 +313,104 @@ export class SkillStore {
   /** 共享目录是否就绪;false=管理面返回 503,provider 不挂载。 */
   get available(): boolean { return this.#available }
 
-  /** 个人技能根(不建目录;写入时按需建)。账号必须仍是 tenantRoot 内的单段目录。 */
+  /** 个人技能根(不建目录;写入时按需建)。账号必须仍是 tenantRoot 内的单段真实目录。 */
   personalRoot(account: string): string {
-    if (account === '' || account === '.' || account === '..') {
-      throw new SkillStoreError('invalid', '账号非法')
-    }
-    const root = join(this.#tenantRoot, account, '.eterna', 'skills')
+    const eterna = this.#eternaDir(account, true)
+    const root = join(eterna, 'skills')
+    this.#ensureDir(root, false)
     if (!withinRoot(root, this.#tenantRoot)) throw new SkillStoreError('invalid', '账号路径越界')
     return root
+  }
+
+  /** 账号根(必须在 tenantRoot 内、lstat 为真实目录且 realpath 与路径一致)。 */
+  #accountRootOf(account: string, allowMissing: boolean): string {
+    let accountRoot: string
+    try {
+      accountRoot = validatedUserRoot(this.#tenantRoot, account)
+    } catch {
+      throw new SkillStoreError('invalid', '账号非法')
+    }
+    let stat
+    try {
+      stat = lstatSync(accountRoot)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && allowMissing) return accountRoot
+      throw new SkillStoreError('unavailable', '账号工作区未开通')
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new SkillStoreError('invalid', '账号根不是真实目录，已拒绝')
+    }
+    let real: string
+    try {
+      real = realpathSync(accountRoot)
+    } catch {
+      throw new SkillStoreError('invalid', '账号根不可解析，已拒绝')
+    }
+    if (real !== this.#expectedReal(accountRoot)) throw new SkillStoreError('invalid', '账号根路径越界')
+    return accountRoot
+  }
+
+  /** 校验并可选创建账号 `.eterna`(符号链接/非目录一律拒绝)。 */
+  #eternaDir(account: string, allowMissing: boolean): string {
+    const accountRoot = this.#accountRootOf(account, allowMissing)
+    let stat
+    try {
+      stat = lstatSync(accountRoot)
+    } catch {
+      return join(accountRoot, '.eterna')
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return join(accountRoot, '.eterna')
+    const eterna = join(accountRoot, '.eterna')
+    let eternaStat
+    try {
+      eternaStat = lstatSync(eterna)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return eterna
+      throw new SkillStoreError('invalid', '账号 .eterna 不可访问')
+    }
+    if (eternaStat.isSymbolicLink() || !eternaStat.isDirectory()) {
+      throw new SkillStoreError('invalid', '账号 .eterna 不是真实目录，已拒绝')
+    }
+    let real: string
+    try {
+      real = realpathSync(eterna)
+    } catch {
+      throw new SkillStoreError('invalid', '账号 .eterna 不可解析')
+    }
+    if (real !== this.#expectedReal(eterna)) throw new SkillStoreError('invalid', '账号 .eterna 路径越界')
+    return eterna
+  }
+
+  #ensureDir(path: string, create: boolean): void {
+    let stat
+    try {
+      stat = lstatSync(path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new SkillStoreError('unavailable', '账号目录不可访问')
+      }
+      if (!create) return
+      try {
+        mkdirSync(path, { mode: 0o755 })
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError
+      }
+      stat = lstatSync(path)
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new SkillStoreError('invalid', '账号目录包含符号链接或非目录，已拒绝')
+    }
+    let real: string
+    try {
+      real = realpathSync(path)
+    } catch {
+      throw new SkillStoreError('invalid', '账号目录不可解析')
+    }
+    if (real !== this.#expectedReal(path)) throw new SkillStoreError('invalid', '账号目录路径越界')
+  }
+
+  #expectedReal(path: string): string {
+    return join(realpathSync(this.#tenantRoot), relative(this.#tenantRoot, path))
   }
 
   /** 共享技能根。 */
@@ -342,11 +452,14 @@ export class SkillStore {
     const dir = this.#dirOf(scope, account, name, false)
     const skillPath = join(dir, 'SKILL.md')
     if (!realFile(skillPath)) throw new SkillStoreError('not-found', `技能 ${name} 不存在`)
-    const size = statSync(skillPath).size
-    if (size > SKILL_MARKDOWN_MAX) {
-      throw new SkillStoreError('invalid', `SKILL.md 不能超过 ${SKILL_MARKDOWN_MAX / 1024}KB`)
+    const raw = readFileNoFollow(skillPath, SKILL_MARKDOWN_MAX)
+    if (raw === undefined) {
+      if (statSync(skillPath).size > SKILL_MARKDOWN_MAX) {
+        throw new SkillStoreError('invalid', `SKILL.md 不能超过 ${SKILL_MARKDOWN_MAX / 1024}KB`)
+      }
+      throw new SkillStoreError('not-found', `技能 ${name} 不存在`)
     }
-    const markdown = readFileSync(skillPath, 'utf8')
+    const markdown = raw.toString('utf8')
     const parsed = parseStrict(markdown)
     if (parsed.name !== name) {
       throw new SkillStoreError('invalid', `SKILL.md 的 name 与目录名不一致（${parsed.name} ≠ ${name}）`)
@@ -482,8 +595,11 @@ export class SkillStore {
 
   /** 用户删除清账:移除个人技能与共享资源缓存(失败只记 warn)。 */
   removeUserRoots(account: string): void {
-    try { this.personalRoot(account) } catch { return }
-    const base = join(this.#tenantRoot, account, '.eterna')
+    let base: string
+    try {
+      this.personalRoot(account)
+      base = this.#eternaDir(account, false)
+    } catch { return }
     for (const name of ['skills', 'skill-cache']) {
       try { rmSync(join(base, name), { recursive: true, force: true }) } catch (error) {
         this.#logger?.warn(`skills: 清理用户 ${account} 的 ${name} 失败: ${error instanceof Error ? error.message : String(error)}`)
@@ -556,9 +672,17 @@ export class SkillStore {
     if (!this.#available) throw new SkillStoreError('unavailable', '技能存储不可用')
     if (scope === 'shared') return this.#sharedRoot
     if (account === '') throw new SkillStoreError('invalid', '账号为空')
-    const root = this.personalRoot(account)
-    if (create) mkdirSync(root, { recursive: true, mode: 0o755 })
-    return root
+    const accountRoot = this.#accountRootOf(account, !create)
+    if (create) {
+      const accountStat = lstatSync(accountRoot)
+      if (!accountStat.isDirectory() || accountStat.isSymbolicLink()) {
+        throw new SkillStoreError('invalid', '账号根不是真实目录，已拒绝')
+      }
+      const eterna = join(accountRoot, '.eterna')
+      this.#ensureDir(eterna, true)
+      this.#ensureDir(join(eterna, 'skills'), true)
+    }
+    return this.personalRoot(account)
   }
 
   #assertQuota(root: string, scope: SkillScope, editing: boolean): void {
@@ -588,12 +712,17 @@ export class SkillStore {
   #ensureSharedCache(account: string, name: string, sourceDir: string): string | undefined {
     const signature = signatureOf(sourceDir)
     if (signature === undefined) return undefined
-    const userRoot = join(this.#tenantRoot, account)
-    if (!withinRoot(userRoot, this.#tenantRoot)) return undefined
-    const cacheRoot = join(userRoot, '.eterna', 'skill-cache')
+    let cacheRoot: string
+    try {
+      const eterna = this.#eternaDir(account, true)
+      this.#ensureDir(eterna, true)
+      cacheRoot = join(eterna, 'skill-cache')
+      this.#ensureDir(cacheRoot, true)
+    } catch {
+      return undefined
+    }
     const target = join(cacheRoot, name)
     try {
-      mkdirSync(cacheRoot, { recursive: true, mode: 0o755 })
       if (realDir(target) && realFile(join(target, '.eterna-source'))) {
         const stored = readFileSync(join(target, '.eterna-source'), 'utf8').trim()
         if (stored === signature && realFile(join(target, 'SKILL.md'))) return target

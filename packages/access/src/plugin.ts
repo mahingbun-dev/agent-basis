@@ -48,7 +48,7 @@ import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
 import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
-import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, validatedUserRoot, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
@@ -69,7 +69,17 @@ import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQ
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
-import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
+import { installToolClamp } from './sandbox.ts'
+import { isDegradedMode } from './isolation-state.ts'
+import { isAccountQuarantined, updateQuarantine } from './isolation-quarantine.ts'
+import { ensureAccountUser } from './os-identity.ts'
+import {
+  bootstrapIsolation,
+  createAccountPathResolver,
+  createEnsureSandbox,
+  createIdentityResolver,
+} from './isolation-wiring.ts'
+import { runWithCallerSession } from './caller-context.ts'
 import { installTerminalTenant } from './terminal.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
@@ -292,6 +302,14 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
       const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
+      const isQuarantined = (account: string): boolean => isAccountQuarantined(dir, account)
+      const quarantineAccount = (account: string, reason: string): void => {
+        try {
+          updateQuarantine(dir, { quarantine: { [account]: reason } })
+        } catch (error) {
+          console.error(`[eterna-access] 写入隔离名单失败（${account}）：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
       if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
         audit({ kind: 'access.user.seed', account: seededAccount })
@@ -300,6 +318,39 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         secure: process.env.ETERNA_ACCESS_SECURE === '1',
       })
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
+      // ── 隔离修复 Phase 0（开发 84 §2.1）：启动自检 + 降级态。
+      // 显式降级：不调 ensureAccountUser/useradd，强制 ETERNA_ALLOW_FULL_ACCESS=0；
+      // 非降级：补分配存量账号 OS 身份 → 自检，失败强制降级并落审计/告警。
+      const identityCache = new Map<number, { uid: number; gid: number }>()
+      const ensureOsIdentity = (userId: number): { uid: number; gid: number; osUser: string } => {
+        const ensured = ensureAccountUser(userId, {
+          tenantRoot,
+          accountOf: (id: number) => store.getUserById(id)?.account,
+        })
+        const stored = store.getOsIdentity(userId)
+        if (stored === undefined || stored.uid !== ensured.uid || stored.osUser !== ensured.osUser) {
+          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid })
+        }
+        identityCache.set(userId, { uid: ensured.uid, gid: ensured.gid })
+        return ensured
+      }
+      {
+        // m-6：启动门禁抽到 isolation-wiring.ts（degraded-mode.spec.ts 直接覆盖）。
+        const boot = bootstrapIsolation({
+          tenantRoot,
+          listUsers: () => store.listUsers(),
+          ensureOsIdentity: userId => ensureOsIdentity(userId),
+          // A：区分“尚未开通工作区的合法新账号（如空库首启 seed 的管理员）”与“已开通/已落盘账号根异常”，
+          // 前者不隔离、交由首次登录 provisioning 创建身份+账号根，后者照常自检并按账号隔离。
+          hasProvisionedWorkspace: userId => store.ownsAnyWorkspace(userId),
+          isQuarantined,
+          quarantineAccount,
+          audit,
+        })
+        for (const warning of boot.selfcheck?.warnings ?? []) {
+          console.warn(`[eterna-access] 隔离自检告警：${warning}`)
+        }
+      }
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
       // runtime 不挂且守卫 deny),绝不生成临时密钥或降级明文。
@@ -343,7 +394,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径)。
         cwdOf: (userId: number): string | undefined => {
           const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
+          if (account === undefined) return undefined
+          try {
+            return validatedUserRoot(tenantRoot, account)
+          } catch {
+            return undefined
+          }
         },
         // 生命周期缺口(2026-11-20):agent/created 早于 access 账本写入,首次挂载
         // 解析不出归属;create 记账后用 sessionId 回查 live Agent 补挂。
@@ -456,9 +512,15 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         dataDir: dir,
         tenantRoot,
         reflect: ctx.reflect,
+        isAccountQuarantined: isQuarantined,
         provisionWorkspace: user => provisionTenantWorkspace({
           store, reflect: ctx.reflect, tenantRoot, audit,
           ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
+          ensureOsIdentity: (target) => {
+            if (isDegradedMode(process.env)) return undefined
+            const ensured = ensureOsIdentity(target.id)
+            return { uid: ensured.uid, gid: ensured.gid, osUser: ensured.osUser }
+          },
         }, user),
         relayPublicWsUrl: process.env.ETERNA_RELAY_PUBLIC_URL !== undefined && process.env.ETERNA_RELAY_PUBLIC_URL !== ''
           ? process.env.ETERNA_RELAY_PUBLIC_URL
@@ -719,9 +781,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // 作用域,包装层据此强制按归属集合过滤。必须 {global:true}(同 mcp-personal)。
       disposers.push(ctx.on('tools/execute', async (exec, next) => {
         const sessionId = exec.agent?.session.id
-        const ownerId = typeof sessionId === 'string' ? store.sessionOwner(sessionId) : undefined
-        if (ownerId === undefined) return next()
-        return runWithSessionSearchUser(ownerId, () => next())
+        return runWithCallerSession(typeof sessionId === 'string' ? sessionId : undefined, () => {
+          const ownerId = typeof sessionId === 'string' ? store.sessionOwner(sessionId) : undefined
+          if (ownerId === undefined) return next()
+          return runWithSessionSearchUser(ownerId, () => next())
+        })
       }, { global: true }))
       // ── T6 自研安装工具(2026-11-18):install_personal_plugin。注册走 apply 直注
       // (glue knowledge/memory 先例;inject ['tools'] 使 ctx.tools 就绪),失败只降级
@@ -912,15 +976,27 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         disposers.push(installToolClamp(sandboxDeps, onFn, tenantAudit))
         audit({ kind: 'access.sandbox.install', detail: { toolClamp: true } })
       }
-      let sandboxBoundaryDone = false
-      const ensureSandbox = (): void => {
-        if (sandboxBoundaryDone) return
-        sandboxBoundaryDone = true
-        const policy = ctx.reflect.get('sandboxPolicy', false) as never
-        const dispose = installSandboxBoundary(sandboxDeps, policy)
-        if (dispose !== undefined) disposers.push(dispose)
-        audit({ kind: 'access.sandbox.install', detail: { boundaryWrap: dispose !== undefined } })
-      }
+      const identityForSubprocess = createIdentityResolver({
+        ensureOsIdentity: userId => ensureOsIdentity(userId),
+        cache: identityCache,
+        isQuarantined,
+        audit,
+      })
+      const ensureSandbox = createEnsureSandbox({
+        reflect: ctx.reflect,
+        tenantRoot,
+        sandboxDeps,
+        identityOf: identityForSubprocess,
+        resolveAccountForPath: createAccountPathResolver({
+          tenantRoot,
+          listUsers: () => store.listUsers(),
+          identityOf: identityForSubprocess,
+          isQuarantined,
+        }),
+        policy: () => ctx.reflect.get('sandboxPolicy', false),
+        addDisposer: (dispose) => { disposers.push(dispose) },
+        audit,
+      })
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
       // 已用真实 session 解析策略并在 spawnArgv 内 confine(见 terminal.ts 末注)。
@@ -1107,7 +1183,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd。
         cwdOf: (userId: number): string | undefined => {
           const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
+          if (account === undefined) return undefined
+          try {
+            return validatedUserRoot(tenantRoot, account)
+          } catch {
+            return undefined
+          }
         },
       }, {
         fetch: ctx.connection.fetch,
@@ -1157,12 +1238,26 @@ export async function provisionTenantWorkspace(
     readonly tenantRoot: string
     audit(event: AccessAuditEvent): void
     readonly ensurePersonalMcp?: ((sessionId: string) => Promise<void>) | undefined
+    readonly ensureOsIdentity?: ((user: { readonly id: number; readonly account: string }) =>
+      | { uid: number; gid: number; osUser?: string }
+      | undefined) | undefined
   },
   user: { readonly id: number; readonly account: string },
 ): Promise<void> {
   try {
     if (deps.store.ownsAnyWorkspace(user.id)) return
-    const ensured = await ensureTenantWorkspace(deps, user.id, user.account)
+    let identity: { uid: number; gid: number } | undefined
+    if (deps.ensureOsIdentity !== undefined) {
+      try {
+        const ensuredIdentity = deps.ensureOsIdentity(user)
+        if (ensuredIdentity !== undefined) identity = { uid: ensuredIdentity.uid, gid: ensuredIdentity.gid }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error(`[eterna-access] provision workspace os identity failed (${user.account}):`, error)
+        deps.audit({ kind: 'access.tenant', account: user.account, ok: false, detail: { action: 'os.identity', error: message } })
+      }
+    }
+    const ensured = await ensureTenantWorkspace(deps, user.id, user.account, identity)
     if (ensured === undefined) return
     const firstSessionId = ensured.created
       ? await ensureFirstSession(deps, user.id, ensured.workspaceId)

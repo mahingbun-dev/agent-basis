@@ -74,7 +74,7 @@ export function createTenantArtifacts(deps: {
     pathsForSession(sessionId) {
       const user = userOf(sessionId)
       if (user === undefined) return undefined
-      const userRoot = userRootFor(deps.tenantDeps.tenantRoot, user.account)
+      const userRoot = userRootFor(deps.tenantDeps.tenantRoot, user.account, { guard: true })
       return { userRoot, pluginsRoot: join(userRoot, 'plugins') }
     },
 
@@ -83,7 +83,7 @@ export function createTenantArtifacts(deps: {
       if (user === undefined) {
         return { ok: false, error: '未能解析当前会话的登录账号(个人插件安装仅对登录用户开放)' }
       }
-      if (!existsSync(join(userRootFor(deps.tenantDeps.tenantRoot, user.account), 'plugins', opts.dirName))) {
+      if (!existsSync(join(userRootFor(deps.tenantDeps.tenantRoot, user.account, { guard: true }), 'plugins', opts.dirName))) {
         return { ok: false, error: `插件目录不存在:${opts.dirName}(先复制到你的 plugins 目录)` }
       }
       const outcome = await installPersonalPlugin(

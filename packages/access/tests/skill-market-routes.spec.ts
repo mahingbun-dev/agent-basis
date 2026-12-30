@@ -2,7 +2,7 @@
  * 技能市场端点:登录门、普通用户不可维护来源、shared 安装仅 admin、
  * 安装落到 SkillStore(origin=market)并失效 provider、审计不含正文。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -45,6 +45,7 @@ describe('技能市场 RPC', () => {
     users = new UserStore(join(dir, 'users.db'))
     session = new SessionService(Buffer.from('skill-market-route-secret-000000'))
     skills = new SkillStore({ tenantRoot: join(dir, 'tenant'), accessDir: join(dir, 'access') })
+    for (const account of ['alice', 'bob', 'admin']) mkdirSync(join(dir, 'tenant', account), { recursive: true, mode: 0o700 })
     const alice = users.createUserWithSuffix({ account: 'alice', password: 'password8' })
     const admin = users.createUserWithSuffix({ account: 'admin', password: 'password8', role: 'admin' })
     const cookie = (userId: number): string => `eterna_session=${session.issue({

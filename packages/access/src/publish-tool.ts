@@ -56,7 +56,7 @@ export function defineSubmitPluginToMarketTool(deps: { readonly tenantDeps: Tena
       if (request.version !== undefined && typeof request.version !== 'string') return '拒绝:version 必须是字符串(x.y.z)'
       // exactOptionalPropertyTypes:可选键只在有值时进对象(条件展开)。
       const outcome = await publishPersonalPlugin(defaultMarketPublishDeps(), marketPublishEnvFromProcess(), {
-        userRoot: userRootFor(deps.tenantDeps.tenantRoot, user.account),
+        userRoot: userRootFor(deps.tenantDeps.tenantRoot, user.account, { guard: true }),
         pluginDirName: plugin,
         author: user.account,
         push: request.push === undefined ? true : request.push === true,

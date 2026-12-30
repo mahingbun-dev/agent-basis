@@ -29,7 +29,8 @@
     "@eterna/memory": "workspace:*",
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
-    "yaml": "catalog:"
+    "yaml": "catalog:",
+    "@eterna/access": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",

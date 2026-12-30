@@ -3,7 +3,8 @@
 #
 # 职责：
 #   - 默认根 ETERNA_DATA_ROOT="${ETERNA_DATA_ROOT:-$HOME/eterna-data}"（必须绝对路径）；
-#   - install -d -m 0700 根 + 实例子目录；幂等（重复执行不改已有内容、只收紧权限）；
+#   - 幂等创建根 + 实例目录；实例根与 workspaces 仅授予穿越权 0711（B-1：非降级模式下
+#     租户子进程需穿越 /data 与 /data/workspaces 到达账号根），其余管理面目录一律 0700；
 #   - 打印最终树供人工核对；
 #   - 不写任何密钥内容；不把根目录纳入 git。
 #
@@ -15,7 +16,8 @@
 # 环境变量：
 #   ETERNA_DATA_ROOT  宿主数据区根（缺省 $HOME/eterna-data）
 #
-# 设计与边界（48 §3.1/§9）：根 0700；实例目录互不共享（一个运行中实例一个根）；
+# 设计与边界（48 §3.1/§9）：宿主根 0700；实例目录（挂载为容器 /data）0711（仅穿越，
+# 不可列目录）；workspaces 0711；其余实例子目录 0700；实例目录互不共享；
 # backups/、exports/ 在根下但不挂进容器；宿主上由运行 Docker 的用户执行。
 set -euo pipefail
 
@@ -55,7 +57,8 @@ for inst in "${INSTANCES[@]}"; do
   esac
 done
 
-# 根与实例目录一律 0700（umask 兜底新文件；chmod 保证既有目录也被收紧）
+# 数据根 0700；实例根（容器内 /data）与 workspaces 0711（仅穿越，供租户 uid 进入）；
+# 其余管理面子目录 0700（umask 兜底新文件；chmod 保证既有目录也被统一）
 umask 077
 mkdir -p "$ROOT"
 chmod 700 "$ROOT"
@@ -67,15 +70,23 @@ done
 
 # 实例子目录（48 §3.1 树）：rc.5 新增 agents/cache；office-kit 由 office 工具写。
 # 预建可避免 Docker 以 root 在宿主侧新建目录（Linux binder 属主与模式不可控）。
-SUBDIRS=".eterna access agents attachments cache logs market memory-distill office-kit profiles sessions storages workspaces eterna-prompt-studio knowledge-admin knowledge.wiki"
+SUBDIRS=".eterna access agents attachments cache logs market memory-distill office-kit plugins-promoted profiles sessions storages workspaces eterna-prompt-studio knowledge-admin knowledge.wiki"
 
 for inst in "${INSTANCES[@]}"; do
   dir="$ROOT/$inst"
   mkdir -p "$dir"
-  chmod 700 "$dir"
+  # B-1/m-11：实例根 = 容器内 /data，非降级模式下必须可被租户 uid 穿越（0711 仅 x，
+  # 不放宽读/列目录）。旧版脚本曾设为 0700；新版 entrypoint 在自检前也会把 DSH_HOME /
+  # TENANT_ROOT 纠正为 0711，因此 0700 不会直接导致降级，但仍应由本脚本统一纠正。
+  chmod 711 "$dir"
   for sub in $SUBDIRS; do
     mkdir -p "$dir/$sub"
-    chmod 700 "$dir/$sub"
+    if [ "$sub" = "workspaces" ]; then
+      # 租户账号根在 /data/workspaces/<account>，父目录只需穿越权 0711
+      chmod 711 "$dir/$sub"
+    else
+      chmod 700 "$dir/$sub"
+    fi
   done
 done
 
@@ -84,7 +95,7 @@ printf '[init-data-dirs] 数据根: %s (0700)\n' "$ROOT"
 printf '  %s\n' "$ROOT/backups" "$ROOT/exports"
 for inst in "${INSTANCES[@]}"; do
   dir="$ROOT/$inst"
-  printf '  %s/(0700)\n' "$dir"
+  printf '  %s/(0711: 仅穿越)\n' "$dir"
   find "$dir" -mindepth 1 -maxdepth 1 -type d -print | LC_ALL=C sort | sed 's|^|    |'
 done
 printf '[init-data-dirs] OK —— 下一步: 设 .env 的 ETERNA_DATA_ROOT=%s 后 docker compose up -d\n' "$ROOT"
