@@ -14,6 +14,7 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
+import { ACCOUNT_PATTERN } from './password.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
 import {
@@ -141,9 +142,35 @@ function userRoot(ctx: GuardContext): string {
   return userRootFor(ctx.deps.tenantRoot, ctx.account)
 }
 
-/** 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。 */
+/** 账号工作区根被拒(账号不合规范或解析路径越出 tenantRoot)。调用方按 fail-closed 处理。 */
+export class WorkspaceRootError extends Error {
+  readonly account: string
+  constructor(account: string, reason: string) {
+    super(`账号工作区根不可用(${reason})`)
+    this.name = 'WorkspaceRootError'
+    this.account = account
+  }
+}
+
+/**
+ * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
+ *
+ * 双重护栏(A3 安全修复):账号必须是规范白名单形态(ACCOUNT_PATTERN,为 tasks REALM_NAME 的严格子集),
+ * 且 resolve 结果必须经 withinRoot 钳制在 tenantRoot 内。存量库中不合规账号
+ * (如 `..`、`_x`、`.x`、`-x`)在此 fail-closed:先记日志再抛错,绝不 mkdir 或返回
+ * 越界路径;登录查找本身不校验(verifyLogin 仍按原账号匹配),不影响其他账号。
+ */
 export function userRootFor(tenantRoot: string, account: string): string {
-  const root = resolve(tenantRoot, account)
+  const base = resolve(tenantRoot)
+  if (!ACCOUNT_PATTERN.test(account)) {
+    console.error(`[eterna-access] 拒绝非法账号工作区根: account=${JSON.stringify(account)} tenantRoot=${JSON.stringify(base)}`)
+    throw new WorkspaceRootError(account, '账号不符合规范白名单')
+  }
+  const root = resolve(base, account)
+  if (root === base || !withinRoot(root, base)) {
+    console.error(`[eterna-access] 拒绝越界账号工作区根: account=${JSON.stringify(account)} tenantRoot=${JSON.stringify(base)} resolved=${JSON.stringify(root)}`)
+    throw new WorkspaceRootError(account, '解析路径越出账号根')
+  }
   mkdirSync(root, { recursive: true })
   return root
 }

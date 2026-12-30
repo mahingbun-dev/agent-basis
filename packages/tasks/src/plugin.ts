@@ -92,6 +92,12 @@ export const TASKS_SERVICE_ID = 'tasks'
 /** bundle 装载行 id(cordis.patch.yml 的 eterna-tasks 行;随 A25 预设一并登记)。 */
 export const TASKS_PLUGIN_NAME = 'eterna-tasks'
 /**
+ * 未装配健康面服务 id:无固定 realm 且 eternaAccounts 尚未/永不就绪时,tasks 内核
+ * 按 fail-closed 不装配(无 ctx.tasks);该服务暴露未装配状态与原因,避免静默缺席。
+ * 装配成功后自动撤销。
+ */
+export const TASKS_HEALTH_SERVICE_ID = 'tasksHealth'
+/**
  * 旧版缺省 realm 常量(仅兼容引用保留;隔离② 起 createTasks 不再用它兜底——
  * 缺 realm 上下文一律 fail-closed 抛错,不落 `<tenantRoot>/default`,83 号 §7)。
  */
@@ -729,11 +735,22 @@ export interface TasksRuntime extends TasksWorld {
   readonly scheduleSource: ScheduleSource
 }
 
+/** 未装配健康面(tasks 内核因缺少固定 realm/账号目录而未装配时的可观测状态)。 */
+export interface TasksUnassembledHealth {
+  readonly id: typeof TASKS_HEALTH_SERVICE_ID
+  readonly assembled: false
+  readonly state: 'error'
+  readonly detail: string
+  health(): { readonly state: 'error'; readonly detail: string; readonly at: string }
+}
+
 /** ctx.tasks 服务属性(governance-plugin 的 declare module 增广同款;provide('tasks') → ctx.tasks)。 */
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** tasks 服务(注册表 + TASKS_SERVICE_ID 唯一 ID;defineTasksPlugin 装配)。 */
     tasks?: TasksWorld
+    /** 未装配健康面(仅无固定 realm 且账号目录未就绪/不可用时存在;装配后撤销)。 */
+    tasksHealth?: TasksUnassembledHealth
   }
 }
 
@@ -934,6 +951,7 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     create: (dir, realmName) => new Store(realmName, { workspaceDir: dir, report: (error): void => { self.set({ state: 'error', detail: `afterCommit 回调失败:${String(error)}`, at: nowIso() }) } }),
     ...(maxRealms === undefined ? {} : { maxRealms }),
     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+    now: nowMs,
   })
   const store = router.forRealm(realm)
   if (store === undefined) {
@@ -1421,6 +1439,26 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
       // 解析成功即整栈装配;stopped 防关停竞态;显式 config.sessionHost 无需等待。
       let stopped = false
       let disposeTasks: (() => void) | undefined
+      let disposeHealth: (() => void) | undefined
+      /** 暴露未装配健康项(覆盖旧值);装配成功或插件关停时撤销。 */
+      const provideUnassembledHealth = (detail: string): void => {
+        disposeHealth?.()
+        const service: TasksUnassembledHealth = {
+          id: TASKS_HEALTH_SERVICE_ID,
+          assembled: false,
+          state: 'error',
+          detail,
+          health: () => ({ state: 'error', detail, at: new Date().toISOString() }),
+        }
+        const dispose = ctx.provide(TASKS_HEALTH_SERVICE_ID, service)
+        disposeHealth = () => {
+          dispose()
+        }
+      }
+      const clearUnassembledHealth = (): void => {
+        disposeHealth?.()
+        disposeHealth = undefined
+      }
       /**
        * ★隔离②(83 号 §7.3):固定 realm 解析——环境变量 ETERNA_TASKS_REALM > 行配置 realm >
        * 包配置 realm。有值 = 单租户兼容固定 realm;空 = 按 access 账号 realm 路由。
@@ -1509,9 +1547,12 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
           ? { ...(fromDirectory ?? {}), ...explicit }
           : fromDirectory
         if (multiAccount === undefined) {
-          console.error('[tasks] 多账号装配缺少账号接线(directory/accounts 均不可得),fail-closed 不装配')
+          const detail = '任务内核未装配:多账号装配缺少账号接线(directory/accounts 均不可得),fail-closed 不落默认库'
+          console.error(`[tasks] ${detail}`)
+          provideUnassembledHealth(detail)
           return
         }
+        clearUnassembledHealth()
         const multiConfig: MultiAccountTasksConfig = { ...base, multiAccount }
         const multi = defineMultiAccountTasksPlugin(multiConfig)
         disposeTasks = multi.apply(ctx, undefined)
@@ -1540,6 +1581,9 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
             readonly inject?: (deps: readonly string[], callback: (inner: Context) => void) => unknown
           }).inject
           if (typeof inject === 'function') {
+            const waiting = '任务内核尚未装配:等待 eternaAccounts 账号目录服务就绪(无固定 realm,fail-closed 不落默认库)'
+            console.warn(`[tasks] ${waiting}`)
+            provideUnassembledHealth(waiting)
             loggerFor(ctx)?.info?.('[tasks] 未配置固定 realm,等待 eternaAccounts 账号目录服务就绪后按账号 realm 装配')
             inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
               if (stopped || disposeTasks !== undefined) return
@@ -1549,10 +1593,13 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
             })
             return
           }
-          // 无固定 realm 又无账号目录:fail-closed 不装配,不落默认库。
-          console.error('[tasks] 固定 realm 缺席且 eternaAccounts 账号目录服务不可用:任务内核不装配(fail-closed,不落默认库)')
+          // 无固定 realm 又无账号目录:fail-closed 不装配,不落默认库;未装配状态经 tasksHealth 暴露。
+          const missing = '任务内核未装配:固定 realm 缺席且 eternaAccounts 账号目录服务不可用(fail-closed,不落默认库)'
+          console.error(`[tasks] ${missing}`)
+          provideUnassembledHealth(missing)
           return
         }
+        clearUnassembledHealth()
         bootSingle()
       }
       const bootSingle = (): void => {
@@ -1725,7 +1772,11 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         }
       }
       bootTasks()
-      return (): void => { stopped = true; disposeTasks?.() }
+      return (): void => {
+        stopped = true
+        disposeTasks?.()
+        clearUnassembledHealth()
+      }
     },
   }
 }

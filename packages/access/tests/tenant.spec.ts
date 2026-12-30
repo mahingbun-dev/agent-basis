@@ -2,14 +2,16 @@
  * 租户守卫门禁:归属判定/路径钳制/直调转交/记账与迁移。
  * 真实 store+session,服务用记录器替身(reflect 反射面同构)。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import type { AccessAuditEvent } from '../src/audit.ts'
-import { ensureFirstSession, registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
+import {
+  ensureFirstSession, registerTenantGuards, userRootFor, WorkspaceRootError, type TenantFetchRegistry,
+} from '../src/tenant.ts'
 
 interface RecordedCall {
   readonly service: string
@@ -734,5 +736,48 @@ describe('tenant 守卫', () => {
     const bad = await call('/api/imagegen/updateConfig', 'alice', {})
     expect(bad.result?.result).toMatchObject({ ok: false, error: { code: 'gateway/internal' } })
     expect(calls.filter(item => item.service === 'eternaImageGen')).toHaveLength(before)
+  })
+})
+
+describe('userRootFor 账号工作区根钳制(A3)', () => {
+  it('规范账号在本账号目录创建并返回;非规范/越界账号 fail-closed 且不建目录', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-root-clamp-'))
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const tenantRoot = join(dir, 'workspaces')
+      mkdirSync(tenantRoot, { recursive: true })
+      expect(userRootFor(tenantRoot, 'Mr.Ma')).toBe(join(tenantRoot, 'Mr.Ma'))
+      expect(existsSync(join(tenantRoot, 'Mr.Ma'))).toBe(true)
+      expect(userRootFor(tenantRoot, 'a.b-c_1')).toBe(join(tenantRoot, 'a.b-c_1'))
+      for (const bad of ['..', '_x', '.x', '-x', '../escape', 'a/../../escape']) {
+        expect(() => userRootFor(tenantRoot, bad)).toThrow(WorkspaceRootError)
+      }
+      expect(existsSync(join(dir, 'escape'))).toBe(false)
+      expect(existsSync(join(tenantRoot, '_x'))).toBe(false)
+      expect(errorSpy).toHaveBeenCalled()
+      const logs = errorSpy.mock.calls.flat().join('\n')
+      expect(logs).toContain('拒绝')
+      expect(logs).toContain('非法账号工作区根')
+    } finally {
+      errorSpy.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('符号链接指向 tenantRoot 外 → withinRoot 钳制拒绝', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-root-symlink-'))
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const tenantRoot = join(dir, 'workspaces')
+      const outside = join(dir, 'outside')
+      mkdirSync(tenantRoot, { recursive: true })
+      mkdirSync(outside, { recursive: true })
+      symlinkSync(outside, join(tenantRoot, 'linkuser'))
+      expect(() => userRootFor(tenantRoot, 'linkuser')).toThrow(WorkspaceRootError)
+      expect(errorSpy.mock.calls.flat().join('\n')).toContain('越界')
+    } finally {
+      errorSpy.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

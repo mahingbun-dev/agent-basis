@@ -31,7 +31,8 @@ import type { Context } from '@deepseek-ai/cordis'
 // 下方 companion 身份注入钩子的监听签名依赖该声明文件进入本包 tsc 程序。
 import type {} from '@deepseek-ai/dsh-tools'
 import {
-  ADVISER_ROUTE_PREFIX, READER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
+  ADVISER_ROUTE_PREFIX, READER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, TASKS_SETTINGS_ROUTE_PREFIX,
+  handleAccessRequest, handleAdviserRequest, handleTasksSettingsRequest,
   handleReaderRequest, handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
   type AccessDeps, type AdviserFace, type ReaderFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
@@ -243,7 +244,9 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
                     ? await handleModelPolicyRequest(deps, request)
                     : pathname.startsWith(WORKSPACE_FILES_ROUTE_PREFIX)
                       ? await handleWorkspaceFilesRequest(deps, request)
-                      : handleAccessRequest(deps, request)
+                      : pathname.startsWith(TASKS_SETTINGS_ROUTE_PREFIX)
+                        ? await handleTasksSettingsRequest(deps, request)
+                        : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
@@ -497,13 +500,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         },
         // tasks 设置面(2026-11-19 任务设置分区):反射键 'tasks' 现读(ctx.provide('tasks', runtime)
         // 的服务;ephemeral/装配竞态下缺席 → 端点 503)。三键齐备才算就绪(结构校验 fail-closed,
-        // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。
+        // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。可选 ensure
+        // 若存在必须是函数(冷账号异步装配入口;单账号面可缺席)。
         tasksSettings: (): TasksSettingsFace | undefined => {
           const raw = ctx.reflect.get('tasks', false) as { settingsFace?: unknown } | undefined
           const face = raw?.settingsFace
           if (typeof face !== 'object' || face === null) return undefined
           const candidate = face as Record<string, unknown>
-          return typeof candidate.read === 'function' && typeof candidate.roles === 'function' && typeof candidate.save === 'function'
+          const ensureOk = candidate.ensure === undefined || typeof candidate.ensure === 'function'
+          return typeof candidate.read === 'function' && typeof candidate.roles === 'function'
+            && typeof candidate.save === 'function' && ensureOk
             ? face as unknown as TasksSettingsFace
             : undefined
         },

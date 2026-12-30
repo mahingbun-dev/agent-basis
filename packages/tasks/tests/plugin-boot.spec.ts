@@ -260,7 +260,7 @@ it('缺省 SourceScope 真实现(三断点③):webchat 主会话 listened,余一
   runtime.dispose()
 })
 
-it('eternaAccounts 在场但未配置 multiAccount 端口:保持已装配的单账号形态,不建 default 伪账号目录', async () => {
+it('行配置固定 realm 优先于 eternaAccounts 账号目录:仍按单账号形态装配,不建 default 伪账号目录', async () => {
   openRealm('Mr.Ma')
   const ctx = new Context()
   ctx.reflect.provide('eternaAccounts', {
@@ -270,7 +270,7 @@ it('eternaAccounts 在场但未配置 multiAccount 端口:保持已装配的单�
   const plugin = defineTasksPlugin({ tenantRoot: root, passIntervalMs: 3_600_000 })
   const dispose = plugin.apply(ctx, { realm: 'Mr.Ma' })
   try {
-    // 等子 fiber 回调跑完(服务在场会触发 armMultiAccountSwitch 回调)
+    // 目录服务在场也不切多账号:固定 realm(行配置/设 ETERNA_TASKS_REALM)保持单账号兼容
     await new Promise(resolve => setTimeout(resolve, 20))
     const tasks = ctx.tasks as TasksWorld
     expect(tasks.realm).toBe('Mr.Ma')
@@ -279,6 +279,32 @@ it('eternaAccounts 在场但未配置 multiAccount 端口:保持已装配的单�
   } finally {
     dispose()
   }
+})
+
+it('无固定 realm 且 eternaAccounts 一直不就绪:不装配、告警可观测(tasksHealth 暴露未装配态),不落默认库', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const ctx = new Context()
+  const plugin = defineTasksPlugin({ tenantRoot: root, passIntervalMs: 3_600_000 })
+  // 真实 Context(自带 inject):eternaAccounts 从未 provide → 回调不触发,停留等待态
+  const dispose = plugin.apply(ctx)
+  try {
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(ctx.tasks).toBeUndefined()
+    expect(warn.mock.calls.some(args => String(args[0]).includes('[tasks] 任务内核尚未装配:等待 eternaAccounts 账号目录服务就绪'))).toBe(true)
+    const health = ctx.tasksHealth
+    expect(health).toBeDefined()
+    expect(health!.assembled).toBe(false)
+    expect(health!.state).toBe('error')
+    expect(health!.detail).toContain('等待 eternaAccounts')
+    expect(health!.health().state).toBe('error')
+    expect(existsSync(join(root, 'default', '.eterna', 'tasks.sqlite3'))).toBe(false)
+  } finally {
+    dispose()
+  }
+  // 关停后未装配健康项撤除,不残留错误态
+  expect(ctx.tasksHealth).toBeUndefined()
+  expect(error).not.toHaveBeenCalled()
 })
 
 it('插件形态:apply(ctx) 以 TASKS_SERVICE_ID provide ctx.tasks 服务,disposer 先撤服务再逆序关停', () => {

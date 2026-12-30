@@ -174,6 +174,9 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
     expect(resolveFixedRealm('cfg', 'row', undefined)).toBe('row')
     expect(resolveFixedRealm('cfg', undefined, '')).toBe('cfg')
     expect(resolveFixedRealm(undefined, undefined, '  ')).toBeUndefined()
+    // 空字符串 = 未设置(compose 缺省透传),回退到多账号而非固定空 realm
+    expect(resolveFixedRealm(undefined, undefined, '')).toBeUndefined()
+    expect(resolveFixedRealm(undefined, 'row', '')).toBe('row')
     expect(() => resolveFixedRealm(undefined, undefined, '../x')).toThrow(/realm 配置非法|非法租户 realm/)
     expect(() => resolveFixedRealm('bad/name', undefined, undefined)).toThrow(/realm 配置非法|非法租户 realm/)
   })
@@ -198,6 +201,38 @@ describe('隔离② 单租户固定 realm 兼容与优先级', () => {
       expect(existsSync(join(root, 'alice', '.eterna', 'tasks.sqlite3'))).toBe(true)
       expect(existsSync(join(root, 'bob', '.eterna', 'tasks.sqlite3'))).toBe(false)
       expect(existsSync(join(root, 'default'))).toBe(false)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('ETERNA_TASKS_REALM 为空字符串(=compose 缺省透传):按未设置处理,走多账号路由而非固定空 realm', async () => {
+    const root = makeRoot()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    process.env[TASKS_REALM_ENV] = ''
+    const accounts = openAccounts(root, ['alice', 'bob'])
+    const ctx = new Context()
+    ctx.reflect.provide(ACCOUNTS_SERVICE_ID, {
+      list: () => accounts,
+      ofSession: (sessionId: string) => accounts.find(account => masterSessionId(account.realm) === sessionId),
+    })
+    const dispose = defineTasksPlugin({ tenantRoot: root, passIntervalMs: 3_600_000 }).apply(ctx)
+    try {
+      const world = ctx.tasks as unknown as {
+        realm: string
+        realms(): readonly string[]
+        hub: { get(realm: string): unknown }
+      }
+      expect(world.realm).toBe('*')
+      expect([...world.realms()].sort()).toEqual(['alice', 'bob'])
+      // 初始预热是后台异步(不阻塞插件 apply),等两账号各自装配落盘
+      await vi.waitFor(() => {
+        expect(world.hub.get('alice')).toBeDefined()
+        expect(world.hub.get('bob')).toBeDefined()
+      })
+      expect(existsSync(join(root, 'default'))).toBe(false)
+      expect(existsSync(join(root, 'alice', '.eterna', 'tasks.sqlite3'))).toBe(true)
+      expect(existsSync(join(root, 'bob', '.eterna', 'tasks.sqlite3'))).toBe(true)
     } finally {
       dispose()
     }
@@ -232,6 +267,29 @@ describe('隔离② 无 realm 配置 + 两账号两 realm:数据分目录互不�
       ofSession: (sessionId: string) => accounts.find(account => masterSessionId(account.realm) === sessionId),
     }
     const ctx = new Context()
+    // 提供宿主 session 服务面(结构同生产),让 masterId 由约定派生 orchestrator-<realm>
+    // 可被严格断言(裸 ctx 无 sessionHost 时 masterId 设计上为 undefined fail-closed)。
+    const hostAgents = new Map<string, { id: string; session: { id: string }; cwd: string | undefined }>()
+    ctx.reflect.provide('sessionController', {
+      resolveAgent: async (sessionId: string) => {
+        const agent = hostAgents.get(sessionId)
+        return agent !== undefined ? { agent } : { error: { code: 'session/not-found' } }
+      },
+      create: async (request: { sessionId?: string; workspaceId?: string; cwd?: string }) => {
+        if (request.sessionId === undefined) return { sessionId: 'first-session' }
+        const id = request.sessionId
+        if (!hostAgents.has(id)) hostAgents.set(id, { id, session: { id }, cwd: request.cwd })
+        return { sessionId: id }
+      },
+      rename: async () => ({}),
+    })
+    ctx.reflect.provide('workspaceRegistry', { create: async (path: string) => ({ id: `ws-${path}`, path }) })
+    ctx.reflect.provide('permissionPresets', { set: () => {} })
+    ctx.reflect.provide('sessionPersistence', {
+      flush: async () => {},
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+    })
+    ctx.reflect.provide('agents', { get: (id: string) => hostAgents.get(id) })
     ctx.reflect.provide(ACCOUNTS_SERVICE_ID, directory)
     const plugin = defineTasksPlugin({ tenantRoot: root, passIntervalMs: 3_600_000 })
     const dispose = plugin.apply(ctx)
@@ -266,7 +324,7 @@ describe('隔离② 无 realm 配置 + 两账号两 realm:数据分目录互不�
       expect(world.settingsFace.read('alice').paused).toBe(true)
       expect(world.settingsFace.read('bob').realm).toBe('bob')
       expect(world.settingsFace.read('bob').paused).toBe(false)
-      expect(world.settingsFace.roles('alice').masterId ?? masterSessionId('alice')).toBe(masterSessionId('alice'))
+      expect(world.settingsFace.roles('alice').masterId).toBe(masterSessionId('alice'))
 
       // 设置面缺 realm / 未知 realm fail-closed,不回落任意账号
       expect(() => world.settingsFace.read()).toThrow(/必须显式提供账号 realm/)

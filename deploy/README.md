@@ -210,6 +210,31 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 把旧 patch 的 `mcp-manager.config.servers` 合并进新渲染（H9），失败只告警不阻塞启动，留痕在
 `profiles/<name>/.upgrade-*-backup.json`（0600）。
 
+### 7.1 隔离②：任务 realm 路由（多账号默认 / 单租户回退）
+
+`packages/tasks` 的 `eterna-tasks.config.realm` 已从模板移除。默认（`.env` 中
+`ETERNA_TASKS_REALM=` 留空）为**多账号路由**：每个登录账号经 `eternaAccounts` 账号目录
+映射到独立 realm，任务库落在各自账号目录下（`<tenantRoot>/<账号>/.eterna/tasks.sqlite3`），
+互不可见；新账号首登开通后由归属桥自动登记并按需预热（设置/角色接口遇冷账号亦会异步按需装配）。`docker-compose.yml` 与
+`docker-compose.super.yml` 均已透传 `ETERNA_TASKS_REALM`（及可选
+`ETERNA_TASKS_MAX_REALMS`），空字符串视同未设置（多账号路由）。
+
+**单租户兼容回退**（仅单账号部署；设计 84 §8.1「隔离② 回退」）：
+
+1. 在 `.env` 设 `ETERNA_TASKS_REALM=<主账号>`（如 `Mr.Ma`），确认账号名合法；
+2. `bash deploy/pre-restart-check.sh`（活动会话会中断）并 `bash deploy/backup-data.sh`；
+3. `docker compose up -d` 重启容器，`bash deploy/verify.sh`；
+4. 验证已登录账号任务设置/会话角色 200 且只落一个 realm 库。
+
+> ⚠️ 固定 realm 是临时单租户回退：**多账号部署下会串号**（所有账号共用同一任务库），
+> 恢复多账号路由时把 `ETERNA_TASKS_REALM=` 清空并重启；不要在已生成多账号独立库后又
+> 改回固定 realm 长期运行。
+
+`ETERNA_TASKS_MAX_REALMS`（可选正整数，缺省 8）：账号 runtime 池上限；超出按 LRU
+（`lastUsedAt`）回收非活动账号，超过 `idleMs`（缺省 600000ms）闲置且非活动（有未决
+ticket/运行中执行器/活动 effect 则跳过）的 runtime 惰性回收；被回收账号下次访问/预热
+时自动重建。
+
 ## 8. 故障排查
 
 | 症状 | 排查 |

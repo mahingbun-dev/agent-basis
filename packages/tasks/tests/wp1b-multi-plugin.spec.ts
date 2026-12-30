@@ -11,9 +11,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defineMultiAccountTasksPlugin } from '../src/multi-plugin.ts'
+import { defineMultiAccountTasksPlugin, type TasksHubWorld } from '../src/multi-plugin.ts'
 import type { AccountContext } from '../src/session/account.ts'
 import { masterSessionId } from '../src/session/sessions.ts'
+import { humanTrigger } from './fixtures/host.ts'
 
 /** 临时租户根:每账号工作区目录必须先存在(fail-closed 不开库)。 */
 function tenantRootOf(realms: readonly string[]): { root: string; accounts: AccountContext[]; cleanup: () => void } {
@@ -155,8 +156,9 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
     } finally { cleanup() }
   })
 
-  it('某账号工作区缺失:预热失败逐账号隔离,其他账号照常就绪', async () => {
+  it('某账号工作区缺失:预热失败逐账号隔离、日志/health 暴露账号与原因,修复后可重建恢复', async () => {
     const { accounts, cleanup } = tenantRootOf(['alice'])
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       // bob 的工作区不存在 → 该账号装配失败(createTasks 的 dirOf 解析不到目录即抛)。
       const broken: AccountContext = { realm: 'bob', ownerId: 9, workspaceRoot: join(accounts[0]!.workspaceRoot, 'missing') }
@@ -166,14 +168,140 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
         multiAccount: { accounts: () => [accounts[0]!, broken], directory: { accountOfSession: () => undefined } },
       })
       const dispose = plugin.apply(ctx)
-      const service = provided.find(entry => entry.id === 'tasks')?.value as {
-        warm: { warmed: readonly string[]; failed: readonly { realm: string }[] }
-        health(): { state: string; accounts: Record<string, unknown> }
-      }
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
       await vi.waitFor(() => { expect(service.warm.failed.map(entry => entry.realm)).toEqual(['bob']) })
       expect(service.warm.warmed).toEqual(['alice'])
-      expect(Object.keys(service.health().accounts)).toEqual(['tasks:alice'])
+      const health = service.health()
+      expect(health.state).toBe('error')
+      expect(Object.keys(health.accounts).sort()).toEqual(['tasks:alice', 'tasks:bob'])
+      expect(health.accounts['tasks:bob']).toMatchObject({ state: 'error' })
+      expect(String((health.accounts['tasks:bob'] as { detail?: unknown }).detail)).toContain('预热失败')
+      expect(String((health.accounts['tasks:bob'] as { detail?: unknown }).detail)).toContain('bob')
+      // 失败日志带账号 + 原因,不静默吞掉。
+      expect(errors.mock.calls.some(args =>
+        String(args[0]).includes('账号 bob') && String(args[0]).includes('预热失败'))).toBe(true)
+      // 修复工作区后按需预热成功:health 错误项清除。
+      mkdirSync(broken.workspaceRoot, { recursive: true })
+      const rebuilt = await service.warmAccount('bob')
+      expect(rebuilt.realm).toBe('bob')
+      expect(service.health().state).toBe('ready')
+      expect(service.health().accounts['tasks:bob']).toMatchObject({ state: 'ready' })
+      dispose()
+    } finally {
+      errors.mockRestore()
+      cleanup()
+    }
+  })
+})
+
+describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅一次 / 池配置', () => {
+  it('ensure 装配冷账号(启动后新开通),非法/未知 realm fail-closed', async () => {
+    const { accounts, cleanup } = tenantRootOf(['alice'])
+    try {
+      const list: AccountContext[] = [accounts[0]!]
+      const { ctx, provided } = fakeContext()
+      const plugin = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        multiAccount: { accounts: () => list, directory: { accountOfSession: () => undefined } },
+      })
+      const dispose = plugin.apply(ctx)
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['alice']) })
+      // 新账号在启动预热之后出现:runtime 仍冷,ensure 现场装配。
+      const bob: AccountContext = { realm: 'bob', ownerId: 2, workspaceRoot: join(accounts[0]!.workspaceRoot, '..', 'bob') }
+      mkdirSync(bob.workspaceRoot, { recursive: true })
+      list.push(bob)
+      expect(service.hub.get('bob')).toBeUndefined()
+      await service.settingsFace.ensure?.('bob')
+      expect(service.hub.get('bob')).toBeDefined()
+      expect(service.settingsFace.read('bob').realm).toBe('bob')
+      // 已装载的 quickly no-op
+      await service.settingsFace.ensure?.('bob')
+      // 未知/非法 realm 仍 fail-closed
+      await expect(service.settingsFace.ensure?.('charisse')).rejects.toThrow(/未登记或不存在|未登记/)
+      for (const bad of ['../x', '..', '_x', '.x', '-x', 'a/b', ' alice ']) {
+        await expect(service.settingsFace.ensure?.(bad), `ensure(${JSON.stringify(bad)})`).rejects.toThrow(/非法|未登记/)
+        await expect(service.warmAccount(bad), `warmAccount(${JSON.stringify(bad)})`).rejects.toThrow(/非法|未登记/)
+      }
+      await expect(service.settingsFace.ensure?.()).rejects.toThrow(/必须显式提供/)
       dispose()
     } finally { cleanup() }
+  })
+
+  it('重复 forSession 不重复订阅:每个账号只订阅一次、事件只转发一次;unsubscribe 后退订', async () => {
+    const { accounts, cleanup } = tenantRootOf(['alice'])
+    try {
+      const { ctx, provided } = fakeContext()
+      const plugin = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        scope: { scope: () => ({ listened: true, observed: true, row: 'main' as const }) },
+        multiAccount: {
+          accounts: () => accounts,
+          directory: {
+            accountOfSession: sessionId => accounts.find(entry => sessionId === masterSessionId(entry.realm)),
+          },
+        },
+      })
+      const dispose = plugin.apply(ctx)
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await service.warmAccount('alice')
+      const runtime = service.hub.get('alice')!
+      const events: Array<{ type: string; realm: string }> = []
+      const unsubscribe = service.subscribe((event) => { events.push({ type: event.type, realm: event.realm }) })
+      // 多次 forSession 共享同一 runtime,不得重复挂订阅监听。
+      for (let i = 0; i < 5; i += 1) {
+        const route = await service.hub.forSession(masterSessionId('alice'))
+        expect(route.ok).toBe(true)
+      }
+      expect(runtime.engine.receive(humanTrigger('1', 'hello'))).toBe('stored')
+      expect(events.filter(event => event.type === 'trigger.received')).toEqual([{ type: 'trigger.received', realm: 'alice' }])
+      unsubscribe()
+      runtime.engine.receive(humanTrigger('2', 'hello again'))
+      expect(events.filter(event => event.type === 'trigger.received')).toHaveLength(1)
+      dispose()
+    } finally { cleanup() }
+  })
+
+  it('maxRealms/idleMs/now 与 ETERNA_TASKS_MAX_REALMS 在 hub 侧生效', async () => {
+    const { accounts, cleanup } = tenantRootOf(['a', 'b', 'c'])
+    try {
+      let now = 100
+      const { ctx, provided } = fakeContext()
+      const plugin = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        maxRealms: 2,
+        idleMs: 50,
+        now: () => now,
+        multiAccount: { accounts: () => accounts, directory: { accountOfSession: () => undefined } },
+      })
+      const dispose = plugin.apply(ctx)
+      const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['a', 'b', 'c']) })
+      // 预热 c 后超过上限,最久未使用的 a 被逐出;b/c 保留。
+      expect([...service.hub.view().realms].sort()).toEqual(['b', 'c'])
+      // 闲置回收:推进时钟超过 idleMs 后访问 c 触发回收 b。
+      now = 1_000
+      await service.warmAccount('c')
+      await service.settingsFace.ensure?.('c')
+      expect(service.hub.get('b')).toBeUndefined()
+      dispose()
+
+      // env 优先于 options:ETERNA_TASKS_MAX_REALMS=1 时池上限为 1。
+      process.env.ETERNA_TASKS_MAX_REALMS = '1'
+      const second = fakeContext()
+      const plugin2 = defineMultiAccountTasksPlugin({
+        realm: 'ignored',
+        maxRealms: 3,
+        multiAccount: { accounts: () => accounts, directory: { accountOfSession: () => undefined } },
+      })
+      const dispose2 = plugin2.apply(second.ctx)
+      const service2 = second.provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
+      await vi.waitFor(() => { expect(service2.warm.warmed).toEqual(['a', 'b', 'c']) })
+      expect(service2.hub.view().realms).toEqual(['c'])
+      dispose2()
+    } finally {
+      Reflect.deleteProperty(process.env, 'ETERNA_TASKS_MAX_REALMS')
+      cleanup()
+    }
   })
 })

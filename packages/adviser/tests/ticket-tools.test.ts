@@ -17,8 +17,8 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
-import { ADVISER_TICKETS_TOOL_NAME, readTasksSnapshot, registerTicketTool } from '../src/ticket-tools.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { ADVISER_TICKETS_TOOL_NAME, readTasksSnapshot, registerTicketTool, ticketToolHealth } from '../src/ticket-tools.ts'
 
 const sourceDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
 
@@ -312,5 +312,50 @@ describe('注册位置纪律(实机定谳:预设 scope 读不到宿主 tasks)', 
   it('host.ts 在 startActivation 里调用 registerTicketTool', () => {
     const source = readFileSync(join(sourceDir, 'host.ts'), 'utf8')
     expect(source).toContain('registerTicketTool')
+  })
+})
+
+describe('B6 多账号聚合形态可观测告警(adviser_tickets 不注册不再静默)', () => {
+  it('ticketToolHealth:tasks 缺席=disabled;有 snapshot=ready;无 snapshot(多账号聚合)=warning', () => {
+    expect(ticketToolHealth(hostCtxWith(undefined))).toMatchObject({ component: 'adviser_tickets', state: 'disabled' })
+    expect(ticketToolHealth(hostCtxWith(fakeTasks({ tickets: [] })))).toMatchObject({ state: 'ready' })
+    const warning = ticketToolHealth(hostCtxWith({ health: () => ({}) }))
+    expect(warning.state).toBe('warning')
+    expect(warning.detail).toContain('多账号聚合形态')
+    expect(warning.detail).toContain('adviser_tickets 不注册')
+    expect(warning.component).toBe(ADVISER_TICKETS_TOOL_NAME)
+  })
+
+  it('多账号聚合无 snapshot 面:不注册,但同一宿主 ctx 只 console.warn 一次(含原因与工具名)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const hostCtx = hostCtxWith({ health: () => ({}) })
+      const first = fakeTools()
+      const second = fakeTools()
+      registerTicketTool(hostCtx, { tools: first.tools } as never, { id: 'a1' })
+      registerTicketTool(hostCtx, { tools: second.tools } as never, { id: 'a2' })
+      expect(first.registered).toHaveLength(0)
+      expect(second.registered).toHaveLength(0)
+      expect(warn).toHaveBeenCalledOnce()
+      const line = String(warn.mock.calls[0]?.[0])
+      expect(line).toContain('[adviser]')
+      expect(line).toContain('adviser_tickets 不注册')
+      expect(line).toContain('多账号聚合形态')
+      // 另一宿主 ctx 独立告警一次(按对象身份去重,不串到其它宿主)
+      registerTicketTool(hostCtxWith({ health: () => ({}) }), { tools: fakeTools().tools } as never, { id: 'a3' })
+      expect(warn).toHaveBeenCalledTimes(2)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('base 形态 tasks 缺席:不告警(预期优雅缺席)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      registerTicketTool(hostCtxWith(undefined), { tools: fakeTools().tools } as never, { id: 'a' })
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

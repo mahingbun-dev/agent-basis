@@ -12,9 +12,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import type { AccessReply, AccessRequest } from '../src/http.ts'
+import { hashPassword } from '../src/password.ts'
 import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
 import { handleModelPolicyRequest, MODEL_POLICY_ROUTE_PREFIX, type ModelPolicyFaceShape } from '../src/model-policy-routes.ts'
 import { SessionService } from '../src/session.ts'
@@ -235,5 +237,44 @@ describe('模型策略端点(access)', () => {
     await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
     expect(receivedCatalog).toBeDefined()
     expect(typeof (receivedCatalog as { capabilitiesOf?: unknown }).capabilitiesOf).toBe('function')
+  })
+
+  it('存量 .. 账号登录可验但策略读写 503 + 日志 + 审计,不触达数据面且不影响合规账号', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const raw = new DatabaseSync(join(dir, 'users.db'))
+      try {
+        raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+          .run('..', 'legacy', hashPassword('Test-only-pass-11'), 'user')
+      } finally {
+        raw.close()
+      }
+      const legacyCookie = login('..', 'Test-only-pass-11')
+      const readEventsBefore = auditEvents.length
+      const read = await post('read', {}, legacyCookie)
+      expect(read.status).toBe(503)
+      expect(bodyOf(read)).toMatchObject({ ok: false, error: '账号工作区未开通' })
+      expect(readRoots).toHaveLength(0)
+      const denied = auditEvents.slice(readEventsBefore).at(-1)
+      expect(denied).toMatchObject({
+        kind: 'access.model-policy.denied',
+        account: '..',
+        ok: false,
+        detail: { action: 'workspace' },
+      })
+      expect(JSON.stringify(denied)).toContain('账号不符合规范白名单')
+      const logs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
+      expect(logs.some(line => line.includes('[eterna-access] model-policy 拒绝账号工作区') && line.includes('"account":".."'))).toBe(true)
+
+      const save = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, legacyCookie)
+      expect(save.status).toBe(503)
+      expect(saved).toHaveLength(0)
+      // 合规账号不受影响
+      const ok = await post('read', {}, userCookie)
+      expect(ok.status).toBe(200)
+      expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 })

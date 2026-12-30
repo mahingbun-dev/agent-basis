@@ -82,9 +82,16 @@ describe('disposeAccount / disposeAll', () => {
     expect(second).not.toBe(first)
   })
 
-  it('回收不存在的账号是无操作', async () => {
+  it('回收不存在的账号返回 false(无可回收实例)', async () => {
     const manager = new AccountRuntimeManager<FakeRuntime>({ create: account => new FakeRuntime(account.realm) })
-    await expect(manager.disposeAccount('ghost')).resolves.toBeUndefined()
+    await expect(manager.disposeAccount('ghost')).resolves.toBe(false)
+  })
+
+  it('显式回收在册实例返回 true,二次回收返回 false', async () => {
+    const manager = new AccountRuntimeManager<FakeRuntime>({ create: account => new FakeRuntime(account.realm) })
+    await manager.forAccount(ctx('alice'))
+    await expect(manager.disposeAccount('alice')).resolves.toBe(true)
+    await expect(manager.disposeAccount('alice')).resolves.toBe(false)
   })
 
   it('disposeAll 逆序回收,并跳过 pinned 账号(仍在活动的不能被拆)', async () => {
@@ -104,6 +111,23 @@ describe('disposeAccount / disposeAll', () => {
     expect(carol.disposed).toBe(true)
     expect(bob.disposed).toBe(false)
     expect(seen).toEqual(['carol', 'alice'])
+  })
+
+  it('进程关闭全量回收:disposeAll({ includePinned: true }) 连 pinned 账号一并回收(关停必须关库)', async () => {
+    const seen: string[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: account => new FakeRuntime(account.realm),
+      pinned: () => true,
+      onDispose: (realm) => { seen.push(realm) },
+    })
+    const alice = await manager.forAccount(ctx('alice'))
+    const bob = await manager.forAccount(ctx('bob'))
+    const result = await manager.disposeAll({ includePinned: true })
+    expect(result).toEqual({ disposed: ['bob', 'alice'], pinned: [] })
+    expect(alice.disposed).toBe(true)
+    expect(bob.disposed).toBe(true)
+    expect(seen).toEqual(['bob', 'alice'])
+    expect(manager.realms()).toEqual([])
   })
 
   it('关停后 forAccount 拒绝;in-flight 建出的实例当场回收', async () => {
@@ -151,5 +175,125 @@ describe('状态面', () => {
     await manager.forAccount(ctx('alice'))
     // 回调异常必须被吞掉:回收失败会连带宿主关停失败。
     await expect(manager.disposeAll()).resolves.toBeDefined()
+  })
+})
+
+describe('onCreate 生命周期与选项校验', () => {
+  it('onCreate 仅在新建实例时调用一次(重复 forAccount 不重复订阅),回收时调用其清理函数', async () => {
+    const created: string[] = []
+    const cleaned: string[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: account => new FakeRuntime(account.realm),
+      onCreate: (account) => {
+        created.push(account.realm)
+        return () => { cleaned.push(account.realm) }
+      },
+    })
+    const first = await manager.forAccount(ctx('alice'))
+    expect(await manager.forAccount(ctx('alice'))).toBe(first)
+    expect(created).toEqual(['alice'])
+    await manager.disposeAccount('alice')
+    expect(cleaned).toEqual(['alice'])
+    // 重建后再次 onCreate,再次回收再次清理。
+    await manager.forAccount(ctx('alice'))
+    expect(created).toEqual(['alice', 'alice'])
+    await manager.disposeAll()
+    expect(cleaned).toEqual(['alice', 'alice'])
+  })
+
+  it('非法 maxRealms / idleMs 构造期抛错', () => {
+    expect(() => new AccountRuntimeManager<FakeRuntime>({ create: a => new FakeRuntime(a.realm), maxRealms: 0 }))
+      .toThrow(/maxRealms/)
+    expect(() => new AccountRuntimeManager<FakeRuntime>({ create: a => new FakeRuntime(a.realm), idleMs: -1 }))
+      .toThrow(/idleMs/)
+  })
+})
+
+describe('池上限(LRU)与闲置回收', () => {
+  it('N > maxRealms:按最久未使用回收(被访问过的实例保留),回收调用 dispose', async () => {
+    let now = 100
+    const disposed: string[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        const original = runtime.dispose.bind(runtime)
+        runtime.dispose = () => { disposed.push(account.realm); original() }
+        return runtime
+      },
+      maxRealms: 2,
+      now: () => now,
+    })
+    const a = await manager.forAccount(ctx('a'))
+    now = 110
+    const b = await manager.forAccount(ctx('b'))
+    now = 120
+    // 访问 a 刷新 lastUsedAt:此后 b 才是最久未使用。
+    await manager.forAccount(ctx('a'))
+    now = 130
+    const c = await manager.forAccount(ctx('c'))
+    expect([...manager.realms()].sort()).toEqual(['a', 'c'])
+    expect(disposed).toEqual(['b'])
+    expect(b.disposed).toBe(true)
+    expect(a.disposed).toBe(false)
+    expect(c.disposed).toBe(false)
+  })
+
+  it('闲置超过 idleMs 的实例在下一次 forAccount 惰性回收;最近使用的不回收', async () => {
+    let now = 1_000
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: account => new FakeRuntime(account.realm),
+      idleMs: 100,
+      now: () => now,
+    })
+    const a = await manager.forAccount(ctx('a'))
+    now = 1_050
+    const b = await manager.forAccount(ctx('b'))
+    now = 1_200
+    // 访问 b:刷新 b 的 lastUsedAt 并触发回收,reapIdle 跳过 b、回收 a(闲置 200ms > 100ms)。
+    const bAgain = await manager.forAccount(ctx('b'))
+    expect(bAgain).toBe(b)
+    expect(a.disposed).toBe(true)
+    expect(manager.get('a')).toBeUndefined()
+    expect(manager.get('b')).toBe(b)
+    // 未到阈值前不回收。
+    now = 1_250
+    await manager.forAccount(ctx('c'))
+    expect(manager.get('b')).toBe(b)
+    now = 1_400
+    await manager.forAccount(ctx('c'))
+    expect(b.disposed).toBe(true)
+  })
+
+  it('evict 与并发装配竞态:等 in-flight 收敛,建出实例立即回收不残留', async () => {
+    let started: (() => void) | undefined
+    let release: (() => void) | undefined
+    const startedGate = new Promise<void>((resolve) => { started = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let buildCount = 0
+    const built: FakeRuntime[] = []
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: async (account) => {
+        buildCount += 1
+        started?.()
+        await gate
+        const runtime = new FakeRuntime(account.realm)
+        built.push(runtime)
+        return runtime
+      },
+    })
+    const building = manager.forAccount(ctx('alice'))
+    await startedGate
+    const evicting = manager.disposeAccount('alice')
+    release?.()
+    await expect(building).rejects.toThrow(/回收/)
+    await expect(evicting).resolves.toBe(true)
+    expect(manager.get('alice')).toBeUndefined()
+    expect(manager.realms()).toEqual([])
+    expect(built).toHaveLength(1)
+    expect(built[0]?.disposed).toBe(true)
+    expect(buildCount).toBe(1)
+    // 回收不缓存:之后可按同 realm 重建。
+    const rebuilt = await manager.forAccount(ctx('alice'))
+    expect(rebuilt.disposed).toBe(false)
   })
 })

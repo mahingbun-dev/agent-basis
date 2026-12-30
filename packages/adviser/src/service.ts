@@ -200,6 +200,27 @@ export interface AdviserPorts {
    * 缺席抛同类的 'unavailable'。
    */
   writeModel(childSessionId: string, selection: AdviserModelSelection): Promise<void>
+  /**
+   * 工单工具健康项读取面(可选;宿主装配提供)。用于暴露 adviser_tickets 是否注册,
+   * 尤其在多账号聚合形态下任务服务存在但无 snapshot 面时的可观测告警。
+   */
+  ticketToolHealth?(): {
+    readonly component: string
+    readonly state: 'ready' | 'warning' | 'disabled'
+    readonly detail: string
+    readonly at: string
+  }
+}
+
+/** 服务面健康聚合(适配 HealthBoard 风格:单值 + 组件明细)。 */
+export interface AdviserHealth {
+  readonly state: 'ready' | 'warning'
+  readonly components: Readonly<Record<string, {
+    readonly component: string
+    readonly state: 'ready' | 'warning' | 'disabled'
+    readonly detail: string
+    readonly at: string
+  }>>
 }
 
 /** 参谋服务面(access 守卫路由的调用对象)。 */
@@ -212,6 +233,19 @@ export class AdviserService {
 
   constructor(ports: AdviserPorts) {
     this.ports = ports
+  }
+
+  /**
+   * 健康项(ticket-tools 的 adviser_tickets 可用性):多账号聚合形态下工具不注册时
+   * 暴露 state='warning' + 原因,供探针/运维观测。
+   */
+  health(): AdviserHealth {
+    const item = this.ports.ticketToolHealth?.()
+    if (item === undefined) return { state: 'ready', components: {} }
+    return {
+      state: item.state === 'warning' ? 'warning' : 'ready',
+      components: { [item.component]: item },
+    }
   }
 
   /**

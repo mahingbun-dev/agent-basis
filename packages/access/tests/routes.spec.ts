@@ -277,6 +277,24 @@ describe('access 路由核心', () => {
     expect(JSON.stringify(listed)).not.toContain('password_hash')
   })
 
+  it('A3 账号白名单:建号拒绝 .. / _x / .x / -x(400);Mr.Ma、a.b-c_1 形态通过', () => {
+    const create = (account: string): AccessReply => handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/access/api/users', cookie: adminCookie,
+      body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+    }))
+    for (const bad of ['..', '_x', '.x', '-x', '../../etc', 'a/../b']) {
+      const reply = create(bad)
+      expect(reply.status).toBe(400)
+      expect(bodyOf(reply)['error']).toContain('账号须为')
+    }
+    expect(store.listUsers().some(user => ['..', '_x', '.x', '-x', '../../etc', 'a/../b'].includes(user.account))).toBe(false)
+    const mrMa = create('Mr.Ma')
+    expect(mrMa.status).toBe(201)
+    expect(bodyOf(mrMa)['finalAccount']).toBe('Mr.Ma01')
+    expect(create('a.b-c_1').status).toBe(201)
+    expect(store.listUsers().some(user => user.account === 'a.b-c_1')).toBe(true)
+  })
+
   it('删除用户护栏:删自己 400、末位 admin 400、普通用户可删、未知 404+审计', () => {
     const carol = store.createUserWithSuffix({ account: 'carol', password: 'password8' }).user
     expect(handleAccessRequest(deps, req({ method: 'DELETE', pathname: `/access/api/users/${adminId}`, cookie: adminCookie })).status).toBe(400)
