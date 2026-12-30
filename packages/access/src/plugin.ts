@@ -339,6 +339,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           tenantRoot,
           listUsers: () => store.listUsers(),
           ensureOsIdentity: userId => ensureOsIdentity(userId),
+          // A：区分“尚未开通工作区的合法新账号（如空库首启 seed 的管理员）”与“已开通/已落盘账号根异常”，
+          // 前者不隔离、交由首次登录 provisioning 创建身份+账号根，后者照常自检并按账号隔离。
+          hasProvisionedWorkspace: userId => store.ownsAnyWorkspace(userId),
           isQuarantined,
           quarantineAccount,
           audit,

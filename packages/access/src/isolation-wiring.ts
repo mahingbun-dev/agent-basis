@@ -9,6 +9,7 @@
  *
  * 所有 I/O 与状态通过 deps 注入，便于 `degraded-mode.spec.ts` 直接断言。
  */
+import { lstatSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { AccessAuditEvent } from './audit.ts'
 import { isValidAccountName } from './account-name.ts'
@@ -31,6 +32,16 @@ function defaultSafeRoot(tenantRoot: string, account: string): string | undefine
     return validatedUserRoot(tenantRoot, account)
   } catch {
     return undefined
+  }
+}
+
+/** 账号根是否存在（真实 lstat，不跟随符号链接；悬空符号链接也算存在，按异常交给自检）。 */
+function defaultRootExists(root: string): boolean {
+  try {
+    lstatSync(root)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
   }
 }
 
@@ -61,6 +72,18 @@ export interface BootstrapIsolationDeps {
   quarantineAccount?: (account: string, reason: string) => void
   /** 当前环境是否具备创建/管理系统账号的能力（默认要求有效 uid=0；非 root 按环境级不可用降级，不隔离账号）。 */
   canManageOsIdentities?: () => boolean
+  /**
+   * 账号是否已开通工作区（workspaces 表已有记录）。
+   * 与 `rootExists` 配合区分两类账号（A/首启管理员开通顺序）：
+   * - 未开通且账号根不存在 = 合法新账号（首次登录前待开通）：不隔离、不纳入自检、不在启动期补建身份，
+   *   由首次登录的 provisioning 原子完成 OS 身份 + 账号根/.tmp；
+   * - 其余（已开通但根缺失/权限归属异常，或未开通但根已存在且异常）= 已落盘账号，照常纳入自检，
+   *   异常时按账号隔离，不放行。
+   * 缺省视为已开通（保持既有调用方语义）。
+   */
+  hasProvisionedWorkspace?: (userId: number) => boolean
+  /** 账号根是否存在（默认真实 lstat）；仅当 `hasProvisionedWorkspace` 明确返回 false 且根不存在时才判为待开通。 */
+  rootExists?: (root: string) => boolean
   audit: (event: AccessAuditEvent) => void
   log?: { error: (message: string) => void; log: (message: string) => void }
 }
@@ -88,6 +111,7 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
   const runSelfcheck = deps.runSelfcheck ?? runIsolationSelfcheck
   const canManageOsIdentities = deps.canManageOsIdentities
     ?? (() => typeof process.geteuid === 'function' && process.geteuid() === 0)
+  const rootExists = deps.rootExists ?? defaultRootExists
 
   if (isDegraded(env)) {
     forceDegraded(env)
@@ -118,6 +142,7 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
 
   const accounts: Array<{ account: string; userId: number; uid: number; gid: number; root: string }> = []
   const quarantinedAccounts: string[] = []
+  const pendingAccounts: string[] = []
   const isolate = (account: string, reason: string, errorForAudit: string): void => {
     if (deps.isQuarantined?.(account) !== true) {
       deps.quarantineAccount?.(account, reason)
@@ -144,6 +169,15 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
     const root = safeRoot(deps.tenantRoot, user.account)
     if (root === undefined) {
       isolate(user.account, '账号根路径非法', `账号根路径非法（${user.account}）`)
+      continue
+    }
+    // 首次登录前待开通的合法新账号（如 root 非降级空库首启刚 seed 的管理员）：
+    // 尚未落盘任何账号根/工作区，不隔离、不纳入自检；由首次登录 provisioning 创建身份+根。
+    // 已开通但根缺失，或根已存在（不论是否开通）都不算待开通，照常校验，异常按账号隔离。
+    const provisioned = deps.hasProvisionedWorkspace?.(user.id) ?? true
+    if (!provisioned && !rootExists(root)) {
+      pendingAccounts.push(user.account)
+      log.log(`[eterna-access] 账号 ${user.account} 尚未开通工作区（待首次登录按需创建账号根与 OS 身份），跳过启动自检`)
       continue
     }
     try {
@@ -194,6 +228,7 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
         checks: result.checks,
         warnings: result.warnings,
         ...(quarantinedAccounts.length > 0 ? { quarantinedAccounts } : {}),
+        ...(pendingAccounts.length > 0 ? { pendingAccounts } : {}),
       },
     })
     return { degraded: !result.ok, immediate: false, selfcheck: result }

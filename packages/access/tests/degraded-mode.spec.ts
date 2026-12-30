@@ -276,6 +276,49 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const final = audit.at(-1)
     expect(final?.detail).toMatchObject({ quarantinedAccounts: ['bob'] })
   })
+  it('A/首启待开通分类：未开通且根不存在=待开通（不隔离/不建身份/不入自检）；已开通或根已存在=照常校验', () => {
+    const env: Record<string, string | undefined> = {}
+    const ensured: number[] = []
+    const quarantined: string[] = []
+    const audit: AccessAuditEvent[] = []
+    const { logger, log } = fakeLog()
+    let selfcheckAccounts: string[] = []
+    const result = bootstrapIsolation({
+      env,
+      tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
+      listUsers: () => [
+        { id: 1, account: 'alice' },
+        { id: 2, account: 'bob' },
+        { id: 3, account: 'carol' },
+      ],
+      hasProvisionedWorkspace: userId => userId === 2,
+      rootExists: root => root.endsWith('/carol'),
+      ensureOsIdentity: (userId) => {
+        ensured.push(userId)
+        return { uid: 1000 + userId, gid: 1000 + userId, osUser: `eterna-u${String(userId)}` }
+      },
+      runSelfcheck: (deps) => {
+        selfcheckAccounts = (deps.accounts ?? []).map(a => a.account)
+        return OK_RESULT
+      },
+      quarantineAccount: (account) => { quarantined.push(account) },
+      audit: event => audit.push(event),
+      log: logger,
+    })
+    expect(result).toMatchObject({ degraded: false, immediate: false })
+    // alice：未开通且根不存在 → 待开通跳过；bob：已开通但根缺失 → 纳入自检；carol：未开通但根已存在 → 纳入自检
+    expect(ensured).toEqual([2, 3])
+    expect(selfcheckAccounts).toEqual(['bob', 'carol'])
+    expect(quarantined).toEqual([])
+    expect(log.join('\n')).toContain('alice 尚未开通工作区')
+    expect(audit.at(-1)).toMatchObject({
+      kind: 'access.isolation.selfcheck',
+      ok: true,
+      detail: { ok: true, pendingAccounts: ['alice'] },
+    })
+    expect(audit.at(-1)?.detail?.quarantinedAccounts).toBeUndefined()
+  })
 })
 
 describe('createIdentityResolver（identityOf）', () => {
