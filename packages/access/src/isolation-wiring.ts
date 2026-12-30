@@ -59,6 +59,8 @@ export interface BootstrapIsolationDeps {
   /** 账号级隔离名单查询/登记（单账号迁移/自检异常只隔离该账号，不全局降级）。 */
   isQuarantined?: (account: string) => boolean
   quarantineAccount?: (account: string, reason: string) => void
+  /** 当前环境是否具备创建/管理系统账号的能力（默认要求有效 uid=0；非 root 按环境级不可用降级，不隔离账号）。 */
+  canManageOsIdentities?: () => boolean
   audit: (event: AccessAuditEvent) => void
   log?: { error: (message: string) => void; log: (message: string) => void }
 }
@@ -70,6 +72,8 @@ export type BootstrapIsolationResult =
 /**
  * 启动期隔离门禁。返回 `{ degraded, immediate, selfcheck }`：
  * - 显式 `ETERNA_DEGRADED_MODE=1`：不调 `ensureOsIdentity`、不跑自检，强制完全访问=0；
+ * - 非 root（无法创建/管理体系账号，环境级不可用）：不隔离任何账号、不调 ensureOsIdentity，
+ *   强制降级（不创建 OS 用户/不装降权包装）；保证本地非 root 启动门禁仍可登录；
  * - 单账号 OS 身份补分配失败/账号名或根路径非法/已隔离：只隔离该账号（quarantineAccount +
  *   审计 + 不纳入自检对象），不把全实例拖入降级（B-1/B-5/M-3）；
  * - 自检失败/异常（环境级）：强制降级；成功：不降级。
@@ -82,6 +86,8 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
   const fullAccessAllowed = deps.isFullAccessAllowed ?? defaultIsFullAccessAllowed
   const safeRoot = deps.safeRoot ?? defaultSafeRoot
   const runSelfcheck = deps.runSelfcheck ?? runIsolationSelfcheck
+  const canManageOsIdentities = deps.canManageOsIdentities
+    ?? (() => typeof process.geteuid === 'function' && process.geteuid() === 0)
 
   if (isDegraded(env)) {
     forceDegraded(env)
@@ -95,6 +101,19 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
       detail: { ok: false, degraded: true, reason: 'degraded-env', checks: [] },
     })
     return { degraded: true, immediate: true }
+  }
+
+  if (!canManageOsIdentities()) {
+    forceDegraded(env)
+    const reason = 'os-identity-unavailable'
+    const message = '当前进程无 root 权限，无法创建/管理体系账号，隔离基线不可用，进入降级模式（已强制 ETERNA_ALLOW_FULL_ACCESS=0）；不隔离账号'
+    log.error(`[eterna-access] ${message}`)
+    deps.audit({
+      kind: 'access.isolation.selfcheck',
+      ok: false,
+      detail: { ok: false, degraded: true, reason, checks: [] },
+    })
+    return { degraded: true, immediate: false, error: reason }
   }
 
   const accounts: Array<{ account: string; userId: number; uid: number; gid: number; root: string }> = []

@@ -60,6 +60,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const result = bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity,
       runSelfcheck,
@@ -79,6 +80,36 @@ describe('bootstrapIsolation（降级门禁）', () => {
     }])
   })
 
+  it('非 root/无法管理 OS 身份（环境级）：不调 ensureOsIdentity、不隔离账号、强制降级', () => {
+    const env: Record<string, string | undefined> = { ETERNA_ALLOW_FULL_ACCESS: '1' }
+    const ensureOsIdentity = vi.fn()
+    const runSelfcheck = vi.fn()
+    const quarantined: string[] = []
+    const audit: AccessAuditEvent[] = []
+    const result = bootstrapIsolation({
+      env,
+      tenantRoot: '/srv/eterna/workspaces',
+      listUsers: () => [{ id: 1, account: 'verify-eterna-admin' }],
+      ensureOsIdentity,
+      canManageOsIdentities: () => false,
+      runSelfcheck,
+      quarantineAccount: (account) => { quarantined.push(account) },
+      audit: event => audit.push(event),
+      log: fakeLog().logger,
+    })
+    expect(result).toMatchObject({ degraded: true, immediate: false, error: 'os-identity-unavailable' })
+    expect(ensureOsIdentity).not.toHaveBeenCalled()
+    expect(runSelfcheck).not.toHaveBeenCalled()
+    expect(quarantined).toEqual([])
+    expect(env['ETERNA_DEGRADED_MODE']).toBe('1')
+    expect(env['ETERNA_ALLOW_FULL_ACCESS']).toBe('0')
+    expect(audit.at(-1)).toMatchObject({
+      kind: 'access.isolation.selfcheck',
+      ok: false,
+      detail: { ok: false, degraded: true, reason: 'os-identity-unavailable', checks: [] },
+    })
+  })
+
   it('自检通过：不降级、透传 warnings 与 checks，账号含 root/uid/gid', () => {
     const env: Record<string, string | undefined> = {}
     const ensureOsIdentity = vi.fn(() => ({ uid: 1001, gid: 1001, osUser: 'eterna-u1' }))
@@ -92,6 +123,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const result = bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity,
       runSelfcheck,
@@ -118,6 +150,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const result = bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity: () => ({ uid: 1001, gid: 1001, osUser: 'eterna-u1' }),
       runSelfcheck: () => FAIL_RESULT,
@@ -139,6 +172,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const result = bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity: () => ({ uid: 1001, gid: 1001, osUser: 'eterna-u1' }),
       runSelfcheck: () => { throw new Error('boom') },
@@ -173,6 +207,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
       const result = bootstrapIsolation({
         env,
         tenantRoot: '/srv/eterna/workspaces',
+        canManageOsIdentities: () => true,
         listUsers: () => [scenario.bad, { id: 99, account: 'bob' }],
         ensureOsIdentity: (id) => {
           if (id === scenario.bad.id) return scenario.ensure()
@@ -200,6 +235,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity: () => ({ uid: 1001, gid: 1001, osUser: 'x' }),
       runSelfcheck,
@@ -221,6 +257,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
     const result = bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
+      canManageOsIdentities: () => true,
       listUsers: () => [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }],
       ensureOsIdentity: ensure,
       isQuarantined: account => account === 'bob',
