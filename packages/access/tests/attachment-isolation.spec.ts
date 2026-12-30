@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
 import {
   ACCOUNT_ROOT_DENY_REASON,
   ACCOUNT_SCOPED_TOOL_NAMES,
@@ -555,6 +556,44 @@ describe('81/82 附件库租户隔离', () => {
     expect(extractTerminalPaths(`cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`, ctx.bobRoot, env)).toEqual([])
   })
 
+  it('U53(S1):终端 --opt=/path 拆分与 suspicious(symlink-escape/unresolvable) token 拒绝', async () => {
+    const alicePath = writeObject(ctx, SHA_A, 'image')
+    own(ctx, SHA_A, 'alice', 'image')
+    const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
+    expect(extractTerminalPaths(`cat --file=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: alicePath, arg: 'command' }])
+    expect(extractTerminalPaths(`curl -o=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: alicePath, arg: 'command' }])
+    expect(extractTerminalPaths(`cat --file=${relative(ctx.bobRoot, alicePath)}`, ctx.bobRoot, env))
+      .toEqual([{ path: alicePath, arg: 'command' }])
+    expect(extractTerminalPaths('cat --file=', ctx.bobRoot, env)).toEqual([])
+    expect(extractTerminalPaths('cat --file', ctx.bobRoot, env)).toEqual([])
+
+    const objectsDir = join(ctx.storeRoot, 'objects')
+    const escapeLink = join(objectsDir, 'escape-link')
+    writeFileSync(join(ctx.dir, 'outside-secret.txt'), 'secret')
+    symlinkSync(join(ctx.dir, 'outside-secret.txt'), escapeLink)
+    const loopA = join(objectsDir, 'loop-a')
+    const loopB = join(objectsDir, 'loop-b')
+    symlinkSync(loopB, loopA)
+    symlinkSync(loopA, loopB)
+    expect(extractTerminalPaths(`cat ${escapeLink}`, ctx.bobRoot, env)).toEqual([{ path: escapeLink, arg: 'command' }])
+    expect(extractTerminalPaths(`cat ${loopA}`, ctx.bobRoot, env)).toEqual([{ path: loopA, arg: 'command' }])
+
+    const h = guardHarness(ctx)
+    try {
+      const optDenied = await h.call(execOf('bash', { command: `cat --file=${alicePath}` }, 's-bob'))
+      expect(optDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'other-account' })
+      const escapeDenied = await h.call(execOf('bash', { command: `cat ${escapeLink}` }, 's-bob'))
+      expect(escapeDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'symlink-escape' })
+      const loopDenied = await h.call(execOf('bash', { command: `cat ${loopA}` }, 's-bob'))
+      expect(loopDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'unresolvable' })
+    } finally {
+      h.dispose()
+    }
+  })
+
   // ─────────────────────────── U19-U20 判定与文案 ───────────────────────────
 
   it('U19:decideAttachmentAccess 覆盖全部四态与配置', () => {
@@ -694,7 +733,8 @@ describe('81/82 附件库租户隔离', () => {
       },
       uploadStream(request: unknown) {
         void request
-        return { attachmentId: idOf(SHA_B), name: 'stream.txt' }
+        // 上游 rc.2 L127-140:uploadStream 返回 {receiptId, file}(与 upload 同构)
+        return { receiptId: 'r3', file: { attachmentId: idOf(SHA_B), name: 'stream.txt' } }
       },
       uploadImageStream(request: unknown) {
         void request
@@ -706,7 +746,7 @@ describe('81/82 附件库租户隔离', () => {
     try {
       const up = uploads.upload({ session: { id: 's-alice' } }, { sessionId: 's-bob' })
       expect(up).toEqual({ receiptId: 'r1', file: { attachmentId: idOf(SHA_A), name: 'u.txt' } })
-      expect(uploads.uploadStream({ sessionId: 's-bob' })).toEqual({ attachmentId: idOf(SHA_B), name: 'stream.txt' })
+      expect(uploads.uploadStream({ sessionId: 's-bob' })).toEqual({ receiptId: 'r3', file: { attachmentId: idOf(SHA_B), name: 'stream.txt' } })
       expect(uploads.uploadImageStream({ sessionId: 's-alice' })).toEqual({ receiptId: 'r2', image: { attachmentId: idOf(SHA_C), name: 'p.png' } })
       expect(ctx.store.attachmentOwners(idOf(SHA_A))).toEqual(['alice'])
       expect(ctx.store.attachmentOwners(idOf(SHA_B))).toEqual(['bob'])
@@ -714,6 +754,22 @@ describe('81/82 附件库租户隔离', () => {
       expect(readDbOwnerRows(ctx.dbPath, idOf(SHA_B))[0]).toMatchObject({ kind: 'file', account: 'bob', session_id: 's-bob' })
     } finally {
       wraps.dispose()
+    }
+
+    // 兼容形态:直接返回文件 ref(保留兼容断言,返回结构不变)
+    const directUploads = {
+      uploadStream(request: unknown) {
+        void request
+        return { attachmentId: idOf(SHA_D), name: 'direct.txt' }
+      },
+    }
+    const directDeps = makeDeps(ctx, { currentSessionId: () => undefined, fileUploads: directUploads })
+    const directWraps = installAttachmentServiceWraps(directDeps, () => {})
+    try {
+      expect(directUploads.uploadStream({ sessionId: 's-bob' })).toEqual({ attachmentId: idOf(SHA_D), name: 'direct.txt' })
+      expect(ctx.store.attachmentOwners(idOf(SHA_D))).toEqual(['bob'])
+    } finally {
+      directWraps.dispose()
     }
 
     // I11:bob 上传的对象,alice 读被拒(经工具守卫)
@@ -724,6 +780,7 @@ describe('81/82 附件库租户隔离', () => {
     expect(ctx.store.accountOwnsAttachment('bob', idOf(SHA_B))).toBe(true)
     const denied = await h.call(execOf('read', { file_path: bobPath }, 's-alice'))
     expect(denied.result).toEqual({ kind: 'deny', reason: READ_DENY_REASON('read') })
+    h.dispose()
   })
 
   it('U23/U24:fileHostPath/imageHostPath 本人/他人/未知/无会话/hideForeignHandlePaths:false', () => {
@@ -827,6 +884,159 @@ describe('81/82 附件库租户隔离', () => {
     expect(listeners).toHaveLength(1)
     dispose()
     expect(unsubs[0]).toHaveBeenCalledTimes(1)
+  })
+
+  it('U28(B1):真实 Cordis Service 代理下 dispose 恢复、先装后卸再重装、#257 样式叠加逆序 dispose、prompt 包装还原', async () => {
+    own(ctx, SHA_A, 'bob', 'image')
+    own(ctx, SHA_B, 'bob', 'file')
+    const seenPromptSessions: Array<string | undefined> = []
+    class AttachmentSvc extends Service {
+      constructor(ctx: Context) { super(ctx, 'attachments') }
+      fileHostPath(refRaw: unknown): string {
+        const ref = refRaw as { attachmentId?: string }
+        return `/orig/${ref.attachmentId ?? ''}`
+      }
+      imageHostPath(refRaw: unknown): string {
+        const ref = refRaw as { attachmentId?: string }
+        return `/img/${ref.attachmentId ?? ''}`
+      }
+      saveFile(): { attachmentId: string; name: string } {
+        return { attachmentId: idOf(SHA_F), name: 'f.txt' }
+      }
+    }
+    class PromptSvc extends Service {
+      constructor(ctx: Context) { super(ctx, 'sessionController') }
+      prompt(request: unknown): string {
+        void request
+        seenPromptSessions.push(activePromptSession())
+        return 'prompt-ok'
+      }
+    }
+    const root = new Context()
+    const fiber = root.plugin({
+      name: 'u28-cordis-provider',
+      apply(pluginCtx: Context) {
+        new AttachmentSvc(pluginCtx)
+        new PromptSvc(pluginCtx)
+      },
+    })
+    await fiber.await()
+    try {
+      const proxy = root.reflect.get('attachments', false) as AttachmentSvc
+      const raw = Reflect.get(proxy, Symbol.for('cordis.original')) as Record<string, unknown>
+      expect(raw).toBeInstanceOf(AttachmentSvc)
+      const origFileHostPath = raw.fileHostPath
+      const deps = makeDeps(ctx, {
+        currentSessionId: () => 's-bob',
+        attachments: proxy as unknown as AttachmentIsolationDeps['attachments'],
+      })
+
+      // 包装在代理上生效;dispose 后原始方法恢复(修复前 === wrapped 恒 false)
+      const wraps = installAttachmentServiceWraps(deps, () => {})
+      expect(wraps.wrapped).toContain('fileHostPath')
+      expect(raw.fileHostPath).not.toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`/orig/${idOf(SHA_A)}`)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBeUndefined()
+      wraps.dispose()
+      expect(raw.fileHostPath).toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBe(`/orig/${idOf(SHA_C)}`)
+
+      // 先装后卸再重装:第二次装配仍可生效且可恢复
+      const wrapsAgain = installAttachmentServiceWraps(deps, () => {})
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBeUndefined()
+      wrapsAgain.dispose()
+      expect(raw.fileHostPath).toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBe(`/orig/${idOf(SHA_C)}`)
+
+      // 模拟 #257(attachment-workspace.ts)样式包装:解包原始实例并基于 raw 还原
+      const install257 = (): (() => void) => {
+        const rawTarget = Reflect.get(proxy, Symbol.for('cordis.original')) as Record<string, unknown>
+        const original = rawTarget.fileHostPath as (...args: unknown[]) => unknown
+        const wrapped257 = function (this: unknown, ...args: unknown[]): unknown {
+          const value = original.apply(this, args)
+          return typeof value === 'string' ? `ws:${value}` : value
+        }
+        rawTarget.fileHostPath = wrapped257
+        return () => {
+          if (rawTarget.fileHostPath === wrapped257) rawTarget.fileHostPath = original
+        }
+      }
+
+      // 顺序一:#257 先装、本模块后装(本模块外层),逆序 dispose(本模块→#257)
+      const dispose257First = install257()
+      const wrapsOuter = installAttachmentServiceWraps(deps, () => {})
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`ws:/orig/${idOf(SHA_A)}`)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBeUndefined()
+      wrapsOuter.dispose()
+      expect(raw.fileHostPath).toBeTypeOf('function')
+      expect(raw.fileHostPath).not.toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`ws:/orig/${idOf(SHA_A)}`)
+      dispose257First()
+      expect(raw.fileHostPath).toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`/orig/${idOf(SHA_A)}`)
+
+      // 顺序二:本模块先装(#257 外层)、逆序 dispose(#257→本模块)
+      const wrapsInner = installAttachmentServiceWraps(deps, () => {})
+      const dispose257Outer = install257()
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`ws:/orig/${idOf(SHA_A)}`)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBeUndefined()
+      dispose257Outer()
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`/orig/${idOf(SHA_A)}`)
+      wrapsInner.dispose()
+      expect(raw.fileHostPath).toBe(origFileHostPath)
+      expect(proxy.fileHostPath({ attachmentId: idOf(SHA_C) })).toBe(`/orig/${idOf(SHA_C)}`)
+
+      // promptSession ALS 包装在真实 Cordis 代理下同样可还原
+      const promptProxy = root.reflect.get('sessionController', false) as unknown as PromptSessionServiceFace
+      const promptRaw = Reflect.get(promptProxy, Symbol.for('cordis.original')) as Record<string, unknown>
+      const origPrompt = promptRaw.prompt
+      const scope = installPromptSessionScope(promptProxy)
+      expect(scope).toBeDefined()
+      expect(promptProxy.prompt?.({ sessionId: 's-alice' })).toBe('prompt-ok')
+      expect(seenPromptSessions.at(-1)).toBe('s-alice')
+      scope?.dispose()
+      expect(promptRaw.prompt).toBe(origPrompt)
+      expect(promptProxy.prompt?.({ sessionId: 's-bob' })).toBe('prompt-ok')
+      expect(seenPromptSessions.at(-1)).toBeUndefined()
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('U52(F4):守卫内部异常 fail-closed——白名单读/终端工具拒绝并写 guard-error 审计,非白名单工具仍放行', async () => {
+    const throwingArgs = new Proxy({}, {
+      get() { throw new Error('arguments boom') },
+    })
+
+    const h = guardHarness(ctx)
+    try {
+      // 读白名单工具:extractReadToolPaths 访问参数抛错 → deny + guard-error
+      const readDenied = await h.call(execOf('read', throwingArgs, 's-bob'))
+      expect(readDenied).toEqual({ result: { kind: 'deny', reason: READ_DENY_REASON('read') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({
+        account: 'bob', ok: false, decision: 'deny', surface: 'tool', tool: 'read', reason: 'guard-error', sessionId: 's-bob',
+      })
+      // 非白名单工具不经过抽参,仍 next()
+      const other = await h.call(execOf('custom_tool', throwingArgs, 's-bob'))
+      expect(other).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+    } finally {
+      h.dispose()
+    }
+
+    // 终端:extractTerminalPaths 读取 env 抛错 → deny + guard-error
+    const throwingEnv = new Proxy({}, {
+      get() { throw new Error('env boom') },
+    }) as { DSH_HOME?: string; HOME?: string }
+    const t = guardHarness(ctx, { deps: { env: throwingEnv } })
+    try {
+      const termDenied = await t.call(execOf('bash', { command: 'ls' }, 's-bob'))
+      expect(termDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(t.audits.at(-1)).toMatchObject({
+        account: 'bob', ok: false, decision: 'deny', surface: 'tool', tool: 'bash', reason: 'guard-error', sessionId: 's-bob',
+      })
+    } finally {
+      t.dispose()
+    }
   })
 
   it('U29/U30:方法缺失跳过并告警;enabled:false 不包装不监听', () => {
@@ -1312,11 +1522,12 @@ describe('81/82 附件库租户隔离', () => {
       const dry = run(['--dry-run'])
       expect(dry.status).toBe(0)
       expect(dry.stdout).toContain('dry-run')
-      for (const label of ['扫描会话数', '解析失败会话数', '发现的 attachmentId 数', '新增归属行数', '跳过已有行数', '无会话归属的 attachmentId 数']) {
+      for (const label of ['扫描会话数', '解析失败会话数', '已有归属的 attachmentId 数', '发现的 attachmentId 数', '新增归属行数', '跳过已有行数', '无会话归属的 attachmentId 数']) {
         expect(dry.stdout).toContain(label)
       }
       expect(dry.stdout).toContain('扫描会话数: 4')
       expect(dry.stdout).toContain('解析失败会话数: 2')
+      expect(dry.stdout).toContain('已有归属的 attachmentId 数: 4')
       expect(dry.stdout).toContain('发现的 attachmentId 数: 5')
       expect(dry.stdout).toContain('新增归属行数: 4')
       expect(dry.stdout).toContain('跳过已有行数: 0')
@@ -1347,6 +1558,8 @@ describe('81/82 附件库租户隔离', () => {
       // U44:重复运行幂等
       const second = run()
       expect(second.status).toBe(0)
+      expect(second.stdout).toContain('已有归属的 attachmentId 数: 4')
+      expect(second.stdout).toContain('发现的 attachmentId 数: 5')
       expect(second.stdout).toContain('新增归属行数: 0')
       expect(second.stdout).toContain('跳过已有行数: 4')
       expect(readDbOwnerRows(dbPath, idOf(SHA_A))).toHaveLength(2)
@@ -1357,6 +1570,14 @@ describe('81/82 附件库租户隔离', () => {
       expect(missing.status).toBe(1)
       expect(existsSync(missingDb)).toBe(false)
       expect(missing.stderr).toContain('users.db 不存在')
+
+      // S4:--db= / --sessions= 空串 → 用法报错(退出码 2),不回落默认路径
+      const emptyDb = spawnSync(process.execPath, [script, '--db=', '--sessions', sessionsRoot], { encoding: 'utf8' })
+      expect(emptyDb.status).toBe(2)
+      expect(emptyDb.stderr).toContain('缺少 --db 的参数')
+      const emptySessions = spawnSync(process.execPath, [script, '--db', dbPath, '--sessions='], { encoding: 'utf8' })
+      expect(emptySessions.status).toBe(2)
+      expect(emptySessions.stderr).toContain('缺少 --sessions 的参数')
 
       // 不修改/删除库对象
       expect(readFileSync(objectMarker, 'utf8')).toBe(objectBefore)

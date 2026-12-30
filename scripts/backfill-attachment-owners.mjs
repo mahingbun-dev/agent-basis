@@ -213,11 +213,21 @@ function parseArgs(argv) {
     const item = argv[i]
     if (item === '--help' || item === '-h') { flags.help = true; continue }
     if (item === '--dry-run') { flags.dryRun = true; continue }
-    if (item.startsWith('--db=')) { flags.db = item.slice('--db='.length); continue }
-    if (item.startsWith('--sessions=')) { flags.sessions = item.slice('--sessions='.length); continue }
+    if (item.startsWith('--db=')) {
+      const value = item.slice('--db='.length)
+      if (value === '') fail('缺少 --db 的参数', 2)
+      flags.db = value
+      continue
+    }
+    if (item.startsWith('--sessions=')) {
+      const value = item.slice('--sessions='.length)
+      if (value === '') fail('缺少 --sessions 的参数', 2)
+      flags.sessions = value
+      continue
+    }
     if (item === '--db' || item === '--sessions') {
       const next = argv[i + 1]
-      if (next === undefined || next.startsWith('--')) fail(`缺少 ${item} 的参数`, 2)
+      if (next === undefined || next === '' || next.startsWith('--')) fail(`缺少 ${item} 的参数`, 2)
       if (item === '--db') flags.db = next
       else flags.sessions = next
       i += 1
@@ -391,6 +401,7 @@ function runWithDb(db, { dryRun, dbPath, sessionsRoot }) {
     sessionsRoot,
     scannedSessions: scannedSessions.size,
     parseFailedSessions: parseFailed,
+    idsWithOwner: idsWithOwner.size,
     discoveredAttachmentIds: allIds.size,
     addedRows,
     skippedRows,
@@ -403,6 +414,7 @@ function formatStats(stats) {
     stats.dryRun ? '附件归属回填统计（dry-run：未写入）' : '附件归属回填完成',
     `扫描会话数: ${stats.scannedSessions}`,
     `解析失败会话数: ${stats.parseFailedSessions}`,
+    `已有归属的 attachmentId 数: ${stats.idsWithOwner}`,
     `发现的 attachmentId 数: ${stats.discoveredAttachmentIds}`,
     `新增归属行数: ${stats.addedRows}`,
     `跳过已有行数: ${stats.skippedRows}`,

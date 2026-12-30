@@ -21,6 +21,10 @@
  *
  * 所有包装沿用 history-window.ts/session-search-scope.ts 先例:保存原函数 → 替换 →
  * dispose 时校验 `=== wrapped` 再恢复,保留 this 与参数透传。
+ * 装配传入的可能是 Cordis 服务代理(traceable Proxy;`ctx.reflect.get` 返回值):
+ * 先经 `Symbol.for('cordis.original')` 解包到原始服务实例再读取/赋值/比较还原
+ * (同 #257 attachment-workspace.ts 做法),否则代理读取每次返回新 shadow 方法,
+ * `=== wrapped` 恒为 false,dispose 无法恢复(评审 B1)。
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, resolve } from 'node:path'
@@ -478,7 +482,17 @@ function decideTerminalTool(
   try {
     hits = extractTerminalPaths(command, effectiveCwd, deps.env)
   } catch {
-    hits = []
+    // fail-closed(评审 F4):无法解析命令时按拒绝处理并写审计,不把内部异常变成放行
+    emitAudit(audit, {
+      account,
+      ok: false,
+      decision: 'deny',
+      surface: 'tool',
+      tool,
+      sessionId,
+      reason: 'guard-error',
+    })
+    return { kind: 'deny', reason: TERMINAL_DENY_REASON(tool) }
   }
   if (hits.length === 0) return undefined
   const isAdmin = isAdminOf(deps, ownerId)
@@ -529,8 +543,9 @@ export function installAttachmentToolGuard(
   if (typeof on !== 'function') return () => {}
   const lookup = lookupOf(deps)
   return on('tools/pre-execute', async (exec, next) => {
+    let tool = ''
     try {
-      const tool = typeof exec.name === 'string' ? exec.name : ''
+      tool = typeof exec.name === 'string' ? exec.name : ''
       if (READ_TOOL_NAMES.includes(tool)) {
         const deny = decideReadTool(deps, audit, lookup, exec, tool)
         if (deny !== undefined) return deny
@@ -539,7 +554,24 @@ export function installAttachmentToolGuard(
         if (deny !== undefined) return deny
       }
     } catch {
-      /* 守卫内部异常不阻断工具主路径(已记录的拒绝/审计保持) */
+      // fail-closed(评审 F4):白名单工具守卫内部异常一律拒绝并写审计;非白名单工具仍放行
+      if (READ_TOOL_NAMES.includes(tool) || TERMINAL_TOOL_NAMES.includes(tool)) {
+        const caller = safeCall(() => resolveCaller(deps, exec), undefined)
+        const sessionId = sessionIdOf(exec)
+        emitAudit(audit, {
+          ...(caller === undefined ? {} : { account: caller.account }),
+          ok: false,
+          decision: 'deny',
+          surface: 'tool',
+          tool,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          reason: 'guard-error',
+        })
+        return {
+          kind: 'deny',
+          reason: READ_TOOL_NAMES.includes(tool) ? READ_DENY_REASON(tool) : TERMINAL_DENY_REASON(tool),
+        }
+      }
     }
     return next()
   })
@@ -553,6 +585,24 @@ interface WrapSlot {
   readonly restores: Array<() => void>
   readonly wrapped: string[]
   readonly skipped: string[]
+}
+
+/**
+ * 解包 Cordis 服务代理(traceable Proxy)到原始实例(评审 B1)。
+ * `ctx.reflect.get` 返回的代理对函数属性每次读取都生成新的 shadow 方法,
+ * 只有原始实例上的读取/赋值/比较才能稳定对应;普通对象无该符号时原样返回。
+ */
+function rawServiceOf(service: unknown): Record<string, unknown> {
+  let raw: unknown
+  try {
+    raw = Reflect.get(service as object, Symbol.for('cordis.original'))
+  } catch {
+    raw = undefined
+  }
+  if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) {
+    return raw as Record<string, unknown>
+  }
+  return service as Record<string, unknown>
 }
 
 function installWrapped(
@@ -701,8 +751,8 @@ function wrapFileUploads(
       return afterResult(original.apply(this, args), (value) => {
         if (value === null || typeof value !== 'object') return
         const direct = refInfoOf(value)
-        // upload → {receiptId, file}；uploadImageStream → {receiptId, image}；
-        // uploadStream → 直接返回文件 ref（82 §3.3 覆盖表）。
+        // upload → {receiptId, file}；uploadStream → {receiptId, file}（FileUploadValue，上游 rc.2 L127-140）；
+        // uploadImageStream → {receiptId, image}。同时兼容直接 ref 形态。
         const shape = value as { file?: unknown; image?: unknown }
         const item = direct !== undefined
           ? value
@@ -735,7 +785,7 @@ export function installAttachmentServiceWraps(
     return { dispose: () => {}, wrapped, skipped }
   }
   const makeSlot = (service: unknown): WrapSlot => ({
-    slots: service as Record<string, unknown>,
+    slots: rawServiceOf(service),
     service,
     restores,
     wrapped,
@@ -788,7 +838,7 @@ export function installPromptSessionScope(
   service: PromptSessionServiceFace | null | undefined,
 ): PromptSessionScopeInstall | undefined {
   if (service === undefined || service === null) return undefined
-  const slots = service as Record<string, unknown>
+  const slots = rawServiceOf(service)
   const original = slots.prompt
   if (typeof original !== 'function') return undefined
   const fn = original as (...args: unknown[]) => unknown

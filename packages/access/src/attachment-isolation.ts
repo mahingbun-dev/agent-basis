@@ -53,6 +53,7 @@ export type AttachmentAccessReason =
   | 'unresolvable'
   | 'symlink-escape'
   | 'outside-account-root'
+  | 'guard-error'
 
 /** 供 81 读工具守卫与 83 的 installToolClamp 共用的纯判定结果(§3.6)。 */
 export type AttachmentPathDecision = 'not-in-store' | 'own' | 'other' | 'unknown'
@@ -301,29 +302,49 @@ export function extractTerminalPaths(
   const tokens = tokenizeCommand(command)
   const out: ExtractedPath[] = []
   const seen = new Set<string>()
-  for (const rawToken of tokens) {
+  for (const token of tokens) {
     if (out.length >= TERMINAL_HIT_LIMIT) break
-    const expanded = expandTerminalToken(rawToken, env)
-    if (expanded === undefined) continue
-    const candidate = expanded.startsWith('/') ? expanded : resolve(cwd, expanded)
-    let verdict: AttachmentPathVerdict
-    try {
-      verdict = classifyAttachmentPath(candidate, cwd, roots)
-    } catch {
-      continue
+    for (const rawToken of terminalTokenForms(token)) {
+      if (out.length >= TERMINAL_HIT_LIMIT) break
+      const expanded = expandTerminalToken(rawToken, env)
+      if (expanded === undefined) continue
+      const candidate = expanded.startsWith('/') ? expanded : resolve(cwd, expanded)
+      let verdict: AttachmentPathVerdict
+      try {
+        verdict = classifyAttachmentPath(candidate, cwd, roots)
+      } catch {
+        continue
+      }
+      // 评审 S1:词法位于附件库内的 suspicious(symlink-escape/unresolvable)也纳入命中,
+      // 由守卫按 other 拒绝(管理员放行),不再静默跳过。
+      if (verdict.kind === 'not-in-store') continue
+      let normalized: string
+      try {
+        normalized = normalize(candidate)
+      } catch {
+        continue
+      }
+      if (verdict.kind === 'suspicious') {
+        const lexicalRoots: readonly RootEntry[] = [
+          { kind: 'store', root: normalize(resolve(roots.store)) },
+          { kind: 'cache', root: normalize(resolve(roots.cache)) },
+        ]
+        if (locateInRoot(normalized, lexicalRoots) === undefined) continue
+      }
+      if (seen.has(normalized)) continue
+      seen.add(normalized)
+      out.push({ path: normalized, arg: 'command' })
     }
-    if (verdict.kind !== 'in-store') continue
-    let normalized: string
-    try {
-      normalized = normalize(candidate)
-    } catch {
-      continue
-    }
-    if (seen.has(normalized)) continue
-    seen.add(normalized)
-    out.push({ path: normalized, arg: 'command' })
   }
   return out
+}
+
+/** 评审 S1:`--opt=/abs/path`、`-o=/abs/path` 形态拆出 `=` 右侧值一并检查。 */
+function terminalTokenForms(token: string): string[] {
+  if (!token.startsWith('-')) return [token]
+  const eq = token.indexOf('=')
+  if (eq <= 0 || eq === token.length - 1) return [token]
+  return [token, token.slice(eq + 1)]
 }
 
 function terminalRootsOf(env: { DSH_HOME?: string; HOME?: string }): AttachmentRoots | undefined {
