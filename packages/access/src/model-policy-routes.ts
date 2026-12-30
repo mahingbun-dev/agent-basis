@@ -219,7 +219,7 @@ function catalogGroupsOf(groups: readonly unknown[]): CatalogGroupView[] {
 /** 账号工作区根(与 tenant.ts 登录开通同一布局:<tenantRoot>/<account>)。 */
 function workspaceOf(deps: AccessDeps, account: string): string | undefined {
   const tenantRoot = deps.tenantRoot
-  return tenantRoot === undefined ? undefined : userRootFor(tenantRoot, account)
+  return tenantRoot === undefined ? undefined : userRootFor(tenantRoot, account, { guard: true })
 }
 
 /** 请求体字段读取(board-routes 同风格)。 */

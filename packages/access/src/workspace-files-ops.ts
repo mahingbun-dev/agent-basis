@@ -277,7 +277,7 @@ export async function resolveWorkspaceRoot(
   }
   let accountRoot: string
   try {
-    accountRoot = userRootFor(deps.tenantRoot, user.account)
+    accountRoot = userRootFor(deps.tenantRoot, user.account, { guard: true })
   } catch (error) {
     console.error(`[eterna-access] workspace-files: account root unavailable (${errnoOf(error) ?? 'unknown'})`)
     return { ok: false, code: 'io-error', httpStatus: 500, message: '无法准备账号工作区' }

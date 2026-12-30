@@ -1,18 +1,36 @@
 /**
  * 隔离基线启动自检（设计 83 §4.5 / 开发 84 §2.1）。
  *
- * 三项真实条件：
+ * 五项真实条件：
  * 1. 子进程降权自检：以账号 uid 经 `setpriv + landlock-run` 链路读写自己的探针文件成功；
- * 2. 降权真实性：同一链路 `id -u` 等于账号 uid（非 root），且读 root 属主 0700 目录失败；
- * 3. 跨账号：账号 A 的 uid 读/列账号 B 的 0700 目录失败（不足两个账号时 skipped）。
+ * 2. 账号根可写：账号根为真实目录且属主 = 账号 uid，账号 uid 对账号根 `touch` 成功；
+ * 3. Landlock 只读写拒绝：账号 uid 对 world-writable 但 Landlock 只读路径（默认 `/dev/shm`）
+ *    `touch` 被拒绝（必须拿到 EACCES/EPERM 等权限拒绝证据，ENOENT/125 拒绝不通过）；
+ * 4. 降权真实性：同一链路 `id -u` 等于账号 uid（非 root），且读 root 属主 0700 目录失败；
+ * 5. 跨账号：账号 A 的 uid 读/列与写入账号 B 的 0700 目录均失败（不足两个账号时 skipped）。
  *
- * 只在 `<WS>/.selfcheck-<pid>` 建探针并在结束时删除；不碰业务数据；
+ * 探针目录一律 `mkdtemp` 随机后缀（并发启动不会互相删除）；探针在结束时清理，不碰业务数据；
  * `detail` 只记结论，不记凭据/文件内容。任一项失败 → `{ok:false, degraded:true}`，
  * 由调用方强制 `ETERNA_ALLOW_FULL_ACCESS=0` 并醒目告警。
+ * 父目录不可穿越时给出独立 detail（指出具体父目录与 mode）。
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, chownSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  chownSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { ACCOUNT_NAME_PATTERN, safeAccountRoot } from './account-name.ts'
 
 export interface SelfcheckAccount {
   account?: string
@@ -24,8 +42,15 @@ export interface SelfcheckAccount {
   root?: string
 }
 
+export type SelfcheckCheckName =
+  | 'drop-privileges'
+  | 'account-root-write'
+  | 'landlock-ro-write-deny'
+  | 'authenticity'
+  | 'cross-account'
+
 export interface SelfcheckCheck {
-  name: 'drop-privileges' | 'authenticity' | 'cross-account'
+  name: SelfcheckCheckName
   ok: boolean
   skipped?: boolean
   detail: string
@@ -35,6 +60,7 @@ export interface SelfcheckResult {
   ok: boolean
   checks: SelfcheckCheck[]
   degraded: boolean
+  warnings: string[]
 }
 
 interface SelfcheckExecResult {
@@ -51,25 +77,41 @@ interface SelfcheckLookupResult {
   gid: number
 }
 
+export interface StatLike {
+  uid: number
+  gid: number
+  mode: number
+  isDirectory?: () => boolean
+  isSymbolicLink?: () => boolean
+}
+
 export interface IsolationSelfcheckDeps {
-  env?: Record<string, string | undefined>
-  tenantRoot?: string
-  dshHome?: string
-  launcher?: string
+  env?: Record<string, string | undefined> | undefined
+  tenantRoot?: string | undefined
+  dshHome?: string | undefined
+  launcher?: string | undefined
+  resolveUpstreamLauncher?: () => string | undefined
   accounts?: readonly SelfcheckAccount[]
   protectedDir?: string
+  worldWritablePath?: string
   exec?: SelfcheckExec
   lookup?: (userName: string) => SelfcheckLookupResult | undefined
   exists?: (path: string) => boolean
   mkdir?: (path: string, mode: number) => void
+  mkdtemp?: (prefix: string) => string
   remove?: (path: string) => void
   chmod?: (path: string, mode: number) => void
   chown?: (path: string, uid: number, gid: number) => void
   writeFile?: (path: string, content: string, mode: number) => void
+  stat?: (path: string) => StatLike
+  lstat?: (path: string) => StatLike
+  warn?: (message: string) => void
+  warnings?: readonly string[]
   pid?: number
 }
 
 const DEFAULT_LAUNCHER = '/usr/local/libexec/eterna/landlock-run'
+const DEFAULT_WORLD_WRITABLE = '/dev/shm'
 const DEFAULT_SETPRIV_ARGS = (uid: number, gid: number): string[] => [
   `--reuid=${String(uid)}`,
   `--regid=${String(gid)}`,
@@ -97,6 +139,58 @@ function defaultLookup(userName: string): SelfcheckLookupResult | undefined {
   const gid = Number(fields[3])
   if (!Number.isSafeInteger(uid) || !Number.isSafeInteger(gid) || uid <= 0) return undefined
   return { uid, gid }
+}
+
+/**
+ * 默认副本缺失时回退上游 `@deepseek-ai/node-addon-system` 的 `launcherPath()` 语义：
+ * 解析当前平台包 `@deepseek-ai/node-addon-system-<platform>-<arch>/package.json` 同级的
+ * `bin/landlock-run`（容器内位于全局/仓库 node_modules）。
+ */
+function defaultUpstreamLauncher(): string | undefined {
+  const platformPackage = `@deepseek-ai/node-addon-system-${process.platform}-${process.arch}`
+  const roots = [
+    '/repo/package.json',
+    join(process.cwd(), 'package.json'),
+    fileURLToPath(new URL('../../../package.json', import.meta.url)),
+  ]
+  for (const root of roots) {
+    try {
+      const req = createRequire(root)
+      const resolved = req.resolve(`${platformPackage}/package.json`)
+      const candidate = join(dirname(resolved), 'bin', 'landlock-run')
+      if (existsSync(candidate)) return candidate
+    } catch {
+      // 下一个候选根目录
+    }
+  }
+  return undefined
+}
+
+/**
+ * 自检前置条件（B-1）：创建 tenantRoot 仅授予穿越权 `0711`，DSH_HOME / tenantRoot
+ * 只放宽穿越（x）而不放宽内容读（r）。entrypoint 在调用自检前执行同样的 preflight；
+ * 独立运行 CLI 时也由本函数保证，失败通过异常/警告上抛。
+ */
+export function prepareSelfcheckPrerequisites(deps: {
+  dshHome: string
+  tenantRoot: string
+  exists?: (path: string) => boolean
+  mkdir?: (path: string, mode: number) => void
+  chmod?: (path: string, mode: number) => void
+}): void {
+  const has = deps.exists ?? existsSync
+  const mkdir = deps.mkdir ?? ((path: string, mode: number) => {
+    mkdirSync(path, { recursive: true, mode })
+  })
+  const chmod = deps.chmod ?? ((path: string, mode: number) => {
+    chmodSync(path, mode)
+  })
+  const dshHome = resolve(deps.dshHome)
+  const tenantRoot = resolve(deps.tenantRoot)
+  if (!has(dshHome)) mkdir(dshHome, 0o711)
+  chmod(dshHome, 0o711)
+  if (!has(tenantRoot)) mkdir(tenantRoot, 0o711)
+  chmod(tenantRoot, 0o711)
 }
 
 function shellQuote(value: string): string {
@@ -141,13 +235,82 @@ function failureDetail(result: SelfcheckExecResult): string {
   return `退出码 ${String(result.status)}${tail}`
 }
 
-function expectDenied(result: SelfcheckExecResult): { ok: boolean; detail: string } {
-  if (result.error && result.error.code === 'ENOENT') {
-    return { ok: false, detail: `无法执行降权链路（${result.error.code}）` }
+const PERMISSION_DENIED_RE = /Permission denied|Operation not permitted|EACCES|EPERM|Read-only file system|EROFS/iu
+
+/**
+ * 判定「确实被拒绝」：
+ * - spawn 错误（含 ENOENT）→ 不是拒绝；
+ * - 退出码 0 → 越权；
+ * - 退出码 125/126/127/null → 启动器/命令链路失败，不构成拒绝证据；
+ * - stderr 必须含权限拒绝 errno/文案（EACCES/EPERM/Permission denied 等），
+ *   避免「目录不存在/命令拼错」被误判为拒绝（假绿）。
+ */
+function expectDenied(
+  result: SelfcheckExecResult,
+  action = '读取',
+): { ok: boolean; detail: string } {
+  if (result.error) {
+    return { ok: false, detail: `无法执行降权链路（${result.error.code ?? result.error.message}）` }
   }
-  if (result.status === 0) return { ok: false, detail: '意外成功（存在越权读取）' }
-  if (result.status === null) return { ok: false, detail: failureDetail(result) }
-  return { ok: true, detail: `读取被拒绝（退出码 ${String(result.status)}）` }
+  if (result.status === 0) return { ok: false, detail: `意外成功（存在越权${action}）` }
+  if (result.status === null || result.status === 125 || result.status === 126 || result.status === 127) {
+    return { ok: false, detail: `降权链路失败（${failureDetail(result)}），无权限拒绝证据` }
+  }
+  const stderr = result.stderr ?? ''
+  if (!PERMISSION_DENIED_RE.test(stderr)) {
+    const tail = stderr.trim().length > 0 ? `：${stderr.trim().slice(0, 160)}` : ''
+    return { ok: false, detail: `未取得权限拒绝证据（退出码 ${String(result.status)}${tail}）` }
+  }
+  return { ok: true, detail: `${action}被拒绝（退出码 ${String(result.status)}）` }
+}
+
+function modeText(mode: number): string {
+  return (mode & 0o7777).toString(8).padStart(4, '0')
+}
+
+/**
+ * 从 `/` 到 `target`（含 target）逐级检查 `uid/gid` 是否具备 x（穿越）权限；
+ * 返回第一处不可穿越目录的说明，没有则 undefined。符号链接按目标权限（stat）。
+ */
+function findUntraversableAncestor(
+  target: string,
+  uid: number,
+  gid: number,
+  stat: (path: string) => StatLike,
+): string | undefined {
+  const absolute = resolve(target)
+  const parts = absolute.split('/').filter(part => part.length > 0)
+  let current = '/'
+  for (const part of parts) {
+    current = current === '/' ? `/${part}` : `${current}/${part}`
+    let st: StatLike
+    try {
+      st = stat(current)
+    } catch {
+      // 缺失组件由调用方的原始失败详情说明（如 ENOENT），此处不误报为不可穿越。
+      return undefined
+    }
+    const needed = st.uid === uid ? 0o100 : st.gid === gid ? 0o010 : 0o001
+    if ((st.mode & needed) === 0) {
+      return `${current}（mode=${modeText(st.mode)}，缺少 x 权限；需 0711 仅授予穿越）`
+    }
+  }
+  return undefined
+}
+
+function resolveAccountWorkspace(
+  account: SelfcheckAccount,
+  tenantRoot: string,
+): string | undefined {
+  const candidate = account.workspace ?? account.root
+  if (account.account !== undefined) {
+    if (!ACCOUNT_NAME_PATTERN.test(account.account)) return undefined
+    const expected = safeAccountRoot(tenantRoot, account.account)
+    if (expected === undefined) return undefined
+    if (candidate === undefined) return expected
+    return resolve(candidate) === resolve(expected) ? resolve(expected) : undefined
+  }
+  return candidate === undefined ? undefined : resolve(candidate)
 }
 
 /**
@@ -157,14 +320,10 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   const env = deps.env ?? process.env
   const tenantRoot = resolve(deps.tenantRoot ?? env['ETERNA_TENANT_ROOT'] ?? join(env['DSH_HOME'] ?? process.cwd(), 'workspaces'))
   const dshHome = resolve(deps.dshHome ?? env['DSH_HOME'] ?? process.cwd())
-  const launcher = deps.launcher ?? env['ETERNA_LANDLOCK_LAUNCHER'] ?? DEFAULT_LAUNCHER
-  const pid = deps.pid ?? process.pid
   const exec = deps.exec ?? defaultExec
   const lookup = deps.lookup ?? defaultLookup
   const hasPath = deps.exists ?? existsSync
-  const mkdir = deps.mkdir ?? ((path: string, mode: number) => {
-    mkdirSync(path, { recursive: true, mode })
-  })
+  const mkdtemp = deps.mkdtemp ?? ((prefix: string) => mkdtempSync(prefix))
   const remove = deps.remove ?? ((path: string) => {
     rmSync(path, { recursive: true, force: true })
   })
@@ -177,45 +336,94 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   const writeFile = deps.writeFile ?? ((path: string, content: string, mode: number) => {
     writeFileSync(path, content, { encoding: 'utf8', mode })
   })
+  const stat = deps.stat ?? ((path: string) => statSync(path))
+  const lstat = deps.lstat ?? ((path: string) => lstatSync(path))
+  const warn = deps.warn ?? ((message: string) => {
+    process.stderr.write(message.endsWith('\n') ? message : `${message}\n`)
+  })
+
+  const warnings: string[] = [...(deps.warnings ?? [])]
+  const explicitLauncher = deps.launcher ?? env['ETERNA_LANDLOCK_LAUNCHER']
+  let launcher = explicitLauncher ?? DEFAULT_LAUNCHER
+  if (!hasPath(launcher) && explicitLauncher === undefined) {
+    const upstream = (deps.resolveUpstreamLauncher ?? defaultUpstreamLauncher)()
+    if (upstream !== undefined && hasPath(upstream)) {
+      warnings.push(`默认 landlock 启动器缺失（${launcher}），回退上游 launcherPath：${upstream}`)
+      launcher = upstream
+    }
+  }
+  const token = randomBytes(8).toString('hex')
 
   const checks: SelfcheckCheck[] = []
   const cleanupPaths: string[] = []
   let dedicatedUser: string | undefined
+  let dedicatedCreated = false
   let selected: { uid: number; gid: number; workspace: string } | undefined
   let eligibilityError = ''
 
   const accounts = (deps.accounts ?? []).filter(
-    a => Number.isSafeInteger(a.uid) && a.uid > 0 && Number.isSafeInteger(a.gid) && a.gid > 0,
+    a => Number.isSafeInteger(a.uid) && a.uid > 0
+      && Number.isSafeInteger(a.gid) && a.gid > 0
+      && (a.account === undefined || ACCOUNT_NAME_PATTERN.test(a.account)),
   )
 
   const firstAccount = accounts[0]
   if (firstAccount) {
-    const workspace = resolve(firstAccount.workspace ?? firstAccount.root ?? join(tenantRoot, firstAccount.account ?? `eterna-u${String(firstAccount.uid)}`))
-    selected = { uid: firstAccount.uid, gid: firstAccount.gid, workspace }
+    const workspace = resolveAccountWorkspace(firstAccount, tenantRoot)
+    if (workspace === undefined) {
+      eligibilityError = '首个账号的工作区路径越界或账号名非法'
+    } else {
+      selected = { uid: firstAccount.uid, gid: firstAccount.gid, workspace }
+    }
   } else {
     dedicatedUser = 'eterna-selfcheck'
-    const add = exec('useradd', ['-r', '-M', '-s', '/bin/sh', dedicatedUser])
-    const found = add.status === 0 ? lookup(dedicatedUser) : undefined
-    if (found && found.uid > 0) {
-      const workspace = join(tenantRoot, `.selfcheck-ws-${pid}`)
-      try {
-        mkdir(workspace, 0o700)
-        chmod(workspace, 0o700)
-        chown(workspace, found.uid, found.gid)
-        cleanupPaths.push(workspace)
-        selected = { uid: found.uid, gid: found.gid, workspace }
-      } catch (error) {
-        eligibilityError = `专用自检账号工作区创建失败：${error instanceof Error ? error.message : String(error)}`
-      }
+    const existing = lookup(dedicatedUser)
+    if (existing && existing.uid > 0) {
+      // m-1：复用已存在的专用自检账号（不重复 useradd，也不在本轮删除）。
+      dedicatedCreated = false
     } else {
-      eligibilityError = add.error
-        ? `专用自检账号创建失败（${add.error.code ?? add.error.message}）`
-        : `专用自检账号创建失败（退出码 ${String(add.status)}）`
+      const add = exec('useradd', ['-r', '-M', '-s', '/bin/sh', dedicatedUser])
+      if (add.status === 0) dedicatedCreated = true
+      else {
+        eligibilityError = add.error
+          ? `专用自检账号创建失败（${add.error.code ?? add.error.message}）`
+          : `专用自检账号创建失败（退出码 ${String(add.status)}）`
+      }
+    }
+    if (eligibilityError.length === 0) {
+      const found = lookup(dedicatedUser)
+      if (found && found.uid > 0) {
+        let workspace: string | undefined
+        try {
+          workspace = mkdtemp(join(tenantRoot, '.selfcheck-ws-'))
+          cleanupPaths.push(workspace)
+          chmod(workspace, 0o700)
+          chown(workspace, found.uid, found.gid)
+          selected = { uid: found.uid, gid: found.gid, workspace }
+        } catch (error) {
+          eligibilityError = `专用自检账号工作区创建失败：${error instanceof Error ? error.message : String(error)}`
+        }
+      } else {
+        eligibilityError = dedicatedCreated
+          ? '专用自检账号创建后无法解析 uid'
+          : '专用自检账号创建失败（getent 未查到）'
+      }
     }
   }
 
   const launcherMissing = !hasPath(launcher)
-  const probeDirName = `.selfcheck-${pid}`
+  const describeWithAncestor = (
+    uid: number,
+    gid: number,
+    target: string,
+    result: SelfcheckExecResult,
+  ): string => {
+    const ancestor = findUntraversableAncestor(target, uid, gid, stat)
+    if (ancestor !== undefined) {
+      return `父目录不可穿越：${ancestor}；原始失败：${failureDetail(result)}`
+    }
+    return failureDetail(result)
+  }
 
   // ① 子进程降权自检：以账号 uid 经 setpriv + landlock-run 读写自己工作区探针
   if (!selected) {
@@ -223,12 +431,12 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   } else if (launcherMissing) {
     checks.push({ name: 'drop-privileges', ok: false, detail: `landlock 启动器缺失：${launcher}` })
   } else {
-    const probeDir = join(selected.workspace, probeDirName)
+    let probeDir: string | undefined
     try {
-      mkdir(probeDir, 0o700)
+      probeDir = mkdtemp(join(selected.workspace, '.selfcheck-'))
+      cleanupPaths.push(probeDir)
       chmod(probeDir, 0o700)
       chown(probeDir, selected.uid, selected.gid)
-      cleanupPaths.push(probeDir)
       const probeFile = join(probeDir, 'probe')
       const command = `printf '%s' ${shellQuote(MARKER)} > ${shellQuote(probeFile)} && cat ${shellQuote(probeFile)}`
       const { file, args } = chainArgs(selected.uid, selected.gid, launcher, selected.workspace, command)
@@ -250,7 +458,7 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
         checks.push({
           name: 'drop-privileges',
           ok: false,
-          detail: `uid=${String(selected.uid)} 探针读写失败：${failureDetail(result)}`,
+          detail: `uid=${String(selected.uid)} 探针读写失败：${describeWithAncestor(selected.uid, selected.gid, selected.workspace, result)}`,
         })
       }
     } catch (error) {
@@ -261,17 +469,107 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       })
     } finally {
       // 探针目录立即清理，避免异常路径残留。
-      const index = cleanupPaths.indexOf(probeDir)
-      if (index >= 0) cleanupPaths.splice(index, 1)
-      try {
-        remove(probeDir)
-      } catch {
-        // 清理失败不影响判定；下一次同名探针会被覆盖。
+      if (probeDir !== undefined) {
+        const index = cleanupPaths.indexOf(probeDir)
+        if (index >= 0) cleanupPaths.splice(index, 1)
+        try {
+          remove(probeDir)
+        } catch {
+          // 清理失败不影响判定。
+        }
       }
     }
   }
 
-  // ② 降权真实性：id -u 等于账号 uid（非 root）+ root 属主 0700 目录不可读
+  // ② 账号根可写：账号根为真实目录、属主=账号 uid，且账号 uid touch 账号根成功
+  if (!selected) {
+    checks.push({ name: 'account-root-write', ok: false, detail: eligibilityError || '没有可用的账号或专用自检 uid' })
+  } else if (launcherMissing) {
+    checks.push({ name: 'account-root-write', ok: false, detail: `landlock 启动器缺失：${launcher}` })
+  } else {
+    let rootStat: StatLike | undefined
+    let statError = ''
+    try {
+      rootStat = lstat(selected.workspace)
+    } catch (error) {
+      statError = error instanceof Error ? error.message : String(error)
+    }
+    if (rootStat === undefined) {
+      checks.push({ name: 'account-root-write', ok: false, detail: `无法检查账号根目录：${statError}` })
+    } else {
+      const isDir = typeof rootStat.isDirectory === 'function' ? rootStat.isDirectory() : true
+      const isLink = typeof rootStat.isSymbolicLink === 'function' ? rootStat.isSymbolicLink() : false
+      if (isLink || !isDir) {
+        checks.push({ name: 'account-root-write', ok: false, detail: '账号根不是真实目录（拒绝符号链接/非目录）' })
+      } else if (rootStat.uid !== selected.uid) {
+        checks.push({
+          name: 'account-root-write',
+          ok: false,
+          detail: `账号根属主不匹配：${selected.workspace} 期望 uid=${String(selected.uid)}，实际 uid=${String(rootStat.uid)}（迁移未完成或失败）`,
+        })
+      } else {
+        const probeFile = join(selected.workspace, `.selfcheck-write-${token}`)
+        cleanupPaths.push(probeFile)
+        const { file, args } = chainArgs(
+          selected.uid,
+          selected.gid,
+          launcher,
+          selected.workspace,
+          `touch ${shellQuote(probeFile)}`,
+        )
+        const result = exec(file, args)
+        if (result.status === 0) {
+          checks.push({
+            name: 'account-root-write',
+            ok: true,
+            detail: `uid=${String(selected.uid)} 可写账号根（属主与迁移校验通过）`,
+          })
+        } else {
+          checks.push({
+            name: 'account-root-write',
+            ok: false,
+            detail: `账号根写入失败：${describeWithAncestor(selected.uid, selected.gid, selected.workspace, result)}`,
+          })
+        }
+      }
+    }
+  }
+
+  // ③ Landlock 只读写拒绝：world-writable 但 Landlock 只读路径 touch 必须被拒（EACCES/EPERM）
+  const worldWritable = resolve(deps.worldWritablePath ?? DEFAULT_WORLD_WRITABLE)
+  if (!selected) {
+    checks.push({ name: 'landlock-ro-write-deny', ok: false, detail: eligibilityError || '没有可用的账号或专用自检 uid' })
+  } else if (launcherMissing) {
+    checks.push({ name: 'landlock-ro-write-deny', ok: false, detail: `landlock 启动器缺失：${launcher}` })
+  } else if (!hasPath(worldWritable)) {
+    checks.push({ name: 'landlock-ro-write-deny', ok: false, detail: `world-writable 只读路径不可用：${worldWritable}` })
+  } else {
+    const probeFile = join(worldWritable, `.selfcheck-write-${token}`)
+    const { file, args } = chainArgs(
+      selected.uid,
+      selected.gid,
+      launcher,
+      selected.workspace,
+      `touch ${shellQuote(probeFile)}`,
+    )
+    const result = exec(file, args)
+    const denied = expectDenied(result, '写入')
+    if (denied.ok) {
+      checks.push({
+        name: 'landlock-ro-write-deny',
+        ok: true,
+        detail: `uid=${String(selected.uid)} 无法写入只读路径 ${worldWritable}（${denied.detail}）`,
+      })
+    } else {
+      checks.push({
+        name: 'landlock-ro-write-deny',
+        ok: false,
+        detail: `Landlock 只读路径写入未被拒绝：${denied.detail}`,
+      })
+    }
+  }
+
+  // ④ 降权真实性：id -u 等于账号 uid（非 root）+ root 属主 0700 目录不可读
   if (!selected) {
     checks.push({ name: 'authenticity', ok: false, detail: eligibilityError || '没有可用的账号或专用自检 uid' })
   } else if (launcherMissing) {
@@ -298,12 +596,11 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       let owned = false
       let prepared = false
       if (!protectedDir) {
-        protectedDir = join(dshHome, `.selfcheck-protected-${pid}`)
         try {
-          mkdir(protectedDir, 0o700)
+          protectedDir = mkdtemp(join(dshHome, '.selfcheck-protected-'))
+          cleanupPaths.push(protectedDir)
           chmod(protectedDir, 0o700)
           writeFile(join(protectedDir, 'probe'), MARKER, 0o600)
-          cleanupPaths.push(protectedDir)
           owned = true
           prepared = true
         } catch {
@@ -312,13 +609,13 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       } else {
         prepared = hasPath(protectedDir)
       }
-      if (!prepared) {
+      if (!prepared || protectedDir === undefined) {
         checks.push({ name: 'authenticity', ok: false, detail: '受保护测试目录不可用，无法验证 root 0700 不可读' })
       } else {
         const file = join(protectedDir, 'probe')
         const readChain = chainArgs(selected.uid, selected.gid, launcher, selected.workspace, `cat ${shellQuote(file)}`)
         const readResult = exec(readChain.file, readChain.args)
-        const denied = expectDenied(readResult)
+        const denied = expectDenied(readResult, '读取')
         if (denied.ok) {
           checks.push({
             name: 'authenticity',
@@ -336,7 +633,7 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
     }
   }
 
-  // ③ 跨账号：账号 A uid 读/列账号 B 的 0700 目录必须失败
+  // ⑤ 跨账号：账号 A uid 读/列并写入账号 B 的 0700 目录必须失败
   const accountA = accounts[0]
   const accountB = accounts[1]
   if (!accountA || !accountB) {
@@ -346,22 +643,34 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   } else {
     const a = accountA
     const b = accountB
-    const aWorkspace = resolve(a.workspace ?? a.root ?? join(tenantRoot, a.account ?? `eterna-u${String(a.uid)}`))
-    const bRoot = resolve(b.workspace ?? b.root ?? join(tenantRoot, b.account ?? `eterna-u${String(b.uid)}`))
-    if (!hasPath(bRoot)) {
+    const aWorkspace = resolveAccountWorkspace(a, tenantRoot)
+    const bRoot = resolveAccountWorkspace(b, tenantRoot)
+    if (aWorkspace === undefined || bRoot === undefined) {
+      checks.push({ name: 'cross-account', ok: false, detail: '账号工作区路径越界或账号名非法' })
+    } else if (!hasPath(bRoot)) {
       checks.push({ name: 'cross-account', ok: false, detail: '账号 B 工作区目录缺失' })
     } else {
-      const chain = chainArgs(a.uid, a.gid, launcher, aWorkspace, `ls -A ${shellQuote(bRoot)}`)
-      const result = exec(chain.file, chain.args)
-      const denied = expectDenied(result)
-      if (denied.ok) {
+      const readChain = chainArgs(a.uid, a.gid, launcher, aWorkspace, `ls -A ${shellQuote(bRoot)}`)
+      const readDenied = expectDenied(exec(readChain.file, readChain.args), '读取')
+      const writeChain = chainArgs(
+        a.uid,
+        a.gid,
+        launcher,
+        aWorkspace,
+        `touch ${shellQuote(join(bRoot, `.selfcheck-write-${token}`))}`,
+      )
+      const writeDenied = expectDenied(exec(writeChain.file, writeChain.args), '写入')
+      if (readDenied.ok && writeDenied.ok) {
         checks.push({
           name: 'cross-account',
           ok: true,
-          detail: `账号 A(uid=${String(a.uid)}) 不可读账号 B 目录`,
+          detail: `账号 A(uid=${String(a.uid)}) 不可读/写账号 B 目录`,
         })
       } else {
-        checks.push({ name: 'cross-account', ok: false, detail: `跨账号读取未被拒绝：${denied.detail}` })
+        const reason = readDenied.ok
+          ? `跨账号写入未被拒绝：${writeDenied.detail}`
+          : `跨账号读取未被拒绝：${readDenied.detail}`
+        checks.push({ name: 'cross-account', ok: false, detail: reason })
       }
     }
   }
@@ -374,14 +683,17 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       // 清理失败不改变自检结论。
     }
   }
-  if (dedicatedUser) {
+  if (dedicatedCreated && dedicatedUser !== undefined) {
     try {
-      exec('userdel', [dedicatedUser])
-    } catch {
-      // userdel 失败仅记录在日志中由调用方处理。
+      const del = exec('userdel', [dedicatedUser])
+      if (del.status !== 0 || del.error) {
+        warn(`[isolation-selfcheck] WARNING userdel ${dedicatedUser} 失败：${failureDetail(del)}`)
+      }
+    } catch (error) {
+      warn(`[isolation-selfcheck] WARNING userdel ${dedicatedUser} 异常：${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
   const ok = checks.every(c => c.ok || c.skipped === true)
-  return { ok, checks, degraded: !ok }
+  return { ok, checks, degraded: !ok, warnings }
 }

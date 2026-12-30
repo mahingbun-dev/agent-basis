@@ -2,7 +2,7 @@
  * 隔离修复接线单测：降级状态工具、sandbox 模式钳制、tenant 根目录权限/属主、
  * Landlock 启动器兜底、登录开通 OS 身份接线（无需 root/docker/网络）。
  */
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -187,6 +187,47 @@ describe('tenant.userRootFor 权限/属主', () => {
     expect(chownZero).not.toHaveBeenCalled()
   })
 
+  it('B-2：非法账号名/非真实目录/账号根符号链接一律拒绝', () => {
+    const logs: string[] = []
+    const opts = { env: {}, log: (m: string) => { logs.push(m) } }
+    for (const bad of ['..', '.', '.hidden', 'a/b', '../evil', '', 'x'.repeat(40)]) {
+      expect(() => userRootFor(tenantRoot, bad, { ...opts, chmod: () => { throw new Error('should not chmod') } }))
+        .toThrow(/非法账号路径/)
+    }
+    // 账号根是符号链接
+    const outside = join(dir, 'outside')
+    mkdirSync(outside, { recursive: true })
+    const linked = join(dir, 'linked-tenant')
+    mkdirSync(linked, { recursive: true })
+    symlinkSync(outside, join(linked, 'alice'))
+    expect(() => userRootFor(linked, 'alice', opts)).toThrow(/不是真实目录/)
+    // 账号根是普通文件
+    writeFileSync(join(linked, 'bob'), 'x')
+    expect(() => userRootFor(linked, 'bob', opts)).toThrow(/不是真实目录/)
+    // 声明的 .tmp 符号链接：非守卫路径移除并重建 0700，不触外部
+    const root = join(tenantRoot, 'alice')
+    mkdirSync(root, { recursive: true })
+    symlinkSync(outside, join(root, '.tmp'))
+    const rebuilt = userRootFor(tenantRoot, 'alice', opts)
+    expect(rebuilt).toBe(root)
+    expect(lstatSync(join(root, '.tmp')).isSymbolicLink()).toBe(false)
+    expect(statSync(join(root, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(logs.join('\n')).toContain('移除并重建真实目录')
+
+    // 守卫路径：.tmp 符号链接不自动重建，直接拒绝；合法目录只校验不 chmod/chown
+    const root2 = join(tenantRoot, 'bob')
+    mkdirSync(root2, { recursive: true })
+    symlinkSync(outside, join(root2, '.tmp'))
+    expect(() => userRootFor(tenantRoot, 'bob', { ...opts, guard: true })).toThrow(/不是真实目录/)
+    const chmodSpy = vi.fn()
+    const chownSpy = vi.fn()
+    const root3 = join(tenantRoot, 'carol')
+    mkdirSync(join(root3, '.tmp'), { recursive: true })
+    expect(userRootFor(tenantRoot, 'carol', { ...opts, guard: true, uid: 1001, chmod: chmodSpy, chown: chownSpy })).toBe(root3)
+    expect(chmodSpy).not.toHaveBeenCalled()
+    expect(chownSpy).not.toHaveBeenCalled()
+  })
+
   it('chmod/chown 失败只回调/记日志不抛出，目录仍创建成功', () => {
     const errors: string[] = []
     const logs: string[] = []
@@ -216,7 +257,7 @@ describe('landlock-launcher-wrap（V-ISO-2 兜底）', () => {
       { reflect: { get: () => svc } },
       { launcher, exists: () => false, log: (m: string) => { log.push(m) } },
     )).toBeUndefined()
-    expect(log.join('\n')).toContain('兜底启动器不存在')
+    expect(log.join('\n')).toContain('启动器不存在')
 
     const log2: string[] = []
     expect(installLandlockLauncherWrap(
@@ -282,6 +323,37 @@ describe('landlock-launcher-wrap（V-ISO-2 兜底）', () => {
     await expect(rejectSvc.confine()).rejects.toThrow('confine boom')
     disposeAsync?.()
     disposeReject?.()
+  })
+
+  it('m-11：ETERNA_LANDLOCK_LAUNCHER 覆盖默认路径；显式参数优先；空值回退默认', () => {
+    const svcFor = (): { confine: () => { argv: string[] } } => ({
+      confine: () => ({ argv: ['/x/bin/landlock-run', '--'] }),
+    })
+    const envLauncher = '/opt/eterna/landlock-run'
+    const svcEnv = svcFor()
+    const disposeEnv = installLandlockLauncherWrap(
+      { reflect: { get: () => svcEnv } },
+      { env: { ETERNA_LANDLOCK_LAUNCHER: envLauncher }, exists: p => p === envLauncher },
+    )
+    expect(svcEnv.confine().argv[0]).toBe(envLauncher)
+    disposeEnv?.()
+
+    const explicit = '/custom/landlock-run'
+    const svcParam = svcFor()
+    const disposeParam = installLandlockLauncherWrap(
+      { reflect: { get: () => svcParam } },
+      { launcher: explicit, env: { ETERNA_LANDLOCK_LAUNCHER: envLauncher }, exists: p => p === explicit },
+    )
+    expect(svcParam.confine().argv[0]).toBe(explicit)
+    disposeParam?.()
+
+    const svcEmpty = svcFor()
+    const disposeEmpty = installLandlockLauncherWrap(
+      { reflect: { get: () => svcEmpty } },
+      { env: { ETERNA_LANDLOCK_LAUNCHER: '' }, exists: p => p === launcher },
+    )
+    expect(svcEmpty.confine().argv[0]).toBe(launcher)
+    disposeEmpty?.()
   })
 
   it('原型继承 confine 的 disposer 删除自有属性；冻结对象跳过并记日志', () => {

@@ -16,13 +16,20 @@
  * `apply_patch`),`str_replace_editor`/`tool-worktree`/`tool-exec-host` 未挂载;若将来放行
  * `apply_patch`,必须同步评估其内嵌路径参数或依赖下面第 1 层 workspaceRoot 钳制兜底。
  *
- * 三层防线:
+ * 防线（与 clampMode 及模板 danger-full-access marker 块现状同步）:
+ *
  * 1. resolve wrap:ctx.sandboxPolicy.resolve 的 workspaceRoot 若越出会话归属账号根 →
  *    钳回账号根(sandboxPolicy 经 reflect 可得,惰性安装同 mux)。
- * 2. 权限档裁剪:profile patch 覆写 `permission` 行只留 read-only/workspace-write +
- *    `ui-permission` 行 disabled(docker/profile/cordis.patch.yml.template,本文件不承载)。
+ * 2. 权限档裁剪（模板 + 运行时两道）:profile patch 覆写 `permission` 行只留
+ *    read-only/workspace-write + `ui-permission` 行 disabled；模板中
+ *    `__ETERNA_FULL_ACCESS_PRESET_BEGIN__` marker 块内保留的 danger-full-access
+ *    条目由运行时 `clampMode`（clamp 第 4 层）在未获 `ETERNA_ALLOW_FULL_ACCESS=1`
+ *    （降级模式强制视为 0）时钳为 workspace-write；只有显式允许完全访问且非降级
+ *    时才放行 danger-full-access。
  * 3. pre-execute 钳制:bash/pwsh(workdir)/write/edit(file_path)/terminal_open(cwd) 的
  *    绝对路径参数必须 withinRoot(会话归属账号根),realpath 后比对(沿 T1 withinRoot)。
+ * 4. resolve 返回值档位钳制（clampMode）:对上游返回的 mode 做最终裁决，封住模板
+ *    marker 块/preset 残留或其它来源的 danger-full-access。
  */
 import { isFullAccessAllowed } from './isolation-state.ts'
 import { userRootFor } from './tenant.ts'
@@ -86,7 +93,7 @@ export function installToolClamp(
     if (ownerId === undefined) return next()
     const account = deps.accountOf(ownerId)
     if (account === undefined) return next()
-    const root = userRootFor(deps.tenantRoot, account)
+    const root = userRootFor(deps.tenantRoot, account, { guard: true })
     for (const p of extractClampPaths(exec.name, exec.arguments)) {
       if (!withinRoot(p, root)) {
         audit({ tool: exec.name, path: p, decision: 'deny' })
@@ -135,7 +142,7 @@ export function installSandboxBoundary(
     const ownerId = resolvedSessionId === undefined ? undefined : deps.sessionOwner(resolvedSessionId)
     const account = ownerId === undefined ? undefined : deps.accountOf(ownerId)
     if (account === undefined) return clampMode(resolved)
-    const root = userRootFor(deps.tenantRoot, account)
+    const root = userRootFor(deps.tenantRoot, account, { guard: true })
     // 伪会话无真实 cwd/档位可读:直接落账号根(不可越界)
     if (synthetic) {
       return clampMode({

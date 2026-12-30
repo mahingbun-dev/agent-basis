@@ -62,7 +62,7 @@ export function defineInstallPersonalPluginTool(deps: {
       }
       const rawDir = typeof request.dir === 'string' ? request.dir.trim() : ''
       if (rawDir === '') return '拒绝:dir 必填(你的 plugins 目录下的插件目录名)'
-      const userRoot = userRootFor(deps.tenantDeps.tenantRoot, user.account)
+      const userRoot = userRootFor(deps.tenantDeps.tenantRoot, user.account, { guard: true })
       const pluginsRoot = resolve(userRoot, 'plugins')
       // 目录参数:绝对路径必须钳在本人 plugins 根内(与 fs 工具钳制同口径);否则按目录名
       let dirName: string

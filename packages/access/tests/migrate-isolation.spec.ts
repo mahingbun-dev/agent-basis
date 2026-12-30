@@ -52,6 +52,7 @@ interface AccountStats {
   permissions?: PermissionStats
   rootMode?: ModeStats
   tmpMode?: ModeStats
+  fastPath?: boolean
   errors: string[]
 }
 
@@ -76,9 +77,9 @@ interface LookupResult {
 interface MigrateModule {
   runMigration: (
     env: Record<string, string | undefined>,
-    options?: { dryRun?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
+    options?: { dryRun?: boolean; force?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
   ) => Promise<MigrationStats>
-  parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; account: string | undefined }
+  parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; force: boolean; account: string | undefined }
 }
 
 async function loadMigrateModule(): Promise<MigrateModule> {
@@ -175,11 +176,12 @@ describe('migrate-isolation 脚本', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('parseArgs：默认/--dry-run/--account 两种写法/--help/非法参数', () => {
-    expect(mod.parseArgs([])).toEqual({ help: false, dryRun: false, account: undefined })
-    expect(mod.parseArgs(['--dry-run', '--account', 'alice'])).toEqual({ help: false, dryRun: true, account: 'alice' })
-    expect(mod.parseArgs(['--account=bob'])).toEqual({ help: false, dryRun: false, account: 'bob' })
-    expect(mod.parseArgs(['--help'])).toEqual({ help: true, dryRun: false, account: undefined })
+  it('parseArgs：默认/--dry-run/--force/--account 两种写法/--help/非法参数', () => {
+    expect(mod.parseArgs([])).toEqual({ help: false, dryRun: false, force: false, account: undefined })
+    expect(mod.parseArgs(['--dry-run', '--account', 'alice'])).toEqual({ help: false, dryRun: true, force: false, account: 'alice' })
+    expect(mod.parseArgs(['--force'])).toEqual({ help: false, dryRun: false, force: true, account: undefined })
+    expect(mod.parseArgs(['--account=bob'])).toEqual({ help: false, dryRun: false, force: false, account: 'bob' })
+    expect(mod.parseArgs(['--help'])).toEqual({ help: true, dryRun: false, force: false, account: undefined })
     expect(() => mod.parseArgs(['--account'])).toThrow(/缺少账号名/u)
     expect(() => mod.parseArgs(['--bogus'])).toThrow(/未知参数/u)
     expect(() => mod.parseArgs(['--account', '../x'])).toThrow(/非法账号名/u)
@@ -289,7 +291,7 @@ describe('migrate-isolation 脚本', () => {
     expect(lstatSync(join(tenantRoot, 'bob')).mode & 0o777).toBe(0o700)
     expect(lstatSync(join(tenantRoot, 'bob', '.tmp')).mode & 0o777).toBe(0o700)
 
-    // 二次运行幂等：无新增 chown/权限变更/写回，符号链接仍跳过
+    // 二次运行幂等：完成标记快路径（零遍历，符号链接不再触碰）
     const second = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
     expect(second.ok).toBe(true)
     expect(second.errors).toEqual([])
@@ -300,11 +302,33 @@ describe('migrate-isolation 脚本', () => {
       osUidUpdated: false,
       createdRoot: false,
       createdTmp: false,
+      fastPath: true,
       errors: [],
     })
-    expect(alice2.chown).toMatchObject({ changed: 0, skipped: 1, errors: [] })
-    expect(alice2.permissions).toMatchObject({ changed: 0, skipped: 1 })
-    expect(bob2).toMatchObject({ osUidUpdated: false, createdRoot: false, createdTmp: false })
+    expect(alice2.chown).toMatchObject({ visited: 0, changed: 0, skipped: 0, errors: [] })
+    expect(alice2.permissions).toMatchObject({ scanned: 0, changed: 0, skipped: 0, fastPath: true })
+    expect(bob2).toMatchObject({ osUidUpdated: false, createdRoot: false, createdTmp: false, fastPath: true })
+
+    // --force 绕过完成标记：重新全量遍历（符号链接仍跳过且不修改目标）
+    const forced = await mod.runMigration({ DSH_HOME: dshHome }, { force: true, lookup: existingIdentity() })
+    expect(forced.ok).toBe(true)
+    const aliceForced = forced.accounts.find(a => a.account === 'alice') as AccountStats
+    expect(aliceForced.fastPath).toBeUndefined()
+    expect(aliceForced.chown).toMatchObject({ changed: 0, skipped: 1, errors: [] })
+    expect(aliceForced.permissions).toMatchObject({ changed: 0, skipped: 1 })
+    expect(lstatSync(outsideFile).mode & 0o777).toBe(0o666)
+
+    // 账号清单变化（新增 carol）使快路径失效：alice 仍快路径，carol 全量处理
+    const rawDb = new DatabaseSync(dbPath)
+    rawDb.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+      .run(3, 'carol', 'carol', 'hash', 'user')
+    rawDb.close()
+    const afterAdd = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(afterAdd.ok).toBe(true)
+    expect(afterAdd.accounts.find(a => a.account === 'alice')?.fastPath).toBe(true)
+    const carol = afterAdd.accounts.find(a => a.account === 'carol') as AccountStats
+    expect(carol.fastPath).toBeUndefined()
+    expect(existsSync(join(tenantRoot, 'carol', '.tmp'))).toBe(true)
   })
 
   it('ETERNA_MIGRATE_WORKSPACE_PERMS=0：跳过 P0-1 归一只保账号根/.tmp 0700，文件权限不动', async () => {
@@ -386,7 +410,49 @@ describe('migrate-isolation 脚本', () => {
     expect(zeroRun.errors.join('\n')).toContain('非法用户编号')
   })
 
-  it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2', () => {
+  it('账号名边界：. / .. / .tmp 拒绝对租户外或 .tmp 目标 chmod/chown；符号链接 .tmp 重建且不跟随', async () => {
+    createUsersDb(dbPath, [
+      { id: 1, account: 'alice' },
+      { id: 2, account: '..' },
+      { id: 3, account: '.tmp' },
+    ])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    const outside = join(dir, 'outside-tmp-target')
+    mkdirSync(outside)
+    chmodSync(outside, 0o777)
+    symlinkSync(outside, join(aliceRoot, '.tmp'))
+
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(stats.ok).toBe(false)
+    expect(stats.errors.join('\n')).toMatch(/非法账号名/u)
+    expect(stats.accounts.some(a => a.account === '..')).toBe(true)
+    expect(stats.accounts.some(a => a.account === '.tmp')).toBe(true)
+    // .tmp 符号链接被移除并重建为 0700 真实目录；外部目标不变
+    expect(lstatSync(join(aliceRoot, '.tmp')).isSymbolicLink()).toBe(false)
+    expect(lstatSync(join(aliceRoot, '.tmp')).isDirectory()).toBe(true)
+    expect(lstatSync(join(aliceRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(outside).mode & 0o777).toBe(0o777)
+    expect(existsSync(join(tenantRoot, '.tmp'))).toBe(false)
+
+    // 账号根为符号链接 → 拒绝（不跟随）
+    const bobLinkTarget = join(dir, 'bob-target')
+    mkdirSync(bobLinkTarget)
+    chmodSync(bobLinkTarget, 0o755)
+    symlinkSync(bobLinkTarget, join(tenantRoot, 'bob'))
+    const rawDb = new DatabaseSync(dbPath)
+    rawDb.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+      .run(4, 'bob', 'bob', 'hash', 'user')
+    rawDb.close()
+    const stats2 = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(stats2.ok).toBe(false)
+    const bob = stats2.accounts.find(a => a.account === 'bob')
+    expect(bob?.errors.join('\n')).toMatch(/账号根不是真实目录/u)
+    expect(lstatSync(bobLinkTarget).mode & 0o777).toBe(0o755)
+    expect(lstatSync(join(tenantRoot, 'bob')).isSymbolicLink()).toBe(true)
+  })
+
+  it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2；错误摘要写 stderr', async () => {
     createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
     const env = { ...process.env, DSH_HOME: dshHome }
     Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
@@ -397,6 +463,15 @@ describe('migrate-isolation 脚本', () => {
     const bad = spawnSync(process.execPath, [migrateScriptPath, '--bogus'], { encoding: 'utf8', env })
     expect(bad.status).toBe(2)
     expect(bad.stderr).toContain('未知参数')
+
+    // m-13：运行期错误同步进 stderr（含账号/路径/errno，不含凭据）
+    const badDb = new DatabaseSync(dbPath)
+    badDb.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+      .run(2, 'bad!name', 'bad', 'hash', 'user')
+    badDb.close()
+    const failed = spawnSync(process.execPath, [migrateScriptPath, '--dry-run'], { encoding: 'utf8', env })
+    expect(failed.status).toBe(1)
+    expect(failed.stderr).toContain('[migrate-isolation] ERROR bad!name：非法账号名')
   })
 })
 

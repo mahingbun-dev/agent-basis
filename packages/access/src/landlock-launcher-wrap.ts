@@ -20,6 +20,7 @@ export interface LandlockLauncherWrapContext {
 
 export interface LandlockLauncherWrapDeps {
   launcher?: string
+  env?: Record<string, string | undefined>
   exists?: (path: string) => boolean
   log?: (message: string) => void
 }
@@ -45,11 +46,15 @@ export function installLandlockLauncherWrap(
   ctx: LandlockLauncherWrapContext,
   deps: LandlockLauncherWrapDeps = {},
 ): (() => void) | undefined {
-  const launcher = deps.launcher ?? DEFAULT_LAUNCHER
+  // m-11：与启动自检（scripts/isolation-selfcheck.mjs）使用同一来源与优先级：
+  // 显式参数 > ETERNA_LANDLOCK_LAUNCHER > 镜像兜底路径。
+  const env = deps.env ?? process.env
+  const envLauncher = env['ETERNA_LANDLOCK_LAUNCHER']
+  const launcher = deps.launcher ?? (envLauncher !== undefined && envLauncher.length > 0 ? envLauncher : DEFAULT_LAUNCHER)
   const has = deps.exists ?? existsSync
   const log = deps.log ?? (() => {})
   if (!has(launcher)) {
-    log(`landlock-launcher-wrap: 兜底启动器不存在，保持上游路径（${launcher}）`)
+    log(`landlock-launcher-wrap: 启动器不存在，保持上游路径（${launcher}；来源=${deps.launcher !== undefined ? '参数' : envLauncher ? 'ETERNA_LANDLOCK_LAUNCHER' : '默认'}）`)
     return undefined
   }
   const sandbox = ctx.reflect?.get('sandbox', false)

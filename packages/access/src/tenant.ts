@@ -11,8 +11,20 @@
  * - 直连线格式 payload={args:{...}}(REMOTE_EVENT_STREAM_PAYLOAD 同源解谜);
  *   守卫层在 gateway 校验之前,读原始 body 自行解包
  */
-import { chmodSync, chownSync, mkdirSync } from 'node:fs'
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fchownSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+} from 'node:fs'
+import type { Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { safeAccountRoot } from './account-name.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
@@ -139,7 +151,7 @@ interface GuardContext {
 }
 
 function userRoot(ctx: GuardContext): string {
-  return userRootFor(ctx.deps.tenantRoot, ctx.account)
+  return userRootFor(ctx.deps.tenantRoot, ctx.account, { guard: true })
 }
 
 export interface UserRootOptions {
@@ -150,62 +162,174 @@ export interface UserRootOptions {
   chown?: (path: string, uid: number, gid: number) => void
   onError?: (message: string) => void
   log?: (message: string) => void
+  /**
+   * 守卫路径（每次请求只做路径边界/目录类型校验，不重复 chmod/chown）。
+   * 缺省=false：开通/迁移路径，执行 0700 收紧与 uid:gid chown。
+   */
+  guard?: boolean
+}
+
+const constantsWithCloexec = fsConstants as typeof fsConstants & { O_CLOEXEC?: number }
+const NOFOLLOW_DIR_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY
+  | fsConstants.O_NOFOLLOW | (constantsWithCloexec.O_CLOEXEC ?? 0)
+
+function openDirNoFollow(path: string): number {
+  return openSync(path, NOFOLLOW_DIR_FLAGS)
 }
 
 /**
  * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
  *
- * 非降级模式（隔离①/P0-1）：账号根与 `.tmp` 目录 `0700`，传入 uid/gid 时 chown；
- * 失败记日志/回调但不阻断创建（验收要求成功）。降级模式只 mkdir，不改权限/属主。
+ * B-2 安全约束：只接受统一账号规则内的账号名，`resolve(tenantRoot, account)` 必须
+ * 等于 `join(tenantRoot, account)` 且落在 `tenantRoot + sep` 内；账号根与 `.tmp`
+ * 必须是非符号链接的真实目录并通过 realpath 校验；chmod/chown 使用
+ * `open(O_DIRECTORY|O_NOFOLLOW)` + `fchmod/fchown`（不跟随链接）。
+ * 守卫路径（guard=true）只校验不收紧；非降级开通路径维持账号根与 `.tmp` 0700
+ * 并在传入 uid/gid 时 chown；失败记日志/回调但不阻断创建（验收要求成功）。
+ * 降级模式只建账号根，不改权限/属主。
  */
 export function userRootFor(tenantRoot: string, account: string, opts: UserRootOptions = {}): string {
   const env = opts.env ?? process.env
-  const root = resolve(tenantRoot, account)
-  mkdirSync(root, { recursive: true })
-  if (isDegradedMode(env)) return root
-
   const report = (message: string): void => {
     if (opts.onError) opts.onError(message)
     if (opts.log) opts.log(message)
     if (!opts.onError && !opts.log) console.error(message)
   }
-  const chmod = opts.chmod ?? ((path: string, mode: number) => {
-    chmodSync(path, mode)
-  })
-  const chown = opts.chown ?? ((path: string, uid: number, gid: number) => {
-    chownSync(path, uid, gid)
-  })
-  const safeChmod = (path: string, mode: number): void => {
-    try {
-      chmod(path, mode)
-    } catch (error) {
-      report(`tenant: chmod 失败 ${path} -> ${mode.toString(8)}: ${error instanceof Error ? error.message : String(error)}`)
-    }
+  const root = safeAccountRoot(tenantRoot, account)
+  if (root === undefined) {
+    const message = `tenant: 非法账号路径 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`
+    report(message)
+    throw new Error(message)
   }
-  const safeChown = (path: string, uid: number, gid: number): void => {
-    try {
-      chown(path, uid, gid)
-    } catch (error) {
-      report(`tenant: chown 失败 ${path} -> ${String(uid)}:${String(gid)}: ${error instanceof Error ? error.message : String(error)}`)
+  const resolvedTenantRoot = resolve(tenantRoot)
+  mkdirSync(resolvedTenantRoot, { recursive: true })
+
+  let rootStat: Stats | undefined
+  try {
+    rootStat = lstatSync(root)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (rootStat !== undefined) {
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      const message = `tenant: 账号根不是真实目录（拒绝符号链接/非目录） ${root}`
+      report(message)
+      throw new Error(message)
     }
+  } else {
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+  }
+  if (isDegradedMode(env)) return root
+
+  let realTenantRoot: string
+  let realRoot: string
+  try {
+    realTenantRoot = realpathSync(resolvedTenantRoot)
+    realRoot = realpathSync(root)
+  } catch (error) {
+    const message = `tenant: realpath 失败 ${root}: ${error instanceof Error ? error.message : String(error)}`
+    report(message)
+    throw new Error(message)
+  }
+  if (realRoot !== join(realTenantRoot, account)) {
+    const message = `tenant: 账号根 realpath 越界 ${root} -> ${realRoot}（期望 ${join(realTenantRoot, account)}）`
+    report(message)
+    throw new Error(message)
   }
 
   const tmpDir = join(root, '.tmp')
+  let tmpStat: Stats | undefined
   try {
-    mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+    tmpStat = lstatSync(tmpDir)
   } catch (error) {
-    report(`tenant: 创建 .tmp 失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`)
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  safeChmod(root, 0o700)
-  safeChmod(tmpDir, 0o700)
-  if (opts.uid !== undefined && Number.isSafeInteger(opts.uid) && opts.uid > 0) {
-    const gid = opts.gid ?? opts.uid
-    if (Number.isSafeInteger(gid) && gid > 0) {
-      safeChown(root, opts.uid, gid)
-      safeChown(tmpDir, opts.uid, gid)
+  if (tmpStat !== undefined && (tmpStat.isSymbolicLink() || !tmpStat.isDirectory())) {
+    if (tmpStat.isSymbolicLink() && opts.guard !== true) {
+      // 租户可删改 .tmp：开通/迁移路径移除符号链接并重建真实目录，绝不跟随目标。
+      try {
+        unlinkSync(tmpDir)
+        report(`tenant: 检测到 .tmp 符号链接，已移除并重建真实目录 ${tmpDir}`)
+      } catch (error) {
+        const message = `tenant: 移除 .tmp 符号链接失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`
+        report(message)
+        throw new Error(message)
+      }
+      mkdirSync(tmpDir, { mode: 0o700 })
+    } else {
+      const message = `tenant: .tmp 不是真实目录（拒绝符号链接/非目录） ${tmpDir}`
+      report(message)
+      throw new Error(message)
+    }
+  } else if (tmpStat === undefined) {
+    mkdirSync(tmpDir, { mode: 0o700 })
+  }
+
+  const fds: number[] = []
+  try {
+    let rootFd: number
+    let tmpFd: number
+    try {
+      rootFd = openDirNoFollow(root)
+      fds.push(rootFd)
+      tmpFd = openDirNoFollow(tmpDir)
+      fds.push(tmpFd)
+    } catch (error) {
+      const message = `tenant: 打开账号目录失败（拒绝跟随符号链接）: ${error instanceof Error ? error.message : String(error)}`
+      report(message)
+      throw new Error(message)
+    }
+    let realTmp: string
+    try {
+      realTmp = realpathSync(tmpDir)
+    } catch (error) {
+      const message = `tenant: realpath 失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`
+      report(message)
+      throw new Error(message)
+    }
+    if (realTmp !== join(realRoot, '.tmp')) {
+      const message = `tenant: .tmp realpath 越界 ${tmpDir} -> ${realTmp}（期望 ${join(realRoot, '.tmp')}）`
+      report(message)
+      throw new Error(message)
+    }
+    if (opts.guard === true) return root
+
+    const safeChmod = (path: string, fd: number, mode: number): void => {
+      try {
+        if (opts.chmod) opts.chmod(path, mode)
+        else fchmodSync(fd, mode)
+      } catch (error) {
+        report(`tenant: chmod 失败 ${path} -> ${mode.toString(8)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const safeChown = (path: string, fd: number, uid: number, gid: number): void => {
+      try {
+        if (opts.chown) opts.chown(path, uid, gid)
+        else fchownSync(fd, uid, gid)
+      } catch (error) {
+        report(`tenant: chown 失败 ${path} -> ${String(uid)}:${String(gid)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    safeChmod(root, rootFd, 0o700)
+    safeChmod(tmpDir, tmpFd, 0o700)
+    if (opts.uid !== undefined && Number.isSafeInteger(opts.uid) && opts.uid > 0) {
+      const gid = opts.gid ?? opts.uid
+      if (Number.isSafeInteger(gid) && gid > 0) {
+        safeChown(root, rootFd, opts.uid, gid)
+        safeChown(tmpDir, tmpFd, opts.uid, gid)
+      }
+    }
+    return root
+  } finally {
+    for (const fd of fds) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 关闭失败不影响结果
+      }
     }
   }
-  return root
 }
 
 /**

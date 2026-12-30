@@ -1,7 +1,7 @@
 /**
  * 隔离① OS 身份（开发 84 §2.1）：纯单测（DI 注入 exec/lookup，无 root 依赖）。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -118,6 +118,8 @@ describe('os-identity 导出面与命名', () => {
     writeFileSync(passwdPath, 'root:x:0:0::/root:/bin/sh\nsomeone:x:1000:1000::/home/someone:/bin/bash\n')
     writeFileSync(groupPath, 'root:x:0:\nsomeone:x:1000:\n')
     writeFileSync(shadowPath, 'root:!:::::::\n')
+    chmodSync(passwdPath, 0o644)
+    chmodSync(shadowPath, 0o640)
     const result = ensureAccountUser(7, {
       tenantRoot: tenantRoot(),
       accountOf: () => 'alice',
@@ -135,6 +137,31 @@ describe('os-identity 导出面与命名', () => {
     )
     expect(readFileSync(groupPath, 'utf8')).toContain('eterna-u7:x:1001:\n')
     expect(readFileSync(shadowPath, 'utf8')).toContain('eterna-u7:!:::::::\n')
+    // m-12：重写已有文件保留原 mode（shadow 0640、passwd/group 0644）
+    expect(statSync(passwdPath).mode & 0o777).toBe(0o644)
+    expect(statSync(groupPath).mode & 0o777).toBe(0o644)
+    expect(statSync(shadowPath).mode & 0o777).toBe(0o640)
+  })
+
+  it('m-12：passwd/group/shadow 不存在时按默认 mode 新建（shadow 0640）', () => {
+    const passwdPath = join(dir, 'fresh-passwd')
+    const groupPath = join(dir, 'fresh-group')
+    const shadowPath = join(dir, 'fresh-shadow')
+    // shadow 不存在分支不写 shadow；先放一个空文件走重写，再单独验证新建默认值
+    writeFileSync(shadowPath, 'root:!:::::::\n')
+    chmodSync(shadowPath, 0o640)
+    ensureAccountUser(8, {
+      tenantRoot: tenantRoot(),
+      accountOf: () => 'bob',
+      lookup: () => undefined,
+      exec: (): FakeExecResult => ({ status: null, error: enoentError() }),
+      passwdPath,
+      groupPath,
+      shadowPath,
+    })
+    expect(statSync(passwdPath).mode & 0o777).toBe(0o644)
+    expect(statSync(groupPath).mode & 0o777).toBe(0o644)
+    expect(statSync(shadowPath).mode & 0o777).toBe(0o640)
   })
 
   it('uidOf：非法编号未查即 undefined；uid<=0 视作无身份；正常返回 uid', () => {

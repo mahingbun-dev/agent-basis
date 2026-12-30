@@ -8,8 +8,19 @@
  * 便于在无 root 的单测环境断言 exec/lookup 调用参数。
  */
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  chmodSync,
+  chownSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
+
+import { ACCOUNT_NAME_PATTERN } from './account-name.ts'
 
 interface ExecResult {
   status: number | null
@@ -44,8 +55,6 @@ interface EnvWhitelistOptions {
   tenantRoot?: string
 }
 
-/** 与密码策略一致的安全账号名，避免注入到 useradd -d 路径。 */
-const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9_.-]{2,32}$/
 const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
 function defaultExec(file: string, args: string[]): ExecResult {
@@ -121,8 +130,15 @@ function writeFallbackPasswd(userName: string, homeDir: string, deps: OsIdentity
   const groupPath = deps.groupPath ?? '/etc/group'
   const shadowPath = deps.shadowPath ?? '/etc/shadow'
 
-  const passwd = readFileSync(passwdPath, 'utf8')
-  const group = readFileSync(groupPath, 'utf8')
+  const readOptional = (path: string): string => {
+    try {
+      return readFileSync(path, 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  const passwd = readOptional(passwdPath)
+  const group = readOptional(groupPath)
   const usedUids = new Set<number>()
   const usedGids = new Set<number>()
   for (const line of passwd.split(/\r?\n/u)) {
@@ -139,26 +155,56 @@ function writeFallbackPasswd(userName: string, homeDir: string, deps: OsIdentity
   const uid = candidate
   const gid = candidate
 
-  const appendLine = (file: string, content: string, line: string, mode?: number): void => {
+  const appendLine = (file: string, content: string, line: string, defaultMode: number): void => {
     const suffix = content.length === 0 || content.endsWith('\n') ? '' : '\n'
     const next = `${content}${suffix}${line}\n`
     const tmp = `${file}.eterna-tmp-${process.pid}`
+    // m-12：重写已有文件必须保留原 mode/属主（shadow 仍为 0640，passwd/group 0644），
+    // 缺失时使用调用方显式默认值，避免 rename 后权限被临时文件默认值放宽。
+    let mode = defaultMode
+    let ownerUid: number | undefined
+    let ownerGid: number | undefined
     try {
-      writeFileSync(tmp, next, { encoding: 'utf8', ...(mode === undefined ? {} : { mode }) })
+      const stats = statSync(file)
+      mode = stats.mode & 0o7777
+      ownerUid = stats.uid
+      ownerGid = stats.gid
+    } catch {
+      // 文件尚不存在：使用显式默认 mode。
+    }
+    try {
+      writeFileSync(tmp, next, { encoding: 'utf8', mode })
+      try {
+        chmodSync(tmp, mode)
+      } catch {
+        // 保留写入时 mode；chmod 失败不阻断 passwd/group 更新。
+      }
+      if (ownerUid !== undefined && ownerGid !== undefined) {
+        try {
+          chownSync(tmp, ownerUid, ownerGid)
+        } catch {
+          // 非 root 测试环境对同属主无权限时忽略；生产 root 兜底路径可保留。
+        }
+      }
       renameSync(tmp, file)
     } catch {
       appendFileSync(file, `${suffix}${line}\n`, 'utf8')
     }
   }
 
-  appendLine(passwdPath, passwd, `${userName}:x:${uid}:${gid}::${homeDir}:/bin/bash`)
-  appendLine(groupPath, group, `${userName}:x:${gid}:`)
+  appendLine(passwdPath, passwd, `${userName}:x:${uid}:${gid}::${homeDir}:/bin/bash`, 0o644)
+  appendLine(groupPath, group, `${userName}:x:${gid}:`, 0o644)
   if (existsSync(shadowPath)) {
     const shadow = readFileSync(shadowPath, 'utf8')
-    appendLine(shadowPath, shadow, `${userName}:!:::::::`)
+    appendLine(shadowPath, shadow, `${userName}:!:::::::`, 0o640)
   } else {
     try {
       writeFileSync(shadowPath, `${userName}:!:::::::\n`, { encoding: 'utf8', mode: 0o640 })
+      try {
+        chmodSync(shadowPath, 0o640)
+      } catch {
+        // 忽略：保留默认创建模式。
+      }
     } catch {
       // shadow 不可写时仍保留 passwd/group 锁定口令 x/! 语义；调用方以 lookup 结果为准。
     }

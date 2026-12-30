@@ -197,6 +197,58 @@ describe('P0-1 workspace-permissions', () => {
     expect(existsSync(link)).toBe(true)
   })
 
+  it('m-15：单次遍历合并 chown（reportChown/chownTmpSubtree）、跳过目录符号链接', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const tmpDir = join(accountRoot, '.tmp')
+    mkdirSync(tmpDir, { recursive: true })
+    writeFileSync(join(accountRoot, 'f.txt'), 'f')
+    writeFileSync(join(tmpDir, 'inner.txt'), 'i')
+    chmodSync(join(tmpDir, 'inner.txt'), 0o600)
+    // 目录符号链接：不应被遍历，也不 chmod/chown
+    const outsideDir = join(dir, 'outside-dir')
+    mkdirSync(outsideDir, { recursive: true })
+    writeFileSync(join(outsideDir, 'secret.txt'), 's')
+    symlinkSync(outsideDir, join(accountRoot, 'link-dir'))
+
+    const chownCalls: string[] = []
+    const chmodCalls: string[] = []
+    const first = normalizeWorkspaceTree(accountRoot, {
+      tenantRoot,
+      env,
+      uid: 1001,
+      gid: 1002,
+      // 全部条目均视为需要 chown：stats.uid/gid 缺省不等于目标
+      chown: (path) => { chownCalls.push(path) },
+      chmod: (path) => { chmodCalls.push(path) },
+      reportChown: true,
+    })
+    expect(first.chown).toBeDefined()
+    expect(first.chown?.errors).toEqual([])
+    // .tmp 自身 chown+chmod 0700；默认 chownTmpSubtree=false → 内部文件不 chown
+    expect(chownCalls).toContain(tmpDir)
+    expect(chownCalls).not.toContain(join(tmpDir, 'inner.txt'))
+    expect(chownCalls).not.toContain(join(outsideDir, 'secret.txt'))
+    expect(chmodCalls).not.toContain(join(outsideDir, 'secret.txt'))
+    expect(first.skipped).toBe(1)
+
+    const chownCalls2: string[] = []
+    const chmodCalls2: string[] = []
+    normalizeWorkspaceTree(accountRoot, {
+      tenantRoot,
+      env,
+      uid: 1001,
+      gid: 1002,
+      chown: (path) => { chownCalls2.push(path) },
+      chmod: (path) => { chmodCalls2.push(path) },
+      reportChown: true,
+      chownTmpSubtree: true,
+    })
+    expect(chownCalls2).toContain(join(tmpDir, 'inner.txt'))
+    // `.tmp` 子树只 chown 不改模式
+    expect(chmodCalls2).not.toContain(join(tmpDir, 'inner.txt'))
+    expect(modeOf(join(tmpDir, 'inner.txt'))).toBe(0o600)
+  })
+
   it('normalizeWorkspaceTree：非账号路径 no-op', () => {
     writeFileSync(join(tenantRoot, 'stray.txt'), 'x')
     const result = normalizeWorkspaceTree(tenantRoot, { tenantRoot, env: { ETERNA_DEGRADED_MODE: '0' } })

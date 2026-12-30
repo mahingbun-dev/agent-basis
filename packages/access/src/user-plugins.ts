@@ -318,7 +318,7 @@ export async function installPersonalPlugin(
   dirName: string,
 ): Promise<InstallOutcome> {
   const pluginId = personalPluginId(session.account, name)
-  const userRoot = userRootFor(deps.tenantRoot, session.account)
+  const userRoot = userRootFor(deps.tenantRoot, session.account, { guard: true })
   const dir = dirName === '' ? undefined : personalPluginDir(userRoot, dirName)
   if (pluginId === undefined || dir === undefined) {
     return { ok: false, error: '插件名或目录名非法(仅限字母数字.-_,不含 /)' }
@@ -351,7 +351,7 @@ export function registerUserPluginRoutes(
 
   const list = (rpcId: string, ctx: GuardContextLike): Response => {
     const rows = store.userPluginsOfOwner(ctx.userId)
-    const userRoot = userRootFor(deps.tenantRoot, ctx.account)
+    const userRoot = userRootFor(deps.tenantRoot, ctx.account, { guard: true })
     // 转内置待审态(2026-11-30 用户要求:提交后卡片即时呈现「审批中」,不再给
     // 第二次点击的机会):审批流里 plugin-promote 的 pending pluginId 集合。
     const pendingPromotes = new Set(approvalDeps?.flow.listPending()
@@ -439,7 +439,7 @@ export function registerUserPluginRoutes(
 
   // T6 发现性:扫描 plugins 根下未登记目录(创造模式产物一键导入,替代手填表单)。
   const scan = (rpcId: string, ctx: GuardContextLike): Response => {
-    const userRoot = userRootFor(deps.tenantRoot, ctx.account)
+    const userRoot = userRootFor(deps.tenantRoot, ctx.account, { guard: true })
     const pluginsRoot = join(userRoot, 'plugins')
     if (!existsSync(pluginsRoot)) return okFrame(rpcId, { items: [] })
     const known = new Set(store.userPluginsOfOwner(ctx.userId).map(row => row.dir))

@@ -42,7 +42,7 @@ Happy Eyeballs 双栈竞速撞 v4 死路 = 间歇性「网络错误」。**修�
 
 ```bash
 cp deploy/env.production.example .env   # 填模型密钥 + 管理员密码 + ETERNA_DATA_ROOT(宿主绝对路径)
-bash deploy/init-data-dirs.sh           # 建宿主数据根 0700 + 实例子目录(幂等)
+bash deploy/init-data-dirs.sh           # 建宿主数据根 0700；实例根与 workspaces 0711；其余管理面子目录 0700（幂等）
 bash deploy/release-notes-check.sh      # 发布说明在位 + 镜像 tag 必须等于 VERSION（55 号）
 docker compose build && docker compose up -d
 bash deploy/verify.sh                   # 部署验证清单（§6）
@@ -210,6 +210,53 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 把旧 patch 的 `mcp-manager.config.servers` 合并进新渲染（H9），失败只告警不阻塞启动，留痕在
 `profiles/<name>/.upgrade-*-backup.json`（0600）。
 
+### 7.1 隔离基线、降级模式与升级前置（隔离 Phase 0）
+
+容器启动时 entrypoint 在 `flock $DSH_HOME/.profile-render.lock` 内依次执行：
+`prepare_runtime`（自检前置 → landlock launcher 校验 → 启动自检 → 收紧管理面权限 → 幂等迁移）→
+profile 渲染。**升级到含隔离修复的镜像前**：
+
+```bash
+# 1) 确认数据根与实例根权限满足 B-1（/data 与 /data/workspaces 需 0711 仅穿越，不能是 0700）
+#    宿主侧路径：${ETERNA_DATA_ROOT}/<实例> 与其下 workspaces
+#    新版 entrypoint 会在自检前自动 mkdir + chmod 711；旧版 init-data-dirs.sh 曾把它们设 0700，
+#    升级时请用新版脚本（幂等，会把实例根/workspaces 纠正为 0711，其余管理面子目录 0700）：
+bash deploy/init-data-dirs.sh super
+# 2) 冷备后重启；查看启动日志是否出现 selfcheck PASS 与 isolation runtime 非降级/降级摘要
+bash deploy/pre-restart-check.sh && bash deploy/backup-data.sh
+docker compose up -d && docker logs --tail 100 eterna-agent
+```
+
+**自检（`scripts/isolation-selfcheck.mjs --json`）**：五项检查——降权探针（`setpriv` + landlock
+读写账号工作区随机探针）、账号根可写且属主=账号 uid、Landlock 只读路径（默认 `/dev/shm`）写入被拒
+且必须有 EACCES/EPERM 证据、降权真实性（`id -u` 为账号 uid 且 root 0700 目录不可读）、跨账号读/写
+被拒；任一项失败或 stderr 证据不足 → 降级。自检 stderr 落 `$DSH_HOME/access/isolation-selfcheck.log`，
+JSON `warnings` 会逐条打印。`/data` 0700（父目录不可穿越）会明确记入 detail。
+
+**完全访问档（P0-3）**：`ETERNA_ALLOW_FULL_ACCESS` 默认 `0`（未设/任何非 `1` 值均关闭），
+仅当「目标存储满足隔离基线 + 隔离① 在目标存储验收通过 + 启动自检通过」三者同时满足后才由部署方
+显式设为 `1`；降级模式或自检失败时即使设为 `1` 也强制归零（模板剔除 `danger-full-access` 预设块、
+`sandboxPolicy.resolve` 钳回 `workspace-write`、完全访问目标返回 409）。
+
+**环境变量**：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `ETERNA_ALLOW_FULL_ACCESS` | `0` | 仅 `'1'` 启用完全访问预设；降级/自检失败强制 `0` |
+| `ETERNA_DEGRADED_MODE` | 空 | 显式 `1` 强制降级模式（entrypoint 也会在自检/迁移失败时自动置 `1`） |
+| `ETERNA_SKIP_ISOLATION_SELFCHECK` | 空 | **仅限独立测试实例调试；生产禁止设置**；`1` 视为降级并告警 |
+| `ETERNA_LANDLOCK_LAUNCHER` | 空 | 覆盖默认 launcher `/usr/local/libexec/eterna/landlock-run`；显式指定缺失直接失败；默认副本缺失时回退上游 `launcherPath()` 并告警 |
+| `ETERNA_TENANT_ROOT` | `$DSH_HOME/workspaces` | 租户工作区根 |
+| `ETERNA_SKIP_ISOLATION_MIGRATE` | 空 | `1` 跳过启动迁移（调试/回滚） |
+| `ETERNA_MIGRATE_WORKSPACE_PERMS` | `1` | `0` 时迁移跳过 0644/0755 归一（仍做 OS 用户/属主/目录与 `.tmp` 0700）；降级模式忽略 |
+
+**降级模式行为**（自检失败、缺 `setpriv`/`useradd`、迁移失败、显式 `ETERNA_DEGRADED_MODE=1` 或
+`ETERNA_SKIP_ISOLATION_SELFCHECK=1`）：不建 OS 用户、不 chmod/chown `/repo` `/app` 与管理面目录、不跑
+迁移、不安装子进程降权与工作区权限归一；强制 `ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计
+`access.isolation.selfcheck`。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），
+仅允许发布降级模式允许项；`scripts/check-lockdown-config.mjs` 在本分支不存在（评审 M-1 提到的该脚本
+未随本分支提供，账号名校验当前由 `packages/access/src/account-name.ts` 与各调用方/测试保证）。
+
 ## 8. 故障排查
 
 | 症状 | 排查 |
@@ -231,7 +278,10 @@ bootstrap token 视为敏感；公网入口建议反代层再加 basic auth 双�
 
 ## 9. 已知边界
 
-- **数据根约束**（48 §3.1/§9）：宿主根 `0700`；`profiles` + `.pnpm-store` + `market` 必须同
+- **数据根约束**（48 §3.1/§9）：宿主根 `0700`；实例根（容器 `/data`）与 `workspaces` 为 `0711`
+  （仅穿越，供账号 uid 进入工作区；不得改回 0700，否则启动自检因父目录不可穿越而降级）；
+  `access`/`.eterna`/`agents`/`sessions`/`storages`/`attachments`/`plugins-promoted` 等管理面子目录
+  `0700`；账号根与 `.tmp` `0700`、子目录 `0755`、文件 `0644`（x 保留 0755）；`profiles` + `.pnpm-store` + `market` 必须同
   文件系统（硬链接）；**禁止网络文件系统**（SQLite WAL/flock 不可靠）；macOS Docker Desktop
   的 bind 是 virtiofs —— 容器内 `chmod/chown` 不落宿主，SQLite 承载能力按 48 §4.5 先做 24h
   浸泡 + `integrity_check` 再上生产（D0 门禁）；

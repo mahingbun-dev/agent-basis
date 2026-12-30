@@ -199,16 +199,20 @@ RUN set -eu; \
 COPY --from=build /repo /repo
 # 隔离①（开发 84 §2.1.C）：把 landlock 启动器固定复制到镜像内 root:root 0755，
 # 避免非降级模式下 /repo 收紧为 0700 后非 root 账号无法读取 node_modules 内副本。
+# m-10：源路径必须匹配 linux 平台包（*node-addon-system-linux-*/bin/landlock-run），
+# 安装后对副本 --probe 校验（构建宿主内核不支持 Landlock 时仅告警，运行时 entrypoint
+# 会再次 --probe 并由启动自检决定降级；126/127 说明二进制不可执行，构建直接失败）。
+# n-2：setpriv/useradd/userdel 校验已在 build 镜像早期（上方）完成，此处不再重复。
 RUN set -eu; \
-    SRC="$(find /repo/node_modules/.pnpm -path '*node-addon-system-*/bin/landlock-run' -type f | head -1)"; \
-    test -n "$SRC" || { echo "[build] FATAL landlock-run 源文件缺失（node-addon-system-*）"; exit 1; }; \
+    SRC="$(find /repo/node_modules/.pnpm -path '*node-addon-system-linux-*/bin/landlock-run' -type f | head -1)"; \
+    test -n "$SRC" || { echo "[build] FATAL landlock-run 源文件缺失（*node-addon-system-linux-*/bin/landlock-run）"; exit 1; }; \
     install -d -m 0755 -o root -g root /usr/local/libexec/eterna; \
     install -m 0755 -o root -g root "$SRC" /usr/local/libexec/eterna/landlock-run; \
     test -x /usr/local/libexec/eterna/landlock-run; \
-    command -v setpriv >/dev/null || { echo "[build] FATAL setpriv 缺失（util-linux）"; exit 1; }; \
-    command -v useradd >/dev/null || { echo "[build] FATAL useradd 缺失（passwd）"; exit 1; }; \
-    command -v userdel >/dev/null || { echo "[build] FATAL userdel 缺失（passwd）"; exit 1; }; \
-    echo "[build] isolation launcher installed: /usr/local/libexec/eterna/landlock-run ($SRC)"
+    set +e; /usr/local/libexec/eterna/landlock-run --probe >/dev/null 2>&1; _probe_rc=$?; set -e; \
+    if [ "$_probe_rc" -eq 126 ] || [ "$_probe_rc" -eq 127 ]; then echo "[build] FATAL landlock-run 副本不可执行（exec rc=$_probe_rc）"; exit 1; fi; \
+    if [ "$_probe_rc" -ne 0 ]; then echo "[build] WARNING landlock-run 副本 --probe exit=$_probe_rc（构建宿主内核可能不支持 Landlock；运行时自检将决定降级）"; fi; \
+    echo "[build] isolation launcher installed: /usr/local/libexec/eterna/landlock-run ($SRC, probe_rc=$_probe_rc)"
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /data
 
