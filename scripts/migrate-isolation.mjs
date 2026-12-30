@@ -766,7 +766,6 @@ export async function runMigration(env = process.env, options = {}) {
         if (identity !== undefined) {
           if (existsSync(root)) {
             if (permNormalize) {
-              const noop = () => {}
               const tree = normalizeWorkspaceTree(root, {
                 tenantRoot,
                 uid: identity.uid,
@@ -774,7 +773,7 @@ export async function runMigration(env = process.env, options = {}) {
                 env: envForNormalize,
                 reportChown: true,
                 chownTmpSubtree: true,
-                ...(dryRun ? { chmod: noop, chown: noop } : {}),
+                ...(dryRun ? { dryRun: true } : {}),
                 log: (message) => {
                   accountStats.errors.push(message)
                   stats.errors.push(`${account}：${message}`)

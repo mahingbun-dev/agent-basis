@@ -1,15 +1,31 @@
 /**
  * P0-1 工作区权限/属主归一（开发 84 §2.4）：路径门禁、模式规则、符号链接跳过、
- * 降级 no-op、`isInsideTenantWorkdir` 原始 `..` 拒绝。
+ * 降级 no-op、`isInsideTenantWorkdir` 原始 `..` 拒绝；
+ * B-1：中间目录/目标在 lstat→open 窗口被替换为符号链接时不触碰链接目标；
+ * M-2：tenantRoot 本身为符号链接时按规范根归一；m-5：目标缺失仍归一已打开祖先；
+ * m-7：uid≠gid 时使用完整身份（不硬编码 gid=uid）。
  */
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  canonicalizeTenantRoot,
   isInsideTenantWorkdir,
   normalizeWorkspaceEntry,
   normalizeWorkspaceTree,
+  resolveTenantPath,
 } from '../src/workspace-permissions.ts'
 
 const modeOf = (path: string): number => lstatSync(path).mode & 0o777
@@ -20,7 +36,7 @@ describe('P0-1 workspace-permissions', () => {
   let accountRoot: string
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'eterna-ws-perms-'))
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'eterna-ws-perms-')))
     tenantRoot = join(dir, 'workspaces')
     accountRoot = join(tenantRoot, 'alice')
     mkdirSync(accountRoot, { recursive: true })
@@ -42,15 +58,15 @@ describe('P0-1 workspace-permissions', () => {
     expect(isInsideTenantWorkdir(join(dir, 'other', 'alice', 'x'), tenantRoot)).toBe(false)
   })
 
-  it('降级模式整体 no-op（不触碰 lstat/chmod/chown）', () => {
+  it('降级模式整体 no-op（不打开目录、不调用 fchmod/fchown）', () => {
     const env = { ETERNA_DEGRADED_MODE: '1' }
     let touched = 0
     const opts = {
       tenantRoot,
       env,
-      lstat: () => { touched += 1; throw new Error('不应调用') },
-      chmod: () => { touched += 1 },
-      chown: () => { touched += 1 },
+      beforeOpen: () => { touched += 1 },
+      fchmod: () => { touched += 1 },
+      fchown: () => { touched += 1 },
     }
     expect(normalizeWorkspaceEntry(join(accountRoot, 'x'), opts)).toEqual({ changed: false })
     expect(normalizeWorkspaceTree(accountRoot, opts)).toEqual({ scanned: 0, changed: 0, skipped: 0 })
@@ -107,26 +123,32 @@ describe('P0-1 workspace-permissions', () => {
     expect(modeOf(outside)).toBe(0o666)
     expect(normalizeWorkspaceEntry(join(accountRoot, 'ghost.txt'), { tenantRoot, env })).toEqual({ changed: false })
 
-    const chownCalls: Array<[string, number, number]> = []
+    const chownCalls: Array<{ path: string; uid: number; gid: number }> = []
     const opts = {
       tenantRoot,
       env,
       uid: (process.getuid?.() ?? 0) + 12345,
       gid: (process.getgid?.() ?? 0) + 12345,
-      chown: (path: string, uid: number, gid: number): void => { chownCalls.push([path, uid, gid]) },
+      fchown: (_fd: number, uid: number, gid: number, path: string): void => {
+        chownCalls.push({ path, uid, gid })
+      },
     }
     normalizeWorkspaceEntry(real, opts)
-    expect(chownCalls).toEqual([[real, (process.getuid?.() ?? 0) + 12345, (process.getgid?.() ?? 0) + 12345]])
+    expect(chownCalls).toEqual([{
+      path: real,
+      uid: (process.getuid?.() ?? 0) + 12345,
+      gid: (process.getgid?.() ?? 0) + 12345,
+    }])
   })
 
-  it('错误只记日志不抛出（lstat/chmod/chown 失败）', () => {
+  it('错误只记日志不抛出（打开/ fchmod / fchown 失败）', () => {
     const env = { ETERNA_DEGRADED_MODE: '0' }
     const logs: string[] = []
     const eacces = Object.assign(new Error('denied'), { code: 'EACCES' })
     expect(normalizeWorkspaceEntry(join(accountRoot, 'x'), {
       tenantRoot,
       env,
-      lstat: () => { throw eacces },
+      beforeOpen: () => { throw eacces },
       log: message => logs.push(message),
     })).toEqual({ changed: false })
     expect(logs[0]).toContain('lstat 失败')
@@ -140,12 +162,175 @@ describe('P0-1 workspace-permissions', () => {
       env,
       uid: 99999,
       gid: 99999,
-      chmod: () => { throw new Error('chmod boom') },
-      chown: () => { throw new Error('chown boom') },
+      fchmod: () => { throw new Error('chmod boom') },
+      fchown: () => { throw new Error('chown boom') },
       log: message => logs2.push(message),
     })).toEqual({ changed: false })
-    expect(logs2.some(l => l.includes('chmod 失败'))).toBe(true)
-    expect(logs2.some(l => l.includes('chown 失败'))).toBe(true)
+    expect(logs2.some(line => line.includes('chmod 失败'))).toBe(true)
+    expect(logs2.some(line => line.includes('chown 失败'))).toBe(true)
+  })
+
+  it('B-1：中间目录在 lstat→open 窗口被替换为符号链接 → 不触碰链接目标且记日志', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const outsideDir = join(dir, 'outside-dir')
+    mkdirSync(outsideDir, { mode: 0o777 })
+    chmodSync(outsideDir, 0o777)
+    const outsideTarget = join(outsideDir, 'secret.txt')
+    writeFileSync(outsideTarget, 'top-secret', { mode: 0o666 })
+    chmodSync(outsideTarget, 0o666)
+
+    const innerDir = join(accountRoot, 'inner')
+    mkdirSync(innerDir, { mode: 0o755 })
+    chmodSync(accountRoot, 0o755)
+    const realTarget = join(innerDir, 'notes.txt')
+    writeFileSync(realTarget, 'x', { mode: 0o600 })
+    chmodSync(realTarget, 0o600)
+
+    const logs: string[] = []
+    const chmods: string[] = []
+    const chowns: string[] = []
+    const result = normalizeWorkspaceEntry(realTarget, {
+      tenantRoot,
+      env,
+      uid: 12345,
+      gid: 23456,
+      includeAncestors: true,
+      log: message => logs.push(message),
+      beforeOpen: (event, path) => {
+        if (event === 'open-child' && path === innerDir) {
+          // 模拟竞态：lstat 之后、open 之前把真实中间目录换成指向工作区外的符号链接。
+          renameSync(innerDir, `${innerDir}-real`)
+          symlinkSync(outsideDir, innerDir)
+        }
+      },
+      fchmod: (_fd, _mode, path) => { chmods.push(path) },
+      fchown: (_fd, _uid, _gid, path) => { chowns.push(path) },
+    })
+    expect(result).toEqual({ changed: true })
+    // 仅已成功打开的祖先（账号根）被归一；被替换目录及其外部目标均不触碰。
+    expect(chmods).toEqual([accountRoot])
+    expect(chowns).toEqual([accountRoot])
+    // 工作区外真实目录与目标原模式未被改动。
+    expect(modeOf(outsideDir)).toBe(0o777)
+    expect(modeOf(outsideTarget)).toBe(0o666)
+    // 真实原目录（被移走）未被继续深入。
+    expect(modeOf(join(`${innerDir}-real`, 'notes.txt'))).toBe(0o600)
+    expect(logs.some(line => line.includes('跳过符号链接') || line.includes('不是目录'))).toBe(true)
+  })
+
+  it('B-1：目标文件在 lstat→open 窗口被替换为符号链接 → 不 chmod/chown 外部目标', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const outside = join(dir, 'outside.txt')
+    writeFileSync(outside, 'outside', { mode: 0o666 })
+    chmodSync(outside, 0o666)
+    const target = join(accountRoot, 'target.txt')
+    writeFileSync(target, 'inside', { mode: 0o600 })
+    chmodSync(target, 0o600)
+
+    const chmods: string[] = []
+    const chowns: string[] = []
+    const result = normalizeWorkspaceEntry(target, {
+      tenantRoot,
+      env,
+      uid: 12345,
+      gid: 23456,
+      beforeOpen: (event, path) => {
+        if (event === 'open-child' && path === target) {
+          rmSync(target)
+          symlinkSync(outside, target)
+        }
+      },
+      fchmod: (_fd, _mode, path) => { chmods.push(path) },
+      fchown: (_fd, _uid, _gid, path) => { chowns.push(path) },
+    })
+    expect(result).toEqual({ changed: false })
+    expect(chmods).toEqual([])
+    expect(chowns).toEqual([])
+    expect(modeOf(outside)).toBe(0o666)
+  })
+
+  it('m-5/m-7：includeAncestors=true 归一已存在祖先；目标缺失不报错；uid≠gid 原样传给 fchown', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    chmodSync(accountRoot, 0o755)
+    const newDir = join(accountRoot, 'newdir')
+    mkdirSync(newDir, { mode: 0o700 })
+    chmodSync(newDir, 0o700)
+    const chownCalls: Array<{ path: string; uid: number; gid: number }> = []
+    const result = normalizeWorkspaceEntry(join(newDir, 'missing.txt'), {
+      tenantRoot,
+      env,
+      uid: 1001,
+      gid: 2002,
+      includeAncestors: true,
+      fchown: (_fd, uid, gid, path) => { chownCalls.push({ path, uid, gid }) },
+    })
+    expect(result).toEqual({ changed: true })
+    expect(modeOf(accountRoot)).toBe(0o700)
+    expect(modeOf(newDir)).toBe(0o755)
+    expect(chownCalls).toEqual([
+      { path: accountRoot, uid: 1001, gid: 2002 },
+      { path: newDir, uid: 1001, gid: 2002 },
+    ])
+  })
+
+  it('M-2：tenantRoot 本身是符号链接时按规范根归一目标与祖先（alias 路径同样生效）', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const realTenant = join(dir, 'real-workspaces')
+    const aliasTenant = join(dir, 'link-workspaces')
+    const realAlice = join(realTenant, 'alice')
+    const realSub = join(realAlice, 'sub')
+    mkdirSync(realSub, { recursive: true, mode: 0o755 })
+    chmodSync(realAlice, 0o755)
+    chmodSync(realSub, 0o700)
+    const realFile = join(realSub, 'note.txt')
+    writeFileSync(realFile, 'x', { mode: 0o600 })
+    chmodSync(realFile, 0o600)
+    symlinkSync(realTenant, aliasTenant)
+
+    const canonicalRoot = canonicalizeTenantRoot(aliasTenant)
+    expect(canonicalRoot).toBe(realpathSync(realTenant))
+    expect(resolveTenantPath(join(aliasTenant, 'alice', 'sub', 'note.txt'), aliasTenant)).toMatchObject({
+      tenantRoot: canonicalRoot,
+      absPath: realFile,
+      account: 'alice',
+    })
+    expect(resolveTenantPath(realFile, aliasTenant)).toMatchObject({
+      tenantRoot: canonicalRoot,
+      absPath: realFile,
+      account: 'alice',
+    })
+
+    const chownCalls: Array<{ path: string; uid: number; gid: number }> = []
+    const result = normalizeWorkspaceEntry(join(aliasTenant, 'alice', 'sub', 'note.txt'), {
+      tenantRoot: aliasTenant,
+      env,
+      uid: 1001,
+      gid: 2002,
+      includeAncestors: true,
+      fchown: (_fd, uid, gid, path) => { chownCalls.push({ path, uid, gid }) },
+    })
+    expect(result).toEqual({ changed: true })
+    expect(modeOf(realAlice)).toBe(0o700)
+    expect(modeOf(realSub)).toBe(0o755)
+    expect(modeOf(realFile)).toBe(0o644)
+    expect(chownCalls).toEqual([
+      { path: realAlice, uid: 1001, gid: 2002 },
+      { path: realSub, uid: 1001, gid: 2002 },
+      { path: realFile, uid: 1001, gid: 2002 },
+    ])
+
+    // 规范根 + 规范目标路径（上游 targetKey 已 realpath 的形态）同样生效。
+    const tree = normalizeWorkspaceTree(join(aliasTenant, 'alice'), {
+      tenantRoot: aliasTenant,
+      env,
+      uid: 1001,
+      gid: 2002,
+      reportChown: true,
+      fchown: () => {},
+    })
+    expect(tree.scanned).toBe(3)
+    expect(tree.changed).toBeGreaterThan(0)
+    expect(tree.chown?.changed).toBe(3)
   })
 
   it('normalizeWorkspaceTree：递归归一、跳过符号链接、.tmp 0700 且不递归、无 .eterna/attachments 例外', () => {
@@ -197,6 +382,44 @@ describe('P0-1 workspace-permissions', () => {
     expect(existsSync(link)).toBe(true)
   })
 
+  it('B-1：树遍历时目录在 lstat→open 窗口被替换为符号链接 → 不深入/不改外部目标', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const outsideDir = join(dir, 'outside-tree-dir')
+    mkdirSync(outsideDir, { mode: 0o777 })
+    chmodSync(outsideDir, 0o777)
+    const outsideFile = join(outsideDir, 'secret.txt')
+    writeFileSync(outsideFile, 's', { mode: 0o666 })
+    chmodSync(outsideFile, 0o666)
+    const replaced = join(accountRoot, 'replaced-dir')
+    mkdirSync(replaced, { mode: 0o755 })
+    writeFileSync(join(replaced, 'inner.txt'), 'i', { mode: 0o600 })
+    chmodSync(join(replaced, 'inner.txt'), 0o600)
+
+    const chmods: string[] = []
+    const chowns: string[] = []
+    let swapped = false
+    const result = normalizeWorkspaceTree(accountRoot, {
+      tenantRoot,
+      env,
+      uid: 1001,
+      gid: 2002,
+      beforeOpen: (event, path) => {
+        if (!swapped && event === 'open-child' && path === replaced) {
+          swapped = true
+          renameSync(replaced, `${replaced}-real`)
+          symlinkSync(outsideDir, replaced)
+        }
+      },
+      fchmod: (_fd, _mode, path) => { chmods.push(path) },
+      fchown: (_fd, _uid, _gid, path) => { chowns.push(path) },
+    })
+    expect(result.skipped).toBeGreaterThanOrEqual(1)
+    expect(chmods).not.toContain(outsideFile)
+    expect(chowns).not.toContain(outsideFile)
+    expect(modeOf(outsideDir)).toBe(0o777)
+    expect(modeOf(outsideFile)).toBe(0o666)
+  })
+
   it('m-15：单次遍历合并 chown（reportChown/chownTmpSubtree）、跳过目录符号链接', () => {
     const env = { ETERNA_DEGRADED_MODE: '0' }
     const tmpDir = join(accountRoot, '.tmp')
@@ -210,25 +433,25 @@ describe('P0-1 workspace-permissions', () => {
     writeFileSync(join(outsideDir, 'secret.txt'), 's')
     symlinkSync(outsideDir, join(accountRoot, 'link-dir'))
 
-    const chownCalls: string[] = []
+    const chownCalls: Array<{ path: string; uid: number; gid: number }> = []
     const chmodCalls: string[] = []
     const first = normalizeWorkspaceTree(accountRoot, {
       tenantRoot,
       env,
       uid: 1001,
       gid: 1002,
-      // 全部条目均视为需要 chown：stats.uid/gid 缺省不等于目标
-      chown: (path) => { chownCalls.push(path) },
-      chmod: (path) => { chmodCalls.push(path) },
+      fchown: (_fd, uid, gid, path) => { chownCalls.push({ path, uid, gid }) },
+      fchmod: (_fd, _mode, path) => { chmodCalls.push(path) },
       reportChown: true,
     })
     expect(first.chown).toBeDefined()
     expect(first.chown?.errors).toEqual([])
     // .tmp 自身 chown+chmod 0700；默认 chownTmpSubtree=false → 内部文件不 chown
-    expect(chownCalls).toContain(tmpDir)
-    expect(chownCalls).not.toContain(join(tmpDir, 'inner.txt'))
-    expect(chownCalls).not.toContain(join(outsideDir, 'secret.txt'))
+    expect(chownCalls.map(call => call.path)).toContain(tmpDir)
+    expect(chownCalls.map(call => call.path)).not.toContain(join(tmpDir, 'inner.txt'))
+    expect(chownCalls.map(call => call.path)).not.toContain(join(outsideDir, 'secret.txt'))
     expect(chmodCalls).not.toContain(join(outsideDir, 'secret.txt'))
+    expect(chownCalls.every(call => call.uid === 1001 && call.gid === 1002)).toBe(true)
     expect(first.skipped).toBe(1)
 
     const chownCalls2: string[] = []
@@ -238,8 +461,8 @@ describe('P0-1 workspace-permissions', () => {
       env,
       uid: 1001,
       gid: 1002,
-      chown: (path) => { chownCalls2.push(path) },
-      chmod: (path) => { chmodCalls2.push(path) },
+      fchown: (_fd, _uid, _gid, path) => { chownCalls2.push(path) },
+      fchmod: (_fd, _mode, path) => { chmodCalls2.push(path) },
       reportChown: true,
       chownTmpSubtree: true,
     })

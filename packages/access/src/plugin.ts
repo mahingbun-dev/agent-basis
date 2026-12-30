@@ -17,7 +17,7 @@
  * 只为几个方法签名,不值得。
  */
 import { readFileSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
 import { companionTokenOf } from './companion.ts'
@@ -72,14 +72,14 @@ import { installToolClamp } from './sandbox.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { isAccountQuarantined, updateQuarantine } from './isolation-quarantine.ts'
 import { ensureAccountUser } from './os-identity.ts'
-import { isValidAccountName } from './account-name.ts'
 import {
   bootstrapIsolation,
   createAccountPathResolver,
   createEnsureSandbox,
   createIdentityResolver,
 } from './isolation-wiring.ts'
-import { installFsPermissions } from './fs-permissions-wrap.ts'
+import { installFsPermissions, type FsPermissionsDisposer } from './fs-permissions-wrap.ts'
+import { resolveTenantPath } from './workspace-permissions.ts'
 import { runWithCallerSession } from './caller-context.ts'
 import { installTerminalTenant } from './terminal.ts'
 import { BADGE_SCRIPT } from './pages.ts'
@@ -986,36 +986,76 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         audit,
       })
       // P0-1（开发 84 §2.4）：fs 写后权限/属主归一化包装（ctx.fs 主路径 + tools/execute 退路）。
-      let fsPermissionsDone = false
-      const ensureSandbox = (): void => {
-        ensureSandboxBase()
-        if (fsPermissionsDone) return
-        fsPermissionsDone = true
+      // M-1：apply 即幂等安装（不再等首个 HTTP 请求）；安装失败可重试（不在 try 前置 done），
+      // ctx.fs 晚注册时经 inject 重新安装把 tools/execute 退路升级为主路径。
+      // M-2/m-7：identityForPath 用规范 tenantRoot 映射账号并回传完整 {uid,gid}。
+      let fsPermissionsDispose: FsPermissionsDisposer | undefined
+      let fsPermissionsMode: 'fs' | 'tools' | undefined
+      let fsPermissionsDegradedLogged = false
+      const ensureFsPermissions = (): void => {
+        if (fsPermissionsMode === 'fs') return
+        if (isDegradedMode(process.env)) {
+          // m-1：降级模式未安装包装，不写 installed 审计（避免误导为已生效）。
+          if (!fsPermissionsDegradedLogged) {
+            fsPermissionsDegradedLogged = true
+            console.warn('[eterna-access] 隔离降级模式：未安装工作区权限归一包装')
+          }
+          return
+        }
+        if (fsPermissionsMode === 'tools') {
+          // 已有 tools/execute 退路；仅当 fs 服务已出现才重试升级，避免重复注册监听。
+          const fsCandidate = ctx.reflect.get('fs', false)
+          if (!fsCandidate || typeof fsCandidate !== 'object') return
+        }
         try {
-          const rootPrefix = resolve(tenantRoot) + sep
           const fsDispose = installFsPermissions(ctx, {
             tenantRoot,
-            uidForPath: (absPath: string): number | undefined => {
+            identityForPath: (absPath: string): { uid: number; gid: number } | undefined => {
               if (isDegradedMode(process.env)) return undefined
-              const abs = resolve(absPath)
-              if (!abs.startsWith(rootPrefix)) return undefined
-              const account = abs.slice(rootPrefix.length).split(sep)[0]
-              if (account === undefined || account.length === 0 || !isValidAccountName(account)) return undefined
-              const userId = store.userIdByAccount(account)
+              const resolved = resolveTenantPath(absPath, tenantRoot)
+              if (resolved === undefined) return undefined
+              const userId = store.userIdByAccount(resolved.account)
               if (userId === undefined) return undefined
-              return identityForSubprocess(userId, account)?.uid
+              const identity = identityForSubprocess(userId, resolved.account)
+              return identity === undefined ? undefined : { uid: identity.uid, gid: identity.gid }
+            },
+            onUidFailure: ({ path, account, reason }) => {
+              audit({
+                kind: 'access.isolation.fsPermissions',
+                ...(account !== undefined ? { account } : {}),
+                ok: false,
+                detail: { action: 'uid-resolve', path, reason },
+              })
             },
             log: (message: string) => { console.warn(`[eterna-access] ${message}`) },
           })
-          if (fsDispose !== undefined) disposers.push(fsDispose)
-          if (!isDegradedMode(process.env)) {
-            audit({ kind: 'access.isolation.fsPermissions', detail: { installed: fsDispose !== undefined } })
+          if (fsDispose === undefined) return
+          if (fsDispose.mode === 'tools' && fsPermissionsMode === 'tools' && fsPermissionsDispose !== undefined) {
+            // 重复的退路安装（fs 服务存在但无可包装写入方法）：保留旧监听，丢弃新监听。
+            try { fsDispose() } catch { /* 幂等清理 */ }
+            return
           }
+          const mode = fsDispose.mode ?? 'fs'
+          if (fsPermissionsMode !== undefined && fsPermissionsDispose !== undefined) {
+            // 升级（tools → fs）：先恢复旧包装再登记新包装。
+            try { fsPermissionsDispose() } catch { /* 幂等清理 */ }
+          }
+          fsPermissionsDispose = fsDispose
+          fsPermissionsMode = mode
+          disposers.push(fsDispose)
+          audit({
+            kind: 'access.isolation.fsPermissions',
+            detail: { installed: true, mode },
+          })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           console.error('[eterna-access] fs-permissions-wrap 安装失败：', message)
           audit({ kind: 'access.isolation.fsPermissions', ok: false, detail: { action: 'install', error: message } })
         }
+      }
+      const ensureSandbox = (): void => {
+        ensureSandboxBase()
+        ensureFsPermissions()
       }
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
@@ -1035,6 +1075,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           },
         })
       }
+      // M-1：无 HTTP 请求的启动路径（tasks pending assignment 恢复、channels webhook、
+      // presence 冷恢复等）也必须已装沙箱与写后归一，不能等首个守卫请求惰性触发。
+      ensureSandbox()
+      // ctx.fs 可能晚于 access 注册：就绪回调触发重试/把 tools/execute 退路升级为主路径。
+      ctx.inject(['fs'], () => { ensureSandbox() })
       if (typeof storeProvide === 'function') {
         disposers.push(storeProvide.call(ctx, 'eternaAccessStore', {
           sessionOwner: (id: string) => store.sessionOwner(id),
