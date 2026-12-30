@@ -9,7 +9,10 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync,
+  readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -18,10 +21,11 @@ import type { AccessAuditEvent } from '../src/audit.ts'
 import {
   ATTACHMENT_WORKSPACE_SECTION_NAME, ATTACHMENT_WORKSPACE_SECTION_ORDER, ATTACHMENT_WORKSPACE_SECTION_TEXT,
   attachmentCopyDir, attachmentCopyPath, contentHash12Of, createAttachmentWorkspaceSection,
-  dirHandleRealPath, installAttachmentWorkspace, imageCopyName, isRegularFileNonSymlinkWithinAccount,
-  mirrorToWorkspace, resolveCopyPath, sanitizeAttachmentFileName, workspaceAttachmentDir,
-  type AttachmentWorkspaceDeps, type MirrorEnv, type MirrorHooks,
+  installAttachmentWorkspace, imageCopyName, isRegularFileNonSymlinkWithinAccount, mirrorToWorkspace,
+  openDirHandleChain, resolveCopyPath, sanitizeAttachmentFileName, workspaceAttachmentDir,
+  type AttachmentWorkspaceDeps, type DirOpenFn, type MirrorEnv, type MirrorHooks,
 } from '../src/attachment-workspace.ts'
+import type { FileHandle } from 'node:fs/promises'
 
 const dirs: string[] = []
 function makeTenant(): string {
@@ -87,22 +91,83 @@ async function mirror(
   ref: { attachmentId: string; name?: string; mediaType?: string; data?: Buffer },
   hooks?: MirrorHooks,
   mode?: 'handle' | 'fallback',
+  dirOpen?: DirOpenFn,
 ) {
   return mirrorToWorkspace(w.env, w.deps, 's1', kind, ref, {
     ...(hooks === undefined ? {} : { hooks }),
     ...(mode === undefined ? {} : { mode }),
+    ...(dirOpen === undefined ? {} : { dirOpen }),
   })
 }
 
-async function supportsHandleChain(): Promise<boolean> {
-  const dir = makeTenant()
-  const { open } = await import('node:fs/promises')
-  const handle = await open(dir, 'r')
+/**
+ * 同步探测本机是否支持目录句柄链(Linux '/proc/self/fd/<fd>' readlink 可用);
+ * 用于 it.skipIf 显式跳过(平台标签写进用例名),不再静默 return。
+ */
+const HANDLE_SUPPORTED = (() => {
+  const probeDir = mkdtempSync(join(tmpdir(), 'eterna-handle-probe-'))
+  let fd: number | undefined
   try {
-    return await dirHandleRealPath(handle) !== undefined
+    fd = openSync(probeDir, constants.O_RDONLY | constants.O_DIRECTORY)
+    readlinkSync(`/proc/self/fd/${fd}`)
+    return true
+  } catch {
+    return false
   } finally {
-    await handle.close()
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+    rmSync(probeDir, { recursive: true, force: true })
   }
+})()
+const HANDLE_LABEL = `platform=${process.platform}${HANDLE_SUPPORTED ? '' : ',无 /proc/self/fd:跳过'}`
+
+/** 递归快照目录项类型+相对路径(不跟随 symlink);用于断言其他账号目录项完全不变(含目录)。 */
+function snapshotEntries(root: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    let names: string[]
+    try { names = readdirSync(dir).sort() } catch { return }
+    for (const name of names) {
+      const abs = join(dir, name)
+      const rel = prefix === '' ? name : `${prefix}/${name}`
+      const st = lstatSync(abs)
+      const type = st.isSymbolicLink() ? 'l' : st.isDirectory() ? 'd' : st.isFile() ? 'f' : 'o'
+      out.push(`${type}:${rel}`)
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(abs, rel)
+    }
+  }
+  walk(root, '')
+  return out
+}
+
+/** 其他账号(bob)目录:含哨兵文件、空目录、嵌套目录,供跨账号零写入断言。 */
+function makeOtherAccount(tenantRoot: string): { root: string; snapshot: () => string[] } {
+  const root = join(tenantRoot, 'bob')
+  mkdirSync(join(root, 'keep', 'nested'), { recursive: true })
+  mkdirSync(join(root, 'empty-dir'), { recursive: true })
+  writeFileSync(join(root, 'keep', 'note.txt'), 'bob sentinel')
+  writeFileSync(join(root, 'keep', 'nested', 'deep.txt'), 'bob deep')
+  writeFileSync(join(root, 'data.txt'), 'bob data')
+  return { root, snapshot: () => snapshotEntries(root) }
+}
+
+/** 递归查找 .tmp-* 残留(不跟随 symlink)。 */
+function findTmpResidue(root: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string): void => {
+    let names: string[]
+    try { names = readdirSync(dir) } catch { return }
+    for (const name of names) {
+      const abs = join(dir, name)
+      if (name.startsWith('.tmp-')) out.push(abs)
+      let st
+      try { st = lstatSync(abs) } catch { continue }
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(abs)
+    }
+  }
+  walk(root)
+  return out
 }
 
 describe('U1/U3 命名与路径纯函数', () => {
@@ -169,6 +234,7 @@ describe('U2/U4/U7-U11/U16-U18/U21/U26/U28/U29 mirrorToWorkspace(文件)', () =>
     const result = await mirror(w, 'file', ref)
     expect(result.ok).toBe(true)
     expect(result.outcome).toBe('written')
+    expect(result.mode).toBe(HANDLE_SUPPORTED ? 'handle' : 'fallback')
     const hash12 = contentHash12Of(ref.attachmentId)
     const target = join(w.cwd, 'attachments', hash12, '我的 报告.txt')
     expect(existsSync(target)).toBe(true)
@@ -406,63 +472,67 @@ describe('图片镜像与 subagent/无会话跳过', () => {
   })
 })
 
-describe('U32 符号链接替换竞争回归', () => {
+describe('U32 符号链接替换竞争回归(其他账号目录项完全不变,含目录)', () => {
   const replaceWithSymlink = (dir: string, outside: string): void => {
     renameSync(dir, `${dir}.old`)
     symlinkSync(outside, dir)
   }
 
-  it('句柄路径:检查通过后替换 attachments → race-detected,账号外无写入、临时文件清理', async () => {
-    if (!(await supportsHandleChain())) return // 本机不支持句柄模式(如 macOS),由 fallback 用例覆盖
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:检查通过后替换 attachments → race-detected,其他账号目录项零变化、临时文件清理`, async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('race payload')
     const ref = refOf(data, 'race.txt')
     const result = await mirror(w, 'file', ref, {
-      afterChecks: () => { replaceWithSymlink(join(w.cwd, 'attachments'), outside) },
+      afterChecks: () => { replaceWithSymlink(join(w.cwd, 'attachments'), bob.root) },
     }, 'handle')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
     expect(result.mode).toBe('handle')
-    expect(readdirSync(outside)).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
     expect(w.audits.some(e => e.ok === false && (e.detail as { reason?: string }).reason === 'race-detected')).toBe(true)
   })
 
-  it('句柄路径:检查通过后替换 attachments/<hash12> → race-detected 且不跨账号写', async () => {
-    if (!(await supportsHandleChain())) return
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:检查通过后替换 attachments/<hash12> → race-detected 且不跨账号写`, async () => {
     const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('race hash dir')
     const ref = refOf(data, 'race2.txt')
-    const outside = makeTenant()
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      afterChecks: () => { replaceWithSymlink(hashDir, outside) },
+      afterChecks: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'handle')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
+    expect(result.mode).toBe('handle')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
   })
 
-  it('句柄路径:打开句柄后目录被重命名替换 → 落位前 matchesCheckedPaths 失败 → race-detected', async () => {
-    if (!(await supportsHandleChain())) return
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:打开句柄后目录被重命名替换 → 落位前 matchesCheckedPaths 失败 → race-detected`, async () => {
     const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('race after open')
     const ref = refOf(data, 'race3.txt')
-    const outside = makeTenant()
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      afterOpenChain: () => { replaceWithSymlink(hashDir, outside) },
+      afterOpenChain: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'handle')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
-    // 旧句柄仍指向 *.old 目录:临时文件已清理
+    expect(result.mode).toBe('handle')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    // 旧句柄仍指向 *.old 目录(本人账号内):临时文件已清理
     const oldDir = readdirSync(join(w.cwd, 'attachments')).filter(n => n.endsWith('.old'))
-    if (oldDir.length > 0) expect(readdirSync(join(w.cwd, 'attachments', oldDir[0] as string))).toEqual([])
+    expect(oldDir.length).toBeGreaterThan(0)
+    expect(readdirSync(join(w.cwd, 'attachments', oldDir[0] as string))).toEqual([])
   })
 
-  it('句柄路径:回读 sha256 走同一个已打开文件句柄(临时文件被按路径改名后回读仍成功)', async () => {
-    if (!(await supportsHandleChain())) return
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:回读 sha256 走同一个已打开文件句柄(临时文件被按路径改名后回读仍成功)`, async () => {
     const w = makeWorld()
     const data = Buffer.from('same handle readback')
     const ref = refOf(data, 'readback.txt')
@@ -479,63 +549,173 @@ describe('U32 符号链接替换竞争回归', () => {
     expect(result.reason).toBe('write-failed')
   })
 
-  it('句柄路径:写入完成后、落位前替换 hash 目录 → 再次 matchesCheckedPaths 失败 → race-detected', async () => {
-    if (!(await supportsHandleChain())) return
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:写入完成后、落位前替换 hash 目录 → 再次 matchesCheckedPaths 失败 → race-detected`, async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('race before place')
     const ref = refOf(data, 'rbp.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      beforePlace: () => { replaceWithSymlink(hashDir, outside) },
+      beforePlace: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'handle')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
+    expect(result.mode).toBe('handle')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`阻塞 1 句柄路径[${HANDLE_LABEL}]:mkdir attachments 前替换 cwd 为指向其他账号的 symlink → 经父 fd mkdir 落在本人旧目录、身份校验失败 race-detected,其他账号零变化`, async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const ref = refOf(Buffer.from('mkdir stage attachments'), 'mk1.txt')
+    let fired = false
+    const result = await mirror(w, 'file', ref, {
+      beforeMkdir: (name) => {
+        if (name === 'attachments' && !fired) {
+          fired = true
+          renameSync(w.cwd, `${w.cwd}.old`)
+          symlinkSync(bob.root, w.cwd)
+        }
+      },
+    }, 'handle')
+    expect(fired).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe('race-detected')
+    expect(result.mode).toBe('handle')
+    // 经已打开 cwd 句柄的 fd 相对 mkdir 落在被重命名的旧目录(仍在 alice 账号内)
+    expect(existsSync(join(`${w.cwd}.old`, 'attachments'))).toBe(true)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
+    expect(w.audits.some(e => e.ok === false && (e.detail as { reason?: string }).reason === 'race-detected')).toBe(true)
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`阻塞 1 句柄路径[${HANDLE_LABEL}]:mkdir <hash12> 前替换 attachments 为指向其他账号的 symlink → 经父 fd mkdir 落在本人旧目录、race-detected,其他账号零变化`, async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const ref = refOf(Buffer.from('mkdir stage hash12'), 'mk2.txt')
+    const hash12 = contentHash12Of(ref.attachmentId)
+    let fired = false
+    const result = await mirror(w, 'file', ref, {
+      beforeMkdir: (name) => {
+        if (name === hash12 && !fired) {
+          fired = true
+          const attachments = join(w.cwd, 'attachments')
+          renameSync(attachments, `${attachments}.old`)
+          symlinkSync(bob.root, attachments)
+        }
+      },
+    }, 'handle')
+    expect(fired).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe('race-detected')
+    expect(result.mode).toBe('handle')
+    expect(existsSync(join(w.cwd, 'attachments.old', hash12))).toBe(true)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
+  })
+
+  it('阻塞 1 降级路径:mkdir attachments 前替换 cwd → pre-check 拦截 race-detected,不执行 mkdir、其他账号零变化', async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const ref = refOf(Buffer.from('fallback mkdir stage attachments'), 'fbm1.txt')
+    let fired = false
+    const result = await mirror(w, 'file', ref, {
+      beforeMkdir: (name) => {
+        if (name === 'attachments' && !fired) {
+          fired = true
+          renameSync(w.cwd, `${w.cwd}.old`)
+          symlinkSync(bob.root, w.cwd)
+        }
+      },
+    }, 'fallback')
+    expect(fired).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe('race-detected')
+    expect(result.mode).toBe('fallback')
+    // pre-check 拦截:mkdir 未执行(旧目录内也没有新建 attachments)
+    expect(existsSync(join(`${w.cwd}.old`, 'attachments'))).toBe(false)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
+  })
+
+  it('阻塞 1 降级路径:mkdir <hash12> 前替换 attachments → pre-check 拦截 race-detected,不执行 mkdir、其他账号零变化', async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const ref = refOf(Buffer.from('fallback mkdir stage hash12'), 'fbm2.txt')
+    const hash12 = contentHash12Of(ref.attachmentId)
+    let fired = false
+    const result = await mirror(w, 'file', ref, {
+      beforeMkdir: (name) => {
+        if (name === hash12 && !fired) {
+          fired = true
+          const attachments = join(w.cwd, 'attachments')
+          renameSync(attachments, `${attachments}.old`)
+          symlinkSync(bob.root, attachments)
+        }
+      },
+    }, 'fallback')
+    expect(fired).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe('race-detected')
+    expect(result.mode).toBe('fallback')
+    expect(existsSync(join(w.cwd, 'attachments.old', hash12))).toBe(false)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
   })
 
   it('降级路径(强制 mode=fallback):替换 attachments 后 race-detected,账号外无写入', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race')
     const ref = refOf(data, 'fb.txt')
     const result = await mirror(w, 'file', ref, {
-      afterChecks: () => { replaceWithSymlink(join(w.cwd, 'attachments'), outside) },
+      afterChecks: () => { replaceWithSymlink(join(w.cwd, 'attachments'), bob.root) },
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
     expect(result.mode).toBe('fallback')
-    expect(readdirSync(outside)).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
   })
 
   it('降级路径:afterOpenChain 替换 hash 目录 → race-detected 且不跨账号写', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race 2')
     const ref = refOf(data, 'fb2.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      afterOpenChain: () => { replaceWithSymlink(hashDir, outside) },
+      afterOpenChain: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(findTmpResidue(w.accountRoot)).toEqual([])
   })
 
   it('降级路径:落位前(beforePlace)替换 hash 目录 → race-detected、不按路径删到账号外、最终文件不落位', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race before place')
     const ref = refOf(data, 'fb3.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      beforePlace: () => { replaceWithSymlink(hashDir, outside) },
+      beforePlace: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
     expect(result.mode).toBe('fallback')
-    expect(readdirSync(outside)).toEqual([])
-    expect(existsSync(join(outside, 'fb3.txt'))).toBe(false)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(existsSync(join(bob.root, 'fb3.txt'))).toBe(false)
     // 降级路径无目录句柄:已写入的 .tmp-* 留在被重命名的旧目录(仍在本人账号内),属 §9.3.1 已写明残余风险
     const old = readdirSync(join(w.cwd, 'attachments')).filter(n => n.endsWith('.old'))
     expect(old.length).toBeGreaterThan(0)
@@ -545,28 +725,30 @@ describe('U32 符号链接替换竞争回归', () => {
 
   it('降级路径:tmp 创建后替换 hash 目录 → 落位前 re-check 失败、不跨账号写入、最终文件不落位', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race after tmp')
     const ref = refOf(data, 'fb4.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      afterTmpCreate: () => { replaceWithSymlink(hashDir, outside) },
+      afterTmpCreate: () => { replaceWithSymlink(hashDir, bob.root) },
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
-    expect(existsSync(join(outside, 'fb4.txt'))).toBe(false)
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(existsSync(join(bob.root, 'fb4.txt'))).toBe(false)
     expect(existsSync(join(hashDir, 'fb4.txt'))).toBe(false)
   })
 
   it('降级路径:落位前 re-check 失败但攻击者已恢复原目录 → safeUnlinkTmp 在比对一致时清理 .tmp-*', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race then restore')
     const ref = refOf(data, 'fb5.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     const result = await mirror(w, 'file', ref, {
-      afterTmpCreate: () => { replaceWithSymlink(hashDir, outside) },
+      afterTmpCreate: () => { replaceWithSymlink(hashDir, bob.root) },
       beforeFallbackSyscall: (op) => {
         // 模拟攻击者在 unlink-tmp 复验前把原目录恢复(仍保留原 inode)
         if (op === 'unlink-tmp') {
@@ -577,19 +759,20 @@ describe('U32 符号链接替换竞争回归', () => {
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
     expect(readdirSync(hashDir)).toEqual([])
   })
 
   it('降级路径:落位前 re-check 连续失败若干次、攻击者稍后恢复 → safeUnlinkTmp 重试后清理 .tmp-*', async () => {
     const w = makeWorld()
-    const outside = makeTenant()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
     const data = Buffer.from('fallback race delayed restore')
     const ref = refOf(data, 'fb6.txt')
     const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
     let checks = 0
     const result = await mirror(w, 'file', ref, {
-      afterTmpCreate: () => { replaceWithSymlink(hashDir, outside) },
+      afterTmpCreate: () => { replaceWithSymlink(hashDir, bob.root) },
       beforeFallbackSyscall: (op) => {
         // 模拟攻击循环:unlink-tmp 前 3 次复验仍为 symlink,之后恢复原目录
         if (op === 'unlink-tmp') {
@@ -603,9 +786,272 @@ describe('U32 符号链接替换竞争回归', () => {
     }, 'fallback')
     expect(result.ok).toBe(false)
     expect(result.reason).toBe('race-detected')
-    expect(readdirSync(outside)).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
     expect(checks).toBe(4)
     expect(readdirSync(hashDir)).toEqual([])
+  })
+})
+
+
+describe('阻塞 2:openDirHandleChain 判别结果与 failed 不降级', () => {
+  const emfile = (): NodeJS.ErrnoException => Object.assign(new Error('too many open files'), { code: 'EMFILE' })
+  const fakeFdHandle = (): FileHandle => ({
+    fd: 2_000_000,
+    close: async () => undefined,
+  } as unknown as FileHandle)
+
+  it('openDirHandleChain:readlink(/proc/self/fd/<fd>) 不可用(macOS 环境语义)→ { kind: "unsupported" }', async () => {
+    const w = makeWorld()
+    let closed = 0
+    const fakeDirOpen: DirOpenFn = async () => ({
+      fd: 2_000_000,
+      close: async () => { closed += 1 },
+    } as unknown as FileHandle)
+    const r = await openDirHandleChain(w.accountRoot, ['project'], undefined, fakeDirOpen)
+    expect(r).toEqual({ kind: 'unsupported' })
+    expect(closed).toBe(1)
+  })
+
+  it('openDirHandleChain:fd 耗尽 EMFILE → { kind: "failed", errorCode: "EMFILE" }(不是 unsupported)', async () => {
+    const w = makeWorld()
+    const failing: DirOpenFn = async () => { throw emfile() }
+    const r = await openDirHandleChain(w.accountRoot, ['project'], undefined, failing)
+    expect(r).toEqual({ kind: 'failed', errorCode: 'EMFILE' })
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`openDirHandleChain[${HANDLE_LABEL}]:身份不符 → failed IDENTITY_MISMATCH 并关闭已打开句柄`, async () => {
+    const w = makeWorld()
+    let closed = 0
+    const realOpen = (await import('node:fs/promises')).open
+    const wrapped: DirOpenFn = async (path, flags) => {
+      const h = await realOpen(path, flags)
+      const origClose = h.close.bind(h)
+      h.close = async () => { closed += 1; await origClose() }
+      return h
+    }
+    const dummy = [
+      { dev: 0n, ino: 0n, realPath: '/nonexistent-a' },
+      { dev: 0n, ino: 0n, realPath: '/nonexistent-b' },
+    ]
+    const r = await openDirHandleChain(w.accountRoot, ['project'], dummy, wrapped)
+    expect(r.kind).toBe('failed')
+    if (r.kind === 'failed') expect(r.errorCode).toBe('IDENTITY_MISMATCH')
+    expect(closed).toBeGreaterThanOrEqual(1)
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`openDirHandleChain[${HANDLE_LABEL}]:正常返回 ok,matchesCheckedPaths 为 true,close 关闭全部句柄`, async () => {
+    const w = makeWorld()
+    let closed = 0
+    const realOpen = (await import('node:fs/promises')).open
+    const wrapped: DirOpenFn = async (path, flags) => {
+      const h = await realOpen(path, flags)
+      const origClose = h.close.bind(h)
+      h.close = async () => { closed += 1; await origClose() }
+      return h
+    }
+    const r = await openDirHandleChain(w.accountRoot, ['project'], undefined, wrapped)
+    expect(r.kind).toBe('ok')
+    if (r.kind === 'ok') {
+      expect(await r.chain.matchesCheckedPaths()).toBe(true)
+      await r.chain.close()
+    }
+    expect(closed).toBe(2)
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`openDirHandleChain[${HANDLE_LABEL}]:子层 open 抛 ENOENT → failed errorCode ENOENT(不降级)`, async () => {
+    const w = makeWorld()
+    const realOpen = (await import('node:fs/promises')).open
+    let calls = 0
+    const failingChild: DirOpenFn = async (path, flags) => {
+      calls += 1
+      if (calls === 1) return realOpen(path, flags)
+      throw Object.assign(new Error('no such file'), { code: 'ENOENT' })
+    }
+    const r = await openDirHandleChain(w.accountRoot, ['project'], undefined, failingChild)
+    expect(r.kind).toBe('failed')
+    if (r.kind === 'failed') expect(r.errorCode).toBe('ENOENT')
+  })
+
+  it('阻塞 2 镜像:openDirHandleChain 打开抛 EMFILE → write-failed(带 errorCode)、不降级、不创建目录、无写入', async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const ops: string[] = []
+    const ref = refOf(Buffer.from('emfile payload'), 'em.txt')
+    const failing: DirOpenFn = async () => { throw emfile() }
+    const result = await mirror(w, 'file', ref, {
+      beforeFallbackSyscall: (op) => { ops.push(op) },
+    }, 'handle', failing)
+    expect(result.ok).toBe(false)
+    expect(result.outcome).toBe('failed')
+    expect(result.reason).toBe('write-failed')
+    expect(result.mode).toBe('handle')
+    expect(existsSync(join(w.cwd, 'attachments'))).toBe(false)
+    expect(ops).toEqual([])
+    expect(bob.snapshot()).toEqual(bobBefore)
+    const last = w.audits[w.audits.length - 1]
+    expect(last?.ok).toBe(false)
+    expect(last?.account).toBe('alice')
+    expect(last?.detail).toMatchObject({
+      outcome: 'failed', reason: 'write-failed', mode: 'handle', errorCode: 'EMFILE',
+    })
+  })
+
+  it('阻塞 2 镜像:openDirHandleChain 返回 unsupported → 仍走降级路径并成功写出(mode=fallback)', async () => {
+    const w = makeWorld()
+    const ref = refOf(Buffer.from('unsupported payload'), 'un.txt')
+    const unsupportedOpen: DirOpenFn = async () => fakeFdHandle()
+    const result = await mirror(w, 'file', ref, undefined, 'handle', unsupportedOpen)
+    expect(result.ok).toBe(true)
+    expect(result.outcome).toBe('written')
+    expect(result.mode).toBe('fallback')
+    expect(readFileSync(join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId), 'un.txt'), 'utf8')).toBe('unsupported payload')
+  })
+
+  it('阻塞 2 镜像:默认模式按平台实际路径记录 mode(Linux=handle / 无 /proc/self/fd=fallback)', async () => {
+    const w = makeWorld()
+    const ref = refOf(Buffer.from('platform mode'), 'pm.txt')
+    const result = await mirror(w, 'file', ref)
+    expect(result.ok).toBe(true)
+    expect(result.mode).toBe(HANDLE_SUPPORTED ? 'handle' : 'fallback')
+  })
+
+  it('阻塞 2 镜像:早期失败(坏 id)审计也带 mode', async () => {
+    const w = makeWorld()
+    const result = await mirror(w, 'file', { attachmentId: 'bad', name: 'x.txt', data: Buffer.from('x') }, undefined, 'handle')
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe('bad-id')
+    expect(result.mode).toBe('handle')
+    expect(w.audits[w.audits.length - 1]?.detail).toMatchObject({ outcome: 'skipped', reason: 'bad-id', mode: 'handle' })
+  })
+})
+
+describe('应改 1:同名目标检查在句柄链/身份复验之后(不按路径 lstat、不跟随 symlink)', () => {
+  it('降级路径:同名普通文件沿用(二次镜像不重写、内容/inode 不变,lstat-target 在 afterOpenChain 之后)', async () => {
+    const w = makeWorld()
+    const data = Buffer.from('reuse me')
+    const ref = refOf(data, 'same.txt')
+    const first = await mirror(w, 'file', ref, undefined, 'fallback')
+    expect(first.ok).toBe(true)
+    const target = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId), 'same.txt')
+    writeFileSync(target, 'edited by user')
+    const beforeIno = statSync(target).ino
+    const calls: string[] = []
+    const ops: string[] = []
+    const second = await mirror(w, 'file', ref, {
+      afterChecks: () => { calls.push('afterChecks') },
+      afterOpenChain: () => { calls.push('afterOpenChain') },
+      beforeFallbackSyscall: (op) => { if (op === 'lstat-target') ops.push(op) },
+    }, 'fallback')
+    expect(second.ok).toBe(true)
+    expect(second.outcome).toBe('reused')
+    expect(second.mode).toBe('fallback')
+    expect(calls).toEqual(['afterChecks', 'afterOpenChain'])
+    expect(ops).toEqual(['lstat-target'])
+    expect(readFileSync(target, 'utf8')).toBe('edited by user')
+    expect(statSync(target).ino).toBe(beforeIno)
+  })
+
+  it('降级路径:同名 symlink → skipped symlink-target,不跟随、不改目标文件', async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const data = Buffer.from('symlink target')
+    const ref = refOf(data, 'sym.txt')
+    const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
+    mkdirSync(hashDir, { recursive: true })
+    symlinkSync(join(bob.root, 'data.txt'), join(hashDir, 'sym.txt'))
+    const result = await mirror(w, 'file', ref, undefined, 'fallback')
+    expect(result.ok).toBe(false)
+    expect(result.outcome).toBe('skipped')
+    expect(result.reason).toBe('symlink-target')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(readFileSync(join(bob.root, 'data.txt'), 'utf8')).toBe('bob data')
+  })
+
+  it('降级路径:afterOpenChain 替换 hash 目录为指向其他账号 symlink → race-detected(不复用其他账号同名文件)', async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    writeFileSync(join(bob.root, 'x.txt'), 'bob-secret')
+    const bobBefore = bob.snapshot()
+    const data = Buffer.from('race reuse fallback')
+    const ref = refOf(data, 'x.txt')
+    const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
+    mkdirSync(hashDir, { recursive: true })
+    const result = await mirror(w, 'file', ref, {
+      afterOpenChain: () => {
+        renameSync(hashDir, `${hashDir}.old`)
+        symlinkSync(bob.root, hashDir)
+      },
+    }, 'fallback')
+    expect(result.ok).toBe(false)
+    expect(result.outcome).toBe('failed')
+    expect(result.reason).toBe('race-detected')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(readFileSync(join(bob.root, 'x.txt'), 'utf8')).toBe('bob-secret')
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:同名普通文件沿用(lstatAt 在句柄链打开后,内容/inode 不变)`, async () => {
+    const w = makeWorld()
+    const data = Buffer.from('handle reuse')
+    const ref = refOf(data, 'hsame.txt')
+    const first = await mirror(w, 'file', ref, undefined, 'handle')
+    expect(first.ok).toBe(true)
+    expect(first.mode).toBe('handle')
+    const target = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId), 'hsame.txt')
+    writeFileSync(target, 'user edit handle')
+    const beforeIno = statSync(target).ino
+    const calls: string[] = []
+    const second = await mirror(w, 'file', ref, {
+      afterChecks: () => { calls.push('afterChecks') },
+      afterOpenChain: () => { calls.push('afterOpenChain') },
+    }, 'handle')
+    expect(second.ok).toBe(true)
+    expect(second.outcome).toBe('reused')
+    expect(second.mode).toBe('handle')
+    expect(calls).toEqual(['afterChecks', 'afterOpenChain'])
+    expect(readFileSync(target, 'utf8')).toBe('user edit handle')
+    expect(statSync(target).ino).toBe(beforeIno)
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:同名 symlink 经 lstatAt 识别为 symlink-target、不跟随`, async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    const bobBefore = bob.snapshot()
+    const data = Buffer.from('handle symlink')
+    const ref = refOf(data, 'hsym.txt')
+    const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
+    mkdirSync(hashDir, { recursive: true })
+    symlinkSync(join(bob.root, 'data.txt'), join(hashDir, 'hsym.txt'))
+    const result = await mirror(w, 'file', ref, undefined, 'handle')
+    expect(result.ok).toBe(false)
+    expect(result.outcome).toBe('skipped')
+    expect(result.reason).toBe('symlink-target')
+    expect(result.mode).toBe('handle')
+    expect(bob.snapshot()).toEqual(bobBefore)
+  })
+
+  it.skipIf(!HANDLE_SUPPORTED)(`句柄路径[${HANDLE_LABEL}]:afterOpenChain 替换 hash 目录为其他账号 symlink → race-detected(不复用其他账号同名文件)`, async () => {
+    const w = makeWorld()
+    const bob = makeOtherAccount(w.tenantRoot)
+    writeFileSync(join(bob.root, 'x.txt'), 'bob-secret')
+    const bobBefore = bob.snapshot()
+    const data = Buffer.from('race reuse handle')
+    const ref = refOf(data, 'x.txt')
+    const hashDir = join(w.cwd, 'attachments', contentHash12Of(ref.attachmentId))
+    mkdirSync(hashDir, { recursive: true })
+    const result = await mirror(w, 'file', ref, {
+      afterOpenChain: () => {
+        renameSync(hashDir, `${hashDir}.old`)
+        symlinkSync(bob.root, hashDir)
+      },
+    }, 'handle')
+    expect(result.ok).toBe(false)
+    expect(result.outcome).toBe('failed')
+    expect(result.reason).toBe('race-detected')
+    expect(result.mode).toBe('handle')
+    expect(bob.snapshot()).toEqual(bobBefore)
+    expect(readFileSync(join(bob.root, 'x.txt'), 'utf8')).toBe('bob-secret')
   })
 })
 

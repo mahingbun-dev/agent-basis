@@ -639,7 +639,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
       { file: 'packages/access/src/attachment-workspace.ts', line: 44, contains: "ATTACHMENT_WORKSPACE_SECTION_NAME = 'runtime.access.attachment-workspace'" },
       { file: 'packages/access/src/attachment-workspace.ts', line: 45, contains: 'ATTACHMENT_WORKSPACE_SECTION_ORDER = 9090' },
       { file: 'packages/access/src/attachment-workspace.ts', line: 47, contains: 'ATTACHMENT_WORKSPACE_SECTION_TEXT = `[attachment-workspace]' },
-      { file: 'packages/access/src/attachment-workspace.ts', line: 1325, contains: 'systemPrompt.section(createAttachmentWorkspaceSection())' },
+      { file: 'packages/access/src/attachment-workspace.ts', line: 1662, contains: 'systemPrompt.section(createAttachmentWorkspaceSection())' },
     ],
     note: '运行时注入型:会话附件工作区副本说明段(section 名 runtime.access.attachment-workspace,order 9090,紧随 [board] 9080)。用户上传到会话的附件由 @eterna/access 在上传成功后同步复制到会话当前工作目录的 attachments/<内容哈希前 12 位>/<原文件名>(图片按 mediaType 定扩展名、无 name 为 image.<ext>);本段告知模型这些副本是可直接读写的工作副本,不是只读快照。文本不含哈希目录规则(O7 已决定),也不承诺每个历史附件都有副本。',
     description: '会话附件工作区说明段(运行时注入):每次会话装配系统提示时追加一段 [attachment-workspace] 说明——用户上传到会话的附件会同时保存在当前工作目录的 attachments/ 目录下且文件名与上传时相同;附件句柄或说明给出的路径若位于该目录下,它就是可读写的工作副本,可直接读写、无需再复制,修改后的副本即后续使用的版本。没有它,模型可能把附件副本当作只读原件,或先复制一份再改,导致后续读到旧内容。',

@@ -328,18 +328,56 @@ async function verifyHandleIdentity(handle: FileHandle, expected: DirIdentity): 
 }
 
 /**
+ * openDirHandleChain 判别结果。
+ * - 'unsupported' 仅在探测 readlink('/proc/self/fd/<fd>') 不可用时返回(平台不支持句柄路径,如 macOS);
+ * - 其余打开失败(fd 耗尽 EMFILE/ENFILE 等)或身份校验失败一律 'failed'(带 errorCode),
+ *   调用方不得因此降级到字符串路径(79 号 §9.3.1 / 评审阻塞 2)。
+ */
+export type OpenDirHandleChainResult =
+  | { readonly kind: 'ok'; readonly chain: DirHandleChain }
+  | { readonly kind: 'unsupported' }
+  | { readonly kind: 'failed'; readonly errorCode?: string }
+
+export type DirOpenFn = (path: string, flags: number) => Promise<FileHandle>
+
+function resourceExhaustedCode(code: string | undefined): boolean {
+  return code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM'
+}
+
+/** 平台句柄能力探测:打开一个已知目录并试读 readlink('/proc/self/fd/<fd>')。 */
+async function probeHandleSupport(): Promise<boolean> {
+  let probe: FileHandle | undefined
+  for (const candidate of ['/', process.cwd()]) {
+    try {
+      probe = await open(candidate, OPEN_DIR_FLAGS)
+      break
+    } catch { /* 尝试下一个候选目录 */ }
+  }
+  if (probe === undefined) return false
+  try {
+    return await dirHandleRealPath(probe) !== undefined
+  } finally {
+    await probe.close().catch(() => undefined)
+  }
+}
+
+/**
  * 从 accountRoot 起逐层 open(O_RDONLY|O_DIRECTORY|O_NOFOLLOW);子层经
  * '/proc/self/fd/<parentfd>/<seg>' 打开。每层确认句柄 dev/ino 与 readlink 真实路径
- * 与 expected 一致。环境不支持句柄(子路径打不开/readlink 不可用)或身份不一致
- * → 关闭已开句柄并返回 undefined(调用方用 identitiesStillMatch 区分 race 与降级)。
+ * 与 expected 一致。
+ * 仅当 readlink('/proc/self/fd/<fd>') 不可用(平台不支持)时返回 { kind: 'unsupported' };
+ * 所有打开/身份校验失败返回 { kind: 'failed', errorCode? }(不走降级)。
  */
 export async function openDirHandleChain(
   accountRoot: string,
   segments: readonly string[],
   expected?: readonly DirIdentity[],
-): Promise<DirHandleChain | undefined> {
+  openFn: DirOpenFn = open,
+): Promise<OpenDirHandleChainResult> {
   const identities = expected ?? await captureDirIdentities(accountRoot, segments)
-  if (identities === undefined || identities.length !== segments.length + 1) return undefined
+  if (identities === undefined || identities.length !== segments.length + 1) {
+    return { kind: 'failed', errorCode: 'IDENTITY_MISMATCH' }
+  }
   const opened: FileHandle[] = []
   const closeAll = async (): Promise<void> => {
     for (const handle of opened.reverse()) {
@@ -350,48 +388,59 @@ export async function openDirHandleChain(
   try {
     let first: FileHandle
     try {
-      first = await open(accountRoot, OPEN_DIR_FLAGS)
-    } catch {
-      return undefined
+      first = await openFn(accountRoot, OPEN_DIR_FLAGS)
+    } catch (error) {
+      const code = errorCodeOf(error)
+      // fd/内存耗尽属于真实打开失败,绝不能当作平台不支持而降级。
+      if (resourceExhaustedCode(code)) {
+        return { kind: 'failed', ...(code === undefined ? {} : { errorCode: code }) }
+      }
+      if (!(await probeHandleSupport())) return { kind: 'unsupported' }
+      return { kind: 'failed', ...(code === undefined ? {} : { errorCode: code }) }
     }
     opened.push(first)
     // 探测环境:readlink('/proc/self/fd/<fd>') 不可用(macOS)→ 不支持句柄路径。
     if (await dirHandleRealPath(first) === undefined) {
       await closeAll()
-      return undefined
+      return { kind: 'unsupported' }
     }
     if (!(await verifyHandleIdentity(first, identities[0] as DirIdentity))) {
       await closeAll()
-      return undefined
+      return { kind: 'failed', errorCode: 'IDENTITY_MISMATCH' }
     }
     let parent = first
     for (let i = 0; i < segments.length; i++) {
       const segment = segments[i] as string
       let handle: FileHandle
       try {
-        handle = await open(`/proc/self/fd/${parent.fd}/${segment}`, OPEN_DIR_FLAGS)
-      } catch {
+        handle = await openFn(`/proc/self/fd/${parent.fd}/${segment}`, OPEN_DIR_FLAGS)
+      } catch (error) {
         await closeAll()
-        return undefined
+        const code = errorCodeOf(error)
+        return { kind: 'failed', ...(code === undefined ? {} : { errorCode: code }) }
       }
       opened.push(handle)
       if (!(await verifyHandleIdentity(handle, identities[i + 1] as DirIdentity))) {
         await closeAll()
-        return undefined
+        return { kind: 'failed', errorCode: 'IDENTITY_MISMATCH' }
       }
       parent = handle
     }
     const leaf = parent
     const leafExpected = identities[identities.length - 1] as DirIdentity
     return {
-      leaf,
-      handles: opened.slice(),
-      close: closeAll,
-      matchesCheckedPaths: async (): Promise<boolean> => verifyHandleIdentity(leaf, leafExpected),
+      kind: 'ok',
+      chain: {
+        leaf,
+        handles: opened.slice(),
+        close: closeAll,
+        matchesCheckedPaths: async (): Promise<boolean> => verifyHandleIdentity(leaf, leafExpected),
+      },
     }
-  } catch {
+  } catch (error) {
     await closeAll()
-    return undefined
+    const code = errorCodeOf(error)
+    return { kind: 'failed', ...(code === undefined ? {} : { errorCode: code }) }
   }
 }
 
@@ -416,12 +465,268 @@ async function unlinkAt(dirHandle: FileHandle, name: string): Promise<void> {
   await unlink(fdChildPath(dirHandle, name))
 }
 
-async function lstatAt(dirHandle: FileHandle, name: string): Promise<Stats | undefined> {
+async function lstatAtOutcome(
+  dirHandle: FileHandle,
+  name: string,
+): Promise<{ kind: 'ok'; stats: Stats } | { kind: 'missing' } | { kind: 'error'; errorCode?: string }> {
   try {
-    return await lstat(fdChildPath(dirHandle, name))
-  } catch {
-    return undefined
+    return { kind: 'ok', stats: await lstat(fdChildPath(dirHandle, name)) }
+  } catch (error) {
+    const code = errorCodeOf(error)
+    if (code === 'ENOENT') return { kind: 'missing' }
+    return { kind: 'error', ...(code === undefined ? {} : { errorCode: code }) }
   }
+}
+
+async function lstatAt(dirHandle: FileHandle, name: string): Promise<Stats | undefined> {
+  const outcome = await lstatAtOutcome(dirHandle, name)
+  return outcome.kind === 'ok' ? outcome.stats : undefined
+}
+
+type EnsureChildDirResult =
+  | { readonly ok: true; readonly handle: FileHandle; readonly identity: DirIdentity }
+  | { readonly ok: false; readonly kind: 'skipped' | 'failed'; readonly reason: string; readonly errorCode?: string }
+
+/**
+ * 经已打开父目录句柄创建/打开子目录(评审阻塞 1:目录创建纳入句柄链)。
+ * - 全程只经 fdChildPath(parentHandle, name) 访问子项,不再用字符串路径 mkdir;
+ * - 不存在 → beforeMkdir 钩子(测试注入竞争) → mkdir(经父 fd) → 再 lstat;
+ * - 存在 → 校验 symlink/目录类型;
+ * - 打开子目录句柄后 verifyHandleIdentity 同时校验父句柄与新子句柄的 dev/ino + readlink
+ *   真实路径与检查通过的一致;不一致/被替换 → race-detected(不落位)。
+ * 即使 beforeMkdir 后父目录被 rename + symlink 替换,mkdir 仍经已打开的父 fd 落在旧 inode
+ * (本人账号内),随后身份校验失败 → race-detected,绝不创建到其他账号目录。
+ */
+async function ensureChildDirAt(
+  parentHandle: FileHandle,
+  parentExpected: DirIdentity,
+  name: string,
+  symlinkReason: string,
+  notDirReason: string,
+  hooks: MirrorHooks,
+): Promise<EnsureChildDirResult> {
+  const childExpectedPath = join(parentExpected.realPath, name)
+  const childPath = fdChildPath(parentHandle, name)
+  const openVerified = async (st: BigIntStats): Promise<EnsureChildDirResult> => {
+    let handle: FileHandle
+    try {
+      handle = await open(childPath, OPEN_DIR_FLAGS)
+    } catch (error) {
+      const code = errorCodeOf(error)
+      const parentIntact = await verifyHandleIdentity(parentHandle, parentExpected)
+      if (!parentIntact || code === 'ELOOP' || code === 'ENOTDIR' || code === 'ENOENT') {
+        return { ok: false, kind: 'failed', reason: 'race-detected' }
+      }
+      return { ok: false, kind: 'failed', reason: 'write-failed', ...(code === undefined ? {} : { errorCode: code }) }
+    }
+    const expected: DirIdentity = { dev: st.dev, ino: st.ino, realPath: childExpectedPath }
+    if (!(await verifyHandleIdentity(parentHandle, parentExpected)) || !(await verifyHandleIdentity(handle, expected))) {
+      await handle.close().catch(() => undefined)
+      return { ok: false, kind: 'failed', reason: 'race-detected' }
+    }
+    return { ok: true, handle, identity: expected }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let st: BigIntStats | undefined
+    try {
+      st = await lstat(childPath, { bigint: true })
+    } catch (error) {
+      const code = errorCodeOf(error)
+      if (code !== 'ENOENT') {
+        if (!(await verifyHandleIdentity(parentHandle, parentExpected))) {
+          return { ok: false, kind: 'failed', reason: 'race-detected' }
+        }
+        return { ok: false, kind: 'failed', reason: 'write-failed', ...(code === undefined ? {} : { errorCode: code }) }
+      }
+      st = undefined
+    }
+    if (st === undefined) {
+      try {
+        await hooks.beforeMkdir?.(name)
+      } catch { /* hook 异常不影响安全性判定 */ }
+      try {
+        await mkdir(childPath)
+      } catch (error) {
+        const code = errorCodeOf(error)
+        if (code === 'EEXIST') continue
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          return { ok: false, kind: 'failed', reason: 'race-detected' }
+        }
+        if (!(await verifyHandleIdentity(parentHandle, parentExpected))) {
+          return { ok: false, kind: 'failed', reason: 'race-detected' }
+        }
+        return { ok: false, kind: 'failed', reason: 'write-failed', ...(code === undefined ? {} : { errorCode: code }) }
+      }
+      try {
+        st = await lstat(childPath, { bigint: true })
+      } catch (error) {
+        const code = errorCodeOf(error)
+        return { ok: false, kind: 'failed', reason: 'race-detected', ...(code === undefined ? {} : { errorCode: code }) }
+      }
+    }
+    if (st.isSymbolicLink()) return { ok: false, kind: 'skipped', reason: symlinkReason }
+    if (!st.isDirectory()) return { ok: false, kind: 'skipped', reason: notDirReason }
+    return await openVerified(st)
+  }
+  return { ok: false, kind: 'failed', reason: 'race-detected' }
+}
+
+type HandleEnsureOutcome =
+  | { readonly kind: 'ok' }
+  | { readonly kind: 'unsupported' }
+  | { readonly kind: 'skipped'; readonly reason: string }
+  | { readonly kind: 'failed'; readonly reason: string; readonly errorCode?: string }
+
+/**
+ * 句柄路径:先打开 accountRoot → cwd 链,再经已打开 cwd 句柄创建/打开 attachments 与
+ * <hash12>,全部经 fdChildPath + verifyHandleIdentity;任何身份/创建校验失败 →
+ * failed(race-detected/write-failed),不落位。openDirHandleChain 的 unsupported 才传给调用方降级。
+ */
+async function ensureDirsViaHandles(
+  accountRoot: string,
+  cwdSegments: readonly string[],
+  hash12: string,
+  hooks: MirrorHooks,
+  dirOpen: DirOpenFn,
+): Promise<HandleEnsureOutcome> {
+  const cwdExpected = await captureDirIdentities(accountRoot, cwdSegments)
+  if (cwdExpected === undefined) return { kind: 'failed', reason: 'race-detected' }
+  const opened = await openDirHandleChain(accountRoot, cwdSegments, cwdExpected, dirOpen)
+  if (opened.kind === 'unsupported') return { kind: 'unsupported' }
+  if (opened.kind === 'failed') {
+    const stillSame = await identitiesStillMatch(accountRoot, cwdSegments, cwdExpected)
+    if (!stillSame) return { kind: 'failed', reason: 'race-detected' }
+    return {
+      kind: 'failed',
+      reason: 'write-failed',
+      ...(opened.errorCode === undefined ? {} : { errorCode: opened.errorCode }),
+    }
+  }
+  const chain = opened.chain
+  try {
+    const cwdIdentity = cwdExpected[cwdExpected.length - 1] as DirIdentity
+    const attachmentsDir = await ensureChildDirAt(
+      chain.leaf, cwdIdentity, 'attachments', 'symlink-attachments', 'attachments-not-dir', hooks,
+    )
+    if (!attachmentsDir.ok) {
+      if (attachmentsDir.kind === 'skipped') return { kind: 'skipped', reason: attachmentsDir.reason }
+      return {
+        kind: 'failed',
+        reason: attachmentsDir.reason,
+        ...(attachmentsDir.errorCode === undefined ? {} : { errorCode: attachmentsDir.errorCode }),
+      }
+    }
+    try {
+      const hashDir = await ensureChildDirAt(
+        attachmentsDir.handle, attachmentsDir.identity, hash12, 'symlink-hash-dir', 'hash-dir-not-dir', hooks,
+      )
+      if (!hashDir.ok) {
+        if (hashDir.kind === 'skipped') return { kind: 'skipped', reason: hashDir.reason }
+        return {
+          kind: 'failed',
+          reason: hashDir.reason,
+          ...(hashDir.errorCode === undefined ? {} : { errorCode: hashDir.errorCode }),
+        }
+      }
+      await hashDir.handle.close().catch(() => undefined)
+    } finally {
+      await attachmentsDir.handle.close().catch(() => undefined)
+    }
+    return { kind: 'ok' }
+  } finally {
+    await chain.close().catch(() => undefined)
+  }
+}
+
+type FallbackEnsureOutcome =
+  | { readonly kind: 'ok'; readonly expected: DirIdentity[] }
+  | { readonly kind: 'skipped'; readonly reason: string }
+  | { readonly kind: 'failed'; readonly reason: string; readonly errorCode?: string }
+
+/**
+ * 降级路径(macOS 等不支持目录句柄):attachments 与 <hash12> 按要求用字符串路径检查/创建,
+ * 但每次 mkdir 前、mkdir 后、以及父链复验时都重新解析真实路径并与检查通过的身份比对;
+ * beforeMkdir 后先复验再 mkdir(测试注入的替换会被复验拦截);preCheck 与 mkdir 之间仍有
+ * 无法消除的残余窗口(79 号 §9.3.1 已写明;生产 Linux 走句柄路径)。
+ */
+async function ensureDirsFallback(
+  accountRoot: string,
+  cwdSegments: readonly string[],
+  hash12: string,
+  hooks: MirrorHooks,
+): Promise<FallbackEnsureOutcome> {
+  let expected = await captureDirIdentities(accountRoot, cwdSegments)
+  if (expected === undefined) return { kind: 'failed', reason: 'race-detected' }
+  let currentSegments: string[] = [...cwdSegments]
+  const plans: ReadonlyArray<{ name: string; symlinkReason: string; notDirReason: string }> = [
+    { name: 'attachments', symlinkReason: 'symlink-attachments', notDirReason: 'attachments-not-dir' },
+    { name: hash12, symlinkReason: 'symlink-hash-dir', notDirReason: 'hash-dir-not-dir' },
+  ]
+  for (const plan of plans) {
+    const parentSegments = currentSegments.slice()
+    const dirPath = join(accountRoot, ...currentSegments, plan.name)
+    let done = false
+    for (let attempt = 0; attempt < 2 && !done; attempt++) {
+      let st: Stats | undefined
+      try {
+        st = await lstat(dirPath)
+      } catch (error) {
+        const code = errorCodeOf(error)
+        if (code !== 'ENOENT') {
+          if (!(await identitiesStillMatch(accountRoot, parentSegments, expected))) {
+            return { kind: 'failed', reason: 'race-detected' }
+          }
+          return { kind: 'failed', reason: 'write-failed', ...(code === undefined ? {} : { errorCode: code }) }
+        }
+        st = undefined
+      }
+      if (st !== undefined) {
+        if (st.isSymbolicLink()) return { kind: 'skipped', reason: plan.symlinkReason }
+        if (!st.isDirectory()) return { kind: 'skipped', reason: plan.notDirReason }
+        if (!(await identitiesStillMatch(accountRoot, parentSegments, expected))) {
+          return { kind: 'failed', reason: 'race-detected' }
+        }
+        const next = await captureDirIdentities(accountRoot, [...currentSegments, plan.name])
+        if (next === undefined) return { kind: 'failed', reason: 'race-detected' }
+        expected = next
+        currentSegments = [...currentSegments, plan.name]
+        done = true
+        break
+      }
+      try {
+        await hooks.beforeMkdir?.(plan.name)
+      } catch { /* hook 异常不影响安全性判定 */ }
+      try {
+        await hooks.beforeFallbackSyscall?.(`mkdir-${plan.name}`)
+      } catch { /* hook 异常不影响安全性判定 */ }
+      // pre-check:父链身份仍与检查通过的一致才允许 mkdir。
+      if (!(await identitiesStillMatch(accountRoot, parentSegments, expected))) {
+        return { kind: 'failed', reason: 'race-detected' }
+      }
+      try {
+        await mkdir(dirPath)
+      } catch (error) {
+        const code = errorCodeOf(error)
+        if (code === 'EEXIST') continue
+        if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'failed', reason: 'race-detected' }
+        if (!(await identitiesStillMatch(accountRoot, parentSegments, expected))) {
+          return { kind: 'failed', reason: 'race-detected' }
+        }
+        return { kind: 'failed', reason: 'write-failed', ...(code === undefined ? {} : { errorCode: code }) }
+      }
+      // post-check:mkdir 之后再次复验父链与新建目录身份;不一致 → race-detected(不落位)。
+      if (!(await identitiesStillMatch(accountRoot, parentSegments, expected))) {
+        return { kind: 'failed', reason: 'race-detected' }
+      }
+      const created = await captureDirIdentities(accountRoot, [...currentSegments, plan.name])
+      if (created === undefined) return { kind: 'failed', reason: 'race-detected' }
+      expected = created
+      currentSegments = [...currentSegments, plan.name]
+      done = true
+    }
+    if (!done) return { kind: 'failed', reason: 'race-detected' }
+  }
+  return { kind: 'ok', expected }
 }
 
 export function errorCodeOf(error: unknown): string | undefined {
@@ -486,12 +791,16 @@ export interface MirrorHooks {
   beforePlace?: () => void | Promise<void>
   /** 降级路径每次按路径系统调用之前(用于 U33 计数/断言)。 */
   beforeFallbackSyscall?: (operation: string) => void | Promise<void>
+  /** 目录创建之前(用于 mkdir 阶段替换竞争回归:句柄路径经父 fd mkdir,降级路径 mkdir 前复验)。 */
+  beforeMkdir?: (dirName: string) => void | Promise<void>
 }
 
 export interface MirrorOptions {
   readonly hooks?: MirrorHooks
-  /** 测试/降级接缝:'fallback' 强制降级路径;'handle' 仅在有句柄环境生效。 */
+  /** 测试/降级接缝:'fallback' 强制降级路径;'handle' 仅在有句柄环境生效(平台不支持时仍降级)。 */
   readonly mode?: 'handle' | 'fallback'
+  /** 测试接缝:目录句柄链的 open 函数(默认 node:fs/promises open);用于注入 EMFILE 等失败回归。 */
+  readonly dirOpen?: DirOpenFn
 }
 
 export type MirrorOutcome = 'written' | 'reused' | 'skipped' | 'failed'
@@ -513,38 +822,6 @@ function classifyExistingTarget(
   if (st.isSymbolicLink()) return { ok: false, reason: 'symlink-target' }
   if (st.isFile()) return { ok: true, outcome: 'reused' }
   return { ok: false, reason: 'not-regular-file' }
-}
-
-async function ensureRealDir(
-  dirPath: string,
-  symlinkReason: string,
-  notDirReason: string,
-): Promise<{ ok: true } | { ok: false; reason: string }> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let st: Stats | undefined
-    try {
-      st = await lstat(dirPath)
-    } catch (error) {
-      if (errorCodeOf(error) !== 'ENOENT') return { ok: false, reason: notDirReason }
-      st = undefined
-    }
-    if (st !== undefined) {
-      if (st.isSymbolicLink()) return { ok: false, reason: symlinkReason }
-      if (!st.isDirectory()) return { ok: false, reason: notDirReason }
-      return { ok: true }
-    }
-    try {
-      await mkdir(dirPath)
-      return { ok: true }
-    } catch (error) {
-      const code = errorCodeOf(error)
-      if (code === 'EEXIST') continue
-      // 父目录在检查后被移除/替换 → 交给调用方按 race-detected 处理。
-      if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: false, reason: 'race-detected' }
-      return { ok: false, reason: notDirReason }
-    }
-  }
-  return { ok: false, reason: notDirReason }
 }
 
 /** 同一个已打开文件句柄从偏移 0 回读计算 sha256(不按路径重新打开)。 */
@@ -642,7 +919,13 @@ export async function mirrorToWorkspace(
 ): Promise<MirrorResult> {
   const hooks = options.hooks ?? {}
   let account: string | undefined
-  let mode: 'handle' | 'fallback' | undefined
+  // 早期失败(校验/归属/路径)也记录实际环境预期路径:Linux/强制 handle → 'handle',其余/强制 fallback → 'fallback';
+  // 真正走降级(unsupported)时在下方改为 'fallback'。
+  let mode: 'handle' | 'fallback' | undefined = options.mode === 'fallback'
+    ? 'fallback'
+    : options.mode === 'handle'
+      ? 'handle'
+      : (process.platform === 'linux' ? 'handle' : 'fallback')
   const auditEvent = (
     ok: boolean,
     outcome: MirrorOutcome,
@@ -720,23 +1003,7 @@ export async function mirrorToWorkspace(
     if (cwdSegments === undefined) return warn('skipped', 'cwd-outside-account')
     if (!(await isSymlinkFreePath(accountRoot, cwdSegments))) return warn('skipped', 'symlink-cwd')
 
-    // 5) attachments/ 与 attachments/<hash12>/ 逐级检查 + 按需创建
-    const attachmentsDir = workspaceAttachmentDir(cwd)
-    const ensuredAttachments = await ensureRealDir(attachmentsDir, 'symlink-attachments', 'attachments-not-dir')
-    if (!ensuredAttachments.ok) return warn(ensuredAttachments.reason === 'race-detected' ? 'failed' : 'skipped', ensuredAttachments.reason)
-    const realAttachments = await realpath(attachmentsDir).catch(() => undefined)
-    if (realAttachments === undefined || !withinRoot(realAttachments, accountRoot)) {
-      return warn('skipped', 'realpath-outside')
-    }
-    const dir = attachmentCopyDir(cwd, hash12)
-    const ensuredDir = await ensureRealDir(dir, 'symlink-hash-dir', 'hash-dir-not-dir')
-    if (!ensuredDir.ok) return warn(ensuredDir.reason === 'race-detected' ? 'failed' : 'skipped', ensuredDir.reason)
-    const realDir = await realpath(dir).catch(() => undefined)
-    if (realDir === undefined || !withinRoot(realDir, accountRoot)) {
-      return warn('skipped', 'realpath-outside')
-    }
-
-    // 6) 命名
+    // 5) 命名(先命名后建目录:命名失败不产生任何目录副作用)
     let finalName: string
     try {
       finalName = kind === 'file'
@@ -747,41 +1014,73 @@ export async function mirrorToWorkspace(
     }
     if (kind === 'image' && ref.mediaType === undefined) return warn('skipped', 'bad-media-type')
 
-    // 7) 目标同名检查(普通文件 → 沿用,不重写/不覆盖/不重算哈希)
-    const target = join(dir, finalName)
-    let initialTarget: Stats | undefined
-    try {
-      initialTarget = await lstat(target)
-    } catch (error) {
-      if (errorCodeOf(error) !== 'ENOENT') return warn('failed', 'write-failed')
-      initialTarget = undefined
-    }
-    const initialClass = classifyExistingTarget(initialTarget)
-    if (initialClass !== 'missing') {
-      if (initialClass.ok) {
-        auditEvent(true, 'reused', undefined, { name: finalName })
-        return { ok: true, outcome: 'reused', name: finalName }
+    // 6) 目录创建 + 逐级检查(评审阻塞 1/2、§9.3.1):
+    //    - 句柄路径:先打开 accountRoot→cwd 目录句柄链,再经已打开父目录句柄 fdChildPath 对
+    //      attachments / <hash12> 做 lstat → mkdir(或 open) → verifyHandleIdentity;任何身份/创建
+    //      校验失败 → race-detected,不落位;
+    //    - openDirHandleChain 返回 failed(fd 耗尽 EMFILE/ENFILE 等)绝不降级到字符串路径;
+    //      仅返回 unsupported(readlink('/proc/self/fd/<fd>') 不可用,平台不支持)→ 降级路径;
+    //    - 降级路径每次 mkdir 前后复验父链身份(残余窗口见 79 号 §9.3.1)。
+    const chainSegments = [...cwdSegments, 'attachments', hash12]
+    const dir = attachmentCopyDir(cwd, hash12)
+    const requireFallback = options.mode === 'fallback'
+    const tmpName = `.tmp-${randomUUID()}`
+    const dirOpen = options.dirOpen ?? open
+
+    if (!requireFallback) {
+      const ensured = await ensureDirsViaHandles(accountRoot, cwdSegments, hash12, hooks, dirOpen)
+      if (ensured.kind === 'unsupported') {
+        mode = 'fallback'
+      } else if (ensured.kind === 'skipped') {
+        return warn('skipped', ensured.reason, { name: finalName })
+      } else if (ensured.kind === 'failed') {
+        return warn('failed', ensured.reason, {
+          name: finalName,
+          ...(ensured.errorCode === undefined ? {} : { errorCode: ensured.errorCode }),
+        })
+      } else {
+        mode = 'handle'
       }
-      return warn('skipped', initialClass.reason, { name: finalName })
+    } else {
+      mode = 'fallback'
     }
 
-    // 8) 检查通过 → 捕获逐层身份(写入不再用字符串路径访问;经句柄或降级复验)
-    const requireFallback = options.mode === 'fallback'
-    mode = requireFallback ? 'fallback' : 'handle'
+    if (mode === 'fallback') {
+      const ensured = await ensureDirsFallback(accountRoot, cwdSegments, hash12, hooks)
+      if (ensured.kind === 'skipped') return warn('skipped', ensured.reason, { name: finalName })
+      if (ensured.kind === 'failed') {
+        return warn('failed', ensured.reason, {
+          name: finalName,
+          ...(ensured.errorCode === undefined ? {} : { errorCode: ensured.errorCode }),
+        })
+      }
+    }
+
+    // 7) 检查通过 → 注入替换点 → 捕获逐层身份(写入不再用字符串路径访问;经句柄或降级复验)
     await hooks.afterChecks?.()
-    const chainSegments = [...cwdSegments, 'attachments', hash12]
     const expected = await captureDirIdentities(accountRoot, chainSegments)
     if (expected === undefined) return warn('failed', 'race-detected', { name: finalName })
+    if (!withinRoot((expected[expected.length - 1] as DirIdentity).realPath, accountRoot)) {
+      return warn('skipped', 'realpath-outside', { name: finalName })
+    }
 
-    const tmpName = `.tmp-${randomUUID()}`
+    // 8) 打开完整目录句柄链(仅 handle 模式);failed 不降级,仅 unsupported 转降级。
     let chain: DirHandleChain | undefined
-    if (!requireFallback) {
-      chain = await openDirHandleChain(accountRoot, chainSegments, expected)
-      if (chain === undefined) {
-        // 区分「环境不支持句柄」(→ 降级)与「检查后目录被替换」(→ race-detected)
+    if (mode === 'handle') {
+      const opened = await openDirHandleChain(accountRoot, chainSegments, expected, dirOpen)
+      if (opened.kind === 'unsupported') {
+        mode = 'fallback'
+      } else if (opened.kind === 'failed') {
         if (!(await identitiesStillMatch(accountRoot, chainSegments, expected))) {
           return warn('failed', 'race-detected', { name: finalName })
         }
+        return warn('failed', 'write-failed', {
+          name: finalName,
+          ...(opened.errorCode === undefined ? {} : { errorCode: opened.errorCode }),
+        })
+      } else {
+        mode = 'handle'
+        chain = opened.chain
       }
     }
 
@@ -798,8 +1097,32 @@ export async function mirrorToWorkspace(
         if (!(await activeChain.matchesCheckedPaths())) {
           return warn('failed', 'race-detected', { name: finalName })
         }
+        // 应改 1:同名目标检查在目录句柄链打开后经已打开目录句柄 lstatAt 进行(不再在检查前
+        // 用字符串路径 lstat(target);不跟随 symlink;普通文件沿用、symlink/非常规不覆盖)。
+        const existing = await lstatAtOutcome(leaf, finalName)
+        if (existing.kind === 'error') {
+          if (!(await activeChain.matchesCheckedPaths())) return warn('failed', 'race-detected', { name: finalName })
+          return warn('failed', 'write-failed', {
+            name: finalName,
+            ...(existing.errorCode === undefined ? {} : { errorCode: existing.errorCode }),
+          })
+        }
+        if (existing.kind === 'ok') {
+          if (!(await activeChain.matchesCheckedPaths())) return warn('failed', 'race-detected', { name: finalName })
+          const cls = classifyExistingTarget(existing.stats)
+          if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
+          if (cls.ok) {
+            auditEvent(true, 'reused', undefined, { name: finalName })
+            return { ok: true, outcome: 'reused', name: finalName, mode }
+          }
+          return warn('skipped', cls.reason, { name: finalName })
+        }
+        if (!(await activeChain.matchesCheckedPaths())) {
+          return warn('failed', 'race-detected', { name: finalName })
+        }
         let tmpHandle: FileHandle
         try {
+          // O_RDWR(而非 O_WRONLY):写入后需通过同一个已打开文件句柄从偏移 0 回读计算 sha256(不按路径重开)。
           tmpHandle = await openAt(leaf, tmpName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666)
         } catch (error) {
           const code = errorCodeOf(error)
@@ -913,9 +1236,32 @@ export async function mirrorToWorkspace(
     const tmpPath = join(dir, tmpName)
     const targetPath = join(dir, finalName)
     await hooks.afterOpenChain?.()
+    const lstatTargetSafe = async (operation: string): Promise<Stats | undefined | 'race'> => {
+      if (!(await safeCheck(operation))) return 'race'
+      try {
+        return await lstat(targetPath)
+      } catch (error) {
+        if (errorCodeOf(error) === 'ENOENT') return undefined
+        return 'race'
+      }
+    }
+    // 应改 1:同名目标检查移到检查通过后,经 lstatTargetSafe(先复验逐层身份再 lstat)进行;
+    // 不跟随最终 symlink(中间目录 symlink 已被身份复验拒绝),普通文件沿用、symlink/非常规不覆盖。
+    const initialTarget = await lstatTargetSafe('lstat-target')
+    if (initialTarget === 'race') return warn('failed', 'race-detected', { name: finalName })
+    if (initialTarget !== undefined) {
+      const cls = classifyExistingTarget(initialTarget)
+      if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
+      if (cls.ok) {
+        auditEvent(true, 'reused', undefined, { name: finalName })
+        return { ok: true, outcome: 'reused', name: finalName, mode }
+      }
+      return warn('skipped', cls.reason, { name: finalName })
+    }
     if (!(await safeCheck('open-tmp'))) return warn('failed', 'race-detected', { name: finalName })
     let tmpHandle: FileHandle
     try {
+      // O_RDWR(而非 O_WRONLY):写入后需通过同一个已打开文件句柄从偏移 0 回读计算 sha256(不按路径重开)。
       tmpHandle = await open(tmpPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o666)
     } catch (error) {
       const code = errorCodeOf(error)
@@ -991,15 +1337,6 @@ export async function mirrorToWorkspace(
           return { ok: true, outcome: 'reused', name: finalName, mode }
         }
         return warn('skipped', cls.reason, { name: finalName })
-      }
-      const lstatTargetSafe = async (operation: string): Promise<Stats | undefined | 'race'> => {
-        if (!(await safeCheck(operation))) return 'race'
-        try {
-          return await lstat(targetPath)
-        } catch (error) {
-          if (errorCodeOf(error) === 'ENOENT') return undefined
-          return 'race'
-        }
       }
       try {
         await link(tmpPath, targetPath)

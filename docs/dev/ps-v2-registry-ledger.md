@@ -57,7 +57,7 @@
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
 | runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
 | runtime.board.discipline | 运行时层 | 运行时注入型 | @eterna/board | packages/board/src/section.ts:16,19,24 packages/board/src/plugin.ts:156 | exempt | runtime-rebuilt |
-| runtime.access.attachment-workspace | 运行时层 | 运行时注入型 | @eterna/access | packages/access/src/attachment-workspace.ts:44,45,47,1325 | exempt | runtime-rebuilt |
+| runtime.access.attachment-workspace | 运行时层 | 运行时注入型 | @eterna/access | packages/access/src/attachment-workspace.ts:44,45,47,1662 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
 | meta.studio.ai-review | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/review.md:1-34 | exempt | not-composed-anywhere |
 
@@ -135,7 +135,7 @@
   静态文案 `ATTACHMENT_WORKSPACE_SECTION_TEXT`(attachment-workspace.ts:47,逐字
   为设计文档 §8.3 定稿三行,不向模型解释哈希目录规则),`installAttachmentWorkspace`
   经 `systemPrompt.section(createAttachmentWorkspaceSection())`
-  (attachment-workspace.ts:1325)挂载;`interpolate: false`。
+  (attachment-workspace.ts:1662)挂载;`interpolate: false`。
 ### 元提示词层(T3.1 新增:工作室 AI 能力自管,计划书 §4「吃自己的狗粮」裁定)
 
 - **meta.studio.ai-polish / meta.studio.ai-review**:AI 润色/审核的元提示词
