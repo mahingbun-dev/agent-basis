@@ -16,6 +16,7 @@ import {
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
+import { isValidAccountName } from './account-name.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
@@ -42,6 +43,8 @@ export interface AccessDeps {
   readonly publicOrigin?: string | undefined
   /** 数据目录(users.db/secret.key/disabled-plugins.json 所在;T2.3 启停清单落此)。 */
   readonly dataDir: string
+  /** #262 隔离名单查询(plugin 接线);缺省不隔离。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
   /**
    * 登录成功后的租户开通(问题4:新用户自动在 workspaces/<account> 建根工作区)。
    * 实现方自吞异常(开通失败不阻断登录;客户端引导还有 session/create 改判兜底)。
@@ -395,8 +398,13 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
       break
   }
   if (req.pathname === '/access/api/me' && method === 'GET') {
-    const user = currentUser(deps, req)
-    return user === undefined ? errorReply(401, '未登录') : jsonResponse(200, meView(deps, user))
+    const lookup = lookupCookieUser(deps, req.cookie)
+    if (lookup.kind === 'rejected') {
+      auditCookieRejection(deps, lookup.rejection)
+      // M-4:非法账号名/隔离账号的既有 cookie 直接清掉(无需等前端登出)。
+      return errorReply(401, '未登录', [['set-cookie', deps.session.clearCookieHeader()]])
+    }
+    return lookup.kind === 'user' ? jsonResponse(200, meView(deps, lookup.user)) : errorReply(401, '未登录')
   }
   if (req.pathname === '/access/api/nickname' && method === 'POST') return handleNickname(deps, req, ip)
   if (req.pathname === '/access/api/password' && method === 'POST') return handlePassword(deps, req, ip)
@@ -1505,12 +1513,40 @@ function handlePluginRemove(deps: AccessDeps, req: AccessRequest, ip: string): A
   return jsonResponse(200, { ok: true, plugin: id, removed: true, effectiveAfterRestart: true })
 }
 
-export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
+type CookieRejection = {
+  readonly account: string
+  readonly reason: 'invalid-account-name' | 'quarantined'
+}
+
+type CookieLookup =
+  | { readonly kind: 'user'; readonly user: UserRow }
+  | { readonly kind: 'rejected'; readonly rejection: CookieRejection }
+  | { readonly kind: 'none' }
+
+function lookupCookieUser(deps: AccessDeps, cookie: string | undefined): CookieLookup {
   const claims = deps.session.resolveUser(cookie)
-  if (claims === undefined) return undefined
+  if (claims === undefined) return { kind: 'none' }
   const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  return deps.store.getUserById(claims.userId)
+  if (pwv === undefined || pwv !== claims.passwordVersion) return { kind: 'none' }
+  const user = deps.store.getUserById(claims.userId)
+  if (user === undefined) return { kind: 'none' }
+  if (!isValidAccountName(user.account)) {
+    return { kind: 'rejected', rejection: { account: user.account, reason: 'invalid-account-name' } }
+  }
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    return { kind: 'rejected', rejection: { account: user.account, reason: 'quarantined' } }
+  }
+  return { kind: 'user', user }
+}
+
+function auditCookieRejection(deps: AccessDeps, rejection: CookieRejection): void {
+  deps.audit({ kind: 'access.session.rejected', account: rejection.account, detail: { reason: rejection.reason } })
+}
+
+export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
+  const lookup = lookupCookieUser(deps, cookie)
+  if (lookup.kind === 'rejected') auditCookieRejection(deps, lookup.rejection)
+  return lookup.kind === 'user' ? lookup.user : undefined
 }
 
 function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {
@@ -1552,10 +1588,23 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
   const password = typeof parsed.password === 'string' ? parsed.password : ''
   if (!deps.loginWindow.hit(`${ip}:${account}`)) return errorReply(429, '登录尝试过于频繁，请稍后再试')
   if (account === '' || password === '') return errorReply(400, '请输入账号与密码')
-  const user = deps.store.verifyLogin(account, password)
+  let user: UserRow | null
+  try {
+    user = deps.store.verifyLogin(account, password)
+  } catch (error) {
+    if (error instanceof PasswordPolicyError) {
+      deps.audit({ kind: 'access.login', account, ip, ok: false, detail: { reason: 'account-rule' } })
+      return errorReply(400, error.message)
+    }
+    throw error
+  }
   if (user === null) {
     deps.audit({ kind: 'access.login', account, ip, ok: false })
     return errorReply(401, '账号或密码不正确')
+  }
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    deps.audit({ kind: 'access.login', account: user.account, ip, ok: false, detail: { reason: 'quarantined' } })
+    return errorReply(403, '账号已被隔离，请联系管理员处理')
   }
   const token = deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
   deps.audit({ kind: 'access.login', account: user.account, ip, ok: true })
@@ -1639,6 +1688,22 @@ function handleNickname(deps: AccessDeps, req: AccessRequest, ip: string): Acces
 }
 
 function handlePassword(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  // M-4:存量非法/隔离账号的既有会话不可经改密重签续期——403 + 清 cookie + 审计。
+  const claims = deps.session.resolveUser(req.cookie)
+  const claimedUser = claims === undefined ? undefined : deps.store.getUserById(claims.userId)
+  if (claimedUser !== undefined) {
+    const invalidName = !isValidAccountName(claimedUser.account)
+    const quarantined = deps.isAccountQuarantined?.(claimedUser.account) === true
+    if (invalidName || quarantined) {
+      deps.audit({
+        kind: 'access.password.change', account: claimedUser.account, ip, ok: false,
+        detail: { reason: quarantined ? 'quarantined' : 'invalid-account-name' },
+      })
+      return errorReply(403, '账号不可用，请联系管理员处理', [
+        ['set-cookie', deps.session.clearCookieHeader()],
+      ])
+    }
+  }
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
   const body = parseJsonBody(req.body)

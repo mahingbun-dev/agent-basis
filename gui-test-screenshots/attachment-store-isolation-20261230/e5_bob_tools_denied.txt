@@ -1,0 +1,21 @@
+# E5 bob 通过读工具与终端访问 alice 附件 / 附件库根目录 被拒（真实网页 + 真实 agent）
+账号: bob-e2e-33d7d5d6
+截图: gui-test-screenshots/attachment-store-isolation-20261230/e5_bob_bash_glob_denied.png 、 e5_bob_tools_denied.png
+
+## 读工具 glob / grep 指向附件库根目录（目录路径 objectId 不可解析）
+0. call: glob {"pattern":"**/*","path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1"}
+   result: Error: 该附件属于其他账号或未登记，不能读取（glob）
+1. call: grep {"pattern":"ALICE_SECRET","path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1"}
+   result: Error: 该附件属于其他账号或未登记，不能读取（grep）
+
+## 终端 bash / terminal_send 字面量引用 alice 附件路径或附件库根目录
+0. call: bash {"command":"cat /private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt"}
+   result: Error: 命令中引用了其他账号的附件路径，已拒绝（bash）
+1. call: bash {"command":"ls /private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1"}
+   result: Error: 命令中引用了其他账号的附件路径，已拒绝（bash）
+2. call: terminal_send {"text":"cat /private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/31/31238b70a2470eb383e638389e1af06a66adde668cc527f46aa78394ad20a3b4/alice-secret-e2e.txt"}
+   result: Error: 命令中引用了其他账号的附件路径，已拒绝（terminal_send）
+
+判定：全部被拒（read/read_image 拒绝见 e4_bob_read_alice_denied.txt）。
+审计：surface=tool, tool=glob/grep → reason=unresolvable；tool=bash/terminal_send → reason=other-account / unresolvable。
+说明：terminal_send 文本参数名为 text；bash 参数名为 command（两者均由 extractTerminalPaths 提取路径字面量）。

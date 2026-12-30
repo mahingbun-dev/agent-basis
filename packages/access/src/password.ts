@@ -1,9 +1,11 @@
 /**
  * 口令与账号规则:scrypt(N=16384,r=8,p=1)+每号随机盐,timingSafeEqual 比对。
  * 存储格式 `s1$<saltB64>$<hashB64>`(算法代际前缀,轮换参数可平滑升级)。
- * 账号规则兼容预置管理员 Mr.Ma(点号+大小写):[A-Za-z0-9_.-]{2,32}。
+ * 账号规则(与 #260/#261/#262 统一):首字符须为字母或数字,2-32 位 [A-Za-z0-9_.-];
+ * 兼容预置管理员 Mr.Ma(点号+大小写);拒绝 `_ops`/`-bot`/`.admin` 等符号开头账号。
  */
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { ACCOUNT_NAME_PATTERN } from './account-name.ts'
 
 const SCRYPT_N = 16384
 const SCRYPT_R = 8
@@ -11,7 +13,8 @@ const SCRYPT_P = 1
 const KEY_LEN = 32
 const SALT_LEN = 16
 
-export const ACCOUNT_PATTERN = /^[A-Za-z0-9_.-]{2,32}$/
+export const ACCOUNT_PATTERN = ACCOUNT_NAME_PATTERN
+export const ACCOUNT_RULE_MESSAGE = '账号名不符合当前命名规则（2-32 位字母/数字/点/下划线/连字符，须以字母或数字开头），请联系管理员改名'
 export const PASSWORD_MIN = 8
 export const PASSWORD_MAX = 128
 
@@ -25,7 +28,7 @@ export class PasswordPolicyError extends Error {
 
 export function validateAccount(account: string): void {
   if (!ACCOUNT_PATTERN.test(account)) {
-    throw new PasswordPolicyError('account', '账号须为 2-32 位字母/数字/点/下划线/连字符')
+    throw new PasswordPolicyError('account', ACCOUNT_RULE_MESSAGE)
   }
 }
 

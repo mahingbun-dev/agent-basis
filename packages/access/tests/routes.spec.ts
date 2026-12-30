@@ -3,6 +3,7 @@
  * D11 后缀/删除护栏/审计事件。真实 store+session+可注入时钟,无网络无内核依赖。
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -11,6 +12,7 @@ import { clientIp, parseAvatarDataUrl, type AccessReply, type AccessRequest } fr
 import { handleAccessRequest, handleTenantPluginHttpRequest, RED_LINE_PLUGINS, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
 import { PLUGIN_DETAILS } from '../src/client/plugin-details.ts'
 import { PLUGIN_META } from '../src/client/plugin-meta.tsx'
+import { ACCOUNT_RULE_MESSAGE } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
@@ -113,6 +115,29 @@ describe('access 路由核心', () => {
     expect(auditEvents.some(e => e.kind === 'access.login' && e.ok === true && e.account === 'Mr.Ma')).toBe(true)
   })
 
+  it('登录路径拒绝非法账号:旧规则存量 .. / _ops 即使密码正确返回明确 400 错误且不发会话', () => {
+    const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', legacy.id)
+    } finally {
+      db.close()
+    }
+    auditEvents.length = 0
+    provisioned.length = 0
+    for (const account of ['..', '_ops', '.', '-bot']) {
+      const reply = handleAccessRequest(deps, req({
+        method: 'POST', pathname: '/login', contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+      }))
+      expect(reply.status, account).toBe(400)
+      expect(bodyOf(reply).error).toBe(ACCOUNT_RULE_MESSAGE)
+      expect(cookieOf(reply)).toBeUndefined()
+      expect(auditEvents.some(e => e.kind === 'access.login' && e.ok === false && e.account === account)).toBe(true)
+    }
+    expect(provisioned).toEqual([])
+  })
+
   it('登录即开通:成功登录触发 provisionWorkspace(带用户 id+账号);失败登录不触发', async () => {
     provisioned = [] // beforeEach 里 admin 桥接登录已触发过一次开通
     const user = store.createUserWithSuffix({ account: 'newbie', password: 'password8' }).user
@@ -213,6 +238,81 @@ describe('access 路由核心', () => {
     expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: newCookie })).status).toBe(200)
     expect(store.verifyLogin('Mr.Ma', 'NewPassword9')).not.toBeNull()
     expect(auditEvents.some(e => e.kind === 'access.password.change')).toBe(true)
+  })
+
+  it('M-3/M-4 存量非法账号:旧 cookie 调 /access/api/me 与改密均被拒,改密 403+清 cookie+审计,不能续期', () => {
+    const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
+    const oldCookie = login('legacy', 'password8')
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', legacy.id)
+    } finally {
+      db.close()
+    }
+    auditEvents.length = 0
+    const me = handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie }))
+    expect(me.status).toBe(401)
+    expect(cookieOf(me)).toContain('Max-Age=0')
+    expect(auditEvents.some(e =>
+      e.kind === 'access.session.rejected' && e.account === '..' && (e.detail as { reason?: string } | undefined)?.reason === 'invalid-account-name',
+    )).toBe(true)
+
+    const before = store.getPasswordVersion(legacy.id)
+    const change = handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/access/api/password', cookie: oldCookie,
+      body: Buffer.from(JSON.stringify({ oldPassword: 'password8', newPassword: 'NewPassword9' })),
+    }))
+    expect(change.status).toBe(403)
+    expect(bodyOf(change).error).toBe('账号不可用，请联系管理员处理')
+    expect(cookieOf(change)).toContain('Max-Age=0')
+    expect(store.getPasswordVersion(legacy.id)).toBe(before)
+    expect(() => store.verifyLogin('..', 'NewPassword9')).toThrow()
+    expect(store.verifyLogin('Mr.Ma', 'Test-only-pass-9')).not.toBeNull()
+    expect(auditEvents.some(e =>
+      e.kind === 'access.password.change' && e.ok === false && e.account === '..'
+      && (e.detail as { reason?: string } | undefined)?.reason === 'invalid-account-name',
+    )).toBe(true)
+  })
+
+  it('#262 隔离账号:登录 403、既有 cookie 访问 401、改密 403+清 cookie,均审计', () => {
+    const quarantined = new Set<string>()
+    deps = { ...deps, isAccountQuarantined: account => quarantined.has(account) }
+    store.createUserWithSuffix({ account: 'isolated', password: 'password8' })
+    const oldCookie = login('isolated', 'password8')
+    quarantined.add('isolated')
+    auditEvents.length = 0
+
+    const loginReply = handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/login', contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({ account: 'isolated', password: 'password8' })),
+    }))
+    expect(loginReply.status).toBe(403)
+    expect(bodyOf(loginReply).error).toBe('账号已被隔离，请联系管理员处理')
+    expect(cookieOf(loginReply)).toBeUndefined()
+    expect(auditEvents.some(e =>
+      e.kind === 'access.login' && e.ok === false && e.account === 'isolated'
+      && (e.detail as { reason?: string } | undefined)?.reason === 'quarantined',
+    )).toBe(true)
+
+    const me = handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie }))
+    expect(me.status).toBe(401)
+    expect(cookieOf(me)).toContain('Max-Age=0')
+    expect(auditEvents.some(e =>
+      e.kind === 'access.session.rejected' && e.account === 'isolated'
+      && (e.detail as { reason?: string } | undefined)?.reason === 'quarantined',
+    )).toBe(true)
+
+    const change = handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/access/api/password', cookie: oldCookie,
+      body: Buffer.from(JSON.stringify({ oldPassword: 'password8', newPassword: 'NewPassword9' })),
+    }))
+    expect(change.status).toBe(403)
+    expect(bodyOf(change).error).toBe('账号不可用，请联系管理员处理')
+    expect(cookieOf(change)).toContain('Max-Age=0')
+    expect(auditEvents.some(e =>
+      e.kind === 'access.password.change' && e.ok === false && e.account === 'isolated'
+      && (e.detail as { reason?: string } | undefined)?.reason === 'quarantined',
+    )).toBe(true)
   })
 
   it('头像:SVG 与魔数不符 400;PNG 合法入库可取回;超 256KB 400;DELETE 重置后 404', () => {

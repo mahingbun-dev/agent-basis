@@ -57,11 +57,14 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
 import { withinRoot } from './within-root.ts'
+import { isValidAccountName } from './account-name.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
+import type { AccessAuditEvent } from './audit.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -218,6 +221,25 @@ export function isWorkspaceFilesUnaryPath(pathname: string): boolean {
   return pathname.startsWith(WORKSPACE_FILES_UNARY_PATH_PREFIX)
 }
 
+/** officeKit 一元路径前缀(B-1/M-5:render 内部经 workspaceFiles 读路径并渲染 PDF;
+ *  mux 换血 per-user Peer 让网关与宿主服务包装按 eterna-user 身份做物理路径/租户校验并审计;
+ *  普通用户本人工作区文件预览放行,库内/越租户拒绝)。 */
+export const OFFICE_KIT_PATH_PREFIX = '/api/officeKit/'
+
+/** 路径是否属 officeKit 一元 RPC。 */
+export function isOfficeKitPath(pathname: string): boolean {
+  return pathname.startsWith(OFFICE_KIT_PATH_PREFIX)
+}
+
+/** desktopFiles 一元路径前缀(B-1/M-3:可对宿主路径探测/打开,服务包装仅 admin 放行并审计;
+ *  mux 换血 per-user Peer 使非 admin 拒绝也产生审计、admin 调用写 allow+admin 审计)。 */
+export const DESKTOP_FILES_PATH_PREFIX = '/api/desktopFiles/'
+
+/** 路径是否属 desktopFiles 一元 RPC。 */
+export function isDesktopFilesPath(pathname: string): boolean {
+  return pathname.startsWith(DESKTOP_FILES_PATH_PREFIX)
+}
+
 /** 系统层 MCP 管理面一元路径前缀(2026-11-20 W5 门禁修复 MCPS-006/SEC-005)。
  *  probe/restart 只谈全局机群(可拉起任意 command),仅 admin;普通用户走个人层。 */
 export const MCP_MANAGER_PATH_PREFIX = '/api/mcpManager/'
@@ -317,6 +339,20 @@ export function fileRoutePathOf(rawUrl: unknown): string | undefined {
   return value === null || value === '' ? undefined : value
 }
 
+/** M-3:fileRouteRejection 一次性日志去重键(`${account}:${reason}`)。 */
+const loggedFileRouteRejections = new Set<string>()
+
+function logFileRouteRejectionOnce(account: string, reason: string): void {
+  const key = `${account}:${reason}`
+  if (loggedFileRouteRejections.has(key)) return
+  loggedFileRouteRejections.add(key)
+  if (reason === 'quarantined') {
+    console.error(`[eterna-access] /api/file 拒绝隔离账号: account=${account} reason=${reason}`)
+  } else {
+    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${account} reason=${reason}`)
+  }
+}
+
 /** `/api/file` 路径守卫(WP3.3):上游 rc.2 media-references 对已认证连接按绝对
  *  路径直读(ctx.fs),不校验归属——双 cookie 产品账号可读宿主任意文件(WP3.1 §7.1
  *  实测 `/etc/hosts` 302→200)。此处把读面限制在登录用户自己的租户根与本人登记的
@@ -327,13 +363,29 @@ export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: 
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
-  if (deps.tenantRoot !== undefined && deps.tenantRoot !== ''
-    && withinRoot(target, join(deps.tenantRoot, user.account))) return undefined
+  // M-3:隔离账号即使直接进入本函数也显式 403(一次性日志,去重键同非法账号根)。
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    logFileRouteRejectionOnce(user.account, 'quarantined')
+    return 403
+  }
+  if (deps.tenantRoot === undefined || deps.tenantRoot === '') return 403
+  // M-3(#260 cdc0b902):不得裸 join tenantRoot + account——存量 `..` 账号会越出租户根。
+  let userRoot: string
+  try {
+    userRoot = validatedUserRoot(deps.tenantRoot, user.account)
+  } catch (error) {
+    const reason = error instanceof WorkspaceRootError ? error.message : String(error)
+    logFileRouteRejectionOnce(user.account, reason)
+    return 403
+  }
+  if (withinRoot(target, userRoot)) return undefined
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
-    if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {
-      return undefined
-    }
+    if (workspacePath === undefined || workspacePath === '') continue
+    const resolved = resolve(workspacePath)
+    // m-K:重新校验登记工作区根必须落在本人账号根内且不等于账号根本身。
+    if (resolved === resolve(userRoot) || !withinRoot(resolved, userRoot)) continue
+    if (withinRoot(target, resolved)) return undefined
   }
   return 403
 }
@@ -518,6 +570,13 @@ export const GLOBAL_UNARY_ACTIONS: readonly string[] = [
   // 入口再按 principal.userId 过滤个人预设)。
   'agentPresets/list',
   'agentPresets/read',
+  // M-5/M-3(第三轮):officeKit/generation 与 desktopFiles 三方法无资源参数(GLOBAL);
+  // 不列入 ADMIN_ONLY_UNARY_ACTIONS——由宿主服务包装按 eterna-user 判定并写审计
+  // (desktopFiles 非 admin 在包装内 deny+审计,admin allow+admin 审计)。
+  'officeKit/generation',
+  'desktopFiles/canOpen',
+  'desktopFiles/open',
+  'desktopFiles/applications',
 ]
 
 /** 管理员专属一元门(角色 UI 门收窄面)。
@@ -635,6 +694,10 @@ export const SESSION_UNARY_ACTIONS: readonly string[] = [
   // 必须授在会话绑定(本人会话放行,他人会话 decide 拒)。
   'agentPresets/composed',
   'agentPresets/select',
+  // M-5(第三轮):officeKit/render 的 workspaceFileScope lookup 解析为 session 资源,
+  // 授在会话绑定;普通用户本人工作区 Office 预览放行(物理校验在服务包装),
+  // 他人会话由 decide 拒绝。
+  'officeKit/render',
 ]
 
 /** 工作区资源级一元动作(只授在用户自己的工作区绑定上——上游右键菜单
@@ -719,6 +782,16 @@ export interface MuxPolicyDeps {
   /** 租户根(plugin.ts: ETERNA_TENANT_ROOT 或 DSH_HOME/workspaces)。`/api/file`
    *  归属口径之一=`<tenantRoot>/<account>`;缺省时仅按本人已登记的 workspacePath 放行。 */
   readonly tenantRoot?: string
+  /** #262 隔离名单(plugin 接线);隔离账号既有会话在 mux 一律 401。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  /** M-4 会话拒绝审计出口(plugin 接线 `reportAccessAudit`);缺省不审计。 */
+  readonly audit?: ((event: AccessAuditEvent) => void) | undefined
+  /** M-4 清 cookie 形参(plugin 接线 `session.clearCookieHeader`)。注意:rc.2
+   *  `connection.admit` 的 `PeerAdmission` 只支持 `{ peer }` 或
+   *  `{ rejection: 401 | 403 | 503 }`(client-connection `src/rpc.ts:121-123`),
+   *  没有 Set-Cookie 通道;mux 准入拒绝只能返回 401、不能清 cookie。保留此依赖
+   *  以便上游将来扩展响应通道或插件统一装配口径。 */
+  readonly clearCookieHeader?: (() => string) | undefined
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -758,8 +831,23 @@ interface ServiceHandle {
   registerPolicy?: (kind: string, policy: unknown) => unknown
 }
 
+/** M-4:会话被拒审计(与 routes.userByCookie 同 kind/reason;审计故障不改变准入决策)。 */
+function auditSessionRejected(
+  deps: MuxPolicyDeps,
+  account: string,
+  reason: 'invalid-account-name' | 'quarantined',
+): void {
+  try {
+    deps.audit?.({ kind: 'access.session.rejected', account, detail: { reason } })
+  } catch {
+    // 审计不改变准入决策(与 audit.ts reportAccessAudit 同纪律)。
+  }
+}
+
 /** 解析 mux 升级请求的 eterna 登录态(合法 → userId;否则 undefined 走原 admit)。
- *  双形态兼容:Fetch Request(headers.get)与 node 升级请求(headers.cookie 平面属性)。 */
+ *  双形态兼容:Fetch Request(headers.get)与 node 升级请求(headers.cookie 平面属性)。
+ *  M-4:账号名非法/账号隔离时写 `access.session.rejected` 审计;rc.2 admit 拒绝
+ *  通道不支持 Set-Cookie,故仅 401、不清 cookie。 */
 function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined {
   const headers = (request as { headers?: unknown }).headers
   let cookie: string | undefined
@@ -776,6 +864,14 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
+  if (!isValidAccountName(user.account)) {
+    auditSessionRejected(deps, user.account, 'invalid-account-name')
+    return undefined
+  }
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    auditSessionRejected(deps, user.account, 'quarantined')
+    return undefined
+  }
   return claims.userId
 }
 
@@ -961,6 +1057,16 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { rejection: 503 }
       return { peer: peerOf(userId) }
     }
+    if (path !== '' && (isOfficeKitPath(path) || isDesktopFilesPath(path))) {
+      // B-1/M-3/M-5:换血 per-user Peer(同终端/workspaceFiles),不得回落 owner Peer
+      // (owner 跳过 decide 且包装读不到 eterna-user principal → 无审计/无租户判定)。
+      // 策略面未就绪 fail-closed 503;无产品会话 401;资源/角色裁决由网关 + 包装完成。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
+    }
     if (path !== '' && isAgentPresetsPath(path)) {
       // WP3.1:agentPresets 同终端换血——owner peer 下 preset-guard 读不到 userId,
       // 跨租户读取/切换个人预设;换血后由网关 decide(global/session 动作)与
@@ -1053,6 +1159,7 @@ export function installMuxIsolation(
     if (path === '') return undefined
     const managed = path === MUX_PATH || isProductApiPath(path) || isMarketPath(path) || isMcpManagerPath(path)
       || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
+      || isOfficeKitPath(path) || isDesktopFilesPath(path)
     if (!managed) return undefined
     const base = officialAdmission(request)
     if (base.kind === 'deny') return base
@@ -1100,7 +1207,8 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
       return { kind: 'allow', peer: peerOf(userId) }
     }
-    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)) {
+    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
+      || isOfficeKitPath(path) || isDesktopFilesPath(path)) {
       if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
       const userId = eternaUserOf(deps, request)
       if (userId === undefined) return { kind: 'deny', status: 401 }

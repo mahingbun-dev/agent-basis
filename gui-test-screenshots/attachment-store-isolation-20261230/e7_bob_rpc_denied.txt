@@ -1,0 +1,15 @@
+# E7 bob 以 RPC session/attachment 请求 alice 的图片附件（真实运行的 host + 临时账号）
+at: 2026-12-30T06:59:07.365Z
+ref: {"attachmentId": "sha256:bd5662e693d09848c6e48524bc5e3c49cc2ffc155424b33799ad0f0f64b2408c", "mediaType": "image/png", "bytes": 79, "width": 16, "height": 16, "name": "alice-pic-e2e.png"}
+
+## bob 请求（应拒绝）
+account: bob-e2e-33d7d5d6  sessionId: session-6edffd04-d4f9-4ddf-b6d4-8631dd2a0fec
+status: 200  ok: False
+error: {"code": "tenant/denied", "message": "附件不存在或不属于你", "details": {}}
+hasData: False  dataLength: 0  textLength: 150
+raw response: {"type":"server-response","rpcId":"verify-my9saztr-5ly53s","result":{"ok":false,"error":{"code":"tenant/denied","message":"附件不存在或不属于你","details":{}}}}
+
+## 对照：alice 本人请求同一附件（应允许）
+account: alice-e2e-33d7d5d6  sessionId: session-a8b44c47-b32f-4732-bbe4-80c5399ef8fc
+status: 200  ok: True
+hasData: True  dataLength: 108

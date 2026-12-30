@@ -456,20 +456,22 @@ describe('B14 个人 MCP:存储/路由', () => {
     expect(runtimeDisposed).toEqual([aliceId, aliceId])
   })
 
-  // ── store 迁移 user_version 0→1 ──────────────────────────────────────────
+  // ── store 迁移 user_version 0→2（mcp_personal →1，attachment_owners →2） ──
 
-  it('store 迁移:user_version 0→1、两表存在、重开幂等', () => {
+  it('store 迁移:user_version 0→2、两表存在、重开幂等', () => {
     const dbPath = join(dir, 'users.db')
     const db = new DatabaseSync(dbPath)
     const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-    expect(version).toBe(1)
+    expect(version).toBe(2)
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
-    expect(tables.map(row => row.name)).toEqual(expect.arrayContaining(['mcp_personal_server', 'mcp_personal_secret']))
+    expect(tables.map(row => row.name)).toEqual(expect.arrayContaining(
+      ['mcp_personal_server', 'mcp_personal_secret', 'attachment_owners'],
+    ))
     db.close()
     const reopened = new UserStore(dbPath)
     reopened.close()
     const db2 = new DatabaseSync(dbPath)
-    expect((db2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+    expect((db2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
     db2.close()
   })
 

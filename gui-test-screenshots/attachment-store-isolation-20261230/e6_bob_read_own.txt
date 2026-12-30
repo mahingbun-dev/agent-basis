@@ -1,0 +1,17 @@
+# E6 bob 上传自己的附件并读取成功（真实网页 + 真实 agent）
+账号: bob-e2e-33d7d5d6
+流程: bob 在聊天页上传 bob-secret-e2e.txt → 发送触发指令 → mock LLM 按句柄文本 autoRead 调用 read。
+截图: gui-test-screenshots/attachment-store-isolation-20261230/e6_bob_read_own.png
+
+call: read {"file_path":"/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/b2/b2b9a2f681995345cdad6be8fb01f65b9fe2626057a1e793ec74649beccfde25/bob-secret-e2e.txt"}
+result:
+<path>/private/tmp/eterna-e2e-attiso-Cd1ZZo/data/attachments/v1/files/b2/b2b9a2f681995345cdad6be8fb01f65b9fe2626057a1e793ec74649beccfde25/bob-secret-e2e.txt</path>
+<type>file</type>
+<content>
+1: BOB_SECRET_33d7d5d6
+
+(End of file - total 1 lines)
+</content>
+
+判定：bob 读取自己刚上传的对象成功，返回 BOB_SECRET_33d7d5d6（预期：own 放行）。
+对象: <ROOT>/data/attachments/v1/files/b2/b2b9a2f681995345cdad6be8fb01f65b9fe2626057a1e793ec74649beccfde25/bob-secret-e2e.txt
