@@ -48,7 +48,7 @@ import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
 import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
-import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, validatedUserRoot, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
@@ -379,7 +379,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径)。
         cwdOf: (userId: number): string | undefined => {
           const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
+          if (account === undefined) return undefined
+          try {
+            return validatedUserRoot(tenantRoot, account)
+          } catch {
+            return undefined
+          }
         },
         // 生命周期缺口(2026-11-20):agent/created 早于 access 账本写入,首次挂载
         // 解析不出归属;create 记账后用 sessionId 回查 live Agent 补挂。
@@ -1147,7 +1152,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd。
         cwdOf: (userId: number): string | undefined => {
           const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
+          if (account === undefined) return undefined
+          try {
+            return validatedUserRoot(tenantRoot, account)
+          } catch {
+            return undefined
+          }
         },
       }, {
         fetch: ctx.connection.fetch,

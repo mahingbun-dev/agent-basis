@@ -57,11 +57,12 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
 import { withinRoot } from './within-root.ts'
+import { safeAccountRoot } from './account-name.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -327,8 +328,9 @@ export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: 
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
-  if (deps.tenantRoot !== undefined && deps.tenantRoot !== ''
-    && withinRoot(target, join(deps.tenantRoot, user.account))) return undefined
+  const accountRoot = deps.tenantRoot === undefined || deps.tenantRoot === ''
+    ? undefined : safeAccountRoot(deps.tenantRoot, user.account)
+  if (accountRoot !== undefined && withinRoot(target, accountRoot)) return undefined
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
     if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {

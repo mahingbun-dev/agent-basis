@@ -12,7 +12,7 @@ import { installLandlockLauncherWrap } from '../src/landlock-launcher-wrap.ts'
 import { provisionTenantWorkspace } from '../src/plugin.ts'
 import { installSandboxBoundary, type SandboxDeps } from '../src/sandbox.ts'
 import { UserStore } from '../src/store.ts'
-import { userRootFor } from '../src/tenant.ts'
+import { userRootFor, validatedUserRoot, WorkspaceRootError } from '../src/tenant.ts'
 
 const ENV_KEYS = ['ETERNA_ALLOW_FULL_ACCESS', 'ETERNA_DEGRADED_MODE'] as const
 
@@ -200,7 +200,8 @@ describe('tenant.userRootFor 权限/属主', () => {
     const linked = join(dir, 'linked-tenant')
     mkdirSync(linked, { recursive: true })
     symlinkSync(outside, join(linked, 'alice'))
-    expect(() => userRootFor(linked, 'alice', opts)).toThrow(/不是真实目录/)
+    expect(() => userRootFor(linked, 'alice', opts)).toThrow(WorkspaceRootError)
+    expect(() => userRootFor(linked, 'alice', opts)).toThrow(/账号根路径越界/)
     // 账号根是普通文件
     writeFileSync(join(linked, 'bob'), 'x')
     expect(() => userRootFor(linked, 'bob', opts)).toThrow(/不是真实目录/)
@@ -226,6 +227,30 @@ describe('tenant.userRootFor 权限/属主', () => {
     expect(userRootFor(tenantRoot, 'carol', { ...opts, guard: true, uid: 1001, chmod: chmodSpy, chown: chownSpy })).toBe(root3)
     expect(chmodSpy).not.toHaveBeenCalled()
     expect(chownSpy).not.toHaveBeenCalled()
+  })
+
+  it('validatedUserRoot 统一账号规则并 fail-closed；非法账号不 mkdir', () => {
+    expect(validatedUserRoot(tenantRoot, 'Mr.Ma')).toBe(join(tenantRoot, 'Mr.Ma'))
+    expect(validatedUserRoot(tenantRoot, 'a.b-c_1')).toBe(join(tenantRoot, 'a.b-c_1'))
+    for (const bad of ['..', '_x', '.x', '-x']) {
+      expect(() => validatedUserRoot(tenantRoot, bad), bad).toThrow(WorkspaceRootError)
+    }
+    // 只校验不建目录
+    expect(existsSync(join(tenantRoot, 'Mr.Ma'))).toBe(false)
+    const missingTenant = join(dir, 'never-created')
+    for (const bad of ['..', '_x', '.x', '-x']) {
+      expect(() => userRootFor(missingTenant, bad, { env: {}, chmod: () => {}, chown: () => {} }), bad)
+        .toThrow(WorkspaceRootError)
+    }
+    expect(existsSync(missingTenant)).toBe(false)
+    // 已有账号根符号链接指向根外：withinRoot 校验拒绝，不建目录也不 chmod
+    const real = join(dir, 'real-root')
+    mkdirSync(real, { recursive: true })
+    symlinkSync(real, join(tenantRoot, 'symlinked'))
+    expect(() => validatedUserRoot(tenantRoot, 'symlinked')).toThrow(WorkspaceRootError)
+    const chmod = vi.fn()
+    expect(() => userRootFor(tenantRoot, 'symlinked', { env: {}, chmod })).toThrow(WorkspaceRootError)
+    expect(chmod).not.toHaveBeenCalled()
   })
 
   it('chmod/chown 失败只回调/记日志不抛出，目录仍创建成功', () => {

@@ -20,7 +20,7 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { ACCOUNT_NAME_PATTERN } from './account-name.ts'
+import { ACCOUNT_NAME_PATTERN, safeAccountRoot } from './account-name.ts'
 
 interface ExecResult {
   status: number | null
@@ -112,8 +112,9 @@ function tenantRootOf(deps: OsIdentityDeps): string {
 
 function homeDirOf(userId: number, osUser: string, deps: OsIdentityDeps): string {
   const account = deps.accountOf?.(userId)
-  const dirName = account && ACCOUNT_NAME_PATTERN.test(account) ? account : osUser
-  return join(tenantRootOf(deps), dirName)
+  const root = tenantRootOf(deps)
+  const accountRoot = account === undefined ? undefined : safeAccountRoot(root, account)
+  return accountRoot ?? join(root, osUser)
 }
 
 function isMissingExecutable(result: ExecResult): boolean {
@@ -303,7 +304,8 @@ function envWhitelist(
   }
   const parentEnv = options.env ?? process.env
   const root = options.tenantRoot ? resolve(options.tenantRoot) : tenantRootOf({})
-  const accountRoot = join(root, account)
+  const accountRoot = safeAccountRoot(root, account)
+  if (accountRoot === undefined) throw new Error(`envWhitelist: 非法账号名 ${account}`)
   const set: Record<string, string> = {
     HOME: accountRoot,
     PATH: typeof parentEnv['PATH'] === 'string' && parentEnv['PATH'].length > 0 ? parentEnv['PATH'] : DEFAULT_PATH,

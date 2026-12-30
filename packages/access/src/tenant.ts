@@ -24,7 +24,7 @@ import {
 } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { safeAccountRoot } from './account-name.ts'
+import { ACCOUNT_PATTERN } from './password.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
@@ -154,6 +154,37 @@ function userRoot(ctx: GuardContext): string {
   return userRootFor(ctx.deps.tenantRoot, ctx.account, { guard: true })
 }
 
+export class WorkspaceRootError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'WorkspaceRootError'
+  }
+}
+
+/**
+ * 只校验、不建目录的账号根解析器（与 #260 `validatedUserRoot` 融合的稳定签名）。
+ *
+ * 统一账号规则：`ACCOUNT_PATTERN`（`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`）；
+ * 额外要求 `resolve(tenantRoot, account)` 严格落在 `tenantRoot` 内且不等于根本身，
+ * 并通过 `withinRoot` 防止已存在账号根为指向根外的符号链接。任何失败抛
+ * `WorkspaceRootError`（fail-closed），绝不 mkdir/chmod/chown。
+ */
+export function validatedUserRoot(tenantRoot: string, account: string): string {
+  const invalid = (): WorkspaceRootError => new WorkspaceRootError(
+    `tenant: 非法账号路径 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`,
+  )
+  if (typeof tenantRoot !== 'string' || tenantRoot.length === 0 || tenantRoot.includes('\0')) throw invalid()
+  if (typeof account !== 'string' || !ACCOUNT_PATTERN.test(account)) throw invalid()
+  const base = resolve(tenantRoot)
+  const root = join(base, account)
+  if (root === base || resolve(base, account) !== root || !withinRoot(root, base)) {
+    throw new WorkspaceRootError(
+      `tenant: 账号根路径越界 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`,
+    )
+  }
+  return root
+}
+
 export interface UserRootOptions {
   uid?: number
   gid?: number
@@ -195,11 +226,12 @@ export function userRootFor(tenantRoot: string, account: string, opts: UserRootO
     if (opts.log) opts.log(message)
     if (!opts.onError && !opts.log) console.error(message)
   }
-  const root = safeAccountRoot(tenantRoot, account)
-  if (root === undefined) {
-    const message = `tenant: 非法账号路径 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`
-    report(message)
-    throw new Error(message)
+  let root: string
+  try {
+    root = validatedUserRoot(tenantRoot, account)
+  } catch (error) {
+    report(error instanceof Error ? error.message : String(error))
+    throw error
   }
   const resolvedTenantRoot = resolve(tenantRoot)
   mkdirSync(resolvedTenantRoot, { recursive: true })

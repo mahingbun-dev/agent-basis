@@ -12,7 +12,7 @@
 import { chmodSync, chownSync, lstatSync, readdirSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
-import { ACCOUNT_NAME_PATTERN } from './account-name.ts'
+import { ACCOUNT_NAME_PATTERN, safeAccountRoot } from './account-name.ts'
 
 interface StatsLike {
   mode: number
@@ -112,7 +112,7 @@ function accountRootOf(absPath: string, tenantRoot: string): string | undefined 
   if (!resolved.startsWith(prefix)) return undefined
   const account = resolved.slice(prefix.length).split(sep)[0]
   if (!account) return undefined
-  return join(root, account)
+  return safeAccountRoot(root, account)
 }
 
 interface NormalizeRuntime {

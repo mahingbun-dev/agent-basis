@@ -11,7 +11,7 @@
  */
 import { resolve } from 'node:path'
 import type { AccessAuditEvent } from './audit.ts'
-import { isValidAccountName, safeAccountRoot } from './account-name.ts'
+import { isValidAccountName } from './account-name.ts'
 import type { EternaEnv } from './isolation-state.ts'
 import {
   forceDegradedMode as defaultForceDegradedMode,
@@ -23,6 +23,16 @@ import { installSandboxBoundary, type SandboxDeps } from './sandbox.ts'
 import { installSubprocessDrop, type AccountResolution, type SubprocessDropContext, type SubprocessDropDeps } from './subprocess-drop.ts'
 import { installLandlockLauncherWrap, type LandlockLauncherWrapContext, type LandlockLauncherWrapDeps } from './landlock-launcher-wrap.ts'
 import { withinRoot } from './within-root.ts'
+import { validatedUserRoot } from './tenant.ts'
+
+/** 与 #260 融合的账号根校验解析器：非法账号/越界路径返回 undefined（由调用方降级/跳过）。 */
+function defaultSafeRoot(tenantRoot: string, account: string): string | undefined {
+  try {
+    return validatedUserRoot(tenantRoot, account)
+  } catch {
+    return undefined
+  }
+}
 
 export interface IsolationUser {
   readonly id: number
@@ -66,7 +76,7 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
   const forceDegraded = deps.forceDegradedMode ?? defaultForceDegradedMode
   const isDegraded = deps.isDegradedMode ?? defaultIsDegradedMode
   const fullAccessAllowed = deps.isFullAccessAllowed ?? defaultIsFullAccessAllowed
-  const safeRoot = deps.safeRoot ?? safeAccountRoot
+  const safeRoot = deps.safeRoot ?? defaultSafeRoot
   const runSelfcheck = deps.runSelfcheck ?? runIsolationSelfcheck
 
   if (isDegraded(env)) {
@@ -213,7 +223,7 @@ export function createAccountPathResolver(
 ): (path: string) => AccountResolution | undefined {
   const env = deps.env ?? process.env
   const isDegraded = deps.isDegradedMode ?? defaultIsDegradedMode
-  const safeRoot = deps.safeRoot ?? safeAccountRoot
+  const safeRoot = deps.safeRoot ?? defaultSafeRoot
   return (path) => {
     if (isDegraded(env)) return undefined
     if (typeof path !== 'string' || path.length === 0 || path.includes('\0')) return undefined

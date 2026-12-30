@@ -30,13 +30,14 @@ describe('password 密码服务', () => {
   })
 
   it('账号规则(M-1):拒绝首字符为点的保留名/路径逃逸，边界长度按 2-32', () => {
-    for (const bad of ['..', '.', '.tmp', '.hidden', '../x', 'a/b', 'a\\b', 'a b', '']) {
+    for (const bad of ['..', '.', '.tmp', '.hidden', '_x', '.x', '-x', '../x', 'a/b', 'a\\b', 'a b', '']) {
       expect(ACCOUNT_PATTERN.test(bad), bad).toBe(false)
       expect(() => { validateAccount(bad) }, bad).toThrow(PasswordPolicyError)
     }
     expect(ACCOUNT_PATTERN.test('a'.repeat(32))).toBe(true)
     expect(ACCOUNT_PATTERN.test('a'.repeat(33))).toBe(false)
     expect(ACCOUNT_PATTERN.test('ab')).toBe(true)
+    expect(ACCOUNT_PATTERN.test('a.b-c_1')).toBe(true)
     expect(ACCOUNT_PATTERN.test('0abc')).toBe(true)
     expect(() => { validateAccount('..') }).toThrow(/首字符/)
   })

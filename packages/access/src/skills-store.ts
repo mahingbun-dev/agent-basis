@@ -28,6 +28,7 @@ import {
   readSkillZip, SKILL_ZIP_MAX_BYTES, SKILL_ZIP_MAX_ENTRIES, SKILL_ZIP_MAX_ENTRY_BYTES, SKILL_ZIP_MAX_UNCOMPRESSED,
 } from './skill-zip.ts'
 import { withinRoot } from './within-root.ts'
+import { safeAccountRoot } from './account-name.ts'
 
 export type SkillScope = 'personal' | 'shared'
 
@@ -295,10 +296,9 @@ export class SkillStore {
 
   /** 个人技能根(不建目录;写入时按需建)。账号必须仍是 tenantRoot 内的单段目录。 */
   personalRoot(account: string): string {
-    if (account === '' || account === '.' || account === '..') {
-      throw new SkillStoreError('invalid', '账号非法')
-    }
-    const root = join(this.#tenantRoot, account, '.eterna', 'skills')
+    const accountRoot = safeAccountRoot(this.#tenantRoot, account)
+    if (accountRoot === undefined) throw new SkillStoreError('invalid', '账号非法')
+    const root = join(accountRoot, '.eterna', 'skills')
     if (!withinRoot(root, this.#tenantRoot)) throw new SkillStoreError('invalid', '账号路径越界')
     return root
   }
@@ -483,7 +483,9 @@ export class SkillStore {
   /** 用户删除清账:移除个人技能与共享资源缓存(失败只记 warn)。 */
   removeUserRoots(account: string): void {
     try { this.personalRoot(account) } catch { return }
-    const base = join(this.#tenantRoot, account, '.eterna')
+    const accountRoot = safeAccountRoot(this.#tenantRoot, account)
+    if (accountRoot === undefined) return
+    const base = join(accountRoot, '.eterna')
     for (const name of ['skills', 'skill-cache']) {
       try { rmSync(join(base, name), { recursive: true, force: true }) } catch (error) {
         this.#logger?.warn(`skills: 清理用户 ${account} 的 ${name} 失败: ${error instanceof Error ? error.message : String(error)}`)
@@ -588,8 +590,8 @@ export class SkillStore {
   #ensureSharedCache(account: string, name: string, sourceDir: string): string | undefined {
     const signature = signatureOf(sourceDir)
     if (signature === undefined) return undefined
-    const userRoot = join(this.#tenantRoot, account)
-    if (!withinRoot(userRoot, this.#tenantRoot)) return undefined
+    const userRoot = safeAccountRoot(this.#tenantRoot, account)
+    if (userRoot === undefined || !withinRoot(userRoot, this.#tenantRoot)) return undefined
     const cacheRoot = join(userRoot, '.eterna', 'skill-cache')
     const target = join(cacheRoot, name)
     try {
