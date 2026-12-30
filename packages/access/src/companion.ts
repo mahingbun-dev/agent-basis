@@ -83,24 +83,36 @@ function asDevice(value: unknown): CompanionDevice | undefined {
   }
 }
 
-/**
- * 读整本（v1/v2 双形态；损坏/缺失 = 空本，绝不抛——relay 与 access 都靠它做鉴权）。
- * v1 条目（`{ "<userId>": { token, createdAt } }`）视为一台设备，令牌原样保留。
- */
-function readBook(path: string): BookV2 {
-  let raw: unknown
-  try {
-    raw = JSON.parse(readFileSync(path, 'utf8')) as unknown
-  } catch {
-    return { version: 2, users: {} }
+/** 令牌簿读取失败的可区分原因（m-4：吊销不能把「损坏/IO 失败」与「无令牌」混为一谈）。 */
+export type CompanionTokenBookProblem = 'corrupt' | 'io-error'
+
+/** 令牌簿损坏或读写失败（仅吊销等安全写路径抛出；查看类读取仍容错返回空簿）。 */
+export class CompanionTokenBookError extends Error {
+  readonly kind: CompanionTokenBookProblem
+  constructor(kind: CompanionTokenBookProblem, message: string) {
+    super(message)
+    this.name = 'CompanionTokenBookError'
+    this.kind = kind
   }
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { version: 2, users: {} }
+}
+
+type BookReadState =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'ok'; readonly book: BookV2 }
+  | { readonly kind: 'corrupt'; readonly reason: string }
+  | { readonly kind: 'io-error'; readonly message: string }
+
+/** 解析 v1/v2 令牌簿；顶层结构不合法返回 undefined（不把 `users` 对象误当 v1 用户）。 */
+function parseBook(raw: unknown): BookV2 | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
 
   // v2
-  if (obj['version'] === 2 && obj['users'] !== null && typeof obj['users'] === 'object') {
+  if (obj['version'] === 2) {
+    const usersRaw = obj['users']
+    if (usersRaw === null || typeof usersRaw !== 'object' || Array.isArray(usersRaw)) return undefined
     const users: Record<string, CompanionUserBook> = {}
-    for (const [key, value] of Object.entries(obj['users'] as Record<string, unknown>)) {
+    for (const [key, value] of Object.entries(usersRaw as Record<string, unknown>)) {
       if (value === null || typeof value !== 'object') continue
       const entry = value as { selected?: unknown; devices?: unknown }
       const devices: CompanionDevice[] = []
@@ -126,7 +138,7 @@ function readBook(path: string): BookV2 {
   // 设置卡拿到的 id 与下一次 select/remove 时重读算出的 id 不一致 → 恒 404。
   const users: Record<string, CompanionUserBook> = {}
   for (const [key, value] of Object.entries(obj)) {
-    if (key === 'version' || value === null || typeof value !== 'object') continue
+    if (key === 'version' || key === 'users' || value === null || typeof value !== 'object') continue
     const entry = value as { token?: unknown; createdAt?: unknown }
     if (typeof entry.token !== 'string' || entry.token === '') continue
     const device: CompanionDevice = {
@@ -138,6 +150,36 @@ function readBook(path: string): BookV2 {
     users[key] = { selected: device.id, devices: [device] }
   }
   return { version: 2, users }
+}
+
+function readBookState(path: string): BookReadState {
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT') return { kind: 'missing' }
+    return { kind: 'io-error', message: error instanceof Error ? error.message : String(error) }
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text) as unknown
+  } catch {
+    // 不回填解析器原始错误文案（可能夹带文件内容/令牌片段）。
+    return { kind: 'corrupt', reason: 'JSON 解析失败' }
+  }
+  const book = parseBook(raw)
+  if (book === undefined) return { kind: 'corrupt', reason: '顶层结构不是合法的 v1/v2 令牌簿' }
+  return { kind: 'ok', book }
+}
+
+/**
+ * 读整本（查看类路径：损坏/缺失/IO 失败 = 空本，绝不抛——access 的展示与工具路由靠它容错）。
+ * 吊销走 readBookState 严格区分「不存在 / 损坏 / IO 失败」（m-4），绝不把失败当无令牌。
+ */
+function readBook(path: string): BookV2 {
+  const state = readBookState(path)
+  return state.kind === 'ok' ? state.book : { version: 2, users: {} }
 }
 
 function writeBook(path: string, book: BookV2): void {
@@ -162,6 +204,37 @@ function mutate(
   book.users = next === undefined ? rest : { ...rest, [key]: next }
   writeBook(path, book)
   return next
+}
+
+/**
+ * 吊销某用户的全部浏览器设备令牌（C1：删除用户时调用；relay 每次校验重读本文件，
+ * 令牌即刻失效）。用户无令牌或簿文件不存在时不写盘、返回 false。
+ *
+ * m-4：令牌簿损坏/读取失败/写回失败时抛 CompanionTokenBookError（kind: corrupt | io-error），
+ * 与「无令牌」明确区分——调用方（删除路由）不得把吊销失败当干净成功。
+ */
+export function revokeCompanionTokensOfUser(dataDir: string, userId: number): boolean {
+  const path = companionTokenPath(dataDir)
+  const state = readBookState(path)
+  if (state.kind === 'missing') return false
+  if (state.kind === 'corrupt') {
+    throw new CompanionTokenBookError('corrupt', `companion 令牌簿损坏，无法吊销用户 ${userId} 的令牌：${state.reason}（${path}）`)
+  }
+  if (state.kind === 'io-error') {
+    throw new CompanionTokenBookError('io-error', `companion 令牌簿读取失败，无法吊销用户 ${userId} 的令牌：${state.message}（${path}）`)
+  }
+  const key = String(userId)
+  if (state.book.users[key] === undefined) return false
+  const { [key]: _removed, ...rest } = state.book.users
+  try {
+    writeBook(path, { version: 2, users: rest })
+  } catch (error) {
+    throw new CompanionTokenBookError(
+      'io-error',
+      `companion 令牌簿写回失败，用户 ${userId} 的令牌未吊销：${error instanceof Error ? error.message : String(error)}（${path}）`,
+    )
+  }
+  return true
 }
 
 /** 某用户的全部设备（v1 兼容呈现为单台设备）。 */

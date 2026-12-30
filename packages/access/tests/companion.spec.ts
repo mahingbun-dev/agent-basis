@@ -1,14 +1,14 @@
 // companion 设备令牌簿与端点测试（2026-12-02 每设备令牌）：v1 兼容迁移、多设备 CRUD、
 // 选中语义、文件落盘（0600+原子结构）、guideUrl 推导、未登录拒绝、审计不落令牌值。
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import {
-  COMPANION_MAX_DEVICES, companionDevicesOf, companionGuideUrl, companionTokenOf, companionTokenPath,
-  createCompanionDevice, removeCompanionDevice, resetCompanionToken, rotateCompanionDeviceToken,
-  selectCompanionDevice, selectedCompanionDevice,
+  COMPANION_MAX_DEVICES, CompanionTokenBookError, companionDevicesOf, companionGuideUrl, companionTokenOf,
+  companionTokenPath, createCompanionDevice, removeCompanionDevice, resetCompanionToken,
+  revokeCompanionTokensOfUser, rotateCompanionDeviceToken, selectCompanionDevice, selectedCompanionDevice,
 } from '../src/companion.ts'
 import type { AccessReply, AccessRequest } from '../src/http.ts'
 import { SessionService } from '../src/session.ts'
@@ -319,5 +319,98 @@ describe('companion 端点', () => {
     expect(serialized).not.toContain(currentToken)
     // 设备 id 允许留痕（排障用）
     expect(serialized).toContain(created.id)
+  })
+})
+
+describe('C1:删除用户吊销 companion 设备令牌', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'eterna-access-companion-revoke-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('revokeCompanionTokensOfUser 移除该用户全部设备,其他用户令牌与设备不受影响;重复调用返回 false', async () => {
+    const { revokeCompanionTokensOfUser } = await import('../src/companion.ts')
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(false)
+    const a1 = createCompanionDevice(dir, 1, 'A1')
+    const a2 = createCompanionDevice(dir, 1, 'A2')
+    const b1 = createCompanionDevice(dir, 2, 'B1')
+    expect(a1).toBeDefined()
+    expect(a2).toBeDefined()
+    expect(b1).toBeDefined()
+
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(true)
+    expect(companionDevicesOf(dir, 1)).toEqual([])
+    expect(companionTokenOf(dir, 1)).toBeUndefined()
+    expect(companionDevicesOf(dir, 2).map(d => d.token)).toEqual([b1!.token])
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(false)
+    // 用户可随后重新添加设备(新令牌)
+    const again = createCompanionDevice(dir, 1, 'A3')
+    expect(again).toBeDefined()
+    expect(again!.token).not.toBe(a1!.token)
+  })
+
+  it('m-4:令牌簿损坏(非法 JSON/顶层非对象)时 revoke 抛 CompanionTokenBookError(corrupt) 而非静默 false;查看路径仍容错', () => {
+    const path = companionTokenPath(dir)
+    const a1 = createCompanionDevice(dir, 1, 'A1')!
+    const b1 = createCompanionDevice(dir, 2, 'B1')!
+    const originalText = readFileSync(path, 'utf8')
+
+    writeFileSync(path, '{ not json')
+    expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(CompanionTokenBookError)
+    try {
+      revokeCompanionTokensOfUser(dir, 1)
+    } catch (error) {
+      expect((error as CompanionTokenBookError).kind).toBe('corrupt')
+      // 错误信息不夹带令牌值,且损坏文件未被覆盖
+      expect((error as Error).message).not.toContain(a1.token)
+      expect((error as Error).message).not.toContain(b1.token)
+    }
+    expect(readFileSync(path, 'utf8')).toBe('{ not json')
+    // 查看类读取仍容错返回空簿(不阻断设置页加载)
+    expect(companionDevicesOf(dir, 1)).toEqual([])
+
+    writeFileSync(path, JSON.stringify(['not', 'a', 'book']))
+    expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(
+      expect.objectContaining({ name: 'CompanionTokenBookError', kind: 'corrupt' }),
+    )
+    writeFileSync(path, JSON.stringify({ version: 2, users: 'oops' }))
+    expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(
+      expect.objectContaining({ name: 'CompanionTokenBookError', kind: 'corrupt' }),
+    )
+
+    // 恢复合法簿:原两用户令牌仍在(损坏期间未被覆盖/半写)
+    writeFileSync(path, originalText)
+    expect(companionDevicesOf(dir, 1).map(d => d.token)).toEqual([a1.token])
+    expect(companionDevicesOf(dir, 2).map(d => d.token)).toEqual([b1.token])
+  })
+
+  it('m-4:令牌簿写回失败时 revoke 抛 CompanionTokenBookError(io-error) 且原文件未被改坏', () => {
+    const path = companionTokenPath(dir)
+    const a1 = createCompanionDevice(dir, 1, 'A1')!
+    const before = readFileSync(path, 'utf8')
+    // 目录只读 → writeBook 写临时文件失败(非 ENOENT)
+    chmodSync(dir, 0o555)
+    try {
+      if (process.getuid?.() !== 0) {
+        expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(
+          expect.objectContaining({ name: 'CompanionTokenBookError', kind: 'io-error' }),
+        )
+        expect(readFileSync(path, 'utf8')).toBe(before)
+        expect(companionDevicesOf(dir, 1).map(d => d.token)).toEqual([a1.token])
+      }
+    } finally {
+      chmodSync(dir, 0o755)
+    }
+    // 权限恢复后可正常吊销
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(true)
+    expect(companionDevicesOf(dir, 1)).toEqual([])
+  })
+
+  it('m-4:令牌簿不可读(路径是目录 → EISDIR)时 revoke 抛 CompanionTokenBookError(io-error)', () => {
+    const path = companionTokenPath(dir)
+    // 让 companion-tokens.json 成为目录 → readFileSync 抛 EISDIR(非 ENOENT)
+    mkdirSync(path)
+    expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(
+      expect.objectContaining({ name: 'CompanionTokenBookError', kind: 'io-error' }),
+    )
   })
 })

@@ -15,6 +15,12 @@ export interface SessionServiceOptions {
   readonly ttlDays?: number
   /** 反代终结 TLS 时显式声明(Secure cookie;不信 X-Forwarded-*,对齐 dsh BrowserAuth 立场)。 */
   readonly secure?: boolean
+  /**
+   * 临时止血(设计文档 85):可信账号措施开启时,令牌校验层统一拒绝非可信账号的
+   * 已有登录状态(verify/resolveUser 返回 undefined,所有入口视作未认证)。
+   * 缺席 = 不限制(措施关闭,行为与历史一致)。
+   */
+  readonly isUserIdAllowed?: (userId: number) => boolean
 }
 
 export interface SessionClaims {
@@ -37,12 +43,14 @@ export class SessionService {
   private readonly ttlMs: number
   /** 反代 TLS 下显式声明(同源校验按此选期望 scheme)。 */
   readonly secure: boolean
+  private readonly isUserIdAllowed: ((userId: number) => boolean) | undefined
   static readonly COOKIE_NAME = 'eterna_session'
 
   constructor(secret: Uint8Array, options: SessionServiceOptions = {}) {
     this.secret = secret
     this.ttlMs = (options.ttlDays ?? 7) * DAY_MS
     this.secure = options.secure ?? false
+    this.isUserIdAllowed = options.isUserIdAllowed
   }
 
   private sign(payload: string): string {
@@ -76,6 +84,8 @@ export class SessionService {
     if (!Number.isInteger(userId) || userId <= 0) return undefined
     if (!Number.isInteger(passwordVersion) || passwordVersion <= 0) return undefined
     if (!Number.isFinite(exp) || exp < now()) return undefined
+    // 临时止血(设计文档 85):非可信账号的已有登录状态在服务端被拒绝
+    if (this.isUserIdAllowed !== undefined && !this.isUserIdAllowed(userId)) return undefined
     return { userId, passwordVersion }
   }
 

@@ -480,15 +480,28 @@ export class SkillStore {
     rmSync(dir, { recursive: true, force: true })
   }
 
-  /** 用户删除清账:移除个人技能与共享资源缓存(失败只记 warn)。 */
-  removeUserRoots(account: string): void {
-    try { this.personalRoot(account) } catch { return }
+  /** 用户删除清账:移除个人技能与共享资源缓存;返回失败列表(不再吞掉,供 onUserDeleted 汇总)。 */
+  removeUserRoots(account: string): readonly string[] {
+    const failures: string[] = []
+    try {
+      this.personalRoot(account)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.#logger?.warn(`skills: 用户 ${account} 技能根校验失败,无法清理: ${message}`)
+      failures.push(`个人技能根校验失败: ${message}`)
+      return failures
+    }
     const base = join(this.#tenantRoot, account, '.eterna')
     for (const name of ['skills', 'skill-cache']) {
-      try { rmSync(join(base, name), { recursive: true, force: true }) } catch (error) {
-        this.#logger?.warn(`skills: 清理用户 ${account} 的 ${name} 失败: ${error instanceof Error ? error.message : String(error)}`)
+      try {
+        rmSync(join(base, name), { recursive: true, force: true })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.#logger?.warn(`skills: 清理用户 ${account} 的 ${name} 失败: ${message}`)
+        failures.push(`清理 ${name} 失败: ${message}`)
       }
     }
+    return failures
   }
 
   /** 生成视图(provider 用;measure=false 时不遍历资源)。 */

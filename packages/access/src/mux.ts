@@ -218,6 +218,24 @@ export function isWorkspaceFilesUnaryPath(pathname: string): boolean {
   return pathname.startsWith(WORKSPACE_FILES_UNARY_PATH_PREFIX)
 }
 
+/** officeKit 一元路径前缀(B-3/B-4/M-3:render 内部经 workspaceFiles 读任意绝对路径并
+ *  渲染;通用 /api 分支回落 owner Peer 会跳过 decide,须在 mux 层换血 per-user Peer,
+ *  由网关按会话资源裁决,服务入口 host-read-guard 再按账号根/保护路径钳制)。 */
+export const OFFICE_KIT_PATH_PREFIX = '/api/officeKit/'
+
+/** 路径是否属 officeKit 一元 RPC。 */
+export function isOfficeKitPath(pathname: string): boolean {
+  return pathname.startsWith(OFFICE_KIT_PATH_PREFIX)
+}
+
+/** desktopFiles 一元路径前缀(B-3/B-4:可对宿主路径探测/打开,仅 admin)。 */
+export const DESKTOP_FILES_PATH_PREFIX = '/api/desktopFiles/'
+
+/** 路径是否属 desktopFiles 一元 RPC。 */
+export function isDesktopFilesPath(pathname: string): boolean {
+  return pathname.startsWith(DESKTOP_FILES_PATH_PREFIX)
+}
+
 /** 系统层 MCP 管理面一元路径前缀(2026-11-20 W5 门禁修复 MCPS-006/SEC-005)。
  *  probe/restart 只谈全局机群(可拉起任意 command),仅 admin;普通用户走个人层。 */
 export const MCP_MANAGER_PATH_PREFIX = '/api/mcpManager/'
@@ -352,6 +370,18 @@ export const SESSION_OWNED_FETCH_ROUTES: readonly string[] = [
   '/api/session/uploadFileBinary',
   '/api/changes.summary',
   '/api/changes.diff',
+]
+
+/** M-1(PR #261 第三轮评审):deliverables 的两个 open 路由显式拒绝。
+ *
+ *  上游 dsh-client-ui-deliverables 的 handler 在静态上下文调用
+ *  `ctx.workspaceFiles.stat` 与 `ctx.desktopFiles.applications/open`——没有
+ *  `GatewayInvocation`(无 principal),host-read-guard 无从校验账号根/角色;
+ *  而 exact fetch 路由又硬性要求 owner Peer,无法在该路由上携 eterna-user Peer。
+ *  放行即等于任何会话 owner 可对任意宿主路径触发 desktopFiles.open/applications
+ *  (绕过 admin-only 与账号根钳制,无审计)。故在 mux 双入口统一 401/403 拒绝
+ *  (零触达上游 handler),限制登记于 docs/design/85 §10。 */
+export const REJECTED_FETCH_ROUTES: readonly string[] = [
   '/api/present.open',
   '/api/changes.open',
 ]
@@ -389,6 +419,7 @@ export const KNOWN_UPSTREAM_FETCH_ROUTES: readonly string[] = [
   ...SESSION_OWNED_FETCH_ROUTES,
   ...ADMIN_ONLY_FETCH_ROUTES,
   ...DISABLED_UPSTREAM_FETCH_ROUTES,
+  ...REJECTED_FETCH_ROUTES,
   ...DELEGATED_FETCH_ROUTES,
 ]
 
@@ -405,6 +436,11 @@ export function isAdminOnlyFetchRoute(pathname: string): boolean {
 /** 路径是否属显式拒绝的上游未挂载精确路由。 */
 export function isDisabledUpstreamFetchRoute(pathname: string): boolean {
   return DISABLED_UPSTREAM_FETCH_ROUTES.includes(pathname)
+}
+
+/** 路径是否属显式拒绝的 deliverables open 路由(无 invocation,见 REJECTED_FETCH_ROUTES)。 */
+export function isRejectedFetchRoute(pathname: string): boolean {
+  return REJECTED_FETCH_ROUTES.includes(pathname)
 }
 
 /** 从请求 URL(URL 对象 / 完整 URL / 纯路径)取唯一 query `sessionId`。
@@ -518,6 +554,15 @@ export const GLOBAL_UNARY_ACTIONS: readonly string[] = [
   // 入口再按 principal.userId 过滤个人预设)。
   'agentPresets/list',
   'agentPresets/read',
+  // B-2(PR #261 第三轮评审):officeKit/desktopFiles 产品请求改走 eterna-user Peer
+  // (owner Peer 令网关跳过 decide、服务入口 guard 读不到身份而整段直通)。
+  // M-3(第三轮复评):默认 Office 预览对产品用户放行——generation 授全员,
+  // render 授会话绑定(仅本人会话);路径由 host-read-guard 钳在本人账号根。
+  // desktopFiles 仍仅 admin,见 ADMIN_ONLY_UNARY_ACTIONS。
+  'officeKit/generation',
+  'desktopFiles/canOpen',
+  'desktopFiles/applications',
+  'desktopFiles/open',
 ]
 
 /** 管理员专属一元门(角色 UI 门收窄面)。
@@ -539,7 +584,22 @@ export const ADMIN_ONLY_UNARY_ACTIONS: readonly string[] = [
   // (可拉起任意 command)与探测其连接面都是管理动作;普通用户只走个人层。
   'mcpManager/restart',
   'mcpManager/probe',
+  // B-2(PR #261 第三轮评审):desktopFiles 全局动作仅 admin(服务入口 guard 仍做
+  // 账号根/保护路径钳制与审计;mux 层先 403 非 admin)。M-3:officeKit/generation
+  // 已移出——默认 Office 预览对产品用户按账号根钳制放行。
+  'desktopFiles/canOpen',
+  'desktopFiles/applications',
+  'desktopFiles/open',
 ]
+
+/** 管理员专属**会话资源**一元门。
+ *  M-3(PR #261 第三轮复评):原含 officeKit/render,现撤出——默认 Office 预览对
+ *  产品用户按账号根钳制放行(officeKit/render 的 workspaceFileScope lookup 解析为
+ *  会话资源,普通会话绑定已含该动作,仅本人会话命中;路径由 host-read-guard 校验)。
+ *  常量与策略剥离逻辑保留,供未来按角色收窄的会话动作使用;纪律同
+ *  ADMIN_ONLY_UNARY_ACTIONS(只收窄,必须 ⊆ SESSION_UNARY_ACTIONS)。防漂移:
+ *  mux-policy 断言子集关系与三角色内容绑定同构。 */
+export const ADMIN_ONLY_SESSION_UNARY_ACTIONS: readonly string[] = []
 
 /** 管理员专属流门(2026-11-20,rc.5 B14):系统层 MCP 的 watch 面对非 admin 不下发
  *  ——普通用户只走个人层(mcp-personal),系统层连接状态/服务器清单仅管理员可见。
@@ -635,6 +695,9 @@ export const SESSION_UNARY_ACTIONS: readonly string[] = [
   // 必须授在会话绑定(本人会话放行,他人会话 decide 拒)。
   'agentPresets/composed',
   'agentPresets/select',
+  // B-2/M-3:officeKit/render 的 workspaceFileScope lookup 解析为会话资源,
+  // 对全部产品用户的会话绑定下发(仅本人会话命中;路径由 host-read-guard 钳制)。
+  'officeKit/render',
 ]
 
 /** 工作区资源级一元动作(只授在用户自己的工作区绑定上——上游右键菜单
@@ -803,7 +866,7 @@ export function bindingsFor(deps: MuxPolicyDeps, userId: number): readonly Tenan
   // 调用面(=workspace/follow)——会话绑定不含此动作时,连用户自己的会话也会被从
   // workspace 视图的 sessionIds 里过滤掉(侧栏落「未分组」),blank 会话的
   // sessionWorkspace/chipTitle 断链 = 新用户首屏死锁根因(2026-11-11 E2E)。
-  const sessionRole = { name: 'eterna:session-member', resource: 'session' as const, actions: [...SESSION_STREAM_ACTIONS, ...TERMINAL_UNARY_ACTIONS, ...WORKSPACE_FILE_UNARY_ACTIONS, ...WORKSPACE_STREAM_ACTIONS, ...SESSION_UNARY_ACTIONS, ...SESSION_EVENT_ACTIONS] }
+  const sessionRole = { name: 'eterna:session-member', resource: 'session' as const, actions: [...SESSION_STREAM_ACTIONS, ...TERMINAL_UNARY_ACTIONS, ...WORKSPACE_FILE_UNARY_ACTIONS, ...WORKSPACE_STREAM_ACTIONS, ...SESSION_UNARY_ACTIONS.filter(action => role === 'admin' || !ADMIN_ONLY_SESSION_UNARY_ACTIONS.includes(action)), ...SESSION_EVENT_ACTIONS] }
   const workspaceRole = { name: 'eterna:workspace-member', resource: 'workspace' as const, actions: [...WORKSPACE_STREAM_ACTIONS, ...WORKSPACE_UNARY_ACTIONS] }
   const bindings: TenantBinding[] = [{ resource: { kind: 'global' }, role: globalRole }]
   // 2026-11-24:绑定源用 sessionIdsAccessibleBy(直接入账行 + 子代理后代)——
@@ -961,6 +1024,27 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { rejection: 503 }
       return { peer: peerOf(userId) }
     }
+    if (path !== '' && isOfficeKitPath(path)) {
+      // B-2/M-3:officeKit 产品请求(含 admin)必须走 per-user eterna-user Peer——
+      // owner Peer 会被网关跳过 decide 且服务入口 host-read-guard 读不到身份
+      // (product:false)整段直通;换血后网关按会话资源裁决(仅本人会话),
+      // guard 再做账号根/保护路径/symlink 钳制与审计。策略面未就绪 fail-closed 503。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
+    }
+    if (path !== '' && isDesktopFilesPath(path)) {
+      // B-2:desktopFiles 仍仅 admin;同口径必须走 per-user eterna-user Peer,
+      // 不得退回 owner Peer(否则 guard 无身份直通)。策略面未就绪 503。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { rejection: 403 }
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
+    }
     if (path !== '' && isAgentPresetsPath(path)) {
       // WP3.1:agentPresets 同终端换血——owner peer 下 preset-guard 读不到 userId,
       // 跨租户读取/切换个人预设;换血后由网关 decide(global/session 动作)与
@@ -1013,6 +1097,13 @@ export function installMuxIsolation(
       if (userId === undefined) return { rejection: 401 }
       return { rejection: 403 }
     }
+    if (path !== '' && isRejectedFetchRoute(path)) {
+      // M-1:deliverables open 路由无 invocation(见 REJECTED_FETCH_ROUTES),匿名 401、
+      // 已登录 403,零触达上游 handler(不触发 desktopFiles.applications/open)。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      return { rejection: 403 }
+    }
     if (path !== '' && isProductApiPath(path)) {
       // WP3.1:所有产品 /api 请求(含 guard fetch 路由与其余上游 unary)都要求有效
       // 产品会话;官方 owner cookie 单独不足以访问 API。守卫 fetch 路由仍须 owner
@@ -1053,6 +1144,7 @@ export function installMuxIsolation(
     if (path === '') return undefined
     const managed = path === MUX_PATH || isProductApiPath(path) || isMarketPath(path) || isMcpManagerPath(path)
       || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
+      || isOfficeKitPath(path) || isDesktopFilesPath(path)
     if (!managed) return undefined
     const base = officialAdmission(request)
     if (base.kind === 'deny') return base
@@ -1084,6 +1176,11 @@ export function installMuxIsolation(
       if (userId === undefined) return { kind: 'deny', status: 401 }
       return { kind: 'deny', status: 403 }
     }
+    if (isRejectedFetchRoute(path)) {
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      return { kind: 'deny', status: 403 }
+    }
     if (isMarketPath(path)) {
       // 市场面:无产品会话 401(持官方 cookie 也拒);admin 全量;非 admin 只读白名单;
       // 放行时仍用官方认证 Peer(owner),与旧 admit 门后的 unary 身份语义一致。
@@ -1091,6 +1188,25 @@ export function installMuxIsolation(
       if (userId === undefined) return { kind: 'deny', status: 401 }
       if (deps.store.getUserById(userId)?.role !== 'admin' && !marketMemberAllowed(path)) return { kind: 'deny', status: 403 }
       return base
+    }
+    if (isOfficeKitPath(path)) {
+      // B-2/M-3:与 wrapped 同口径——产品会话 + per-user eterna-user Peer
+      // (策略面未就绪 503,绝不退回 owner)。
+      if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
+      return { kind: 'allow', peer: peerOf(userId) }
+    }
+    if (isDesktopFilesPath(path)) {
+      // B-2:与 wrapped 同口径——产品会话 + admin + per-user eterna-user Peer
+      // (策略面未就绪 503,绝不退回 owner)。
+      if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { kind: 'deny', status: 403 }
+      if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
+      return { kind: 'allow', peer: peerOf(userId) }
     }
     if (isMcpManagerPath(path)) {
       if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
