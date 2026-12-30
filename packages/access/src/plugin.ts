@@ -64,6 +64,7 @@ import { defineInstallPersonalPluginTool } from './install-tool.ts'
 import { defineSubmitPluginToMarketTool } from './publish-tool.ts'
 import { installMuxIsolation, type MuxIsolationInstall } from './mux.ts'
 import { installHistoryWindowClamp, resolvedPageMessages, type ClampableService } from './history-window.ts'
+import { installAttachmentWorkspace } from './attachment-workspace.ts'
 import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQueryService } from './session-search-scope.ts'
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
@@ -892,6 +893,19 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         accountOf: (id: number) => store.getUserById(id)?.account,
         tenantRoot,
       }
+      // 会话附件落盘工作区(79/80 号):上传成功后把文件/图片副本保存到会话工作目录
+      // <cwd>/attachments/<内容哈希前 12 位>/<原文件名>,并注册 systemPrompt 说明段。
+      // fileUploads 可能晚于本插件挂载,走 inject 子 fiber 等它就绪;失败只告警不阻断上传。
+      const attachmentDeps = {
+        tenantRoot,
+        sessionOwner: (id: string) => store.sessionOwner(id),
+        accountOf: (id: number) => store.getUserById(id)?.account,
+        audit: (event: AccessAuditEvent) => { audit(event) },
+      }
+      ctx.inject(['fileUploads'], (inner: Context) => {
+        const install = installAttachmentWorkspace(inner, attachmentDeps)
+        disposers.push(() => { install.dispose() })
+      })
       const tenantAudit = (detail: Record<string, unknown>): void => { audit({ kind: 'access.sandbox.clamp', detail }) }
       if (typeof (ctx as unknown as { on?: unknown }).on === 'function') {
         const onFn = (ctx as unknown as { on: (event: string, listener: unknown) => () => void }).on
