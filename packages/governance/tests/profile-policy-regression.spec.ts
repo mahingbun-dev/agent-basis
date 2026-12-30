@@ -12,11 +12,26 @@
  * packages/glue/tests/governance-rules-fixture.spec.ts(本包不依赖 glue)。
  */
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { RuleEngine } from '../src/index.ts'
 
 const fromHere = (relative: string): string => fileURLToPath(new URL(relative, import.meta.url))
+
+interface PresetResult {
+  text: string
+  changed: boolean
+  present: boolean
+  mode: string
+}
+
+// 开发 84 §2.6 / V-ISO-11：模板渲染后由 entrypoint 调用该脚本按有效
+// ETERNA_ALLOW_FULL_ACCESS（默认 0）保留/剔除 danger-full-access 预设块。
+// 测试直接复用同一实现，避免 TS 无 .mjs 声明问题故按变量 URL 动态导入。
+const presetModule = (await import(pathToFileURL(fromHere('../../../scripts/full-access-preset.mjs')).href)) as {
+  applyFullAccessPreset: (text: string, allow: boolean) => PresetResult
+}
+const applyFullAccessPreset = presetModule.applyFullAccessPreset
 const RULES_PATH = fromHere('../../../docker/profile/governance.rules.yml')
 const TEMPLATES = [
   ['web', fromHere('../../../docker/profile/cordis.patch.yml.template')],
@@ -45,16 +60,40 @@ describe('WP3.3 历史缺陷回归:治理规则 default allow + 容器审批策�
     expect(engine.evaluateCall({ name: 'bash', arguments: { command: 'cat companion-tokens.json' } }).decision).toBe('deny')
   })
 
-  it.each(TEMPLATES)('%s 模板:approval.policy=never 与 permission 两档 approval=never 在位', (_label, path) => {
-    const text = readFileSync(path, 'utf8')
-    expect(text).toMatch(/- id: approval\r?\n\s+config:\r?\n\s+policy: never/u)
+  it.each(TEMPLATES)('%s 模板:默认渲染 approval.policy=never 与 permission 两档 approval=never,且不含 danger-full-access', (_label, path) => {
+    const raw = readFileSync(path, 'utf8')
+    // 模板源码含带标记的 danger 块，默认渲染（ETERNA_ALLOW_FULL_ACCESS 未置 1）必须剔除。
+    expect(raw).toMatch(/__ETERNA_FULL_ACCESS_PRESET_BEGIN__[\s\S]*?danger-full-access:[\s\S]*?__ETERNA_FULL_ACCESS_PRESET_END__/u)
+    const rendered = applyFullAccessPreset(raw, false)
+    expect(rendered.mode).toBe('disabled')
+    expect(rendered.present).toBe(false)
+    expect(rendered.text).not.toMatch(/danger-full-access:\s*\r?\n/u)
+    expect(rendered.text).toMatch(/- id: approval\r?\n\s+config:\r?\n\s+policy: never/u)
     for (const preset of ['read-only', 'workspace-write']) {
-      expect(text, `permission.${preset} 须显式 approval: never`).toMatch(
+      expect(rendered.text, `permission.${preset} 须显式 approval: never`).toMatch(
         new RegExp(`- id: permission[\\s\\S]*?${preset}:\\r?\\n\\s+sandbox: [^\\n]+\\r?\\n\\s+approval: never`, 'u'),
       )
     }
-    // 不允许 danger-full-access 档回流(approval=never × 空规则全拒事故模式的一并消除)
-    expect(text).not.toMatch(/danger-full-access:\s*\r?\n/u)
+  })
+
+  it.each(TEMPLATES)('%s 模板:ETERNA_ALLOW_FULL_ACCESS=1 渲染保留 danger-full-access 预设块且幂等', (_label, path) => {
+    const raw = readFileSync(path, 'utf8')
+    const enabled = applyFullAccessPreset(raw, true)
+    expect(enabled.mode).toBe('enabled')
+    expect(enabled.present).toBe(true)
+    expect(enabled.changed).toBe(false)
+    expect(enabled.text).toMatch(
+      /danger-full-access:\r?\n\s+sandbox: danger-full-access\r?\n\s+approval: never/u,
+    )
+    expect(applyFullAccessPreset(enabled.text, true).changed).toBe(false)
+    // 关闭后再开启可往返恢复等价的预设块。
+    const off = applyFullAccessPreset(raw, false)
+    expect(off.text).not.toMatch(/danger-full-access:\s*\r?\n/u)
+    const onAgain = applyFullAccessPreset(off.text, true)
+    expect(onAgain.mode).toBe('enabled')
+    expect(onAgain.text).toMatch(
+      /danger-full-access:\r?\n\s+sandbox: danger-full-access\r?\n\s+approval: never/u,
+    )
   })
 
   it.each([...TEMPLATES, ...PROFILES])('%s:治理/审计/出网三插件挂载行在位', (_label, path) => {

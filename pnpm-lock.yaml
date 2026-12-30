@@ -648,6 +648,9 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: 'catalog:'
         version: 0.3.0-rc.2(16d0f2f124f447a27f766fc93efb059e)
+      '@eterna/access':
+        specifier: workspace:*
+        version: link:../access
       '@eterna/audit':
         specifier: workspace:*
         version: link:../audit

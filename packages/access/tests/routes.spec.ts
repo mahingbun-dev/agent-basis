@@ -113,6 +113,22 @@ describe('access 路由核心', () => {
     expect(auditEvents.some(e => e.kind === 'access.login' && e.ok === true && e.account === 'Mr.Ma')).toBe(true)
   })
 
+  it('遗留/非规范账号名登录返回明确 403 与改名提示并审计，绝不放行', () => {
+    for (const account of ['_ops', '-svc', '.bot', '..']) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({
+        method: 'POST', pathname: '/login', contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+      }))
+      expect(reply.status, account).toBe(403)
+      expect(bodyOf(reply).error, account).toContain('不符合当前规范')
+      expect(bodyOf(reply).error, account).toContain('联系管理员改名')
+      const event = auditEvents.find(e => e.kind === 'access.login' && e.ok === false)
+      expect(event?.account, account).toBe(account)
+      expect(event?.detail, account).toMatchObject({ reason: 'invalid-account-name' })
+    }
+  })
+
   it('登录即开通:成功登录触发 provisionWorkspace(带用户 id+账号);失败登录不触发', async () => {
     provisioned = [] // beforeEach 里 admin 桥接登录已触发过一次开通
     const user = store.createUserWithSuffix({ account: 'newbie', password: 'password8' }).user

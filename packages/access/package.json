@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./account-root": "./src/account-root.ts",
     "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },

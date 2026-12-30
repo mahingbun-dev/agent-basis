@@ -50,7 +50,7 @@
  *   last_used + 会话 override,下次索引装配即用新域)+ 已注册域清单;
  *   overrideDomain 的域键合法性(必须已转正注册)在此校验。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
@@ -103,6 +103,7 @@ import type {
   ConsolidationLogger, ConsolidationSnapshot, ConsolidationTaskResult, DomainResolution, DomainTagger, DomainTaggerInput, Memory,
   MemoryAssemblyContext, MemoryIndexOptions, MemorySessionResolver,
 } from '@eterna/memory'
+import { validatedUserRoot } from '@eterna/access/account-root'
 import { dshLlmModelCaller } from '@eterna/memory'
 import type { DshLlmLike } from '@eterna/memory'
 import type { MemoryDomainConfig, MemoryPluginConfig } from '../types.ts'
@@ -193,6 +194,16 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       const tenantRoot = routingConfig.tenantRoot
         ?? process.env.ETERNA_TENANT_ROOT
         ?? join(process.env.DSH_HOME ?? cwd, 'workspaces')
+      /** 账号根解析（m-3）：统一 validatedUserRoot + lstat 真实目录（非符号链接）。 */
+      const accountRootOf = (account: string): string | undefined => {
+        try {
+          const root = validatedUserRoot(tenantRoot, account)
+          const stats = lstatSync(root)
+          return stats.isDirectory() && !stats.isSymbolicLink() ? root : undefined
+        } catch {
+          return undefined
+        }
+      }
       let router: MemoryAccountRouter | undefined
       let sessionResolver: MemorySessionResolver | undefined
       // 会话→账号解析(23 号 M-T1):路由块内赋值,块外路由面经它解析账号。
@@ -200,14 +211,16 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       const accountLedgers = new Map<string, MemoryAuditLedger>()
       /** 账号目录(不存在返回 undefined;不隐式建——登录开通时创建)。 */
       const accountDir = (account: string): string | undefined => {
-        const dir = join(tenantRoot, account)
-        return existsSync(dir) ? dir : undefined
+        const dir = accountRootOf(account)
+        return dir !== undefined && existsSync(dir) ? dir : undefined
       }
       /** 账号审计账本(与账号库同目录;提取/Dream/域解析/纠正共用)。 */
       const ledgerForAccount = (account: string): MemoryAuditLedger => {
         let ledger = accountLedgers.get(account)
         if (ledger === undefined) {
-          ledger = new MemoryAuditLedger({ path: join(tenantRoot, account, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
+          const dir = accountRootOf(account)
+          if (dir === undefined) throw new Error(`memory: 账号工作区根不可用 ${account}`)
+          ledger = new MemoryAuditLedger({ path: join(dir, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
           accountLedgers.set(account, ledger)
         }
         return ledger
@@ -256,13 +269,13 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         const provide2 = (ctx as unknown as { provide?: (id: string, value: unknown) => () => void }).provide
         if (provide2 !== undefined) {
           const memoryForAccount = (account: string): Memory | undefined => {
-            const dir = join(tenantRoot, account)
-            if (!existsSync(dir)) return undefined
+            const dir = accountRootOf(account)
+            if (dir === undefined || !existsSync(dir)) return undefined
             return router?.forAccount(account) ?? createDeniedMemory()
           }
           const dbPathForAccount = (account: string): string | undefined => {
-            const dir = join(tenantRoot, account)
-            return existsSync(dir) ? join(dir, '.eterna', 'memory.sqlite3') : undefined
+            const dir = accountRootOf(account)
+            return dir !== undefined && existsSync(dir) ? join(dir, '.eterna', 'memory.sqlite3') : undefined
           }
           const accountsFace = {
             accountOfUser: (userId: number): string | undefined => accessFace.getUserById(userId)?.account,
@@ -395,10 +408,13 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       const distillAccounts = (): readonly { account: string; dir: string }[] => {
         try {
           if (!existsSync(tenantRoot)) return []
-          return readDirNames(tenantRoot)
-            .filter(account => existsSync(join(tenantRoot, account, '.eterna', 'memory.sqlite3')))
-            .sort()
-            .map(account => ({ account, dir: join(tenantRoot, account) }))
+          const out: { account: string; dir: string }[] = []
+          for (const account of [...readDirNames(tenantRoot)].sort()) {
+            const dir = accountRootOf(account)
+            if (dir === undefined || !existsSync(join(dir, '.eterna', 'memory.sqlite3'))) continue
+            out.push({ account, dir })
+          }
+          return out
         } catch {
           return []
         }
@@ -433,13 +449,16 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
               allAccounts: (): readonly { account: string; dir: string }[] => {
                 try {
                   const all = existsSync(tenantRoot) ? readDirNames(tenantRoot) : []
-                  const withDb = all.filter(account => existsSync(join(tenantRoot, account, '.eterna', 'memory.sqlite3'))).sort()
-                  if (withDb.length <= 20) return withDb.map(account => ({ account, dir: join(tenantRoot, account) }))
+                  const withDb: { account: string; dir: string }[] = []
+                  for (const account of [...all].sort()) {
+                    const dir = accountRootOf(account)
+                    if (dir === undefined || !existsSync(join(dir, '.eterna', 'memory.sqlite3'))) continue
+                    withDb.push({ account, dir })
+                  }
+                  if (withDb.length <= 20) return withDb
                   const shardCount = Math.ceil(withDb.length / 20)
                   const dayOfMonth = new Date().getUTCDate()
-                  return withDb
-                    .filter((_, index) => index % shardCount === dayOfMonth % shardCount)
-                    .map(account => ({ account, dir: join(tenantRoot, account) }))
+                  return withDb.filter((_, index) => index % shardCount === dayOfMonth % shardCount)
                 } catch {
                   return []
                 }

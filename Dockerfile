@@ -153,6 +153,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     retry apt_get update; \
     retry apt_get install -y --no-install-recommends \
       python3 make g++ curl git ca-certificates \
+      util-linux passwd \
       fontconfig fonts-noto-cjk fonts-liberation fonts-dejavu-core \
       python3-pip python3-docx python3-openpyxl; \
     retry pip3 install --no-compile --break-system-packages --retries 10 --timeout 60 "python-pptx==1.0.2"; \
@@ -164,6 +165,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     fc-cache -f >/dev/null 2>&1 || true; \
     rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/apt/eipp.log.xz /var/log/dpkg.log /var/log/alternatives.log /var/log/fontconfig.log /var/cache/ldconfig/aux-cache; \
     rm -rf /tmp/node-compile-cache
+
+# 隔离修复 Phase 0（开发 84 §2.1）：运行时依赖 util-linux（setpriv）与 passwd（useradd/userdel）。
+RUN set -eu; \
+    command -v setpriv >/dev/null || { echo "[build] FATAL setpriv 缺失（util-linux）"; exit 1; }; \
+    command -v useradd >/dev/null || { echo "[build] FATAL useradd 缺失（passwd）"; exit 1; }; \
+    command -v userdel >/dev/null || { echo "[build] FATAL userdel 缺失（passwd）"; exit 1; }; \
+    echo "[build] isolation runtime tools OK: setpriv $(setpriv --version 2>/dev/null | head -1)"
 
 # ── 构建期探针(T37/T40/T41/T48 的镜像内断言前置)────────────────────────────
 # 全部 fail-closed:任一不满足即构建失败,不让带病镜像出闸。
@@ -189,6 +197,22 @@ RUN set -eu; \
     echo "[build] probes OK: dsh $DSH_PKG"
 
 COPY --from=build /repo /repo
+# 隔离①（开发 84 §2.1.C）：把 landlock 启动器固定复制到镜像内 root:root 0755，
+# 避免非降级模式下 /repo 收紧为 0700 后非 root 账号无法读取 node_modules 内副本。
+# m-10：源路径必须匹配 linux 平台包（*node-addon-system-linux-*/bin/landlock-run），
+# 安装后对副本 --probe 校验（构建宿主内核不支持 Landlock 时仅告警，运行时 entrypoint
+# 会再次 --probe 并由启动自检决定降级；126/127 说明二进制不可执行，构建直接失败）。
+# n-2：setpriv/useradd/userdel 校验已在 build 镜像早期（上方）完成，此处不再重复。
+RUN set -eu; \
+    SRC="$(find /repo/node_modules/.pnpm -path '*node-addon-system-linux-*/bin/landlock-run' -type f | head -1)"; \
+    test -n "$SRC" || { echo "[build] FATAL landlock-run 源文件缺失（*node-addon-system-linux-*/bin/landlock-run）"; exit 1; }; \
+    install -d -m 0755 -o root -g root /usr/local/libexec/eterna; \
+    install -m 0755 -o root -g root "$SRC" /usr/local/libexec/eterna/landlock-run; \
+    test -x /usr/local/libexec/eterna/landlock-run; \
+    set +e; /usr/local/libexec/eterna/landlock-run --probe >/dev/null 2>&1; _probe_rc=$?; set -e; \
+    if [ "$_probe_rc" -eq 126 ] || [ "$_probe_rc" -eq 127 ]; then echo "[build] FATAL landlock-run 副本不可执行（exec rc=$_probe_rc）"; exit 1; fi; \
+    if [ "$_probe_rc" -ne 0 ]; then echo "[build] WARNING landlock-run 副本 --probe exit=$_probe_rc（构建宿主内核可能不支持 Landlock；运行时自检将决定降级）"; fi; \
+    echo "[build] isolation launcher installed: /usr/local/libexec/eterna/landlock-run ($SRC, probe_rc=$_probe_rc)"
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /data
 

@@ -13,8 +13,8 @@ import { dirname, resolve, sep } from 'node:path'
 import { EMPTY_BUSINESS_FILE, serializeBusinessMetrics, validateBusinessMetric, type BusinessMetric, type BusinessMetricsFile } from './business-metrics.ts'
 import { parseBusinessMetrics } from './business-yaml.ts'
 
-/** 账号规则(与 access 账号口令规则同源:[A-Za-z0-9_.-]{2,32}). */
-const ACCOUNT_PATTERN = /^[A-Za-z0-9_.-]{2,32}$/
+/** 账号规则(与 access 账号口令规则同源:首字符字母/数字，[A-Za-z0-9][A-Za-z0-9_.-]{1,31}). */
+const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 
 /** 保存结果(冲突/校验失败都是业务失败,不抛). */
 export type BusinessSaveReply =

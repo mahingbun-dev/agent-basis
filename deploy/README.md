@@ -42,7 +42,7 @@ Happy Eyeballs 双栈竞速撞 v4 死路 = 间歇性「网络错误」。**修�
 
 ```bash
 cp deploy/env.production.example .env   # 填模型密钥 + 管理员密码 + ETERNA_DATA_ROOT(宿主绝对路径)
-bash deploy/init-data-dirs.sh           # 建宿主数据根 0700 + 实例子目录(幂等)
+bash deploy/init-data-dirs.sh           # 建宿主数据根 0700；实例根与 workspaces 0711；其余管理面子目录 0700（幂等）
 bash deploy/release-notes-check.sh      # 发布说明在位 + 镜像 tag 必须等于 VERSION（55 号）
 docker compose build && docker compose up -d
 bash deploy/verify.sh                   # 部署验证清单（§6）
@@ -210,6 +210,76 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 把旧 patch 的 `mcp-manager.config.servers` 合并进新渲染（H9），失败只告警不阻塞启动，留痕在
 `profiles/<name>/.upgrade-*-backup.json`（0600）。
 
+### 7.1 隔离基线、降级模式与升级前置（隔离 Phase 0）
+
+容器启动时 entrypoint 在 `flock $DSH_HOME/.profile-render.lock` 内依次执行：
+`prepare_runtime`（目录准备 → landlock launcher 校验 → 自检前 `migrate-isolation.mjs --prepare` 最小账号目录修复 → 启动自检 → 自检通过后全量迁移 → 收紧管理面权限）→
+profile 渲染（`ETERNA_DEGRADED_MODE=1` 等前置判定命中时整段跳过并进入降级）。**升级到含隔离修复的镜像前**：
+
+```bash
+# 1) 确认数据根与实例根权限满足 B-1（/data 与 /data/workspaces 需 0711 仅穿越）
+#    宿主侧路径：${ETERNA_DATA_ROOT}/<实例> 与其下 workspaces
+#    新版 entrypoint 会在自检前自动 mkdir + chmod 711；旧版 init-data-dirs.sh 曾把它们设 0700，
+#    entrypoint 会先纠正为 0711，不会因此直接降级；仍请用新版脚本（幂等，会把实例根/workspaces
+#    纠正为 0711，其余管理面子目录 0700）：
+bash deploy/init-data-dirs.sh super
+# 2) M-3 账号名前置检查：扫描旧规则（^[A-Za-z0-9_.-]{2,32}$）合法但新规则
+#    （^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$，首字符必须为字母/数字）非法的存量账号，
+#    包括 _ops / -svc / .bot / .. 等；脚本统一输出账号列表、改名 SQL、工作区目录重命名
+#    与 OS 用户 eterna-u<id> 迁移说明（exit 1 表示需要先处理，处理前后可重复运行）
+node deploy/check-accounts.mjs "${ETERNA_DATA_ROOT:-$HOME/eterna-data}/super"
+#    改名步骤：1) 更新 users 表（例如 UPDATE users SET account='ops' WHERE id=<id>）；
+#    2) mv "<实例目录>/workspaces/<旧名>" "<实例目录>/workspaces/<新名>"（目录不存在可跳过）；
+#    3) OS 用户名 eterna-u<id> 不随账号名变化，若需同步 /etc/passwd 注释/主目录按输出指引处理，
+#       并 chown -R eterna-u<id>:eterna-u<id> 新目录；4) 重跑 check-accounts 与迁移。
+#    未改名账号在启动迁移时会被单账号隔离（不进已迁移名单、不建 OS 用户/不 chown，
+#    拒登录/终端/子进程），不会触发 exit 1 或全局降级；正常账号不受影响
+# 3) 冷备后重启；查看启动日志是否出现 isolation runtime 非降级/降级摘要与 selfcheck 结果
+bash deploy/pre-restart-check.sh && bash deploy/backup-data.sh
+docker compose up -d && docker logs --tail 100 eterna-agent
+```
+
+**启动迁移为两阶段（m-6）**：自检前仅执行 `scripts/migrate-isolation.mjs --prepare` 最小账号目录修复（校验/重建账号根与 `.tmp`、补 OS 身份并写回 `os_uid`/`os_user`、账号根/`.tmp` 顶层属主 0700；不遍历子树、不做 P0-1 归一、不写完成标记、不清历史隔离记录）；**自检通过后**才执行全量迁移（全树 chown + P0-1 归一 + 写完成标记 + 清历史隔离记录）。完成标记 `access/isolation-migrate-state.json` 仅在非 `--dry-run`/非 `--prepare`、全量迁移成功、OS 身份确定、`ETERNA_MIGRATE_WORKSPACE_PERMS` 未关闭且账号未隔离时写入；`--force` 成功同样受此条件约束。**失败口径**：单账号异常写入隔离名单 `access/isolation-quarantine.json`（exit 0，不触发全局降级）；**写完成标记失败为非致命 WARNING**（stderr/JSON `warnings`，exit 0，已提交的权限/属主/`os_uid` 修改保留，下次启动全量重跑）；全局致命错误（DB/表/事务/隔离名单写失败等）才 exit 1（entrypoint 重试 1 次后仍失败按 fail-closed 降级）；参数错误 exit 2。完成标记已存在但账号根/`.tmp` 权限/属主漂移或 OS 身份不匹配 → fail-closed 单账号隔离、不自动修复；人工修复属主/权限（或恢复 OS 身份）后重启（entrypoint 先跑 `--prepare`）会确认健康并清除该隔离记录。
+
+**自检（`scripts/isolation-selfcheck.mjs --json`）**：五项检查——降权探针（`setpriv` + landlock
+读写账号工作区随机探针）、账号根可写且属主=账号 uid、Landlock 只读路径（默认 `/dev/shm`）写入被拒
+且必须有 EACCES/EPERM 证据、降权真实性（`id -u` 为账号 uid 且 root 0700 目录不可读）、跨账号读/写
+被拒；任一项失败或 stderr 证据不足 → 降级。自检 stderr 落 `$DSH_HOME/access/isolation-selfcheck.log`，
+JSON `warnings` 会逐条打印；`/data` 或 `/data/workspaces` 不可穿越时 entrypoint 已先纠正为 0711，若运行时仍缺 x 权限会在 detail 中给出「父目录不可穿越」。
+
+**完全访问档（P0-3）**：`ETERNA_ALLOW_FULL_ACCESS` 默认 `0`（未设/任何非 `1` 值均关闭），
+仅当「目标存储满足隔离基线 + 隔离① 在目标存储验收通过 + 启动自检通过」三者同时满足后才由部署方
+显式设为 `1`；降级模式或自检失败时即使设为 `1` 也强制归零（模板剔除 `danger-full-access` 预设块、
+`sandboxPolicy.resolve` 钳回 `workspace-write`、完全访问目标返回 409）。
+
+**环境变量**：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `ETERNA_ALLOW_FULL_ACCESS` | `0` | 仅 `'1'` 启用完全访问预设；降级/自检失败强制 `0` |
+| `ETERNA_DEGRADED_MODE` | 空 | 显式 `1` 强制降级模式（entrypoint 也会在自检/迁移失败时自动置 `1`） |
+| `ETERNA_SKIP_ISOLATION_SELFCHECK` | 空 | **仅限独立测试实例调试；生产禁止设置**；`1` 视为降级并告警 |
+| `ETERNA_LANDLOCK_LAUNCHER` | 空 | 覆盖默认 launcher `/usr/local/libexec/eterna/landlock-run`；显式指定缺失直接失败；默认副本缺失时回退上游 `launcherPath()` 并告警 |
+| `ETERNA_TENANT_ROOT` | `$DSH_HOME/workspaces` | 租户工作区根 |
+| `ETERNA_SKIP_ISOLATION_MIGRATE` | 空 | `1` 跳过启动迁移（`--prepare` 与全量两阶段都跳过；调试/回滚） |
+| `ETERNA_MIGRATE_WORKSPACE_PERMS` | `1` | `0` 时迁移跳过 0644/0755 归一（仍做 OS 用户/属主/账号根与 `.tmp` 0700）且不写新完成标记（下次启动仍全量重跑）；降级模式忽略 |
+
+**降级模式行为**（环境级自检/迁移失败、缺 `setpriv`/`useradd`、显式 `ETERNA_DEGRADED_MODE=1` 或
+`ETERNA_SKIP_ISOLATION_SELFCHECK=1`）：保留启动早期已完成的目录权限收紧（`DSH_HOME`/`TENANT_ROOT`
+0711、`access` 0700）、自检前 `--prepare` 已提交的账号根/`.tmp` 顶层最小修复与 OS 身份/账号属主，
+以及全量迁移失败前已提交的部分修改（显式降级不执行 `--prepare`）；降级分支不再做进一步
+`useradd`/chmod/chown、不收紧 `/repo` `/app` 与管理面目录、不执行全量迁移/P0-1 归一、不写完成标记、不安装子进程降权；强制
+`ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计 `access.isolation.selfcheck`。**单账号异常不降级**：
+账号根异常/`.tmp` 非目录可安全修复则修复，否则（或迁移/自检发现不健康账号）写入
+`$DSH_HOME/access/isolation-quarantine.json` 并拒绝该账号登录/会话/终端/子进程，其他账号继续非降级
+运行。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），且读文件工具路径钳制为
+Phase T 待做项、降级下未生效；仅允许发布降级模式允许项。`docker/profile/check-lockdown-config.mjs`
+由 #261 提供并由其 entrypoint 调用，本分支不含该文件；账号名校验本分支由
+`packages/access/src/account-name.ts`（`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`，首字符必须为字母/数字）
+与 `deploy/check-accounts.mjs` 前置检查保证；旧规则合法但新规则非法的遗留账号（`_ops`/`-svc`/`.bot`/`..` 等）
+在 `check-accounts`、迁移与自检中均按单账号隔离并统一输出改名步骤（SQL + 目录重命名 + OS 用户
+`eterna-u<id>` 说明），不触发全局降级；登录路径与目录枚举/文件路由同样拒绝非规范账号。
+
 ## 8. 故障排查
 
 | 症状 | 排查 |
@@ -231,7 +301,10 @@ bootstrap token 视为敏感；公网入口建议反代层再加 basic auth 双�
 
 ## 9. 已知边界
 
-- **数据根约束**（48 §3.1/§9）：宿主根 `0700`；`profiles` + `.pnpm-store` + `market` 必须同
+- **数据根约束**（48 §3.1/§9）：宿主根 `0700`；实例根（容器 `/data`）与 `workspaces` 为 `0711`
+  （仅穿越，供账号 uid 进入工作区；旧版 `init-data-dirs.sh` 的 `0700` 会由 entrypoint 在自检前自动纠正为 `0711`，仅当前置纠正失败或运行时父目录仍缺 x 权限时，启动自检才会因父目录不可穿越而降级；勿手动改回 `0700`）；
+  `access`/`.eterna`/`agents`/`sessions`/`storages`/`attachments`/`plugins-promoted` 等管理面子目录
+  `0700`；账号根与 `.tmp` `0700`、子目录 `0755`、文件 `0644`（x 保留 0755）；`profiles` + `.pnpm-store` + `market` 必须同
   文件系统（硬链接）；**禁止网络文件系统**（SQLite WAL/flock 不可靠）；macOS Docker Desktop
   的 bind 是 virtiofs —— 容器内 `chmod/chown` 不落宿主，SQLite 承载能力按 48 §4.5 先做 24h
   浸泡 + `integrity_check` 再上生产（D0 门禁）；
