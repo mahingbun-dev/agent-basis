@@ -164,8 +164,11 @@ describe('模型策略端点(access)', () => {
       expect(denied[0]).toMatchObject({
         account: 'worker1',
         ok: false,
-        detail: { action: 'workspace', reason: expect.stringContaining('账号根不是真实目录') },
+        detail: { action: 'workspace' },
       })
+      const deniedReason = denied[0]?.detail?.reason
+      expect(deniedReason).toBeTypeOf('string')
+      expect(String(deniedReason)).toContain('账号根不是真实目录')
       const logged = errorSpy.mock.calls.map(args => args.map(String).join(' ')).join('\n')
       expect(logged).toContain('[eterna-access] model-policy 拒绝账号工作区')
       expect(logged).toContain('"account":"worker1"')

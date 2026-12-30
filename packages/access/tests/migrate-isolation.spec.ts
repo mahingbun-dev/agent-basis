@@ -96,7 +96,13 @@ interface LookupResult {
 interface MigrateModule {
   runMigration: (
     env: Record<string, string | undefined>,
-    options?: { dryRun?: boolean; force?: boolean; prepare?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
+    options?: {
+      dryRun?: boolean
+      force?: boolean
+      prepare?: boolean
+      account?: string
+      lookup?: (name: string) => LookupResult | undefined
+    },
   ) => Promise<MigrationStats>
   parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; force: boolean; prepare: boolean; account: string | undefined }
 }
@@ -724,7 +730,8 @@ describe('migrate-isolation 脚本', () => {
     expect(alicePrep.quarantined).toBeUndefined()
     // 不自动修复漂移的权限，且完成标记保留（下次启动仍 fail-closed）
     expect(lstatSync(bobRoot).mode & 0o777).toBe(0o755)
-    expect(JSON.parse(readFileSync(statePath, 'utf8')).accounts.bob).toBeDefined()
+    const stateAfterPrepare = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts: Record<string, unknown> }
+    expect(stateAfterPrepare.accounts.bob).toBeDefined()
     const quarantine = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
       accounts: Record<string, { reason: string }>
     }
@@ -738,7 +745,8 @@ describe('migrate-isolation 脚本', () => {
     expect(fullDrift.accounts.find(a => a.account === 'bob')).toMatchObject({ quarantined: true, markerDrift: true })
     expect(fullDrift.accounts.find(a => a.account === 'alice')).toMatchObject({ fastPath: true })
     expect(lstatSync(bobRoot).mode & 0o777).toBe(0o755)
-    expect(JSON.parse(readFileSync(statePath, 'utf8')).accounts.bob).toBeDefined()
+    const stateAfterFull = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts: Record<string, unknown> }
+    expect(stateAfterFull.accounts.bob).toBeDefined()
 
     // 人工修复属主/权限后，--prepare 确认健康并清除隔离（可恢复，不永久锁死）
     chmodSync(bobRoot, 0o700)

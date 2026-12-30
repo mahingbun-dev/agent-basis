@@ -2,9 +2,9 @@
  * 隔离部署静态/执行级回归（B-1 / B-5 / M-1 / M-3 / m-5 / m-7 / m-9 / m-11 / m-13）：
  * - init-data-dirs.sh：真实执行，实例根/workspaces 0711，其余 SUBDIRS 全部 0700，
  *   含备份目录；拒绝真实符号链接数据根与非法实例名；
- * - entrypoint.sh：按函数边界切片断言时序（preflight → launcher → migrate → selfcheck
- *   → 管理面收紧），并执行提取出的真实 prepare_runtime / render_profile 函数验证：
- *   空 $DSH_HOME 首次启动后全部管理面目录 0700、cordis.patch.yml 0600、迁移先于自检、
+ * - entrypoint.sh：按函数边界切片断言时序（preflight → launcher → prepare → selfcheck
+ *   → full → 管理面收紧），并执行提取出的真实 prepare_runtime / render_profile 函数验证：
+ *   空 $DSH_HOME 首次启动后全部管理面目录 0700、cordis.patch.yml 0600、prepare 先于自检且 full 后于自检、
  *   降级横幅准确（m-6/m-13）、单账号隔离不降级与全局失败才降级；
  * - check-accounts.mjs：真实 SQLite 扫描，旧 `.` 开头账号输出改名 SQL 并 exit 1；
  * - Dockerfile：launcher 源限定 linux 平台、安装后 --probe、不重复工具检查。
@@ -268,7 +268,7 @@ test('entrypoint M-1：单一来源 SUBDIRS + 回退完整清单 + 管理面循�
   assert.match(render, /chmod 600 "\$PROFILE_DIR\/cordis\.patch\.yml"/)
 })
 
-test('entrypoint 执行级（B-5/M-1/m-6/m-13）：空 /data 首启迁移先于自检，全部管理面 0700，降级文案准确', () => {
+test('entrypoint 执行级（B-5/M-1/m-6/m-13）：空 /data 首启 prepare→自检→full，全部管理面 0700，降级文案准确', () => {
   const base = mkdtempSync(join(tmpdir(), 'eterna-entry-exec-'))
   const binDir = makeBin({ repoRoot: root })
   try {
