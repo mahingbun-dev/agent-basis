@@ -449,6 +449,15 @@ describe('createEnsureSandbox（接线）', () => {
     const boundary = vi.fn(() => () => {})
     const subprocess = vi.fn(() => () => {})
     const launcher = vi.fn(() => () => {})
+    // 默认提供稳定服务实例（policy 每次调用必须返回同一对象，模拟真实 ctx.reflect.get）。
+    const policyService = { resolve: () => null }
+    const subprocessService = { spawn: () => ({ pid: 1 }) }
+    const sandboxService = { confine: () => ({ argv: ['/x/landlock-run', '--'] }) }
+    const services: Record<string, unknown> = {
+      sandboxPolicy: policyService,
+      subprocess: subprocessService,
+      sandbox: sandboxService,
+    }
     return {
       disposers,
       audit,
@@ -458,13 +467,17 @@ describe('createEnsureSandbox（接线）', () => {
       boundary,
       subprocess,
       launcher,
+      policyService,
+      subprocessService,
+      sandboxService,
+      services,
       deps: {
-        reflect: { get: () => undefined },
+        reflect: { get: (name: string) => services[name] },
         tenantRoot,
         sandboxDeps,
         identityOf: (): { uid: number; gid: number } | undefined => ({ uid: 1001, gid: 1001 }),
         env,
-        policy: () => ({ resolve: () => null }),
+        policy: () => services['sandboxPolicy'],
         addDisposer: (d: () => void) => { disposers.push(d) },
         audit: (event: AccessAuditEvent) => { audit.push(event) },
         logInfo: (m: string) => { infos.push(m) },
@@ -502,12 +515,13 @@ describe('createEnsureSandbox（接线）', () => {
     expect(subArgs.env).toEqual({})
   })
 
-  it('降级：边界仍安装，跳过 launcher，subprocess 安装但不写降级审计', () => {
+  it('降级：边界仍安装，明确跳过 subprocess/launcher 安装且不写降级审计、不登记其 disposer', () => {
     const ctx = base({ ETERNA_DEGRADED_MODE: '1' })
     createEnsureSandbox(ctx.deps)()
     expect(ctx.boundary).toHaveBeenCalledTimes(1)
-    expect(ctx.subprocess).toHaveBeenCalledTimes(1)
+    expect(ctx.subprocess).not.toHaveBeenCalled()
     expect(ctx.launcher).not.toHaveBeenCalled()
+    expect(ctx.disposers).toHaveLength(1)
     expect(ctx.audit.map(e => e.kind)).toEqual(['access.sandbox.install'])
   })
 
@@ -588,15 +602,159 @@ describe('createEnsureSandbox（接线）', () => {
     expect(realCtx.disposers.length).toBeGreaterThanOrEqual(2)
   })
 
-  it('安装器返回 undefined 时不登记 disposer；boundary 缺席不登记', () => {
+  it('安装器返回 undefined 时写 ok:false service-unavailable 审计且不登记 disposer', () => {
     const ctx = base({})
     ctx.boundary.mockReturnValue(undefined as never)
     ctx.subprocess.mockReturnValue(undefined as never)
     ctx.launcher.mockReturnValue(undefined as never)
     createEnsureSandbox(ctx.deps)()
     expect(ctx.disposers).toHaveLength(0)
-    expect(ctx.audit[0]?.detail).toEqual({ boundaryWrap: false })
-    expect(ctx.audit[1]?.detail).toEqual({ installed: false })
-    expect(ctx.audit[2]?.detail).toEqual({ wrapped: false })
+    expect(ctx.audit).toHaveLength(3)
+    expect(ctx.audit[0]).toMatchObject({
+      kind: 'access.sandbox.install',
+      ok: false,
+      detail: { action: 'install', boundaryWrap: false, reason: 'service-unavailable', service: 'sandboxPolicy' },
+    })
+    expect(ctx.audit[1]).toMatchObject({
+      kind: 'access.isolation.subprocessDrop',
+      ok: false,
+      detail: { action: 'install', installed: false, reason: 'service-unavailable', service: 'subprocess' },
+    })
+    expect(ctx.audit[2]).toMatchObject({
+      kind: 'access.isolation.landlockLauncher',
+      ok: false,
+      detail: { action: 'install', wrapped: false, reason: 'service-unavailable', service: 'sandbox' },
+    })
+  })
+
+  it('M-1：服务晚到——apply 时缺席写 ok:false 审计去重，服务 provide 后重试安装成功', () => {
+    const ctx = base({})
+    delete ctx.services['subprocess']
+    delete ctx.services['sandbox']
+    const ensure = createEnsureSandbox(ctx.deps)
+    ensure()
+    ensure()
+    expect(ctx.boundary).toHaveBeenCalledTimes(1)
+    expect(ctx.subprocess).not.toHaveBeenCalled()
+    expect(ctx.launcher).not.toHaveBeenCalled()
+    expect(ctx.deps.reflect?.get('subprocess')).toBeUndefined()
+    const missing = ctx.audit.filter(e => e.ok === false)
+    expect(missing).toHaveLength(2)
+    expect(missing[0]).toMatchObject({
+      kind: 'access.isolation.subprocessDrop',
+      ok: false,
+      detail: { action: 'install', installed: false, reason: 'service-missing', service: 'subprocess' },
+    })
+    expect(missing[1]).toMatchObject({
+      kind: 'access.isolation.landlockLauncher',
+      ok: false,
+      detail: { action: 'install', wrapped: false, reason: 'service-missing', service: 'sandbox' },
+    })
+    // 晚到服务就绪后重试：各自安装一次，不再重复 boundary。
+    ctx.services['subprocess'] = ctx.subprocessService
+    ctx.services['sandbox'] = ctx.sandboxService
+    ensure()
+    ensure()
+    expect(ctx.boundary).toHaveBeenCalledTimes(1)
+    expect(ctx.subprocess).toHaveBeenCalledTimes(1)
+    expect(ctx.launcher).toHaveBeenCalledTimes(1)
+    expect(ctx.disposers).toHaveLength(3)
+    const success = ctx.audit.filter(e => e.ok !== false)
+    expect(success.map(e => [e.kind, e.detail])).toEqual([
+      ['access.sandbox.install', { boundaryWrap: true }],
+      ['access.isolation.subprocessDrop', { installed: true }],
+      ['access.isolation.landlockLauncher', { wrapped: true }],
+    ])
+  })
+
+  it('M-1/M-4：服务实例替换时释放旧包装并重新安装；失败后可重试；同实例幂等', () => {
+    const ctx = base({})
+    const firstBoundaryDispose = vi.fn()
+    const firstSubprocessDispose = vi.fn()
+    const firstLauncherDispose = vi.fn()
+    ctx.boundary.mockReturnValueOnce(firstBoundaryDispose)
+    ctx.subprocess.mockReturnValueOnce(firstSubprocessDispose)
+    ctx.launcher.mockReturnValueOnce(firstLauncherDispose)
+    const ensure = createEnsureSandbox(ctx.deps)
+    ensure()
+    expect(ctx.disposers).toHaveLength(3)
+    // 同实例重复调用不重装。
+    ensure()
+    expect(ctx.boundary).toHaveBeenCalledTimes(1)
+    expect(ctx.subprocess).toHaveBeenCalledTimes(1)
+    expect(ctx.launcher).toHaveBeenCalledTimes(1)
+    expect(ctx.audit.map(e => [e.kind, e.detail])).toEqual([
+      ['access.sandbox.install', { boundaryWrap: true }],
+      ['access.isolation.subprocessDrop', { installed: true }],
+      ['access.isolation.landlockLauncher', { wrapped: true }],
+    ])
+
+    // 三个服务均替换（热重载 / 重新 provide）：旧包装释放，新实例重新安装。
+    const boundaryDispose = vi.fn()
+    const subprocessDispose = vi.fn()
+    const launcherDispose = vi.fn()
+    ctx.boundary.mockReturnValueOnce(boundaryDispose)
+    ctx.subprocess.mockReturnValueOnce(subprocessDispose)
+    ctx.launcher.mockReturnValueOnce(launcherDispose)
+    ctx.services['sandboxPolicy'] = { resolve: () => null }
+    ctx.services['subprocess'] = { spawn: () => ({ pid: 2 }) }
+    ctx.services['sandbox'] = { confine: () => ({ argv: ['/x/landlock-run', '--'] }) }
+    ensure()
+    expect(ctx.boundary).toHaveBeenCalledTimes(2)
+    expect(ctx.subprocess).toHaveBeenCalledTimes(2)
+    expect(ctx.launcher).toHaveBeenCalledTimes(2)
+    expect(firstBoundaryDispose).toHaveBeenCalledTimes(1)
+    expect(firstSubprocessDispose).toHaveBeenCalledTimes(1)
+    expect(firstLauncherDispose).toHaveBeenCalledTimes(1)
+    // 插件级 disposer 仍只登记 3 个（每个组件一次），不会随重装膨胀。
+    expect(ctx.disposers).toHaveLength(3)
+    expect(boundaryDispose).not.toHaveBeenCalled()
+
+    // 实例未变但上次安装抛错：可重试。
+    ctx.services['subprocess'] = { spawn: () => ({ pid: 3 }) }
+    ctx.subprocess.mockImplementationOnce(() => { throw new Error('retry boom') })
+    ensure()
+    expect(ctx.audit.some(e => e.ok === false && e.detail?.['error'] === 'retry boom')).toBe(true)
+    expect(subprocessDispose).toHaveBeenCalledTimes(1)
+    ensure()
+    expect(ctx.subprocess).toHaveBeenCalledTimes(4)
+    expect(ctx.audit.filter(e => e.kind === 'access.isolation.subprocessDrop' && e.ok !== false)).toHaveLength(3)
+
+    // 卸载：释放当前包装（第二次安装返回的 disposer）。
+    for (const dispose of ctx.disposers) dispose()
+    expect(boundaryDispose).toHaveBeenCalledTimes(1)
+    expect(launcherDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('M-1/M-4：traceable 代理每次读取是新 Proxy，但底层实例未变时不重复重装', () => {
+    const ctx = base({})
+    const wrapTraceable = (target: object): object => new Proxy(target, {
+      get: (t, prop, receiver) => {
+        if (prop === Symbol.for('cordis.original')) return t
+        return Reflect.get(t, prop, receiver) as unknown
+      },
+    })
+    const stable: Record<string, object | undefined> = {
+      sandboxPolicy: ctx.policyService,
+      subprocess: ctx.subprocessService,
+      sandbox: ctx.sandboxService,
+    }
+    const deps = {
+      ...ctx.deps,
+      reflect: {
+        get: (name: string): unknown => {
+          const item = stable[name]
+          return item === undefined ? undefined : wrapTraceable(item)
+        },
+      },
+      policy: () => wrapTraceable(ctx.policyService),
+    }
+    const ensure = createEnsureSandbox(deps)
+    ensure()
+    ensure()
+    expect(ctx.boundary).toHaveBeenCalledTimes(1)
+    expect(ctx.subprocess).toHaveBeenCalledTimes(1)
+    expect(ctx.launcher).toHaveBeenCalledTimes(1)
+    expect(ctx.disposers).toHaveLength(3)
   })
 })
