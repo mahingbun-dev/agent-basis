@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { hashPassword } from '../src/password.ts'
+import { hashPassword, PasswordPolicyError } from '../src/password.ts'
 import {
   accountCandidates, LastAdminError, OldPasswordMismatchError, SelfDeleteError,
   UserNotFoundError, UserStore,
@@ -41,7 +41,7 @@ describe('UserStore 用户存储', () => {
     expect(store.verifyLogin('nobody', 'password8')).toBeNull()
   })
 
-  it('verifyLogin:旧正则存量非法账号(.. / _ops / . 等)即使密码正确也拒绝', () => {
+  it('verifyLogin:旧正则存量非法账号(.. / _ops / . 等)即使密码正确也拒绝(m-D 抛改名提示)', () => {
     const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
     const db = new DatabaseSync(join(dir, 'users.db'))
     try {
@@ -50,9 +50,9 @@ describe('UserStore 用户存储', () => {
       db.close()
     }
     expect(store.getUserById(legacy.id)?.account).toBe('..')
-    expect(store.verifyLogin('..', 'password8')).toBeNull()
-    expect(store.verifyLogin('_ops', 'password8')).toBeNull()
-    expect(store.verifyLogin('.', 'password8')).toBeNull()
+    for (const account of ['..', '_ops', '.']) {
+      expect(() => store.verifyLogin(account, 'password8')).toThrow(PasswordPolicyError)
+    }
   })
 
   it('D11:基名可用直用;重名后缀从 01 递增', () => {

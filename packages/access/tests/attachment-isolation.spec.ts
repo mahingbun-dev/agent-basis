@@ -8,7 +8,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
@@ -44,6 +44,7 @@ import {
   installAttachmentServiceWraps,
   installPromptSessionScope,
   installSessionScopes,
+  runWithInternalHostCall,
   resolveAttachmentIsolationConfig,
   runWithPromptSession,
   type AttachmentIsolationConfig,
@@ -514,6 +515,7 @@ describe('81/82 附件库租户隔离', () => {
 
   it('U16:extractTerminalPaths 绝对/~/ $HOME ${HOME} $DSH_HOME/相对/引号/多命令', () => {
     const imagePath = writeObject(ctx, SHA_A, 'image')
+    const realImagePath = realpathSync(imagePath)
     const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
     const cwd = ctx.bobRoot
     const shaPath = `objects/${SHA_A.slice(0, 2)}/${SHA_A}`
@@ -533,7 +535,7 @@ describe('81/82 附件库租户隔离', () => {
     ]
     for (const command of forms) {
       const hits = extractTerminalPaths(command, cwd, env)
-      expect(hits, command).toEqual([{ path: imagePath, arg: 'command' }])
+      expect(hits, command).toEqual([{ path: realImagePath, arg: 'command' }])
     }
     // 同一条命令中重复引用同一对象去重
     const multi = extractTerminalPaths(`${forms[0]} | cat ${rel}`, cwd, env)
@@ -569,38 +571,41 @@ describe('81/82 附件库租户隔离', () => {
 
   it('m-6:转义引号/注释/换行/raw 预扫均能检出库内路径,不误报库外文本', () => {
     const imagePath = writeObject(ctx, SHA_A, 'image')
+    const realImagePath = realpathSync(imagePath)
     const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
     // 转义引号:双引号内 \" 不再提前结束 token
     const escaped = `python3 -c \\"print(open(\\"${imagePath}\\").read())\\"`
-    expect(extractTerminalPaths(escaped, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
+    expect(extractTerminalPaths(escaped, ctx.bobRoot, env)).toEqual([{ path: realImagePath, arg: 'command' }])
     // 单引号内反斜杠不是转义(引号正常闭合,后续 token 单独解析)
-    expect(extractTerminalPaths(`echo '\\\\' ; cat ${imagePath}`, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
+    expect(extractTerminalPaths(`echo '\\\\' ; cat ${imagePath}`, ctx.bobRoot, env)).toEqual([{ path: realImagePath, arg: 'command' }])
     // 行首 # 注释被跳过,不吞掉后续行
     const comment = `# don't run\ncat ${imagePath}\necho ok`
-    expect(extractTerminalPaths(comment, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
+    expect(extractTerminalPaths(comment, ctx.bobRoot, env)).toEqual([{ path: realImagePath, arg: 'command' }])
     // 未闭合引号在换行处重置,后续行仍可解析
     const reset = `echo "unclosed\ncat ${imagePath}`
-    expect(extractTerminalPaths(reset, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
+    expect(extractTerminalPaths(reset, ctx.bobRoot, env)).toEqual([{ path: realImagePath, arg: 'command' }])
     // 续行 \$ + 换行
-    expect(extractTerminalPaths(`cat ${imagePath.slice(0, 20)}\\\n${imagePath.slice(20)}`, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
+    expect(extractTerminalPaths(`cat ${imagePath.slice(0, 20)}\\\n${imagePath.slice(20)}`, ctx.bobRoot, env)).toEqual([{ path: realImagePath, arg: 'command' }])
     // 库外 python -c 不误报
     expect(extractTerminalPaths('python3 -c "print(open(\'/etc/passwd\').read())"', ctx.bobRoot, env)).toEqual([])
   })
 
   it('m-8:rootsOverride 优先于 env 推导', () => {
     const imagePath = writeObject(ctx, SHA_A, 'image')
+    const realImagePath = realpathSync(imagePath)
     expect(extractTerminalPaths(`cat ${imagePath}`, ctx.bobRoot, { DSH_HOME: '/nonexistent-dsh' }, ctx.roots))
-      .toEqual([{ path: imagePath, arg: 'command' }])
+      .toEqual([{ path: realImagePath, arg: 'command' }])
     // env 推导出的库根与 override 不同,不命中 override 之外路径
     expect(extractTerminalPaths(`cat ${join(ctx.dshHome, 'other', SHA_A)}`, ctx.bobRoot, {}, ctx.roots)).toEqual([])
   })
 
   it('U18:已知不拦截形态(变量拼接/base64/命令替换/proc fd)不误报;python -c 字面量库路径现由 raw 预扫检出', () => {
     const imagePath = writeObject(ctx, SHA_A, 'image')
+    const realImagePath = realpathSync(imagePath)
     const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
     // m-6:python -c 字符串中的库路径字面量按 raw 前缀预扫检出(m-2 由守卫拒绝)
     expect(extractTerminalPaths(`python3 -c "print(open('${imagePath}').read())"`, ctx.bobRoot, env))
-      .toEqual([{ path: imagePath, arg: 'command' }])
+      .toEqual([{ path: realImagePath, arg: 'command' }])
     const commands = [
       `p=/data/att; cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`,
       `cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`,
@@ -610,7 +615,7 @@ describe('81/82 附件库租户隔离', () => {
     ]
     for (const command of commands) {
       const hits = extractTerminalPaths(command, ctx.bobRoot, env)
-      expect(hits.some(hit => hit.path === imagePath), command).toBe(false)
+      expect(hits.some(hit => hit.path === realImagePath || hit.path === imagePath), command).toBe(false)
     }
     // 变量拼接中非变量字面量部分即使被抽出也只是库外/不完整路径,不解析成完整对象路径
     expect(extractTerminalPaths(`cat $p/achments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`, ctx.bobRoot, env)).toEqual([])
@@ -618,12 +623,13 @@ describe('81/82 附件库租户隔离', () => {
 
   it('U53(S1):终端 --opt=/path 拆分与 suspicious(symlink-escape/unresolvable) token 拒绝', async () => {
     const alicePath = writeObject(ctx, SHA_A, 'image')
+    const realAlicePath = realpathSync(alicePath)
     own(ctx, SHA_A, 'alice', 'image')
     const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
-    expect(extractTerminalPaths(`cat --file=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: alicePath, arg: 'command' }])
-    expect(extractTerminalPaths(`curl -o=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: alicePath, arg: 'command' }])
+    expect(extractTerminalPaths(`cat --file=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: realAlicePath, arg: 'command' }])
+    expect(extractTerminalPaths(`curl -o=${alicePath}`, ctx.bobRoot, env)).toEqual([{ path: realAlicePath, arg: 'command' }])
     expect(extractTerminalPaths(`cat --file=${relative(ctx.bobRoot, alicePath)}`, ctx.bobRoot, env))
-      .toEqual([{ path: alicePath, arg: 'command' }])
+      .toEqual([{ path: realAlicePath, arg: 'command' }])
     expect(extractTerminalPaths('cat --file=', ctx.bobRoot, env)).toEqual([])
     expect(extractTerminalPaths('cat --file', ctx.bobRoot, env)).toEqual([])
 
@@ -649,6 +655,99 @@ describe('81/82 附件库租户隔离', () => {
       const loopDenied = await h.call(execOf('bash', { command: `cat ${loopA}` }, 's-bob'))
       expect(loopDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
       expect(h.audits.at(-1)).toMatchObject({ reason: 'unresolvable' })
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('M-1:终端 in-store hitPath/dedupKey 使用物理解析 real——symlink+.. 跨账号拒绝、库内目录拒绝、本人上传同名叶不误放行', async () => {
+    const alicePath = writeObject(ctx, SHA_A, 'image')
+    const realAlicePath = realpathSync(alicePath)
+    own(ctx, SHA_A, 'alice', 'image')
+    // bob 自己的 file 对象,alias 叶名为 alice 的 SHA_A(叶名相同但对象 SHA_B 属于 bob)
+    writeObject(ctx, SHA_B, 'file', SHA_A)
+    own(ctx, SHA_B, 'bob', 'file')
+    const bobFileDir = join(ctx.storeRoot, 'files', SHA_B.slice(0, 2), SHA_B)
+    const bobStoreObjects = join(ctx.storeRoot, 'objects', SHA_A.slice(0, 2))
+    symlinkSync(bobStoreObjects, join(ctx.bobRoot, 's'))
+    symlinkSync(bobFileDir, join(ctx.bobRoot, 'aa'))
+    // 根 symlink + .. 到 alice 库对象(词法拼写落在 bobRoot,物理落在库内)
+    symlinkSync('/', join(ctx.bobRoot, 'rootlink'))
+    const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
+
+    // (a) symlink 指向 objects/aa,再 `..` 回 objects,再进 aa/alice-SHA:词法像 bobRoot/aa/...,
+    // 物理为 alice 对象 → hitPath 必须是 real alice 路径
+    const cross = `cat s/../${SHA_A.slice(0, 2)}/${SHA_A}`
+    expect(extractTerminalPaths(cross, ctx.bobRoot, env)).toEqual([{ path: realAlicePath, arg: 'command' }])
+
+    // (b) 本人上传的 alias 叶名恰为 SHA_A(对象 SHA_B):物理指向 bob 自己 alias → 放行,不被叶名误导
+    const ownLeaf = `cat aa/${SHA_A}`
+    expect(extractTerminalPaths(ownLeaf, ctx.bobRoot, env)).toEqual([{ path: realpathSync(join(bobFileDir, SHA_A)), arg: 'command' }])
+
+    // (c) 反向 symlink+..:rootlink/.. 落到 /,再后接绝对库路径(词法仍在 bobRoot 下)
+    const reverse = `cat rootlink/..${realAlicePath}`
+    expect(extractTerminalPaths(reverse, ctx.bobRoot, env)).toEqual([{ path: realAlicePath, arg: 'command' }])
+
+    // (d) 库内目录(store objects/aa)物理命中 → 抽取为目录 real 路径,守卫按目录拒绝
+    const dirHit = `cat s/../${SHA_A.slice(0, 2)}`
+    expect(extractTerminalPaths(dirHit, ctx.bobRoot, env)).toEqual([{ path: realpathSync(bobStoreObjects), arg: 'command' }])
+
+    const h = guardHarness(ctx)
+    try {
+      const denied = await h.call(execOf('bash', { command: cross }, 's-bob'))
+      expect(denied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({
+        reason: 'other-account', objectId: idOf(SHA_A), ownerAccounts: ['alice'], path: realAlicePath,
+      })
+
+      const reverseDenied = await h.call(execOf('bash', { command: reverse }, 's-bob'))
+      expect(reverseDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({
+        reason: 'other-account', objectId: idOf(SHA_A), ownerAccounts: ['alice'], path: realAlicePath,
+      })
+
+      // 本人对象(alias 叶名与 alice SHA 相同)放行,不因叶名相同被误拒
+      const allowed = await h.call(execOf('bash', { command: ownLeaf }, 's-bob'))
+      expect(allowed).toEqual({ result: { kind: 'allow' }, nextCalled: true })
+
+      // 库内目录拒绝
+      const dirDenied = await h.call(execOf('bash', { command: dirHit }, 's-bob'))
+      expect(dirDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({ reason: 'unresolvable', path: realpathSync(bobStoreObjects) })
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('M-2:终端 HOME=/export HOME=/DSH_HOME= 赋值维护 env 视图,~ 与 $HOME 在两套视图下命中即拒', async () => {
+    const alicePath = writeObject(ctx, SHA_A, 'image')
+    const realAlicePath = realpathSync(alicePath)
+    own(ctx, SHA_A, 'alice', 'image')
+    const env = { DSH_HOME: ctx.dshHome, HOME: ctx.dir }
+    const relStore = `attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`
+    const commands = [
+      `HOME=${ctx.dshHome}; cat ~/${relStore}`,
+      `HOME=${ctx.dshHome}; cat $HOME/${relStore}`,
+      `export HOME=${ctx.dshHome}; cat ~/${relStore}`,
+      `DSH_HOME=${ctx.dshHome}; cat $DSH_HOME/${relStore}`,
+      `HOME=${ctx.dshHome}; cd ~; cat ${relStore}`,
+    ]
+    for (const command of commands) {
+      const hits = extractTerminalPaths(command, ctx.bobRoot, env)
+      expect(hits, command).toContainEqual({ path: realAlicePath, arg: 'command' })
+    }
+    // 静态 env(HOME=ctx.dir)下不含库内命中:确认命中的是赋值后的视图
+    expect(extractTerminalPaths(`cat ~/${relStore}`, ctx.bobRoot, env)).toEqual([])
+
+    const h = guardHarness(ctx)
+    try {
+      for (const command of commands) {
+        const denied = await h.call(execOf('bash', { command }, 's-bob'))
+        expect(denied, command).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+        expect(h.audits.at(-1), command).toMatchObject({
+          reason: 'other-account', objectId: idOf(SHA_A), ownerAccounts: ['alice'],
+        })
+      }
     } finally {
       h.dispose()
     }
@@ -962,6 +1061,140 @@ describe('81/82 附件库租户隔离', () => {
     expect(listeners).toHaveLength(1)
     dispose()
     expect(unsubs[0]).toHaveBeenCalledTimes(1)
+  })
+
+  it('M-5:栈式 restore 支持乱序 dispose——移除底层包装后上层仍生效且随后可完整还原', () => {
+    own(ctx, SHA_A, 'alice', 'image')
+    own(ctx, SHA_C, 'bob', 'image')
+    const baseCalls: string[] = []
+    const service = {
+      fileHostPath: (refRaw: unknown): string => {
+        const ref = refRaw as { attachmentId?: string }
+        baseCalls.push(ref.attachmentId ?? '')
+        return `/handles/${ref.attachmentId ?? ''}`
+      },
+    }
+    const original = service.fileHostPath
+    const passDeps = makeDeps(ctx, {
+      currentSessionId: () => 's-bob',
+      config: cfg({ hideForeignHandlePaths: false }),
+      attachments: service,
+    })
+    const hideDeps = makeDeps(ctx, {
+      currentSessionId: () => 's-bob',
+      config: cfg({ hideForeignHandlePaths: true }),
+      attachments: service,
+    })
+    const wrapsA = installAttachmentServiceWraps(passDeps, () => {})
+    const afterA = service.fileHostPath
+    const wrapsB = installAttachmentServiceWraps(hideDeps, () => {})
+    expect(service.fileHostPath).not.toBe(afterA)
+    try {
+      // 顶层 B 隐藏 alice 句柄;bob 自己的对象穿透到下层 A 再到 base(B 先调原方法再判定隐藏)
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_A) })).toBeUndefined()
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_C) })).toBe(`/handles/${idOf(SHA_C)}`)
+      expect(baseCalls).toEqual([idOf(SHA_A), idOf(SHA_C)])
+
+      // 乱序 dispose 底层 A:顶层 B 仍为当前方法且继续隐藏/放行
+      const topB = service.fileHostPath
+      wrapsA.dispose()
+      expect(service.fileHostPath).toBe(topB)
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_A) })).toBeUndefined()
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_C) })).toBe(`/handles/${idOf(SHA_C)}`)
+      expect(baseCalls).toEqual([idOf(SHA_A), idOf(SHA_C), idOf(SHA_A), idOf(SHA_C)])
+
+      // B 再 dispose 后恢复到原始实现(而非 stale A)
+      wrapsB.dispose()
+      expect(service.fileHostPath).toBe(original)
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_A) })).toBe(`/handles/${idOf(SHA_A)}`)
+      expect(baseCalls).toEqual([idOf(SHA_A), idOf(SHA_C), idOf(SHA_A), idOf(SHA_C), idOf(SHA_A)])
+      // 重复 dispose 幂等
+      wrapsA.dispose()
+      wrapsB.dispose()
+      expect(service.fileHostPath).toBe(original)
+    } finally {
+      wrapsA.dispose()
+      wrapsB.dispose()
+    }
+  })
+
+  it('m-G:wrapHostPath 先校验账号根再走管理员分支——账号根异常时管理员也拒绝并审计', () => {
+    own(ctx, SHA_A, 'alice', 'image')
+    let originalCalls = 0
+    const service = {
+      fileHostPath(refRaw: unknown): string {
+        originalCalls += 1
+        return `/handles/${(refRaw as { attachmentId?: string }).attachmentId ?? ''}`
+      },
+    }
+    const audits: AuditRecord[] = []
+    const deps = makeDeps(ctx, {
+      currentSessionId: () => 's-admin',
+      attachments: service,
+      // 模拟 admin 账号根校验失败(validatedUserRoot 抛错 → accountRootFor 返回 undefined)
+      accountRootOf: (account) => {
+        if (account === 'admin') throw new Error('account root invalid')
+        return join(ctx.tenantRoot, account)
+      },
+    })
+    const wraps = installAttachmentServiceWraps(deps, (record) => { audits.push(record) })
+    try {
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_A) })).toBeUndefined()
+      expect(originalCalls).toBe(0)
+      expect(audits.at(-1)).toMatchObject({
+        account: 'admin',
+        ok: false,
+        decision: 'deny',
+        surface: 'handle',
+        tool: 'fileHostPath',
+        objectId: idOf(SHA_A),
+        sessionId: 's-admin',
+        reason: 'outside-account-root',
+      })
+    } finally {
+      wraps.dispose()
+    }
+  })
+
+  it('m-H:wrapHostPath 归属查询 DB 异常时记日志+lookup-failed 审计并 fail-closed 隐藏句柄', () => {
+    own(ctx, SHA_A, 'bob', 'image')
+    let originalCalls = 0
+    const service = {
+      fileHostPath(refRaw: unknown): string {
+        originalCalls += 1
+        return `/handles/${(refRaw as { attachmentId?: string }).attachmentId ?? ''}`
+      },
+    }
+    const audits: AuditRecord[] = []
+    const warn = vi.fn()
+    const spy = vi.spyOn(ctx.store, 'accountOwnsAttachment').mockImplementation(() => {
+      throw new Error('db busy')
+    })
+    const deps = makeDeps(ctx, {
+      currentSessionId: () => 's-bob',
+      attachments: service,
+      logger: { warn, error: () => {} },
+    })
+    const wraps = installAttachmentServiceWraps(deps, (record) => { audits.push(record) })
+    try {
+      expect(service.fileHostPath({ attachmentId: idOf(SHA_A) })).toBeUndefined()
+      expect(originalCalls).toBe(1)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('归属查询失败'))
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('fileHostPath'))
+      expect(audits.at(-1)).toMatchObject({
+        account: 'bob',
+        ok: false,
+        decision: 'deny',
+        surface: 'handle',
+        tool: 'fileHostPath',
+        objectId: idOf(SHA_A),
+        sessionId: 's-bob',
+        reason: 'lookup-failed',
+      })
+    } finally {
+      wraps.dispose()
+      spy.mockRestore()
+    }
   })
 
   it('U28(B1):真实 Cordis Service 代理下 dispose 恢复、先装后卸再重装、#257 样式叠加逆序 dispose、prompt 包装还原', async () => {
@@ -1687,10 +1920,10 @@ describe('81/82 附件库租户隔离', () => {
   })
   // ─────────────────────────── 第二轮复核回归 B-1/B-2/M-1/M-2/m-2..m-8 ───────────────────────────
 
-  it('B-1:宿主 workspaceFiles/officeKit/desktopFiles 服务包装对 eterna-user 强制租户边界,owner/无 principal 放行', async () => {
+  it('B-1:宿主 workspaceFiles/officeKit/desktopFiles 服务包装对 eterna-user 强制租户边界,缺身份 fail-closed、内部白名单显式放行', async () => {
     const aliceImage = writeObject(ctx, SHA_A, 'image')
     own(ctx, SHA_A, 'alice', 'image')
-    const bobWs = join(ctx.tenantRoot, 'bob-ws')
+    const bobWs = join(ctx.bobRoot, 'ws')
     mkdirSync(bobWs, { recursive: true })
     const bobWsFile = join(bobWs, 'ok.txt')
     writeFileSync(bobWsFile, 'ok')
@@ -1746,7 +1979,7 @@ describe('81/82 附件库租户隔离', () => {
         surface: 'host', tool: 'workspaceFiles.stat', reason: 'attachment-store',
       })
       // readBytes baseFile 相对解析落到库内也拒绝
-      expect(denyOf(() => workspaceFiles.readBytes?.call(bobCtx, scope, `../../data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`, { baseFile: bobWsFile }))).toMatchObject({
+      expect(denyOf(() => workspaceFiles.readBytes?.call(bobCtx, scope, `../../../data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`, { baseFile: bobWsFile }))).toMatchObject({
         tool: 'workspaceFiles.readBytes', reason: 'attachment-store',
       })
       // 租户根/账号根/工作区之外拒绝
@@ -1762,9 +1995,16 @@ describe('81/82 附件库租户隔离', () => {
       expect(workspaceFiles.read?.call(bobCtx, scope, 'ok.txt')).toBe('ok')
       expect(workspaceFiles.read?.call(bobCtx, scope, bobRootFile)).toBe('ok')
       expect(audits).toHaveLength(auditBefore)
-      // owner/无 principal(内部调用)放行
-      expect(workspaceFiles.read?.call({ ctx: { invocation: { peer: { principal: { kind: 'owner' } } } } }, scope, aliceImage)).toBe('ok')
-      expect((workspaceFiles.read as (this: unknown, ...args: unknown[]) => unknown).call(undefined, scope, aliceImage)).toBe('ok')
+      // B-1:无 invocation 的插件 ctx / 非 eterna-user principal(含 owner)一律 fail-closed,
+      // 不再以 product:false 直通;仅显式内部白名单 runWithInternalHostCall 放行。
+      expect(denyOf(() => workspaceFiles.read?.call({ ctx: { invocation: { peer: { principal: { kind: 'owner' } } } } }, scope, aliceImage))).toMatchObject({
+        surface: 'host', tool: 'workspaceFiles.read', decision: 'deny', reason: 'guard-error',
+      })
+      expect(denyOf(() => workspaceFiles.read?.call(undefined, scope, aliceImage))).toMatchObject({
+        surface: 'host', tool: 'workspaceFiles.read', decision: 'deny', reason: 'guard-error',
+      })
+      expect(runWithInternalHostCall(() => workspaceFiles.read?.call(undefined, scope, aliceImage))).toBe('ok')
+      expect(runWithInternalHostCall(() => officeKit.render?.call(undefined, {}, aliceImage))).toEqual(Buffer.from('pdf'))
       // admin:库路径放行并写 allow+admin 审计;租户外路径不拦截
       expect(workspaceFiles.read?.call(adminCtx, scope, aliceImage)).toBe('ok')
       expect(audits.at(-1)).toMatchObject({
@@ -1958,7 +2198,7 @@ describe('81/82 附件库租户隔离', () => {
   it('m-10:非 admin 访问库内本人对象一律拒绝 attachment-store(workspaceFiles 五方法 + officeKit.render);admin 放行并审计', () => {
     const bobOwn = writeObject(ctx, SHA_B, 'image')
     own(ctx, SHA_B, 'bob', 'image')
-    const bobWs = join(ctx.tenantRoot, 'bob-ws')
+    const bobWs = join(ctx.bobRoot, 'ws')
     mkdirSync(bobWs, { recursive: true })
     const calls: unknown[][] = []
     const workspaceFiles: WorkspaceFilesFace = {

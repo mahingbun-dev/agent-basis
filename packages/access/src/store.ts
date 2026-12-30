@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { ACCOUNT_PATTERN, hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
+import { ACCOUNT_PATTERN, ACCOUNT_RULE_MESSAGE, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
 import { decayBias } from './thinking-score.ts'
 
 /** WS-C(37 号 M-1):审批人第三角色。中文「审批人」仅 UI 文案层(index.tsx i18n),
@@ -473,9 +473,9 @@ export class UserStore {
     throw new SuffixExhaustedError(`账号 ${input.account} 的后缀候选已耗尽`)
   }
 
-  /** 登录校验:无此号/密码错一律 null(不区分,防枚举);不合规账号(存量 `..`/`_ops` 等)直接拒绝。 */
+  /** 登录校验:无此号/密码错一律 null(不区分,防枚举);不合规账号(存量 `..`/`_ops` 等)抛改名提示(#260 B-3 统一契约)。 */
   verifyLogin(account: string, password: string): UserRow | null {
-    if (!ACCOUNT_PATTERN.test(account)) return null
+    if (!ACCOUNT_PATTERN.test(account)) throw new PasswordPolicyError('account', ACCOUNT_RULE_MESSAGE)
     const row = this.db.prepare(
       'SELECT id, account, nickname, role, password_hash, password_version FROM users WHERE account = ?',
     ).get(account) as StoredRow | undefined

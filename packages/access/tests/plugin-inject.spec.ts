@@ -8,6 +8,11 @@
  * - 实例替换释放旧包装并包装新实例;插件 dispose 还原全部原始方法;同实例再 apply 重新包装;
  * - M-2 的 commands.execute / subagents.prompt 走真实 Cordis Service(代理解包/还原),
  *   调用内 `activePromptSession()` 携带正确会话 id,调用外清空。
+ *
+ * n-A:每个用例独立重建 fixture;m-J 诚实边界:真实 provider 注入路径覆盖
+ * `ensureAttachmentWraps` 8 个注入点中的 3 个(attachments/commands/subagents);
+ * fileUploads/workspaceFiles/officeKit/desktopFiles 的包装行为由
+ * attachment-isolation.spec.ts 单测覆盖,未在此逐点做真实 reload。
  */
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -103,6 +108,14 @@ class SubagentsSvc extends Service {
 const protectedProto = (proto: object, method: string): unknown =>
   Object.getOwnPropertyDescriptor(proto, method)?.value
 
+const pluginConfig = {
+  attachmentIsolation: {
+    enabled: true,
+    unknownOwner: 'deny' as const,
+    hideForeignHandlePaths: true,
+  },
+}
+
 describe('插件级 ctx.inject 装配(reload / dispose)', () => {
   let dir: string
   let root: Context
@@ -135,7 +148,7 @@ describe('插件级 ctx.inject 装配(reload / dispose)', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('真实 defineAccessPlugin apply:ctx.inject 包装 arrives/reload、旧包装释放、dispose 还原、重复 apply 重装', async () => {
+  async function mountBase(): Promise<{ webServer: WebServerSvc; connection: ConnectionSvc }> {
     const webServerBox: { value?: WebServerSvc } = {}
     const connectionBox: { value?: ConnectionSvc } = {}
     baseFiber = root.plugin({
@@ -150,29 +163,15 @@ describe('插件级 ctx.inject 装配(reload / dispose)', () => {
       },
     })
     await baseFiber.await()
-    const webServer = webServerBox.value as WebServerSvc
-    const connection = connectionBox.value as ConnectionSvc
+    return { webServer: webServerBox.value as WebServerSvc, connection: connectionBox.value as ConnectionSvc }
+  }
 
-    const pluginConfig = {
-      attachmentIsolation: {
-        enabled: true,
-        unknownOwner: 'deny' as const,
-        hideForeignHandlePaths: true,
-      },
-    }
+  async function mountPlugin(): Promise<void> {
     pluginFiber = root.plugin(defineAccessPlugin(pluginConfig))
     await pluginFiber.await()
-    expect(webServer.routes).toEqual(expect.arrayContaining(['/login', '/logout', '/account', '/access/api']))
-    expect(connection.fetchRoutes).toEqual(expect.arrayContaining([
-      '/api/session/prompt',
-      '/api/subagents/prompt',
-      '/api/session/attachment',
-    ]))
-    const routeCount = webServer.routeDisposals.length
-    expect(routeCount).toBeGreaterThan(0)
+  }
 
-    // access 插件内部 UserStore 共用 users.db 种子:给句柄的 bob 一份附件归属,
-    // 用于验证注入回调确实把真实 Service 实例包装生效(本人放行/非本人隐藏句柄)。
+  function seedStore(): UserStore {
     sideStore = new UserStore(join(dir, 'access', 'users.db'))
     const bob = sideStore.createUserWithSuffix({ account: 'bob', password: 'password8' })
     sideStore.recordSession('s-bob', bob.user.id, null)
@@ -183,9 +182,11 @@ describe('插件级 ctx.inject 装配(reload / dispose)', () => {
       sessionId: 's-bob',
       name: null,
     })
+    return sideStore
+  }
 
-    // 第一次 provider 晚于 access 插件挂载:只靠 7 条 ctx.inject 回调触发包装。
-    const mountProvider = (tag: string): ReturnType<Context['plugin']> => root.plugin({
+  async function mountProvider(tag: string): Promise<void> {
+    providerFiber = root.plugin({
       name: `plugin-inject-provider-${tag}`,
       apply(c: Context) {
         new AttachmentSvc(c, tag, join(dir, 'att-root'), join(dir, 'att-cache'))
@@ -193,83 +194,130 @@ describe('插件级 ctx.inject 装配(reload / dispose)', () => {
         new SubagentsSvc(c, tag)
       },
     })
-    const rawOf = (name: string): object => {
-      const proxy: unknown = root.reflect.get(name, false)
-      const raw: unknown = Reflect.get(proxy as object, Symbol.for('cordis.original'))
-      return raw as object
-    }
-
-    providerFiber = mountProvider('v1')
     await providerFiber.await()
-    const attachments1 = root.reflect.get('attachments', false) as unknown as AttachmentSvc
+  }
+
+  function rawOf(name: string): object {
+    const proxy: unknown = root.reflect.get(name, false)
+    const raw: unknown = Reflect.get(proxy as object, Symbol.for('cordis.original'))
+    return raw as object
+  }
+
+  function expectAllWrapped(rawAtt: object, rawCmd: object, rawSub: object): void {
+    expect(protectedProto(rawAtt, 'fileHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
+    expect(protectedProto(rawAtt, 'imageHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'imageHostPath'))
+    expect(protectedProto(rawCmd, 'execute')).not.toBe(protectedProto(CommandsSvc.prototype, 'execute'))
+    expect(protectedProto(rawSub, 'prompt')).not.toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
+  }
+
+  function expectAllRestored(rawAtt: object, rawCmd: object, rawSub: object): void {
+    expect(protectedProto(rawAtt, 'fileHostPath')).toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
+    expect(protectedProto(rawAtt, 'imageHostPath')).toBe(protectedProto(AttachmentSvc.prototype, 'imageHostPath'))
+    expect(protectedProto(rawCmd, 'execute')).toBe(protectedProto(CommandsSvc.prototype, 'execute'))
+    expect(protectedProto(rawSub, 'prompt')).toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
+  }
+
+  async function expectBehavior(tag: string): Promise<void> {
+    const attachments = root.reflect.get('attachments', false) as unknown as AttachmentSvc
+    expect(attachments.fileHostPath({ attachmentId: idOf(SHA_OWN) }))
+      .toBe(`${tag}:/orig/${idOf(SHA_OWN)}`)
+    expect(attachments.fileHostPath({ attachmentId: idOf(SHA_OTHER) })).toBeUndefined()
+    expect(await (root.reflect.get('commands', false) as unknown as CommandsSvc)
+      .execute({ session: { id: 's-cmd' } }, 'run')).toBe(`${tag}:s-cmd`)
+    expect(await (root.reflect.get('subagents', false) as unknown as SubagentsSvc)
+      .prompt({ childSessionId: 's-child' })).toBe(`${tag}:s-child`)
+    expect(activePromptSession()).toBeUndefined()
+  }
+
+  it('基本 apply:路由/fetch 注册完成,dispose 时执行全部路由 disposer', async () => {
+    const { webServer, connection } = await mountBase()
+    await mountPlugin()
+    expect(webServer.routes).toEqual(expect.arrayContaining(['/login', '/logout', '/account', '/access/api']))
+    expect(connection.fetchRoutes).toEqual(expect.arrayContaining([
+      '/api/session/prompt',
+      '/api/subagents/prompt',
+      '/api/session/attachment',
+    ]))
+    expect(webServer.routeDisposals.length).toBeGreaterThan(0)
+    await pluginFiber?.dispose()
+    pluginFiber = undefined
+    for (const dispose of webServer.routeDisposals) expect(dispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('晚到 provider:attachments/commands/subagents 经 ctx.inject 包装生效(本人放行/非本人隐藏)', async () => {
+    await mountBase()
+    await mountPlugin()
+    seedStore()
+    await mountProvider('v1')
+    const rawAtt = rawOf('attachments')
+    const rawCmd = rawOf('commands')
+    const rawSub = rawOf('subagents')
+    expectAllWrapped(rawAtt, rawCmd, rawSub)
+    await expectBehavior('v1')
+  })
+
+  it('provider reload:旧实例恢复原型方法,新实例重新包装并生效', async () => {
+    await mountBase()
+    await mountPlugin()
+    seedStore()
+    await mountProvider('v1')
     const rawAtt1 = rawOf('attachments')
     const rawCmd1 = rawOf('commands')
     const rawSub1 = rawOf('subagents')
-    expect(protectedProto(rawAtt1, 'fileHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawAtt1, 'imageHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'imageHostPath'))
-    expect(protectedProto(rawCmd1, 'execute')).not.toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub1, 'prompt')).not.toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
-    expect(attachments1.fileHostPath({ attachmentId: idOf(SHA_OWN) }))
-      .toBe(`v1:/orig/${idOf(SHA_OWN)}`)
-    expect(attachments1.fileHostPath({ attachmentId: idOf(SHA_OTHER) })).toBeUndefined()
-    expect(await (root.reflect.get('commands', false) as unknown as CommandsSvc)
-      .execute({ session: { id: 's-cmd' } }, 'run')).toBe('v1:s-cmd')
-    expect(await (root.reflect.get('subagents', false) as unknown as SubagentsSvc)
-      .prompt({ childSessionId: 's-child' })).toBe('v1:s-child')
-    expect(activePromptSession()).toBeUndefined()
+    expectAllWrapped(rawAtt1, rawCmd1, rawSub1)
+    await expectBehavior('v1')
 
-    // provider reload:旧实例恢复原型方法,新实例重新包装(ctx.inject 回调重触发)。
-    await providerFiber.dispose()
-    providerFiber = mountProvider('v2')
-    await providerFiber.await()
-    const attachments2 = root.reflect.get('attachments', false) as unknown as AttachmentSvc
+    await providerFiber?.dispose()
+    providerFiber = undefined
+
+    // 新 provider 就绪触发 ctx.inject 回调 → manager.sync 发现实例更换,先释放旧包装再包装新实例
+    await mountProvider('v2')
     const rawAtt2 = rawOf('attachments')
     const rawCmd2 = rawOf('commands')
     const rawSub2 = rawOf('subagents')
-    expect(protectedProto(rawAtt1, 'fileHostPath')).toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawCmd1, 'execute')).toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub1, 'prompt')).toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
-    expect(protectedProto(rawAtt2, 'fileHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawCmd2, 'execute')).not.toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub2, 'prompt')).not.toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
-    expect(attachments2.fileHostPath({ attachmentId: idOf(SHA_OWN) }))
-      .toBe(`v2:/orig/${idOf(SHA_OWN)}`)
-    expect(attachments2.fileHostPath({ attachmentId: idOf(SHA_OTHER) })).toBeUndefined()
-    expect(await (root.reflect.get('commands', false) as unknown as CommandsSvc)
-      .execute({ session: { id: 's-cmd' } }, 'run')).toBe('v2:s-cmd')
-    expect(await (root.reflect.get('subagents', false) as unknown as SubagentsSvc)
-      .prompt({ childSessionId: 's-child' })).toBe('v2:s-child')
+    expectAllRestored(rawAtt1, rawCmd1, rawSub1)
+    expectAllWrapped(rawAtt2, rawCmd2, rawSub2)
+    await expectBehavior('v2')
+  })
 
-    // 插件 dispose:manager dispose 挂过 disposers,全部原始方法还原,路由 disposer 被执行。
-    await pluginFiber.dispose()
+  it('插件 dispose:还原全部原始方法并释放包装', async () => {
+    await mountBase()
+    await mountPlugin()
+    seedStore()
+    await mountProvider('v1')
+    const rawAtt = rawOf('attachments')
+    const rawCmd = rawOf('commands')
+    const rawSub = rawOf('subagents')
+    expectAllWrapped(rawAtt, rawCmd, rawSub)
+
+    await pluginFiber?.dispose()
     pluginFiber = undefined
-    expect(protectedProto(rawAtt2, 'fileHostPath')).toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawCmd2, 'execute')).toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub2, 'prompt')).toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
-    for (const dispose of webServer.routeDisposals) expect(dispose).toHaveBeenCalledTimes(1)
+    expectAllRestored(rawAtt, rawCmd, rawSub)
+  })
 
-    // 同一 provider 实例下重新 apply access 插件:apply 内初始 ensureAttachmentWraps 与
-    // ctx.inject 回调都能重新包装(单层/幂等,行为恢复)。
+  it('同一 provider 实例重新 apply:重新包装、行为恢复,再次 dispose 还原', async () => {
+    const { webServer } = await mountBase()
+    await mountPlugin()
+    seedStore()
+    await mountProvider('v2')
+    const rawAtt = rawOf('attachments')
+    const rawCmd = rawOf('commands')
+    const rawSub = rawOf('subagents')
+    expectAllWrapped(rawAtt, rawCmd, rawSub)
+
+    await pluginFiber?.dispose()
+    pluginFiber = undefined
+    expectAllRestored(rawAtt, rawCmd, rawSub)
+
     const routesBefore = webServer.routes.length
-    pluginFiber = root.plugin(defineAccessPlugin(pluginConfig))
-    await pluginFiber.await()
+    await mountPlugin()
     expect(webServer.routes.length).toBeGreaterThan(routesBefore)
-    expect(protectedProto(rawAtt2, 'fileHostPath')).not.toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawCmd2, 'execute')).not.toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub2, 'prompt')).not.toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
-    expect(attachments2.fileHostPath({ attachmentId: idOf(SHA_OWN) }))
-      .toBe(`v2:/orig/${idOf(SHA_OWN)}`)
-    expect(attachments2.fileHostPath({ attachmentId: idOf(SHA_OTHER) })).toBeUndefined()
-    expect(await (root.reflect.get('commands', false) as unknown as CommandsSvc)
-      .execute({ session: { id: 's-cmd' } }, 'run')).toBe('v2:s-cmd')
-    expect(await (root.reflect.get('subagents', false) as unknown as SubagentsSvc)
-      .prompt({ childSessionId: 's-child' })).toBe('v2:s-child')
-    expect(activePromptSession()).toBeUndefined()
+    expectAllWrapped(rawAtt, rawCmd, rawSub)
+    await expectBehavior('v2')
 
-    await pluginFiber.dispose()
+    const fiber = pluginFiber as { dispose?: () => Promise<unknown> } | undefined
+    await fiber?.dispose?.()
     pluginFiber = undefined
-    expect(protectedProto(rawAtt2, 'fileHostPath')).toBe(protectedProto(AttachmentSvc.prototype, 'fileHostPath'))
-    expect(protectedProto(rawCmd2, 'execute')).toBe(protectedProto(CommandsSvc.prototype, 'execute'))
-    expect(protectedProto(rawSub2, 'prompt')).toBe(protectedProto(SubagentsSvc.prototype, 'prompt'))
+    expectAllRestored(rawAtt, rawCmd, rawSub)
   })
 })

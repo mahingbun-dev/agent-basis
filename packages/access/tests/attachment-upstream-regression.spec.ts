@@ -280,10 +280,16 @@ describe('第三轮复核真实上游回归', () => {
     symlinkSync('/', join(ctx.bobRoot, 'linkRoot'))
     symlinkSync('../alice', join(ctx.bobRoot, 'linkAlice'))
     symlinkSync('../../attachments/v1', join(ctx.bobRoot, 'linkStore'))
+    symlinkSync('../alice', join(ctx.adminRoot, 'linkAlice'))
+    symlinkSync('../../attachments/v1', join(ctx.adminRoot, 'linkStore'))
     const { root, wf, dispose } = createRealWorkspaceFiles(ctx.bobRoot)
     const scope: Parameters<WorkspaceFiles['read']>[0] = {
       sessionId: 's-bob' as Parameters<WorkspaceFiles['read']>[0]['sessionId'],
       workspaceRoot: ctx.bobRoot,
+    }
+    const adminScope: Parameters<WorkspaceFiles['read']>[0] = {
+      sessionId: 's-admin' as Parameters<WorkspaceFiles['read']>[0]['sessionId'],
+      workspaceRoot: ctx.adminRoot,
     }
     const controller = new AbortController()
     try {
@@ -407,13 +413,13 @@ describe('第三轮复核真实上游回归', () => {
 
         // admin:真实 wf 每次调用写 allow+admin 审计
         const adminReceiver = receiverFor(wf, root, ctx.adminId)
-        const adminRead = await adminReceiver.read(scope, storeRel, {}, controller.signal)
+        const adminRead = await adminReceiver.read(adminScope, storeRel, {}, controller.signal)
         expect(adminRead.text).toBe(SECRET_STORE)
         expect(audits.at(-1)).toMatchObject({
           account: 'admin', surface: 'host', tool: 'workspaceFiles.read', decision: 'allow', admin: true,
           path: storeRel, objectId: idOf(SHA_A),
         })
-        await adminReceiver.list(scope, 'linkAlice', controller.signal)
+        await adminReceiver.list(adminScope, 'linkAlice', controller.signal)
         expect(audits.at(-1)).toMatchObject({
           account: 'admin', tool: 'workspaceFiles.list', decision: 'allow', admin: true, path: 'linkAlice',
         })

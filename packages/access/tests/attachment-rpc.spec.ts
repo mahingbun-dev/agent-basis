@@ -8,11 +8,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AttachmentStore, type AttachmentAdmissionPart } from '@deepseek-ai/dsh-attachment'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { RPC_DENY_REASON } from '../src/attachment-isolation.ts'
-import { DEFAULT_ATTACHMENT_ISOLATION_CONFIG, installAttachmentServiceWraps, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
+import { DEFAULT_ATTACHMENT_ISOLATION_CONFIG, installAttachmentServiceWraps, runWithInternalHostCall, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
@@ -452,7 +452,7 @@ describe('tenant session/attachment 归属校验', () => {
     const cacheRoot = join(dir, 'data', 'cache', 'attachments')
     const tenantRoot = join(dir, 'workspaces')
     const bobRoot = join(tenantRoot, 'bob')
-    const bobWs = join(tenantRoot, 'bob-ws')
+    const bobWs = join(bobRoot, 'ws')
     for (const path of [storeRoot, cacheRoot, bobRoot, bobWs]) mkdirSync(path, { recursive: true })
     const objectPath = join(storeRoot, 'objects', 'aa', SHA_A)
     mkdirSync(join(storeRoot, 'objects', 'aa'), { recursive: true })
@@ -516,8 +516,13 @@ describe('tenant session/attachment 归属校验', () => {
       expect(hostAudits.at(-1)).toMatchObject({
         account: 'admin', ok: true, detail: { surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true },
       })
-      // 无 principal/owner 内部调用放行
-      expect(workspaceFiles.read.call({}, { workspaceRoot: bobWs }, objectPath)).toBe('text')
+      // B-1:无 principal 的插件 ctx 调用 fail-closed(不再直通);仅显式内部白名单放行
+      expect(() => workspaceFiles.read.call({}, { workspaceRoot: bobWs }, objectPath)).toThrow(/该路径不可访问/)
+      expect(hostAudits.at(-1)).toMatchObject({
+        ok: false,
+        detail: { surface: 'host', tool: 'workspaceFiles.read', decision: 'deny', reason: 'guard-error' },
+      })
+      expect(runWithInternalHostCall(() => workspaceFiles.read.call({}, { workspaceRoot: bobWs }, objectPath))).toBe('text')
     } finally {
       wraps.dispose()
     }
@@ -671,6 +676,64 @@ describe('tenant session/attachment 归属校验', () => {
         expect((audits.at(-1)?.detail as Record<string, unknown>).reason, label).not.toBe('unknown-owner')
       }
       expect(calls, unknownOwner).toHaveLength(0)
+    }
+  })
+
+  it('m-E:args.request 为 null/数组等非对象时不抛 TypeError(hasOwnProperty 安全),按平铺参数正常校验与调用', async () => {
+    store.recordSession('s-child-bob', bobId, null)
+    const subagents = {
+      prompt: (request: unknown) => {
+        calls.push({ service: 'subagents', method: 'prompt', params: [request] })
+        return { accepted: true }
+      },
+    }
+    const { call } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' }, { subagents })
+    for (const bad of [null, [], 'text', 42]) {
+      calls = []
+      const promptReply = await call('bob', {
+        request: bad,
+        sessionId: 's-bob',
+        content: [{ type: 'text', text: 'hi' }],
+      }, '/api/session/prompt')
+      expect(promptReply, String(bad)).toEqual({ type: 'server-response', rpcId: 't1', result: { ok: true, value: { accepted: true } } })
+      expect(calls, String(bad)).toEqual([
+        { service: 'sessionController', method: 'prompt', params: [{ request: bad, sessionId: 's-bob', content: [{ type: 'text', text: 'hi' }] }] },
+      ])
+
+      calls = []
+      const subReply = await call('bob', {
+        request: bad,
+        childSessionId: 's-child-bob',
+        content: [{ type: 'text', text: 'hi' }],
+      }, '/api/subagents/prompt')
+      expect(subReply, String(bad)).toEqual({ type: 'server-response', rpcId: 't1', result: { ok: true, value: { accepted: true } } })
+      expect(calls, String(bad)).toHaveLength(1)
+    }
+  })
+
+  it('m-F:仅首查询 accountOwnsAttachment 抛错、次查询正常 → 统一 lookup-failed 拒绝(unknownOwner allow 也不放)', async () => {
+    const spy = vi.spyOn(store, 'accountOwnsAttachment').mockImplementation(() => {
+      throw new Error('only-first-query')
+    })
+    try {
+      for (const unknownOwner of ['allow', 'deny'] as const) {
+        audits = []
+        calls = []
+        const { call } = mount({ guardAttachmentRpc: true, unknownOwner })
+        const reply = await call('bob', requestOf('s-bob', ID_A), '/api/session/attachment')
+        expect(reply?.result, unknownOwner).toEqual({
+          ok: false,
+          error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+        })
+        expect(audits.at(-1), unknownOwner).toMatchObject({
+          account: 'bob', ok: false,
+          detail: { decision: 'deny', surface: 'rpc', reason: 'lookup-failed', objectId: ID_A },
+        })
+        expect((audits.at(-1)?.detail as Record<string, unknown>).reason, unknownOwner).not.toBe('unknown-owner')
+        expect(calls, unknownOwner).toHaveLength(0)
+      }
+    } finally {
+      spy.mockRestore()
     }
   })
 

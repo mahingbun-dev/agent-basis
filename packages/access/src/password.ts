@@ -5,6 +5,7 @@
  * 兼容预置管理员 Mr.Ma(点号+大小写);拒绝 `_ops`/`-bot`/`.admin` 等符号开头账号。
  */
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { ACCOUNT_NAME_PATTERN } from './account-name.ts'
 
 const SCRYPT_N = 16384
 const SCRYPT_R = 8
@@ -12,7 +13,8 @@ const SCRYPT_P = 1
 const KEY_LEN = 32
 const SALT_LEN = 16
 
-export const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
+export const ACCOUNT_PATTERN = ACCOUNT_NAME_PATTERN
+export const ACCOUNT_RULE_MESSAGE = '账号名不符合当前命名规则（2-32 位字母/数字/点/下划线/连字符，须以字母或数字开头），请联系管理员改名'
 export const PASSWORD_MIN = 8
 export const PASSWORD_MAX = 128
 
@@ -26,7 +28,7 @@ export class PasswordPolicyError extends Error {
 
 export function validateAccount(account: string): void {
   if (!ACCOUNT_PATTERN.test(account)) {
-    throw new PasswordPolicyError('account', '账号须为 2-32 位字母/数字/点/下划线/连字符，且首字符须为字母或数字')
+    throw new PasswordPolicyError('account', ACCOUNT_RULE_MESSAGE)
   }
 }
 

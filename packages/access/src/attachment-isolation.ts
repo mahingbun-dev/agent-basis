@@ -61,6 +61,9 @@ export type AttachmentAccessReason =
   | 'attachment-store'
   | 'outside-tenant'
   | 'admin-only'
+  | 'protected-path'
+  | 'session-owner-mismatch'
+  | 'invalid-path'
 
 /** 供 81 读工具守卫与 83 的 installToolClamp 共用的纯判定结果(§3.6)。 */
 export type AttachmentPathDecision = 'not-in-store' | 'own' | 'other' | 'unknown' | 'directory' | 'lookup-failed'
@@ -377,7 +380,14 @@ export function extractTerminalPaths(
   rootsOverride?: AttachmentRoots,
 ): ExtractedPath[] {
   if (typeof command !== 'string' || command.trim() === '') return []
-  const roots = rootsOverride ?? terminalRootsOf(env)
+  // F4/U52:即时读取 env(HOME/DSH_HOME),即使传入 rootsOverride 也保留
+  // 「环境快照读取异常 → 抛错由守卫 fail-closed 记 guard-error」的可见性。
+  const envDshHome: unknown = env.DSH_HOME
+  const envHome: unknown = env.HOME
+  const snapshotEnv: { DSH_HOME?: string; HOME?: string } = {}
+  if (typeof envDshHome === 'string') snapshotEnv.DSH_HOME = envDshHome
+  if (typeof envHome === 'string') snapshotEnv.HOME = envHome
+  const roots = rootsOverride ?? terminalRootsOf(snapshotEnv)
   if (roots === undefined) return []
   const { tokens, truncated } = tokenizeCommand(command)
   if (truncated) throw new TerminalLimitExceededError('command token limit exceeded')
@@ -387,59 +397,142 @@ export function extractTerminalPaths(
     { kind: 'store', root: normalize(resolve(roots.store)) },
     { kind: 'cache', root: normalize(resolve(roots.cache)) },
   ]
-  const consumeExpanded = (expanded: string): void => {
+  const consumeExpanded = (expanded: string, cwdParam: string): void => {
     if (expanded === '') return
     let verdict: AttachmentPathVerdict
     try {
-      verdict = classifyAttachmentPath(expanded, cwd, roots)
+      verdict = classifyAttachmentPath(expanded, cwdParam, roots)
     } catch {
       return
     }
     if (verdict.kind === 'not-in-store') return
-    const base = isAbsolute(expanded) ? '/' : (cwd === '' ? '/' : cwd)
+    const base = isAbsolute(expanded) ? '/' : (cwdParam === '' ? '/' : cwdParam)
     let normalized: string
     try {
-      normalized = normalize(resolve(cwd === '' ? '/' : cwd, expanded))
+      normalized = normalize(resolve(cwdParam === '' ? '/' : cwdParam, expanded))
     } catch {
       return
     }
+    // M-1:in-store(非 suspicious)命中一律使用物理解析后的 real 作为 hitPath 与
+    // dedupKey,避免词法拼写经符号链接/`..` 重判时被误判为 own 或其它对象;
+    // 仅 suspicious 保留词法拼写,使守卫重判时仍判 suspicious(真实路径在库外会
+    // 变成 not-in-store 而漏拒)。
     let hitPath = normalized
     let dedupKey = normalized
-    try {
-      const target = resolvePhysicalTarget(base, expanded)
-      dedupKey = target.real
-    } catch {
-      // 保留 normalized 作为路径与去重键
-    }
-    // 评审 S1:词法位于附件库内的 suspicious(symlink-escape/unresolvable)也纳入命中,
-    // 由守卫按 other 拒绝(管理员放行),不再静默跳过。命中路径保留词法拼写,
-    // 使守卫再次 classify 时仍判 suspicious(真实路径在库外会变成 not-in-store 而漏拒)。
     if (verdict.kind === 'suspicious') {
       if (locateInRoot(normalized, lexicalRoots) === undefined) return
       hitPath = normalized
       dedupKey = normalized
+    } else {
+      try {
+        const target = resolvePhysicalTarget(base, expanded)
+        hitPath = target.real
+        dedupKey = target.real
+      } catch {
+        // 物理解析失败时保留词法路径给守卫重判(fail-closed 由守卫按寻址失败处理)
+      }
     }
     if (seen.has(dedupKey)) return
     if (out.length >= TERMINAL_HIT_LIMIT) throw new TerminalLimitExceededError('command hit limit exceeded')
     seen.add(dedupKey)
     out.push({ path: hitPath, arg: 'command' })
   }
-  const consumeRaw = (candidate: string): void => {
+  const consumeRaw = (candidate: string, envView: { DSH_HOME?: string; HOME?: string }, cwdParam: string): void => {
     // 原文前缀按 shell 展开解释与字面解释各判一次:绝对路径两者相同;`$HOME`/`~`
     // 前缀在脚本/引号里可能是字面目录名(符号链接指向 DSH_HOME),也可能是展开值。
     const pseudo: CommandToken = {
       chars: Array.from(candidate, ch => ({ ch, quote: undefined, escaped: false })),
     }
-    const expanded = expandTokenChars(pseudo, env)
-    if (expanded !== undefined) consumeExpanded(expanded)
-    consumeExpanded(candidate)
+    const expanded = expandTokenChars(pseudo, envView)
+    if (expanded !== undefined) consumeExpanded(expanded, cwdParam)
+    consumeExpanded(candidate, cwdParam)
   }
+  // M-2:同一命令内的简单赋值(`NAME=value`/`export NAME=value`)会改变后续
+  // token 的 HOME/DSH_HOME 展开;维护静态 env 与赋值后 env 两个视图,每个 token
+  // 在两套视图下各判一次,任一命中库内即拒绝。同时跟踪 `cd`/`pushd` 目标作为
+  // 后续相对路径的候选 cwd。未知变量/命令替换仍不解析(诚实边界,见 82 §9.1)。
+  const staticEnv = { ...snapshotEnv }
+  const assignedEnv: { DSH_HOME?: string; HOME?: string } = { ...snapshotEnv }
+  const envViewKey = (e: { DSH_HOME?: string; HOME?: string }): string => `${e.HOME ?? ''}\u0000${e.DSH_HOME ?? ''}`
+  const envViews = (): Array<{ DSH_HOME?: string; HOME?: string }> => {
+    if (envViewKey(staticEnv) === envViewKey(assignedEnv)) return [staticEnv]
+    return [staticEnv, assignedEnv]
+  }
+  const cwds = new Set<string>([cwd])
+  const cwdList = (): string[] => [...cwds]
+  const consumeAll = (expanded: string): void => {
+    for (const c of cwdList()) {
+      for (const candidate of terminalTokenForms(expanded)) consumeExpanded(candidate, c)
+    }
+  }
+  const tokenPlain = (token: CommandToken): string => token.chars.map(c => c.ch).join('')
+  /** 识别简单赋值 token,返回 [name, valueToken] 或 undefined。 */
+  const parseAssignment = (token: CommandToken): [string, CommandToken] | undefined => {
+    const chars = token.chars
+    let eq = -1
+    for (let i = 0; i < chars.length; i += 1) {
+      const c = chars[i]
+      if (c === undefined) continue
+      if (c.ch === '=' && c.quote === undefined && !c.escaped) { eq = i; break }
+      if (c.quote !== undefined || c.escaped) return undefined
+      if (!/[A-Za-z0-9_]/.test(c.ch)) return undefined
+    }
+    if (eq <= 0) return undefined
+    const name = chars.slice(0, eq).map(c => c.ch).join('')
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined
+    return [name, { chars: chars.slice(eq + 1) }]
+  }
+  let pendingCd = false
   for (const token of tokens) {
-    const expanded = expandTokenChars(token, env)
-    if (expanded === undefined) continue
-    for (const candidate of terminalTokenForms(expanded)) consumeExpanded(candidate)
+    const plain = tokenPlain(token)
+    if (pendingCd) {
+      pendingCd = false
+      if (plain.startsWith('-')) continue
+      for (const view of envViews()) {
+        const expanded = expandTokenChars(token, view)
+        if (expanded === undefined) continue
+        for (const c of cwdList()) {
+          try {
+            const next = normalize(resolve(c === '' ? '/' : c, expanded))
+            cwds.add(next)
+          } catch {
+            // 忽略不可解析的 cd 目标
+          }
+        }
+      }
+      continue
+    }
+    const assignment = parseAssignment(token)
+    if (assignment !== undefined) {
+      const [name, valueToken] = assignment
+      const valueExpanded = expandTokenChars(valueToken, assignedEnv)
+      const valueRaw = valueToken.chars.map(c => c.ch).join('')
+      const value = valueExpanded ?? valueRaw
+      if (name === 'HOME' || name === 'DSH_HOME') {
+        assignedEnv[name] = value
+      }
+      // 赋值右值本身也可能是库内路径(如 HOME=/data/attachments/v1/...)
+      for (const c of cwdList()) consumeExpanded(value, c)
+      continue
+    }
+    if (plain === 'cd' || plain === 'pushd') {
+      pendingCd = true
+      continue
+    }
+    if (plain === 'export' || plain === 'declare' || plain === 'typeset' || plain === 'local' || plain === 'readonly') {
+      continue
+    }
+    for (const view of envViews()) {
+      const expanded = expandTokenChars(token, view)
+      if (expanded === undefined) continue
+      consumeAll(expanded)
+    }
   }
-  for (const candidate of rawTerminalCandidates(command, roots, env)) consumeRaw(candidate)
+  for (const view of envViews()) {
+    for (const candidate of rawTerminalCandidates(command, roots, view)) {
+      for (const c of cwdList()) consumeRaw(candidate, view, c)
+    }
+  }
   return out
 }
 

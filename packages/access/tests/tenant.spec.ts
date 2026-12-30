@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import type { AccessAuditEvent } from '../src/audit.ts'
-import { ensureFirstSession, registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
+import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
 
 interface RecordedCall {
   readonly service: string
@@ -35,6 +35,8 @@ describe('tenant 守卫', () => {
   // 个人 MCP 补挂戏份(ensurePersonalMcp):只记 id,不测 runtime 本体
   let personalMounts: string[]
   let audits: AccessAuditEvent[]
+  // #260 m-9:模拟控制器回传越界 path 的覆盖钩子(缺省按请求路径回传)
+  let createWorkspaceResult: ((request: { path: string }) => unknown) | undefined
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-tenant-'))
@@ -43,6 +45,7 @@ describe('tenant 守卫', () => {
     routes = new Map()
     audits = []
     configEditorConfiguration = undefined
+    createWorkspaceResult = undefined
     sessionPresets = new Map()
     upstreamCatalog = {
       default: { provider: 'litellm', model: 'glm-flash' },
@@ -65,6 +68,7 @@ describe('tenant 守卫', () => {
         create: (requestRaw: unknown) => {
           calls.push({ service: 'workspaceController', method: 'create', params: [requestRaw] })
           const request = requestRaw as { path: string }
+          if (createWorkspaceResult !== undefined) return createWorkspaceResult(request)
           return { workspace: { workspaceId: `w-${calls.length}`, path: request.path, title: 'x' }, created: true }
         },
         delete: (request: unknown) => {
@@ -228,6 +232,33 @@ describe('tenant 守卫', () => {
     expect(first.result?.result).toMatchObject({ ok: true })
     expect(calls[0]?.method).toBe('create')
     expect((calls[0]?.params[0] as { path: string }).path).toBe(join(root, 'alice'))
+  })
+
+  it('m-9:控制器回传根外 recordedPath → create/initializeDefault 拒绝+审计且不记账', async () => {
+    createWorkspaceResult = () => ({ workspace: { workspaceId: 'w-evil', path: '/data/other-user', title: 'x' }, created: true })
+    const created = await call('/api/workspace/create', 'alice', { request: { path: join(root, 'alice', 'proj') } })
+    expect(JSON.stringify(created.result)).toContain('tenant/denied')
+    expect(store.workspaceOwner('w-evil')).toBeUndefined()
+    expect(audits.some(event => event.detail?.action === 'workspace.create.denied'
+      && event.detail?.reason === 'path-outside-root'
+      && event.detail?.path === '/data/other-user')).toBe(true)
+
+    const initialized = await call('/api/workspace/initializeDefault', 'alice', {})
+    expect(JSON.stringify(initialized.result)).toContain('tenant/denied')
+    expect(store.workspaceOwner('w-evil')).toBeUndefined()
+    expect(audits.some(event => event.detail?.action === 'workspace.initializeDefault.denied'
+      && event.detail?.reason === 'path-outside-root'
+      && event.detail?.path === '/data/other-user')).toBe(true)
+
+    // ensureTenantWorkspace(登录开通路径)同样拒绝根外回传并抛错,不记账
+    const rejectReflect = {
+      get: () => ({
+        create: async () => ({ workspace: { workspaceId: 'w-evil2', path: '/data/other-user' } }),
+      }),
+    }
+    await expect(ensureTenantWorkspace({ store, reflect: rejectReflect, tenantRoot: root }, aliceId, 'alice'))
+      .rejects.toThrow(/越出账号根/)
+    expect(store.workspaceOwner('w-evil2')).toBeUndefined()
   })
 
   it('workspace/delete:他人工作区拒绝;自己的直调并解除记账', async () => {

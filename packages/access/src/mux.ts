@@ -57,11 +57,13 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
 import { withinRoot } from './within-root.ts'
+import { isValidAccountName } from './account-name.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -346,13 +348,24 @@ export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: 
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
-  if (deps.tenantRoot !== undefined && deps.tenantRoot !== ''
-    && withinRoot(target, join(deps.tenantRoot, user.account))) return undefined
+  if (deps.tenantRoot === undefined || deps.tenantRoot === '') return 403
+  // M-3(#260 cdc0b902):不得裸 join tenantRoot + account——存量 `..` 账号会越出租户根。
+  let userRoot: string
+  try {
+    userRoot = validatedUserRoot(deps.tenantRoot, user.account)
+  } catch (error) {
+    const reason = error instanceof WorkspaceRootError ? error.message : String(error)
+    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${user.account} reason=${reason}`)
+    return 403
+  }
+  if (withinRoot(target, userRoot)) return undefined
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
-    if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {
-      return undefined
-    }
+    if (workspacePath === undefined || workspacePath === '') continue
+    const resolved = resolve(workspacePath)
+    // m-K:重新校验登记工作区根必须落在本人账号根内且不等于账号根本身。
+    if (resolved === resolve(userRoot) || !withinRoot(resolved, userRoot)) continue
+    if (withinRoot(target, resolved)) return undefined
   }
   return 403
 }
@@ -749,6 +762,8 @@ export interface MuxPolicyDeps {
   /** 租户根(plugin.ts: ETERNA_TENANT_ROOT 或 DSH_HOME/workspaces)。`/api/file`
    *  归属口径之一=`<tenantRoot>/<account>`;缺省时仅按本人已登记的 workspacePath 放行。 */
   readonly tenantRoot?: string
+  /** #262 隔离名单(plugin 接线);隔离账号既有会话在 mux 一律 401。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -806,6 +821,8 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
+  if (!isValidAccountName(user.account)) return undefined
+  if (deps.isAccountQuarantined?.(user.account) === true) return undefined
   return claims.userId
 }
 

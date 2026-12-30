@@ -197,6 +197,40 @@ export function activePromptSession(): string | undefined {
   return promptSessionScope.getStore()
 }
 
+/** B-1:宿主调用方作用域(由 host-call-gate 在 present.open/changes.open 请求链上注入)。 */
+export interface HostCallerScope {
+  readonly userId: number
+  readonly account: string
+  readonly sessionId?: string
+  readonly route?: string
+}
+
+const hostCallerScope = new AsyncLocalStorage<HostCallerScope>()
+
+/** 在宿主调用方作用域内执行(host-call-gate 放行 present.open/changes.open 后包裹 next())。 */
+export function runWithHostCaller<T>(caller: HostCallerScope, run: () => T): T {
+  return hostCallerScope.run(caller, run)
+}
+
+/** 当前异步链上的宿主调用方(无则 undefined)。 */
+export function activeHostCaller(): HostCallerScope | undefined {
+  return hostCallerScope.getStore()
+}
+
+/**
+ * B-1:显式内部白名单。仅限 access 自身/测试模拟的系统内部宿主调用;产品请求链
+ * (无 invocation、无 ALS 调用方)一律 fail-closed,不得用「无 principal」隐式放行。
+ */
+const internalHostCallScope = new AsyncLocalStorage<boolean>()
+
+export function runWithInternalHostCall<T>(run: () => T): T {
+  return internalHostCallScope.run(true, run)
+}
+
+export function isInternalHostCall(): boolean {
+  return internalHostCallScope.getStore() === true
+}
+
 function safeCall<T>(run: () => T, fallback: T): T {
   try {
     return run()
@@ -842,6 +876,66 @@ export function rawServiceOf(service: unknown): Record<string, unknown> {
   return service as Record<string, unknown>
 }
 
+/**
+ * M-5:栈式 restore。保存安装时的 previous,同一方法多次包装(含多套宿主包装/重装)
+ * 按任意 dispose 顺序都能还原到剩余包装栈顶层或原始实现;移除中间层时把上一层
+ * 的 previous 重基到本层 previous,避免上层 dispose 后恢复到已释放的 stale wrapper。
+ */
+interface MethodStackEntry {
+  readonly wrapped: (...args: unknown[]) => unknown
+  previous: unknown
+}
+
+const methodStacks = new WeakMap<Record<string, unknown>, Map<string, MethodStackEntry[]>>()
+
+function methodStackOf(slots: Record<string, unknown>, method: string): MethodStackEntry[] {
+  let byMethod = methodStacks.get(slots)
+  if (byMethod === undefined) {
+    byMethod = new Map()
+    methodStacks.set(slots, byMethod)
+  }
+  let list = byMethod.get(method)
+  if (list === undefined) {
+    list = []
+    byMethod.set(method, list)
+  }
+  return list
+}
+
+function installStackedMethod(
+  slots: Record<string, unknown>,
+  method: string,
+  build: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+): { readonly wrapped: (...args: unknown[]) => unknown; readonly restore: () => void } | undefined {
+  const original = slots[method]
+  if (typeof original !== 'function') return undefined
+  const fn = original as (...args: unknown[]) => unknown
+  const wrapped = build(fn)
+  try {
+    slots[method] = wrapped
+  } catch {
+    return undefined
+  }
+  const list = methodStackOf(slots, method)
+  const entry: MethodStackEntry = { wrapped, previous: original }
+  list.push(entry)
+  const restore = (): void => {
+    const idx = list.indexOf(entry)
+    if (idx < 0) return
+    list.splice(idx, 1)
+    // 重基:仅紧邻上层 entry.previous 指向本层的包装需要改指本层 previous
+    for (let i = idx; i < list.length; i += 1) {
+      const item = list[i]
+      if (item !== undefined && item.previous === entry.wrapped) item.previous = entry.previous
+    }
+    if (slots[method] === entry.wrapped) {
+      const top = list.length > 0 ? list[list.length - 1] : undefined
+      slots[method] = top === undefined ? entry.previous : top.wrapped
+    }
+  }
+  return { wrapped, restore }
+}
+
 function installWrapped(
   slot: WrapSlot,
   method: string,
@@ -856,11 +950,8 @@ function installWrapped(
     } catch { /* ignore */ }
     return false
   }
-  const fn = original as (...args: unknown[]) => unknown
-  const wrapped = build(fn)
-  try {
-    slot.slots[method] = wrapped
-  } catch {
+  const installed = installStackedMethod(slot.slots, method, build)
+  if (installed === undefined) {
     slot.skipped.push(method)
     try {
       logger?.warn(`[access] attachment-isolation: 服务方法不可写，跳过包装: ${method}`)
@@ -868,9 +959,7 @@ function installWrapped(
     return false
   }
   slot.wrapped.push(method)
-  slot.restores.push(() => {
-    if (slot.slots[method] === wrapped) slot.slots[method] = fn
-  })
+  slot.restores.push(installed.restore)
   return true
 }
 
@@ -928,20 +1017,7 @@ function wrapAttachmentStore(
       if (ownerId === undefined) return original.apply(this, args)
       const account = safeCall(() => deps.accountOf(ownerId), undefined)
       if (account === undefined) return original.apply(this, args)
-      const value = original.apply(this, args)
-      if (isAdminOf(deps, ownerId)) {
-        emitAudit(audit, {
-          account,
-          ok: true,
-          decision: 'allow',
-          admin: true,
-          surface: 'handle',
-          objectId: info.attachmentId,
-          sessionId,
-        })
-        return value
-      }
-      // 跨 PR M-4:账号根解析失败(非法账号/根外 symlink)fail-closed 隐藏句柄并审计
+      // m-G:账号根校验移到管理员分支之前(fail-closed,管理员不例外;82 §9.9 口径)
       const accountRoot = accountRootFor(deps, account)
       if (accountRoot === undefined) {
         emitAudit(audit, {
@@ -956,6 +1032,19 @@ function wrapAttachmentStore(
         })
         return undefined
       }
+      const value = original.apply(this, args)
+      if (isAdminOf(deps, ownerId)) {
+        emitAudit(audit, {
+          account,
+          ok: true,
+          decision: 'allow',
+          admin: true,
+          surface: 'handle',
+          objectId: info.attachmentId,
+          sessionId,
+        })
+        return value
+      }
       // 79 叠加(§3.5):原包装若返回账号根内工作区副本(不在库 root 内)直接放行
       if (typeof value === 'string' && isWorkspaceCopyPath(value, deps.roots, accountRoot)) {
         return value
@@ -964,7 +1053,22 @@ function wrapAttachmentStore(
       try {
         owns = deps.store.accountOwnsAttachment(account, info.attachmentId)
       } catch {
+        // m-H:DB 异常不再静默吞掉,记日志 + lookup-failed 审计(fail-closed 仍隐藏句柄)
         owns = false
+        try {
+          deps.logger?.warn(`[access] attachment-isolation: 归属查询失败，隐藏句柄: ${method} ${info.attachmentId}`)
+        } catch { /* ignore */ }
+        emitAudit(audit, {
+          account,
+          ok: false,
+          decision: 'deny',
+          surface: 'handle',
+          tool: method,
+          objectId: info.attachmentId,
+          sessionId,
+          reason: 'lookup-failed',
+        })
+        return undefined
       }
       return owns ? value : undefined
     }, deps.logger)
@@ -1041,11 +1145,32 @@ function hostPrincipalOf(holder: unknown, fallback: unknown): { readonly kind?: 
 }
 
 function hostDeniedError(message: string, details: Record<string, unknown> = {}): Error {
-  const error = new Error(message) as Error & { code: string; details: Record<string, unknown>; name: string }
+  const error = new Error(message) as Error & {
+    code: string
+    details: Record<string, unknown>
+    name: string
+    isDSHRemoteError: boolean
+  }
   error.name = 'RemoteError'
   error.code = 'tenant/denied'
   error.details = details
+  // 吸收 #261 host-read-guard 的 RemoteError 标记,便于上游/网关识别为远程业务拒绝
+  error.isDSHRemoteError = true
   return error
+}
+
+/** 吸收 #261 isProtectedHostPath:任何 `.secrets` 段与敏感数据库/密钥文件名一律拒绝(产品调用,含 admin)。 */
+const PROTECTED_HOST_BASENAMES: ReadonlySet<string> = new Set(['secret.key', 'users.db'])
+
+export function isProtectedHostPath(path: string): boolean {
+  if (typeof path !== 'string' || path === '') return false
+  const segments = path.replace(/\\/g, '/').split('/').filter(segment => segment !== '')
+  for (const segment of segments) {
+    if (segment.toLowerCase() === '.secrets') return true
+  }
+  const base = (segments[segments.length - 1] ?? '').toLowerCase()
+  if (PROTECTED_HOST_BASENAMES.has(base)) return true
+  return base.startsWith('users.db-')
 }
 
 const HOST_DENY_REASON = '该路径不可访问：不在你允许访问的目录内，或属于受保护的附件存储；请使用本人工作区内的文件，或通过上传接口重新上传'
@@ -1083,11 +1208,55 @@ function withinTenantRoots(deps: AttachmentIsolationDeps, userId: number, accoun
   const tenantRoot = tenantRootFor(deps, account)
   if (tenantRoot !== undefined && !withinRoot(accountRoot, tenantRoot)) return false
   for (const root of workspaceRootsOf(deps, userId)) {
-    if (withinRoot(target, root)) return true
+    // m-K:登记工作区根重新校验,仅信任收窄在本人账号根内的记录(拦截脏账本/遗留越界路径)
+    let resolved: string
+    try {
+      resolved = resolve(root)
+    } catch {
+      continue
+    }
+    if (resolved === resolve(accountRoot) || !withinRoot(resolved, accountRoot)) continue
+    if (withinRoot(target, resolved)) return true
   }
   return false
 }
 
+/** 管理员 desktopFiles 复核:目标须在含账号根校验的租户根整棵内(管理员可打开租户内其他账号工作区文件,仍拒宿主外路径)。 */
+function withinTenantTree(deps: AttachmentIsolationDeps, account: string, target: string): boolean {
+  const accountRoot = accountRootFor(deps, account)
+  if (accountRoot === undefined) return false
+  const tenantRoot = tenantRootFor(deps, account)
+  if (tenantRoot === undefined || !withinRoot(accountRoot, tenantRoot)) return false
+  return withinRoot(target, tenantRoot)
+}
+
+function denyHostCall(
+  audit: (detail: AttachmentAuditFlat) => void,
+  tool: string,
+  reason: AttachmentAccessReason,
+  extra: { account?: string | undefined; path?: string | undefined } = {},
+): never {
+  emitAudit(audit, {
+    ...(extra.account === undefined ? {} : { account: extra.account }),
+    ok: false,
+    decision: 'deny',
+    surface: 'host',
+    tool,
+    ...(extra.path === undefined ? {} : { path: extra.path }),
+    reason,
+  })
+  throw hostDeniedError(HOST_DENY_REASON, { tool, reason, ...(extra.path === undefined ? {} : { target: extra.path }) })
+}
+
+/**
+ * B-1:宿主调用方解析(fail-closed)。
+ * 仅三种来源放行:
+ * 1. 显式 invocation 的 eterna-user Peer;
+ * 2. host-call-gate 通过 AsyncLocalStorage 注入的 present.open/changes.open 调用方;
+ * 3. 显式内部白名单 runWithInternalHostCall(返回 product:false 直通)。
+ * 其余(无 invocation 的插件 ctx、owner/非产品 principal、身份残缺/不一致)一律拒绝并审计,
+ * 不再以 product:false 直通(present.open/changes.open 绕过根因)。
+ */
 function hostAccountOf(
   deps: AttachmentIsolationDeps,
   audit: (detail: AttachmentAuditFlat) => void,
@@ -1095,23 +1264,46 @@ function hostAccountOf(
   fallback: unknown,
   tool: string,
 ): { readonly product: false } | { readonly product: true; readonly userId: number; readonly account: string } {
+  if (isInternalHostCall()) return { product: false }
   const principal = hostPrincipalOf(holder, fallback)
-  if (principal?.kind !== 'eterna-user') return { product: false }
-  const userId = typeof principal.userId === 'number' ? principal.userId : undefined
+  const active = activeHostCaller()
+  let userId: number | undefined
+  if (principal?.kind === 'eterna-user') {
+    userId = typeof principal.userId === 'number' ? principal.userId : undefined
+    if (active !== undefined && active.userId !== userId) {
+      denyHostCall(audit, tool, 'session-owner-mismatch', { account: active.account })
+    }
+  } else if (principal === undefined && active !== undefined) {
+    userId = active.userId
+  } else {
+    // 无 invocation(仅 owner/插件 ctx)或非 eterna-user principal:fail-closed
+    denyHostCall(audit, tool, 'guard-error')
+  }
   const account = userId === undefined ? undefined : safeCall(() => deps.accountOf(userId), undefined)
+  if (active !== undefined && (active.userId !== userId || active.account !== account)) {
+    denyHostCall(audit, tool, 'session-owner-mismatch', { account: account ?? active.account })
+  }
   if (userId === undefined || account === undefined) {
     // fail-closed:身份不完整的产品调用一律拒绝
-    emitAudit(audit, {
-      ...(account === undefined ? {} : { account }),
-      ok: false,
-      decision: 'deny',
-      surface: 'host',
-      tool,
-      reason: 'unresolvable',
-    })
-    throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'unresolvable' })
+    denyHostCall(audit, tool, 'unresolvable', { account })
   }
   return { product: true, userId, account }
+}
+
+/** 吸收 #261 verifyScopeOwner:scope.sessionId 存在且归属已登记且不是调用方本人 → 拒绝(含 admin)。 */
+function verifyScopeOwner(
+  deps: AttachmentIsolationDeps,
+  audit: (detail: AttachmentAuditFlat) => void,
+  caller: { readonly userId: number; readonly account: string },
+  scope: { readonly sessionId?: unknown } | undefined,
+  tool: string,
+): void {
+  const sessionId = nonEmptyString(scope?.sessionId)
+  if (sessionId === undefined) return
+  const owner = safeCall(() => deps.sessionOwner(sessionId), undefined)
+  if (owner === undefined) return
+  if (owner === caller.userId) return
+  denyHostCall(audit, tool, 'session-owner-mismatch', { account: caller.account })
 }
 
 function hostOwnersOf(deps: AttachmentIsolationDeps, objectId: string): readonly string[] {
@@ -1133,6 +1325,7 @@ interface HostTargetSpec {
 
 /** 物理目标解析(与上游 fs-local 一致仅展开 `~`,再由 resolvePhysicalTarget 沿 symlink+`..` 物理解析)。 */
 function physicalHostTarget(raw: string, baseRoot: string, home: string | undefined): HostTarget | undefined {
+  if (typeof raw !== 'string' || raw === '' || raw.includes('\0')) return undefined
   const expanded = expandHomePrefix(raw, home).path
   try {
     const { real } = resolvePhysicalTarget(baseRoot === '' ? '/' : baseRoot, expanded)
@@ -1212,7 +1405,7 @@ function wrapWorkspaceFiles(
       if (!caller.product) return original.apply(this, args)
       // 宿主服务按调用方 workspaceRoot 解析相对路径;必须用同一规则复核最终目标(B-1)
       const scope = args[0] !== null && typeof args[0] === 'object' && !Array.isArray(args[0])
-        ? args[0] as { workspaceRoot?: unknown }
+        ? args[0] as { workspaceRoot?: unknown; sessionId?: unknown }
         : undefined
       const workspaceRoot = typeof scope?.workspaceRoot === 'string' ? scope.workspaceRoot : ''
       const home = safeCall(() => deps.env.HOME, undefined)
@@ -1251,7 +1444,13 @@ function wrapWorkspaceFiles(
       if (accountRootFor(deps, caller.account) === undefined) {
         denyTarget(typeof args[1] === 'string' ? args[1] : '', 'outside-account-root')
       }
+      verifyScopeOwner(deps, audit, caller, scope, tool)
       const spec = hostTargetSpecOf(method, args, workspaceRoot, home)
+      // 吸收 #261 isProtectedHostPath:敏感路径(含未解析目标)对产品调用一律拒绝(含 admin)
+      const rawArg = typeof args[1] === 'string' ? args[1] : spec.unresolved ?? ''
+      if (isProtectedHostPath(rawArg) || spec.targets.some(target => isProtectedHostPath(target.raw) || isProtectedHostPath(target.real))) {
+        denyTarget(rawArg, 'protected-path')
+      }
       if (isAdmin) {
         // M-3:真实 admin(per-user Peer)每次宿主产品调用都写 allow+admin 审计
         if (spec.targets.length === 0) {
@@ -1301,7 +1500,7 @@ function wrapOfficeKit(
     const caller = hostAccountOf(deps, audit, this, record.service, tool)
     if (!caller.product) return original.apply(this, args)
     const scope = args[0] !== null && typeof args[0] === 'object' && !Array.isArray(args[0])
-      ? args[0] as { workspaceRoot?: unknown }
+      ? args[0] as { workspaceRoot?: unknown; sessionId?: unknown }
       : undefined
     const workspaceRoot = typeof scope?.workspaceRoot === 'string' ? scope.workspaceRoot : ''
     const pathArg = args[1]
@@ -1329,6 +1528,14 @@ function wrapOfficeKit(
     }
     // 跨 PR M-4:账号根校验失败 fail-closed(admin 也不得绕过)
     if (accountRootFor(deps, caller.account) === undefined) deny(typeof pathArg === 'string' ? pathArg : undefined, 'outside-account-root')
+    verifyScopeOwner(deps, audit, caller, scope, tool)
+    // 吸收 #261 isProtectedHostPath(含未解析目标)
+    if (
+      (typeof pathArg === 'string' && isProtectedHostPath(pathArg))
+      || (target !== undefined && (isProtectedHostPath(target.raw) || isProtectedHostPath(target.real)))
+    ) {
+      deny(typeof pathArg === 'string' ? pathArg : undefined, 'protected-path')
+    }
     const isAdmin = isAdminOf(deps, caller.userId)
     if (isAdmin) {
       const verdict = target === undefined ? undefined : classifySafe(target.real, '/', deps.roots)
@@ -1383,30 +1590,51 @@ function wrapDesktopFiles(
       const caller = hostAccountOf(deps, audit, this, record.service, tool)
       if (!caller.product) return original.apply(this, args)
       const path = desktopPathOf(args)
+      const firstArg = args[0] !== null && typeof args[0] === 'object' && !Array.isArray(args[0])
+        ? args[0] as { sessionId?: unknown }
+        : undefined
+      const deny = (reason: AttachmentAccessReason, extra: { path?: string; objectId?: string } = {}): never =>
+        denyHostCall(audit, tool, reason, {
+          account: caller.account,
+          ...(extra.path === undefined ? {} : { path: extra.path }),
+        })
       // 跨 PR M-4:账号根校验失败 fail-closed(admin 也不得绕过)
       if (accountRootFor(deps, caller.account) === undefined) {
-        emitAudit(audit, {
-          account: caller.account,
-          ok: false,
-          decision: 'deny',
-          surface: 'host',
-          tool,
-          ...(path === undefined ? {} : { path }),
-          reason: 'outside-account-root',
-        })
-        throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'outside-account-root' })
+        deny('outside-account-root', path === undefined ? {} : { path })
       }
+      verifyScopeOwner(deps, audit, caller, firstArg, tool)
       if (!isAdminOf(deps, caller.userId)) {
+        deny('admin-only', path === undefined ? {} : { path })
+      }
+      // B-1:openVerified 拿到的 absolutePath 必须在打开前物理复核(不依赖最终项 lstat):
+      // 拒绝缺路径/受保护路径/库内路径/库外路径,只允许本人账号根/经重新校验的工作区根内目标。
+      if (path === undefined || path.includes('\0')) deny('invalid-path', path === undefined ? {} : { path })
+      const home = safeCall(() => deps.env.HOME, undefined)
+      const target = physicalHostTarget(path as string, '/', home)
+      if (target === undefined) deny('unresolvable', { path: path as string })
+      const resolved = target as HostTarget
+      if (isProtectedHostPath(resolved.raw) || isProtectedHostPath(resolved.real)) {
+        deny('protected-path', { path: resolved.raw })
+      }
+      const verdict = classifySafe(resolved.real, '/', deps.roots)
+      if (verdict.kind !== 'not-in-store') {
+        const reason: AttachmentAccessReason = verdict.kind === 'in-store' ? 'attachment-store' : verdict.reason
+        const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
         emitAudit(audit, {
           account: caller.account,
           ok: false,
           decision: 'deny',
           surface: 'host',
           tool,
-          ...(path === undefined ? {} : { path }),
-          reason: 'admin-only',
+          path: resolved.raw,
+          ...(objectId === undefined ? {} : { objectId }),
+          reason,
         })
-        throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'admin-only' })
+        throw hostDeniedError(HOST_DENY_REASON, { tool, reason, target: resolved.raw })
+      }
+      if (!withinTenantRoots(deps, caller.userId, caller.account, resolved.real)
+        && !withinTenantTree(deps, caller.account, resolved.real)) {
+        deny('outside-tenant', { path: resolved.raw })
       }
       // M-3:admin 走 per-user Peer 时也写 allow+admin 审计
       emitAudit(audit, {
@@ -1416,7 +1644,7 @@ function wrapDesktopFiles(
         admin: true,
         surface: 'host',
         tool,
-        ...(path === undefined ? {} : { path }),
+        path: resolved.raw,
       })
       return original.apply(this, args)
     }, deps.logger)
@@ -1650,23 +1878,14 @@ export function installSessionScopes(
   const restores: Array<() => void> = []
   const wrappedNames: string[] = []
   for (const binding of bindings) {
-    const original = slots[binding.method]
-    if (typeof original !== 'function') continue
-    const fn = original as (...args: unknown[]) => unknown
-    const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+    const installed = installStackedMethod(slots, binding.method, fn => function (this: unknown, ...args: unknown[]): unknown {
       const sessionId = binding.sessionIdOf(args)
       if (sessionId === undefined) return fn.apply(this, args)
       return promptSessionScope.run(sessionId, () => fn.apply(this, args))
-    }
-    try {
-      slots[binding.method] = wrapped
-    } catch {
-      continue
-    }
-    wrappedNames.push(binding.method)
-    restores.push(() => {
-      if (slots[binding.method] === wrapped) slots[binding.method] = fn
     })
+    if (installed === undefined) continue
+    wrappedNames.push(binding.method)
+    restores.push(installed.restore)
   }
   if (wrappedNames.length === 0) return undefined
   return {

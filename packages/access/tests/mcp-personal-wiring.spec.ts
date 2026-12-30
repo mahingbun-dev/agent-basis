@@ -54,6 +54,15 @@ describe('B14 个人 MCP:bootstrap 接线防漂移', () => {
     expect(runtime).toContain('mcpClientModule')
   })
 
+  it('个人 MCP cwd 经 validatedUserRoot 校验并跳过非法账号根(M-3 防漂移)', () => {
+    const plugin = read('plugin.ts')
+    expect(plugin).toContain('const personalMcpCwdOf =')
+    expect(plugin).toContain('validatedUserRoot(tenantRoot, account)')
+    expect(plugin).toContain('[access] 个人 MCP 跳过非法账号根')
+    expect(plugin).toContain('warnedMcpCwdAccounts')
+    expect(plugin).toContain('cwdOf: personalMcpCwdOf')
+  })
+
   it('package.json 声明 dsh-mcp-client / dsh-scope 依赖(catalog)', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       dependencies?: Record<string, string>

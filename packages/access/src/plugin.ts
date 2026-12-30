@@ -51,6 +51,8 @@ import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, validatedUserRoot, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
+import { isAccountQuarantined } from './isolation-quarantine.ts'
+import { installHostCallGate, type HostCallEventHost } from './host-call-gate.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -333,6 +335,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
           ? process.env.ETERNA_ACCESS_DIR
           : join(process.env.DSH_HOME ?? process.cwd(), 'access'))
       const store = new UserStore(join(dir, 'users.db'))
+      const accountQuarantined = (account: string): boolean => isAccountQuarantined(dir, account)
       store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
       const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
@@ -407,6 +410,24 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
             : undefined
           return typeof id === 'string' && id !== '' ? id : undefined
         } catch {
+          return undefined
+        }
+      }
+      // M-3:个人 MCP 工作目录统一走 validatedUserRoot;非法账号返回 undefined 并只记一次日志。
+      const warnedMcpCwdAccounts = new Set<string>()
+      const personalMcpCwdOf = (userId: number): string | undefined => {
+        const account = store.getUserById(userId)?.account
+        if (account === undefined) return undefined
+        try {
+          return validatedUserRoot(tenantRoot, account)
+        } catch (error) {
+          const key = `${account}:${error instanceof Error ? error.message : String(error)}`
+          if (!warnedMcpCwdAccounts.has(key)) {
+            warnedMcpCwdAccounts.add(key)
+            attachmentLogger.warn(
+              `[access] 个人 MCP 跳过非法账号根: account=${JSON.stringify(account)} reason=${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
           return undefined
         }
       }
@@ -519,10 +540,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         config: mcpPersonalConfig,
         masterKey: mcpMasterKey,
         // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径)。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
-        },
+        cwdOf: personalMcpCwdOf,
         // 生命周期缺口(2026-11-20):agent/created 早于 access 账本写入,首次挂载
         // 解析不出归属;create 记账后用 sessionId 回查 live Agent 补挂。
         agentsOf: (sessionId: string) => {
@@ -601,6 +619,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       const deps: AccessDeps = {
         store,
         session,
+        isAccountQuarantined: accountQuarantined,
         loginWindow: new SlidingWindow(5, 60_000),
         globalWindow: new SlidingWindow(30, 60_000),
         uploadWindow: new SlidingWindow(
@@ -968,7 +987,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         const connService = ctx.connection as unknown
         const accessService = ctx.reflect.get('remoteAccess', false)
         muxInstall = installMuxIsolation(
-          { store, session, tenantRoot },
+          { store, session, tenantRoot, isAccountQuarantined: accountQuarantined },
           connService as never,
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
@@ -1061,6 +1080,18 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       }, ctx as unknown as ChatImportEventHost)
       if (chatImportDispose !== undefined) disposers.push(chatImportDispose)
       audit({ kind: 'access.chatImport', detail: { action: 'gate.install', installed: chatImportDispose !== undefined } })
+      // ── B-1:present.open / changes.open 调用方身份注入门 ─────────────────────
+      // 这两条 owner-Peer 精确 fetch 路由的上游 handler 用插件 ctx 调宿主服务(无
+      // invocation);本门在 connection/request(prepend)校验产品 cookie/隔离状态/会话
+      // 归属后以 ALS 注入调用方,宿主包装据此 fail-closed 判定并审计。
+      const hostCallGateDispose = installHostCallGate({
+        store,
+        session,
+        isAccountQuarantined: accountQuarantined,
+        audit,
+      }, ctx as unknown as HostCallEventHost)
+      if (hostCallGateDispose !== undefined) disposers.push(hostCallGateDispose)
+      audit({ kind: 'access.host-call.gate', detail: { installed: hostCallGateDispose !== undefined } })
       // P1-T3(2026-11-11):沙箱写边界钉死=账号目录 + 工具参数逃逸钳制。
       // pre-execute 监听可即时挂(ctx.on 全局事件总线,沿 glue governance-plugin 挂法);
       // sandboxPolicy.resolve wrap 惰性(服务挂载时点,同 ensureMux)。
@@ -1200,6 +1231,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         reflect: ctx.reflect,
         tenantRoot,
         audit,
+        isAccountQuarantined: accountQuarantined,
         ensureMux: () => { ensureMux(); ensureSandbox(); ensureTerminal(); ensureAttachmentWraps() },
         pluginLoader,
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
@@ -1222,6 +1254,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
             reflect: ctx.reflect,
             tenantRoot,
             audit,
+            isAccountQuarantined: accountQuarantined,
             pluginLoader,
             ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
           },
@@ -1295,10 +1328,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         reservedServerNames,
         probe: createMcpClientProbe(ctx, { timeoutMs: MCP_PERSONAL_PROBE_TIMEOUT_MS }),
         // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          return account === undefined ? undefined : join(tenantRoot, account)
-        },
+        cwdOf: personalMcpCwdOf,
       }, {
         fetch: ctx.connection.fetch,
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal(); ensureAttachmentWraps() },

@@ -11,10 +11,23 @@
  * - 直连线格式 payload={args:{...}}(REMOTE_EVENT_STREAM_PAYLOAD 同源解谜);
  *   守卫层在 gateway 校验之前,读原始 body 自行解包
  */
-import { mkdirSync } from 'node:fs'
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fchownSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+} from 'node:fs'
+import type { Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
 import { validatedUserRoot } from './account-root.ts'
+import { isValidAccountName } from './account-name.ts'
 export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
@@ -84,6 +97,8 @@ export interface TenantDeps {
     readonly guardAttachmentRpc: boolean
     readonly unknownOwner: 'deny' | 'allow'
   } | undefined
+  /** #262 隔离名单:账号被隔离后既有会话与登录一律拒绝。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
 }
 
 /**
@@ -149,14 +164,178 @@ interface GuardContext {
 }
 
 function userRoot(ctx: GuardContext): string {
-  return userRootFor(ctx.deps.tenantRoot, ctx.account)
+  return userRootFor(ctx.deps.tenantRoot, ctx.account, { guard: true })
 }
 
-/** 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。 */
-export function userRootFor(tenantRoot: string, account: string): string {
-  const root = validatedUserRoot(tenantRoot, account)
-  mkdirSync(root, { recursive: true })
-  return root
+export interface UserRootOptions {
+  uid?: number
+  gid?: number
+  env?: Record<string, string | undefined>
+  chmod?: (path: string, mode: number) => void
+  chown?: (path: string, uid: number, gid: number) => void
+  onError?: (message: string) => void
+  log?: (message: string) => void
+  /** 守卫路径(只校验不收紧);缺省=false 为开通/迁移路径(0700 + chown)。 */
+  guard?: boolean
+}
+
+const constantsWithCloexec = fsConstants as typeof fsConstants & { O_CLOEXEC?: number }
+const NOFOLLOW_DIR_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY
+  | fsConstants.O_NOFOLLOW | (constantsWithCloexec.O_CLOEXEC ?? 0)
+
+function openDirNoFollow(path: string): number {
+  return openSync(path, NOFOLLOW_DIR_FLAGS)
+}
+
+/**
+ * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
+ * M-6:#262/#263 3 参 `UserRootOptions` 实现为基底(opts 缺省 `{}` 兼容 2 参调用),
+ * 保留 0700/O_NOFOLLOW/fchmod/fchown/guard/降级模式;账号根与 `.tmp` 拒绝符号链接。
+ */
+export function userRootFor(tenantRoot: string, account: string, opts: UserRootOptions = {}): string {
+  const env = opts.env ?? process.env
+  const report = (message: string): void => {
+    if (opts.onError) opts.onError(message)
+    if (opts.log) opts.log(message)
+    if (!opts.onError && !opts.log) console.error(message)
+  }
+  let root: string
+  try {
+    root = validatedUserRoot(tenantRoot, account)
+  } catch (error) {
+    report(error instanceof Error ? error.message : String(error))
+    throw error
+  }
+  const resolvedTenantRoot = resolve(tenantRoot)
+  mkdirSync(resolvedTenantRoot, { recursive: true })
+
+  let rootStat: Stats | undefined
+  try {
+    rootStat = lstatSync(root)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (rootStat !== undefined) {
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      const message = `tenant: 账号根不是真实目录（拒绝符号链接/非目录） ${root}`
+      report(message)
+      throw new Error(message)
+    }
+  } else {
+    if (opts.guard === true) return root
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+  }
+  if (isDegradedMode(env)) return root
+
+  let realTenantRoot: string
+  let realRoot: string
+  try {
+    realTenantRoot = realpathSync(resolvedTenantRoot)
+    realRoot = realpathSync(root)
+  } catch (error) {
+    const message = `tenant: realpath 失败 ${root}: ${error instanceof Error ? error.message : String(error)}`
+    report(message)
+    throw new Error(message)
+  }
+  if (realRoot !== join(realTenantRoot, account)) {
+    const message = `tenant: 账号根 realpath 越界 ${root} -> ${realRoot}（期望 ${join(realTenantRoot, account)}）`
+    report(message)
+    throw new Error(message)
+  }
+
+  const tmpDir = join(root, '.tmp')
+  let tmpStat: Stats | undefined
+  try {
+    tmpStat = lstatSync(tmpDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (tmpStat !== undefined && (tmpStat.isSymbolicLink() || !tmpStat.isDirectory())) {
+    if (tmpStat.isSymbolicLink() && opts.guard !== true) {
+      try {
+        unlinkSync(tmpDir)
+        report(`tenant: 检测到 .tmp 符号链接，已移除并重建真实目录 ${tmpDir}`)
+      } catch (error) {
+        const message = `tenant: 移除 .tmp 符号链接失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`
+        report(message)
+        throw new Error(message)
+      }
+      mkdirSync(tmpDir, { mode: 0o700 })
+    } else {
+      const message = `tenant: .tmp 不是真实目录（拒绝符号链接/非目录） ${tmpDir}`
+      report(message)
+      throw new Error(message)
+    }
+  } else if (tmpStat === undefined) {
+    if (opts.guard === true) return root
+    mkdirSync(tmpDir, { mode: 0o700 })
+  }
+
+  const fds: number[] = []
+  try {
+    let rootFd: number
+    let tmpFd: number
+    try {
+      rootFd = openDirNoFollow(root)
+      fds.push(rootFd)
+      tmpFd = openDirNoFollow(tmpDir)
+      fds.push(tmpFd)
+    } catch (error) {
+      const message = `tenant: 打开账号目录失败（拒绝跟随符号链接）: ${error instanceof Error ? error.message : String(error)}`
+      report(message)
+      throw new Error(message)
+    }
+    let realTmp: string
+    try {
+      realTmp = realpathSync(tmpDir)
+    } catch (error) {
+      const message = `tenant: realpath 失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`
+      report(message)
+      throw new Error(message)
+    }
+    if (realTmp !== join(realRoot, '.tmp')) {
+      const message = `tenant: .tmp realpath 越界 ${tmpDir} -> ${realTmp}（期望 ${join(realRoot, '.tmp')}）`
+      report(message)
+      throw new Error(message)
+    }
+    if (opts.guard === true) return root
+
+    const safeChmod = (path: string, fd: number, mode: number): void => {
+      try {
+        if (opts.chmod) opts.chmod(path, mode)
+        else fchmodSync(fd, mode)
+      } catch (error) {
+        report(`tenant: chmod 失败 ${path} -> ${mode.toString(8)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const safeChown = (path: string, fd: number, uid: number, gid: number): void => {
+      try {
+        if (opts.chown) opts.chown(path, uid, gid)
+        else fchownSync(fd, uid, gid)
+      } catch (error) {
+        report(`tenant: chown 失败 ${path} -> ${String(uid)}:${String(gid)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    safeChmod(root, rootFd, 0o700)
+    safeChmod(tmpDir, tmpFd, 0o700)
+    if (opts.uid !== undefined && Number.isSafeInteger(opts.uid) && opts.uid > 0) {
+      const gid = opts.gid ?? opts.uid
+      if (Number.isSafeInteger(gid) && gid > 0) {
+        safeChown(root, rootFd, opts.uid, gid)
+        safeChown(tmpDir, tmpFd, opts.uid, gid)
+      }
+    }
+    return root
+  } finally {
+    for (const fd of fds) {
+      try {
+        closeSync(fd)
+      } catch {
+        // 关闭失败不影响结果
+      }
+    }
+  }
 }
 
 /**
@@ -168,8 +347,9 @@ export async function ensureTenantWorkspace(
   deps: Pick<TenantDeps, 'store' | 'reflect' | 'tenantRoot'>,
   userId: number,
   account: string,
+  opts?: UserRootOptions,
 ): Promise<{ readonly workspaceId: string; readonly path: string; readonly created: boolean } | undefined> {
-  const root = userRootFor(deps.tenantRoot, account)
+  const root = userRootFor(deps.tenantRoot, account, opts)
   const recorded = deps.store.workspaceIdByOwnerPath(userId, root)
   if (recorded !== undefined) return { workspaceId: recorded, path: root, created: false }
   const wc = serviceOf(deps, 'workspaceController')
@@ -178,8 +358,13 @@ export async function ensureTenantWorkspace(
     { workspace?: { workspaceId?: string; path?: string } } | undefined
   const id = value?.workspace?.workspaceId
   if (typeof id !== 'string') return undefined
-  deps.store.recordWorkspace(id, userId, value?.workspace?.path ?? root)
-  return { workspaceId: id, path: value?.workspace?.path ?? root, created: true }
+  // #260 m-9:控制器回传路径必须在本人账号根内,防止被上游/注入参数带出。
+  const recordedPath = value?.workspace?.path ?? root
+  if (typeof recordedPath !== 'string' || !withinRoot(recordedPath, root)) {
+    throw new Error(`tenant: workspace.create 返回路径越出账号根: ${recordedPath}`)
+  }
+  deps.store.recordWorkspace(id, userId, recordedPath)
+  return { workspaceId: id, path: recordedPath, created: true }
 }
 
 /**
@@ -207,6 +392,14 @@ export async function ensureFirstSession(
 
 // withinRoot 已抽至 ./within-root.ts(T1 G4 修复;T3 sandbox 钳制共用)。
 // 见该文件:双侧 realpath 实解析 + 不存在路径向上取最近存在祖先实解析拼尾段。
+
+/** m-E:args.request 运行时归一化(null/数组/非对象一律 undefined,避免 hasOwnProperty 抛 TypeError)。 */
+function requestObjectOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  const value = args.request
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
 
 /** 解包客户端信封:{type,rpcId,method,payload:{args:{...}}} → {rpcId, args}。 */
 function unpack(body: unknown): { rpcId: string; args: Record<string, unknown> } | undefined {
@@ -262,6 +455,8 @@ function currentUser(ctx: { deps: TenantDeps }, request: Request): GuardContext 
   if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
   const user = ctx.deps.store.getUserById(claims.userId)
   if (user === undefined) return undefined
+  if (!isValidAccountName(user.account)) return undefined
+  if (ctx.deps.isAccountQuarantined?.(user.account) === true) return undefined
   return { deps: ctx.deps, userId: user.id, account: user.account }
 }
 
@@ -331,14 +526,16 @@ function checkRpcAttachment(
     return undefined
   }
   let owns = false
-  try { owns = deps.store.accountOwnsAttachment(ctx.account, objectId) } catch { owns = false }
-  if (owns) return undefined
   let owners: string[] = []
   let lookupFailed = false
+  // m-F:两次查询同一 try/catch;任一失败统一 lookupFailed(含仅首查询抛错),unknownOwner 不豁免。
   try {
-    const list = deps.store.attachmentOwners(objectId)
-    if (Array.isArray(list)) owners = list
-    else lookupFailed = true
+    owns = deps.store.accountOwnsAttachment(ctx.account, objectId)
+    if (!owns) {
+      const list = deps.store.attachmentOwners(objectId)
+      if (Array.isArray(list)) owners = list
+      else lookupFailed = true
+    }
   } catch {
     lookupFailed = true
   }
@@ -346,6 +543,7 @@ function checkRpcAttachment(
     attachmentRpcAudit(deps, ctx, false, { decision: 'deny', objectId, reason: 'lookup-failed' }, sessionId)
     return deniedFrame(rpcId, RPC_DENY_REASON)
   }
+  if (owns) return undefined
   const unknownOwner = deps.attachmentIsolation?.unknownOwner === 'allow' ? 'allow' : 'deny'
   if (owners.length === 0 && unknownOwner === 'allow') return undefined
   attachmentRpcAudit(deps, ctx, false, {
@@ -444,7 +642,13 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (wc === undefined) return failureFrame(rpcId, new Error('workspaceController not ready'))
     const value = await callService(wc, 'create', request) as { workspace?: { workspaceId?: string; path?: string } } | undefined
     const id = value?.workspace?.workspaceId
-    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, value?.workspace?.path ?? path)
+    // #260 m-9:控制器回传路径必须仍在本人账号根内,不得记账根外路径。
+    const recordedPath = value?.workspace?.path ?? path
+    if (typeof id === 'string' && (typeof recordedPath !== 'string' || !withinRoot(recordedPath, root))) {
+      tenantAudit(deps, 'workspace.create.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
+      return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
+    }
+    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, recordedPath)
     tenantAudit(deps, 'workspace.create', ctx.account, { path })
     return okFrame(rpcId, value)
   })
@@ -456,8 +660,13 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (wc === undefined) return failureFrame(rpcId, new Error('workspaceController not ready'))
     const root = userRoot(ctx)
     const value = await callService(wc, 'create', { path: root }) as { workspace?: { workspaceId?: string; path?: string } } | undefined
+    const recordedPath = value?.workspace?.path ?? root
+    if (typeof recordedPath !== 'string' || !withinRoot(recordedPath, root)) {
+      tenantAudit(deps, 'workspace.initializeDefault.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
+      return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
+    }
     const id = value?.workspace?.workspaceId
-    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, value?.workspace?.path ?? root)
+    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, recordedPath)
     return okFrame(rpcId, value)
   })
 
@@ -642,7 +851,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   ]
   for (const name of sessionValidated) {
     register(`/api/session/${name}`, async (rpcId, args, ctx, signal) => {
-      const request0 = args.request as Record<string, unknown> | undefined
+      const request0 = requestObjectOf(args)
       const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
       const workspaceId = firstString(request0, 'workspaceId') ?? firstString(args, 'workspaceId')
       const cwd = firstString(request0, 'cwd') ?? firstString(args, 'cwd')
@@ -728,9 +937,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // ── B-4:subagents/prompt 子会话归属 + content 附件归属校验(上游仅按 childSessionId
   //    资源查会话,不校验附件归属;这里按账本收口后进程内直调)。──
   register('/api/subagents/prompt', async (rpcId, args, ctx, signal) => {
-    const request0 = args.request !== null && typeof args.request === 'object' && !Array.isArray(args.request)
-      ? args.request as Record<string, unknown>
-      : undefined
+    const request0 = requestObjectOf(args)
     const childSessionId = firstString(request0, 'childSessionId') ?? firstString(args, 'childSessionId')
     if (childSessionId === undefined || deps.store.sessionOwner(childSessionId) !== ctx.userId) {
       tenantAudit(deps, 'subagents.prompt.denied', ctx.account, { reason: 'owner' })
@@ -753,7 +960,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   //    不校验归属。这里按会话账本补同一把锁,他人会话一律拒;数据面仍委派上游
   //    服务(不复制 cwd/preset 解析)。热会话同一路径也经此,归属一致。
   register('/api/skills/list', async (rpcId, args, ctx, signal) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'skills.list.denied', ctx.account, { reason: 'owner' })
@@ -774,7 +981,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   register('/api/session/modelCatalog', async (rpcId, args, ctx, signal) => {
     const sc = serviceOf(deps, 'sessionController')
     if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const reqSessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     const reqPreset = firstString(request0, 'agentPreset') ?? firstString(args, 'agentPreset')
     if (reqSessionId !== undefined && deps.store.sessionOwner(reqSessionId) !== ctx.userId) {
@@ -822,7 +1029,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 宿主侧 thinking-auto 路由器按此开关在消息入箱时自动调 agent.model.select 选档。
   // 默认开启(列默认 1,用户拍板);归属守卫同通用循环——会话必须存在且属于当前用户。
   register('/api/session/thinkingAuto', (rpcId, args, ctx) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'thinking.auto.denied', ctx.account, { reason: 'owner' })
@@ -862,7 +1069,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 审计:写/清各一条 thinking.feedback;所有拒绝(归属/方向/锚点)记 .denied + reason。
   // 读支不记(菜单每次打开都读,避免审计流被读刷屏)。
   register('/api/session/thinkingFeedback', (rpcId, args, ctx) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'thinking.feedback.denied', ctx.account, { reason: 'owner' })
@@ -935,7 +1142,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // {address:{kind:'subagent',parentSessionId,childSessionId}}(子代理历史按父归属判定)。
   register('/api/session/events', async (rpcId, args, ctx, signal) => {
     interface EventsRequest { address?: { kind?: string; sessionId?: string; parentSessionId?: string; childSessionId?: string } }
-    const request0 = args.request as EventsRequest | undefined
+    const request0 = requestObjectOf(args) as EventsRequest | undefined
     const address = request0?.address
     const primaryId = address?.kind === 'subagent' ? address.parentSessionId : address?.sessionId
     if (typeof primaryId !== 'string' || primaryId === '' || deps.store.sessionOwner(primaryId) !== ctx.userId) {
@@ -978,7 +1185,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
 
   // ── T1 补全(G2):session/workspacePathApplications——载荷按 path 寻址,钳制用户根 ──
   register('/api/session/workspacePathApplications', async (rpcId, args, ctx, signal) => {
-    const request0 = args.request as { path?: string } | undefined
+    const request0 = requestObjectOf(args) as { path?: string } | undefined
     const path = typeof request0?.path === 'string' ? request0.path : firstString(args, 'path')
     if (path !== undefined && !withinRoot(path, userRoot(ctx))) {
       return deniedFrame(rpcId, `路径必须在你的目录 ${userRoot(ctx)} 之内`)
@@ -1604,7 +1811,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       // 「Config $ contains a non-plain root」,设置面所有 update/replace 写全灭
       // (Agent 预设分区「设为默认」= settings.update 即用户所报)。
       const payloadKey = method === 'update' ? 'patch' : method === 'replace' ? 'section' : 'ops'
-      const request0 = args.request as Record<string, unknown> | undefined
+      const request0 = requestObjectOf(args)
       const ns = firstString(request0, 'ns') ?? firstString(args, 'ns')
       const sc = serviceAs(deps, 'settingsController', ctx.userId)
       if (sc === undefined) return failureFrame(rpcId, new Error('settingsController not ready'))

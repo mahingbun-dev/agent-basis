@@ -14,7 +14,7 @@
  * 因此「退化」表现为「多账号没启用」而不是「跨账号串数据」。
  */
 import { existsSync, statSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import type { UserStore } from './store.ts'
 
 /** 账号上下文(tasks `AccountContext` 的结构同形;access 不 import tasks)。 */
@@ -60,14 +60,29 @@ function isDirectory(path: string): boolean {
  * @returns 服务面(纯读;每次调用现查台账,不做缓存——台账在登录/删号时会变)。
  */
 export function createAccountDirectory(deps: AccountDirectoryDeps): AccountDirectoryService {
-  const rootOf = (account: string): string => resolve(deps.tenantRoot, account)
+  const logged = new Set<string>()
+  // M-3:账号根统一走 validatedUserRoot(拒绝 `..` 等非法账号名/根外 symlink),
+  // 失败返回 undefined 并只记一次日志,不再裸 join tenantRoot/account。
+  const rootOf = (account: string): string | undefined => {
+    try {
+      return validatedUserRoot(deps.tenantRoot, account)
+    } catch (error) {
+      if (!(error instanceof WorkspaceRootError)) throw error
+      const key = `${account}:${error.message}`
+      if (!logged.has(key)) {
+        logged.add(key)
+        console.error(`[eterna-access] 账号目录跳过非法账号根: account=${JSON.stringify(account)} reason=${error.message}`)
+      }
+      return undefined
+    }
+  }
   return {
     list: () => {
       const out: AccountContextShape[] = []
       for (const user of deps.store.listUsers()) {
         const workspaceRoot = rootOf(user.account)
         // 目录不存在 = 未开通或已移除:不进预热面(§5.1 不得用 cwd 或共享目录兜底)。
-        if (!isDirectory(workspaceRoot)) continue
+        if (workspaceRoot === undefined || !isDirectory(workspaceRoot)) continue
         out.push({ realm: user.account, ownerId: user.id, workspaceRoot })
       }
       return out
@@ -79,7 +94,7 @@ export function createAccountDirectory(deps: AccountDirectoryDeps): AccountDirec
       const user = deps.store.getUserById(ownerId)
       if (user === undefined) return undefined
       const workspaceRoot = rootOf(user.account)
-      if (!isDirectory(workspaceRoot)) return undefined
+      if (workspaceRoot === undefined || !isDirectory(workspaceRoot)) return undefined
       return { realm: user.account, ownerId: user.id, workspaceRoot }
     },
     pinned: (realm: string) => deps.pinned?.(realm) === true,

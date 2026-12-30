@@ -8,12 +8,13 @@
  * 越界 403,缺/非法 path 400,无产品会话 401。
  */
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
-import { FILE_ROUTE_PATH, installMuxIsolation } from '../src/mux.ts'
+import { FILE_ROUTE_PATH, fileRouteRejection, installMuxIsolation } from '../src/mux.ts'
 
 type Admission = { peer?: unknown; rejection?: number }
 
@@ -142,11 +143,19 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('本人登记的工作区(租户根外)文件允许;他人工作区文件 403', () => {
+  it('本人登记的工作区:租户根内的收窄工作区允许;租户根外遗留脏账本/他人工作区 403(m-9)', () => {
     const { connection, isolation } = install()
-    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).peer).toBe('owner-peer')
-    expect(isolation?.authorize(authorizeReq(fileUrl(legacyAliceFile), aliceCookie), 'required'))
+    const insideWorkspace = join(aliceRoot, 'project')
+    mkdirSync(insideWorkspace, { recursive: true })
+    writeFileSync(join(insideWorkspace, 'doc.md'), '# inside\n')
+    store.recordWorkspace('w-alice-inside', aliceId, insideWorkspace)
+    expect(admitOf(connection)(fileReq(fileUrl(join(insideWorkspace, 'doc.md')), aliceCookie)).peer).toBe('owner-peer')
+    expect(isolation?.authorize(authorizeReq(fileUrl(join(insideWorkspace, 'doc.md')), aliceCookie), 'required'))
       .toEqual({ kind: 'allow', peer: 'owner-peer' })
+    // 租户根外遗留工作区登记不再信任(拦截既有脏账本扩权)
+    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).rejection).toBe(403)
+    expect(isolation?.authorize(authorizeReq(fileUrl(legacyAliceFile), aliceCookie), 'required'))
+      .toEqual({ kind: 'deny', status: 403 })
     // bob 读 alice 的租户根/旧工作区 → 403;alice 读 bob 的 → 403
     for (const [label, cookie, target] of [
       ['bob->aliceRoot', bobCookie, aliceFile], ['bob->aliceLegacy', bobCookie, legacyAliceFile],
@@ -199,11 +208,11 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('缺 tenantRoot 时 fail-closed:仅已登记工作区路径放行,租户根文件 403', () => {
+  it('缺 tenantRoot 时 fail-closed:租户根与已登记遗留工作区均 403(m-9)', () => {
     const connection = fakeConnection()
     const isolation = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
     expect(admitOf(connection)(fileReq(fileUrl(aliceFile), aliceCookie)).rejection).toBe(403)
-    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).rejection).toBe(403)
     expect(admitOf(connection)(fileReq(fileUrl(legacyBobFile), aliceCookie)).rejection).toBe(403)
     isolation?.dispose()
   })
@@ -216,6 +225,42 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     connection.original.mockReturnValueOnce({ rejection: 503 })
     expect(isolation?.authorize(authorizeReq(fileUrl(aliceFile), aliceCookie), 'required'))
       .toEqual({ kind: 'deny', status: 503 })
+    isolation?.dispose()
+  })
+
+  it('M-3 存量 `..` 账号:/api/file 不再裸 join tenantRoot(父目录越界 403),会话门也拒(401)', () => {
+    const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
+    const legacyCookie = cookieOf(legacy.id)
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', legacy.id)
+    } finally {
+      db.close()
+    }
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      // tenantRoot/.. 即 dir;旧裸 join 会把 outsideFile 纳入“本人根”
+      expect(fileRouteRejection({ store, session, tenantRoot }, legacy.id, fileUrl(outsideFile))).toBe(403)
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('account=..'))
+    } finally {
+      errorSpy.mockRestore()
+    }
+    const { connection, isolation } = install()
+    expect(admitOf(connection)(fileReq(fileUrl(outsideFile), legacyCookie)).rejection).toBe(401)
+    expect(admitOf(connection)(fileReq(fileUrl(aliceFile), legacyCookie)).rejection).toBe(401)
+    expect(connection.original).not.toHaveBeenCalled()
+    isolation?.dispose()
+  })
+
+  it('#262 隔离账号:eternaUserOf 拒绝既有 cookie(401),不触达原 admit', () => {
+    const connection = fakeConnection()
+    const isolation = installMuxIsolation({
+      store, session, tenantRoot,
+      isAccountQuarantined: account => account === 'alice',
+    }, connection, { registerPolicy: vi.fn() })
+    expect(admitOf(connection)(fileReq(fileUrl(aliceFile), aliceCookie)).rejection).toBe(401)
+    expect(connection.original).not.toHaveBeenCalled()
+    expect(admitOf(connection)(fileReq(fileUrl(bobFile), bobCookie)).peer).toBe('owner-peer')
     isolation?.dispose()
   })
 })

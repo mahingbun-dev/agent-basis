@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  ACCOUNT_PATTERN, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword,
+  ACCOUNT_PATTERN, ACCOUNT_RULE_MESSAGE, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword,
 } from '../src/password.ts'
 
 describe('password 密码服务', () => {
@@ -40,7 +40,7 @@ describe('password 密码服务', () => {
       throw new Error('expected throw')
     } catch (error) {
       expect(error).toBeInstanceOf(PasswordPolicyError)
-      expect((error as Error).message).toBe('账号须为 2-32 位字母/数字/点/下划线/连字符，且首字符须为字母或数字')
+      expect((error as Error).message).toBe(ACCOUNT_RULE_MESSAGE)
     }
   })
 
