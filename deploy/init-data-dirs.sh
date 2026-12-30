@@ -75,8 +75,9 @@ SUBDIRS=".eterna access agents attachments cache logs market memory-distill offi
 for inst in "${INSTANCES[@]}"; do
   dir="$ROOT/$inst"
   mkdir -p "$dir"
-  # B-1：实例根 = 容器内 /data，非降级模式下必须可被租户 uid 穿越（0711 仅 x，
-  # 不放宽读/列目录）；不得再改回 0700，否则部署后自检会因父目录不可穿越而降级。
+  # B-1/m-11：实例根 = 容器内 /data，非降级模式下必须可被租户 uid 穿越（0711 仅 x，
+  # 不放宽读/列目录）。旧版脚本曾设为 0700；新版 entrypoint 在自检前也会把 DSH_HOME /
+  # TENANT_ROOT 纠正为 0711，因此 0700 不会直接导致降级，但仍应由本脚本统一纠正。
   chmod 711 "$dir"
   for sub in $SUBDIRS; do
     mkdir -p "$dir/$sub"

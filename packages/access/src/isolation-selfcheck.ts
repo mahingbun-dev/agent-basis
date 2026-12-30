@@ -23,6 +23,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -61,9 +62,11 @@ export interface SelfcheckResult {
   checks: SelfcheckCheck[]
   degraded: boolean
   warnings: string[]
+  /** 账号根异常/非法而跳过自检并隔离的账号（单账号隔离，不导致全实例降级）。 */
+  isolatedAccounts?: string[]
 }
 
-interface SelfcheckExecResult {
+export interface SelfcheckExecResult {
   status: number | null
   stdout?: string
   stderr?: string
@@ -142,28 +145,88 @@ function defaultLookup(userName: string): SelfcheckLookupResult | undefined {
 }
 
 /**
- * 默认副本缺失时回退上游 `@deepseek-ai/node-addon-system` 的 `launcherPath()` 语义：
- * 解析当前平台包 `@deepseek-ai/node-addon-system-<platform>-<arch>/package.json` 同级的
- * `bin/landlock-run`（容器内位于全局/仓库 node_modules）。
+ * 默认副本缺失时回退上游 `@deepseek-ai/node-addon-system` 的 `launcherPath()` 语义（m-4）：
+ * 按真实 pnpm 依赖链解析 `@deepseek-ai/dsh` → `dsh-sandbox-local` → `node-addon-system`
+ * → `node-addon-system-<platform>-<arch>` → 平台包同级 `bin/landlock-run`（避免在根
+ * node_modules 直接解析平台包，pnpm 隔离布局下会 MODULE_NOT_FOUND）。
  */
-function defaultUpstreamLauncher(): string | undefined {
-  const platformPackage = `@deepseek-ai/node-addon-system-${process.platform}-${process.arch}`
-  const roots = [
+export interface UpstreamLauncherOptions {
+  roots?: readonly string[]
+  platform?: string
+  arch?: string
+  exists?: (path: string) => boolean
+}
+
+function packageDirFromResolve(req: NodeJS.Require, name: string): string | undefined {
+  try {
+    return dirname(req.resolve(`${name}/package.json`))
+  } catch {
+    // 某些包 exports 未暴露 package.json，退回解析入口后向上找 package.json。
+  }
+  try {
+    let current = dirname(req.resolve(name))
+    for (let depth = 0; depth < 16; depth += 1) {
+      const pkgPath = join(current, 'package.json')
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'))
+        if (parsed !== null && typeof parsed === 'object' && (parsed as { name?: unknown }).name === name) return current
+      } catch {
+        // 继续向上
+      }
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  } catch {
+    // 未安装
+  }
+  return undefined
+}
+
+export function resolveUpstreamLandlockLauncher(options: UpstreamLauncherOptions = {}): string | undefined {
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const platformPackage = `@deepseek-ai/node-addon-system-${platform}-${arch}`
+  const has = options.exists ?? existsSync
+  const repoRoot = fileURLToPath(new URL('../../../package.json', import.meta.url))
+  const roots = options.roots ?? [
     '/repo/package.json',
     join(process.cwd(), 'package.json'),
-    fileURLToPath(new URL('../../../package.json', import.meta.url)),
+    repoRoot,
   ]
-  for (const root of roots) {
+  const seen = new Set<string>()
+  for (const rawRoot of roots) {
+    const root = rawRoot.endsWith('package.json') ? rawRoot : join(rawRoot, 'package.json')
+    if (seen.has(root)) continue
+    seen.add(root)
     try {
-      const req = createRequire(root)
-      const resolved = req.resolve(`${platformPackage}/package.json`)
-      const candidate = join(dirname(resolved), 'bin', 'landlock-run')
-      if (existsSync(candidate)) return candidate
+      const rootReq = createRequire(root)
+      const dshDir = packageDirFromResolve(rootReq, '@deepseek-ai/dsh')
+      if (dshDir === undefined) continue
+      const dshReq = createRequire(join(dshDir, 'package.json'))
+      const sandboxDir = packageDirFromResolve(dshReq, '@deepseek-ai/dsh-sandbox-local')
+      if (sandboxDir === undefined) continue
+      const sandboxReq = createRequire(join(sandboxDir, 'package.json'))
+      const addonDir = packageDirFromResolve(sandboxReq, '@deepseek-ai/node-addon-system')
+      if (addonDir === undefined) continue
+      const addonReq = createRequire(join(addonDir, 'package.json'))
+      const platformDir = packageDirFromResolve(addonReq, platformPackage)
+      if (platformDir === undefined) continue
+      const candidate = join(platformDir, 'bin', 'landlock-run')
+      if (has(candidate)) return candidate
     } catch {
-      // 下一个候选根目录
+      // 下一个候选根
     }
   }
   return undefined
+}
+
+function defaultUpstreamLauncher(): string | undefined {
+  const roots: string[] = []
+  const dshPkg = process.env['DSH_PKG']
+  if (typeof dshPkg === 'string' && dshPkg.trim().length > 0) roots.push(join(dshPkg, 'package.json'))
+  roots.push('/repo/package.json', join(process.cwd(), 'package.json'))
+  return resolveUpstreamLandlockLauncher({ roots })
 }
 
 /**
@@ -343,7 +406,9 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   })
 
   const warnings: string[] = [...(deps.warnings ?? [])]
-  const explicitLauncher = deps.launcher ?? env['ETERNA_LANDLOCK_LAUNCHER']
+  // m-7：显式启动器空串按未设置处理（与 entrypoint / wrap 口径一致）。
+  const rawLauncher = deps.launcher ?? env['ETERNA_LANDLOCK_LAUNCHER']
+  const explicitLauncher = typeof rawLauncher === 'string' && rawLauncher.trim().length > 0 ? rawLauncher : undefined
   let launcher = explicitLauncher ?? DEFAULT_LAUNCHER
   if (!hasPath(launcher) && explicitLauncher === undefined) {
     const upstream = (deps.resolveUpstreamLauncher ?? defaultUpstreamLauncher)()
@@ -361,11 +426,59 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   let selected: { uid: number; gid: number; workspace: string } | undefined
   let eligibilityError = ''
 
-  const accounts = (deps.accounts ?? []).filter(
-    a => Number.isSafeInteger(a.uid) && a.uid > 0
-      && Number.isSafeInteger(a.gid) && a.gid > 0
-      && (a.account === undefined || ACCOUNT_NAME_PATTERN.test(a.account)),
-  )
+  // B-5：自检只检查健康账号（根为真实目录、属主=uid、gid 匹配、0700）；账号根异常或
+  // 账号名非法的账号记入 isolatedAccounts + warning（单账号隔离），不拉全实例失败；
+  // 没有健康账号时回退专用自检账号。
+  const isolatedAccounts: string[] = []
+  const healthyAccounts: SelfcheckAccount[] = []
+  const candidates = deps.accounts ?? []
+  for (const candidate of candidates) {
+    const label = candidate.account ?? `uid=${String(candidate.uid)}`
+    if (!Number.isSafeInteger(candidate.uid) || candidate.uid <= 0
+      || !Number.isSafeInteger(candidate.gid) || candidate.gid <= 0) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 的 uid/gid 非法，跳过自检并隔离`)
+      continue
+    }
+    if (candidate.account !== undefined && !ACCOUNT_NAME_PATTERN.test(candidate.account)) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 账号名不符合白名单，跳过自检并隔离`)
+      continue
+    }
+    const workspace = resolveAccountWorkspace(candidate, tenantRoot)
+    if (workspace === undefined) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 工作区路径越界，跳过自检并隔离`)
+      continue
+    }
+    let rootStat: StatLike
+    try {
+      rootStat = lstat(workspace)
+    } catch (error) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 账号根不可用（${error instanceof Error ? error.message : String(error)}），跳过自检并隔离`)
+      continue
+    }
+    const isDir = typeof rootStat.isDirectory === 'function' ? rootStat.isDirectory() : true
+    const isLink = typeof rootStat.isSymbolicLink === 'function' ? rootStat.isSymbolicLink() : false
+    if (isLink || !isDir) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 账号根不是真实目录，跳过自检并隔离：${workspace}`)
+      continue
+    }
+    if (rootStat.uid !== candidate.uid || rootStat.gid !== candidate.gid) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 账号根属主不匹配（期望 ${String(candidate.uid)}:${String(candidate.gid)}，实际 ${String(rootStat.uid)}:${String(rootStat.gid)}），跳过自检并隔离`)
+      continue
+    }
+    if ((rootStat.mode & 0o777) !== 0o700) {
+      isolatedAccounts.push(label)
+      warnings.push(`账号 ${label} 账号根权限异常（mode=${modeText(rootStat.mode)}，期望 0700），跳过自检并隔离`)
+      continue
+    }
+    healthyAccounts.push({ ...candidate, workspace })
+  }
+  const accounts = healthyAccounts
 
   const firstAccount = accounts[0]
   if (firstAccount) {
@@ -695,5 +808,5 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   }
 
   const ok = checks.every(c => c.ok || c.skipped === true)
-  return { ok, checks, degraded: !ok, warnings }
+  return { ok, checks, degraded: !ok, warnings, ...(isolatedAccounts.length > 0 ? { isolatedAccounts } : {}) }
 }

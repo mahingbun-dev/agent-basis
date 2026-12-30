@@ -15,6 +15,7 @@ import {
 } from './companion.ts'
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
+import { isValidAccountName } from './account-name.ts'
 import { PasswordPolicyError } from './password.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
@@ -51,6 +52,8 @@ export interface AccessDeps {
   readonly relayPublicWsUrl?: string | undefined
   /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
   readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
+  /** 账号级隔离名单（B-1/B-5）：被隔离账号拒绝登录、现有会话失效且不自动开通工作区。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
   readonly approvalBridge?: {
     listFor(ownerId: number): ToolApprovalView[]
@@ -1510,7 +1513,11 @@ export function userByCookie(deps: AccessDeps, cookie: string | undefined): User
   if (claims === undefined) return undefined
   const pwv = deps.store.getPasswordVersion(claims.userId)
   if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  return deps.store.getUserById(claims.userId)
+  const user = deps.store.getUserById(claims.userId)
+  if (user === undefined) return undefined
+  if (!isValidAccountName(user.account)) return undefined
+  if (deps.isAccountQuarantined?.(user.account) === true) return undefined
+  return user
 }
 
 function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {
@@ -1552,10 +1559,18 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
   const password = typeof parsed.password === 'string' ? parsed.password : ''
   if (!deps.loginWindow.hit(`${ip}:${account}`)) return errorReply(429, '登录尝试过于频繁，请稍后再试')
   if (account === '' || password === '') return errorReply(400, '请输入账号与密码')
+  if (!isValidAccountName(account)) {
+    deps.audit({ kind: 'access.login', account, ip, ok: false, detail: { reason: 'invalid-account-name' } })
+    return errorReply(403, '账号名不符合当前规范，请联系管理员改名后再登录')
+  }
   const user = deps.store.verifyLogin(account, password)
   if (user === null) {
     deps.audit({ kind: 'access.login', account, ip, ok: false })
     return errorReply(401, '账号或密码不正确')
+  }
+  if (deps.isAccountQuarantined?.(user.account) === true) {
+    deps.audit({ kind: 'access.login', account: user.account, ip, ok: false, detail: { reason: 'quarantined' } })
+    return errorReply(403, '账号已被隔离，请联系管理员处理')
   }
   const token = deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
   deps.audit({ kind: 'access.login', account: user.account, ip, ok: true })

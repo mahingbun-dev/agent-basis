@@ -16,6 +16,7 @@ import {
 } from '../src/isolation-wiring.ts'
 import type { IsolationSelfcheckDeps, SelfcheckResult } from '../src/isolation-selfcheck.ts'
 import type { SandboxDeps } from '../src/sandbox.ts'
+import { installSubprocessDrop } from '../src/subprocess-drop.ts'
 
 const OK_RESULT: SelfcheckResult = {
   ok: true,
@@ -153,53 +154,90 @@ describe('bootstrapIsolation（降级门禁）', () => {
     })
   })
 
-  it('账号 OS 身份失败/账号名非法/uid=0：不跑自检，强制降级并记录审计', () => {
-    for (const scenario of [
-      { label: 'useradd boom', users: [{ id: 1, account: 'alice' }], ensure: () => { throw new Error('useradd boom') } },
-      { label: '非法账号名', users: [{ id: 1, account: '../evil' }], ensure: () => ({ uid: 1001, gid: 1001, osUser: 'x' }) },
-      { label: 'OS 身份 uid/gid 无效', users: [{ id: 1, account: 'alice' }], ensure: () => ({ uid: 0, gid: 1001, osUser: 'x' }) },
-    ]) {
+  it('单账号 OS 身份失败/账号名非法/uid=0/safeRoot 非法：只隔离该账号，不全局降级', () => {
+    const cases = [
+      { label: 'useradd boom', bad: { id: 1, account: 'alice' }, ensure: () => { throw new Error('useradd boom') } },
+      { label: '非法账号名', bad: { id: 2, account: '../evil' }, ensure: () => ({ uid: 1002, gid: 1002, osUser: 'x' }) },
+      { label: '遗留账号 _ops', bad: { id: 4, account: '_ops' }, ensure: () => ({ uid: 1004, gid: 1004, osUser: 'x' }) },
+      { label: '遗留账号 -svc', bad: { id: 5, account: '-svc' }, ensure: () => ({ uid: 1005, gid: 1005, osUser: 'x' }) },
+      { label: '遗留账号 .bot', bad: { id: 6, account: '.bot' }, ensure: () => ({ uid: 1006, gid: 1006, osUser: 'x' }) },
+      { label: '遗留账号 ..', bad: { id: 7, account: '..' }, ensure: () => ({ uid: 1007, gid: 1007, osUser: 'x' }) },
+      { label: 'OS 身份 uid/gid 无效', bad: { id: 3, account: 'carol' }, ensure: () => ({ uid: 0, gid: 1003, osUser: 'x' }) },
+    ]
+    for (const scenario of cases) {
       const env: Record<string, string | undefined> = { ETERNA_ALLOW_FULL_ACCESS: '1' }
-      const runSelfcheck = vi.fn()
+      const quarantined: Array<{ account: string; reason: string }> = []
+      const runSelfcheck = vi.fn(() => OK_RESULT)
       const audit: AccessAuditEvent[] = []
-      const { logger } = fakeLog()
+      const { logger, error } = fakeLog()
       const result = bootstrapIsolation({
         env,
         tenantRoot: '/srv/eterna/workspaces',
-        listUsers: () => scenario.users,
-        ensureOsIdentity: scenario.ensure,
+        listUsers: () => [scenario.bad, { id: 99, account: 'bob' }],
+        ensureOsIdentity: (id) => {
+          if (id === scenario.bad.id) return scenario.ensure()
+          return { uid: 1099, gid: 1099, osUser: 'eterna-u99' }
+        },
         runSelfcheck,
+        quarantineAccount: (account, reason) => { quarantined.push({ account, reason }) },
         audit: event => audit.push(event),
         log: logger,
       })
-      expect(result, scenario.label).toMatchObject({ degraded: true, immediate: false })
-      expect(runSelfcheck, scenario.label).not.toHaveBeenCalled()
-      expect(env['ETERNA_ALLOW_FULL_ACCESS'], scenario.label).toBe('0')
-      expect(env['ETERNA_DEGRADED_MODE'], scenario.label).toBe('1')
-      const failed = audit.filter(e => e.ok === false)
-      expect(failed.some(e => e.detail?.action === 'os.identity'), scenario.label).toBe(true)
-      expect(audit.at(-1)?.detail, scenario.label).toMatchObject({ degraded: true, reason: 'account-identity' })
+      expect(result, scenario.label).toMatchObject({ degraded: false, immediate: false })
+      expect(quarantined.map(q => q.account), scenario.label).toEqual([scenario.bad.account])
+      expect(runSelfcheck, scenario.label).toHaveBeenCalledTimes(1)
+      const passed = (runSelfcheck.mock.calls[0] as unknown[])[0] as { accounts: Array<{ account: string }> }
+      expect(passed.accounts.map(a => a.account), scenario.label).toEqual(['bob'])
+      expect(env['ETERNA_DEGRADED_MODE'], scenario.label).toBeUndefined()
+      expect(env['ETERNA_ALLOW_FULL_ACCESS'], scenario.label).toBe('1')
+      expect(audit.some(e => e.detail?.action === 'isolation.quarantine'), scenario.label).toBe(true)
+      expect(error.join('\n'), scenario.label).toContain('已隔离')
     }
-  })
 
-  it('safeRoot 返回 undefined 时按路径非法降级；safeRoot 可注入', () => {
     const env: Record<string, string | undefined> = {}
-    const runSelfcheck = vi.fn()
-    const audit: AccessAuditEvent[] = []
-    const { logger } = fakeLog()
-    const result = bootstrapIsolation({
+    const quarantined: string[] = []
+    const runSelfcheck = vi.fn(() => OK_RESULT)
+    bootstrapIsolation({
       env,
       tenantRoot: '/srv/eterna/workspaces',
       listUsers: () => [{ id: 1, account: 'alice' }],
       ensureOsIdentity: () => ({ uid: 1001, gid: 1001, osUser: 'x' }),
       runSelfcheck,
       safeRoot: () => undefined,
-      audit: event => audit.push(event),
-      log: logger,
+      quarantineAccount: (account) => { quarantined.push(account) },
+      audit: () => {},
+      log: fakeLog().logger,
     })
-    expect(result).toMatchObject({ degraded: true, immediate: false })
-    expect(runSelfcheck).not.toHaveBeenCalled()
-    expect(audit.some(e => String(e.detail?.error).includes('账号根路径非法'))).toBe(true)
+    expect(quarantined).toEqual(['alice'])
+    expect(runSelfcheck).toHaveBeenCalledTimes(1)
+  })
+
+  it('已隔离账号跳过 OS 身份与自检账号列表；自检返回 isolatedAccounts 也登记隔离', () => {
+    const env: Record<string, string | undefined> = {}
+    const quarantined: string[] = []
+    const ensure = vi.fn(() => ({ uid: 1001, gid: 1001, osUser: 'eterna-u1' }))
+    const audit: AccessAuditEvent[] = []
+    const selfcheckResult: SelfcheckResult = { ...OK_RESULT, isolatedAccounts: ['bob'] }
+    const result = bootstrapIsolation({
+      env,
+      tenantRoot: '/srv/eterna/workspaces',
+      listUsers: () => [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }],
+      ensureOsIdentity: ensure,
+      isQuarantined: account => account === 'bob',
+      quarantineAccount: (account) => { quarantined.push(account) },
+      runSelfcheck: (deps) => {
+        expect(deps.accounts?.map(a => a.account)).toEqual(['alice'])
+        return selfcheckResult
+      },
+      audit: event => audit.push(event),
+      log: fakeLog().logger,
+    })
+    expect(result.degraded).toBe(false)
+    expect(ensure).toHaveBeenCalledTimes(1)
+    expect(quarantined).toEqual([])
+    expect(audit.some(e => e.detail?.action === 'isolation.quarantine' && e.account === 'bob')).toBe(true)
+    const final = audit.at(-1)
+    expect(final?.detail).toMatchObject({ quarantinedAccounts: ['bob'] })
   })
 })
 
@@ -209,6 +247,17 @@ describe('createIdentityResolver（identityOf）', () => {
     const resolve = createIdentityResolver({
       env: { ETERNA_DEGRADED_MODE: '1' },
       ensureOsIdentity: ensure,
+    })
+    expect(resolve(1, 'alice')).toBeUndefined()
+    expect(ensure).not.toHaveBeenCalled()
+  })
+
+  it('已隔离账号返回 undefined，不调 ensureOsIdentity', () => {
+    const ensure = vi.fn()
+    const resolve = createIdentityResolver({
+      env: {},
+      ensureOsIdentity: ensure,
+      isQuarantined: account => account === 'alice',
     })
     expect(resolve(1, 'alice')).toBeUndefined()
     expect(ensure).not.toHaveBeenCalled()
@@ -280,6 +329,16 @@ describe('createAccountPathResolver（M-3 uidForPath）', () => {
       identityOf,
     })
     expect(degraded(join(tenantRoot, 'alice'))).toBeUndefined()
+
+    const quarantined = createAccountPathResolver({
+      env: {},
+      tenantRoot,
+      listUsers: () => users,
+      identityOf,
+      isQuarantined: account => account === 'alice',
+    })
+    expect(quarantined(join(tenantRoot, 'alice'))).toBeUndefined()
+    expect(quarantined(join(tenantRoot, 'bob'))).toEqual({ account: 'bob', uid: 1002, gid: 1002 })
   })
 })
 
@@ -385,6 +444,68 @@ describe('createEnsureSandbox（接线）', () => {
     expect(failed).toHaveLength(2)
     expect(failed[0]?.detail).toEqual({ action: 'install', error: 'sub boom' })
     expect(failed[1]?.detail).toEqual({ action: 'install', error: 'launcher boom' })
+  })
+
+  it('m-8：真实 installSubprocessDrop 在降级模式下返回 undefined、不包装 spawn/spawnTerminal、不登记 disposer', () => {
+    const spawn = vi.fn(() => ({ pid: 1 }))
+    const spawnTerminal = vi.fn(() => ({ pid: 2 }))
+    const service = { spawn, spawnTerminal }
+    const ctx = {
+      reflect: { get: (name: string): unknown => (name === 'subprocess' ? service : undefined) },
+    }
+    const logs: string[] = []
+    const dispose = installSubprocessDrop(ctx, {
+      tenantRoot,
+      sessionOwner: () => 1,
+      accountOf: () => 'alice',
+      identityOf: () => ({ uid: 1001, gid: 1001 }),
+      env: { ETERNA_DEGRADED_MODE: '1' },
+      log: (message) => { logs.push(message) },
+    })
+    expect(dispose).toBeUndefined()
+    expect(service.spawn).toBe(spawn)
+    expect(service.spawnTerminal).toBe(spawnTerminal)
+    expect(logs.join('\n')).toContain('降级模式')
+    expect(ctx.reflect.get('subprocess')).toBe(service)
+  })
+
+  it('m-8：createEnsureSandbox 真实接线降级下不登记 subprocess/launcher disposer；真实接线非降级可恢复原服务', () => {
+    const spawn = vi.fn(() => ({ pid: 1 }))
+    const subprocessService = { spawn }
+    const sandboxService = { confine: () => ({ argv: ['/x/landlock-run', '--'] }) }
+    const reflect = {
+      get: (name: string): unknown => {
+        if (name === 'subprocess') return subprocessService
+        if (name === 'sandbox') return sandboxService
+        return undefined
+      },
+    }
+    const degradedCtx = base({ ETERNA_DEGRADED_MODE: '1' })
+    const degradedDeps = {
+      ...degradedCtx.deps,
+      reflect,
+      installBoundary: () => () => {},
+      installSubprocess: installSubprocessDrop,
+      installLauncher: vi.fn(),
+    }
+    createEnsureSandbox(degradedDeps)()
+    // 仅 boundary 的 1 个 disposer；subprocess 真实降级 no-op 返回 undefined 未登记
+    expect(degradedCtx.disposers).toHaveLength(1)
+    expect(subprocessService.spawn).toBe(spawn)
+    expect(degradedCtx.audit.map(e => e.kind)).toEqual(['access.sandbox.install'])
+
+    const realCtx = base({})
+    const realDeps = {
+      ...realCtx.deps,
+      reflect,
+      installBoundary: () => () => {},
+      installSubprocess: installSubprocessDrop,
+      installLauncher: () => () => {},
+    }
+    createEnsureSandbox(realDeps)()
+    // 非降级真实 installSubprocessDrop 包装 spawn 并登记 disposer
+    expect(subprocessService.spawn).not.toBe(spawn)
+    expect(realCtx.disposers.length).toBeGreaterThanOrEqual(2)
   })
 
   it('安装器返回 undefined 时不登记 disposer；boundary 缺席不登记', () => {

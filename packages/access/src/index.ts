@@ -24,6 +24,7 @@ export { isSameOrigin, parseAvatarDataUrl, clientIp } from './http.ts'
 export {
   ACCOUNT_PATTERN, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword,
 } from './password.ts'
+export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 
 // DSH bundle loader 取 default export 插件实例(漏写 = 静默不装载,硬性规范 1)
 import { defineAccessPlugin } from './plugin.ts'

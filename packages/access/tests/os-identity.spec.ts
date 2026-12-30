@@ -143,13 +143,10 @@ describe('os-identity 导出面与命名', () => {
     expect(statSync(shadowPath).mode & 0o777).toBe(0o640)
   })
 
-  it('m-12：passwd/group/shadow 不存在时按默认 mode 新建（shadow 0640）', () => {
+  it('m-12/m-10：passwd/group/shadow 不存在时按默认 mode 新建（真实走 existsSync=false 分支，shadow 0640）', () => {
     const passwdPath = join(dir, 'fresh-passwd')
     const groupPath = join(dir, 'fresh-group')
     const shadowPath = join(dir, 'fresh-shadow')
-    // shadow 不存在分支不写 shadow；先放一个空文件走重写，再单独验证新建默认值
-    writeFileSync(shadowPath, 'root:!:::::::\n')
-    chmodSync(shadowPath, 0o640)
     ensureAccountUser(8, {
       tenantRoot: tenantRoot(),
       accountOf: () => 'bob',
@@ -162,6 +159,7 @@ describe('os-identity 导出面与命名', () => {
     expect(statSync(passwdPath).mode & 0o777).toBe(0o644)
     expect(statSync(groupPath).mode & 0o777).toBe(0o644)
     expect(statSync(shadowPath).mode & 0o777).toBe(0o640)
+    expect(readFileSync(shadowPath, 'utf8')).toBe('eterna-u8:!:::::::\n')
   })
 
   it('uidOf：非法编号未查即 undefined；uid<=0 视作无身份；正常返回 uid', () => {

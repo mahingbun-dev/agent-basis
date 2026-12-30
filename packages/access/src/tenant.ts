@@ -24,9 +24,9 @@ import {
 } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { ACCOUNT_PATTERN } from './password.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
+import { validatedUserRoot } from './account-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
 import {
@@ -154,36 +154,7 @@ function userRoot(ctx: GuardContext): string {
   return userRootFor(ctx.deps.tenantRoot, ctx.account, { guard: true })
 }
 
-export class WorkspaceRootError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'WorkspaceRootError'
-  }
-}
-
-/**
- * 只校验、不建目录的账号根解析器（与 #260 `validatedUserRoot` 融合的稳定签名）。
- *
- * 统一账号规则：`ACCOUNT_PATTERN`（`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`）；
- * 额外要求 `resolve(tenantRoot, account)` 严格落在 `tenantRoot` 内且不等于根本身，
- * 并通过 `withinRoot` 防止已存在账号根为指向根外的符号链接。任何失败抛
- * `WorkspaceRootError`（fail-closed），绝不 mkdir/chmod/chown。
- */
-export function validatedUserRoot(tenantRoot: string, account: string): string {
-  const invalid = (): WorkspaceRootError => new WorkspaceRootError(
-    `tenant: 非法账号路径 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`,
-  )
-  if (typeof tenantRoot !== 'string' || tenantRoot.length === 0 || tenantRoot.includes('\0')) throw invalid()
-  if (typeof account !== 'string' || !ACCOUNT_PATTERN.test(account)) throw invalid()
-  const base = resolve(tenantRoot)
-  const root = join(base, account)
-  if (root === base || resolve(base, account) !== root || !withinRoot(root, base)) {
-    throw new WorkspaceRootError(
-      `tenant: 账号根路径越界 tenantRoot=${tenantRoot} account=${account}（拒绝 chmod/chown）`,
-    )
-  }
-  return root
-}
+export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 
 export interface UserRootOptions {
   uid?: number
@@ -249,6 +220,8 @@ export function userRootFor(tenantRoot: string, account: string, opts: UserRootO
       throw new Error(message)
     }
   } else {
+    // m-1：守卫路径不创建目录（账号根缺失时只返回已校验路径，由登录开通/迁移补建）。
+    if (opts.guard === true) return root
     mkdirSync(root, { recursive: true, mode: 0o700 })
   }
   if (isDegradedMode(env)) return root
@@ -294,6 +267,9 @@ export function userRootFor(tenantRoot: string, account: string, opts: UserRootO
       throw new Error(message)
     }
   } else if (tmpStat === undefined) {
+    // m-1：守卫路径只校验不创建目录（缺 .tmp 时直接返回账号根，由后续开通/迁移补齐，
+    // 避免 root 属主 0700 的 .tmp 锁死租户 TMPDIR）；仅非 guard 开通路径创建。
+    if (opts.guard === true) return root
     mkdirSync(tmpDir, { mode: 0o700 })
   }
 

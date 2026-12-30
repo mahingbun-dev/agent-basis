@@ -70,6 +70,7 @@ import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp } from './sandbox.ts'
 import { isDegradedMode } from './isolation-state.ts'
+import { isAccountQuarantined, updateQuarantine } from './isolation-quarantine.ts'
 import { ensureAccountUser } from './os-identity.ts'
 import {
   bootstrapIsolation,
@@ -300,6 +301,14 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
       const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
+      const isQuarantined = (account: string): boolean => isAccountQuarantined(dir, account)
+      const quarantineAccount = (account: string, reason: string): void => {
+        try {
+          updateQuarantine(dir, { quarantine: { [account]: reason } })
+        } catch (error) {
+          console.error(`[eterna-access] 写入隔离名单失败（${account}）：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
       if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
         audit({ kind: 'access.user.seed', account: seededAccount })
@@ -330,6 +339,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           tenantRoot,
           listUsers: () => store.listUsers(),
           ensureOsIdentity: userId => ensureOsIdentity(userId),
+          isQuarantined,
+          quarantineAccount,
           audit,
         })
         for (const warning of boot.selfcheck?.warnings ?? []) {
@@ -497,6 +508,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         dataDir: dir,
         tenantRoot,
         reflect: ctx.reflect,
+        isAccountQuarantined: isQuarantined,
         provisionWorkspace: user => provisionTenantWorkspace({
           store, reflect: ctx.reflect, tenantRoot, audit,
           ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
@@ -950,6 +962,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const identityForSubprocess = createIdentityResolver({
         ensureOsIdentity: userId => ensureOsIdentity(userId),
         cache: identityCache,
+        isQuarantined,
         audit,
       })
       const ensureSandbox = createEnsureSandbox({
@@ -961,6 +974,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           tenantRoot,
           listUsers: () => store.listUsers(),
           identityOf: identityForSubprocess,
+          isQuarantined,
         }),
         policy: () => ctx.reflect.get('sandboxPolicy', false),
         addDisposer: (dispose) => { disposers.push(dispose) },

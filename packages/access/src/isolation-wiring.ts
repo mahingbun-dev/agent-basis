@@ -23,9 +23,9 @@ import { installSandboxBoundary, type SandboxDeps } from './sandbox.ts'
 import { installSubprocessDrop, type AccountResolution, type SubprocessDropContext, type SubprocessDropDeps } from './subprocess-drop.ts'
 import { installLandlockLauncherWrap, type LandlockLauncherWrapContext, type LandlockLauncherWrapDeps } from './landlock-launcher-wrap.ts'
 import { withinRoot } from './within-root.ts'
-import { validatedUserRoot } from './tenant.ts'
+import { validatedUserRoot } from './account-root.ts'
 
-/** 与 #260 融合的账号根校验解析器：非法账号/越界路径返回 undefined（由调用方降级/跳过）。 */
+/** 使用 @eterna/access/account-root 的账号根校验解析器：非法账号/越界路径返回 undefined（按账号隔离/跳过）。 */
 function defaultSafeRoot(tenantRoot: string, account: string): string | undefined {
   try {
     return validatedUserRoot(tenantRoot, account)
@@ -56,6 +56,9 @@ export interface BootstrapIsolationDeps {
   isDegradedMode?: (env: EternaEnv) => boolean
   isFullAccessAllowed?: (env: EternaEnv) => boolean
   safeRoot?: (tenantRoot: string, account: string) => string | undefined
+  /** 账号级隔离名单查询/登记（单账号迁移/自检异常只隔离该账号，不全局降级）。 */
+  isQuarantined?: (account: string) => boolean
+  quarantineAccount?: (account: string, reason: string) => void
   audit: (event: AccessAuditEvent) => void
   log?: { error: (message: string) => void; log: (message: string) => void }
 }
@@ -67,8 +70,9 @@ export type BootstrapIsolationResult =
 /**
  * 启动期隔离门禁。返回 `{ degraded, immediate, selfcheck }`：
  * - 显式 `ETERNA_DEGRADED_MODE=1`：不调 `ensureOsIdentity`、不跑自检，强制完全访问=0；
- * - 任一账号 OS 身份补分配失败或账号名/根路径非法：强制降级（不跑自检）；
- * - 自检失败/异常：强制降级；成功：不降级。
+ * - 单账号 OS 身份补分配失败/账号名或根路径非法/已隔离：只隔离该账号（quarantineAccount +
+ *   审计 + 不纳入自检对象），不把全实例拖入降级（B-1/B-5/M-3）；
+ * - 自检失败/异常（环境级）：强制降级；成功：不降级。
  */
 export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsolationResult {
   const env = deps.env ?? process.env
@@ -94,21 +98,33 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
   }
 
   const accounts: Array<{ account: string; userId: number; uid: number; gid: number; root: string }> = []
-  const failures: string[] = []
+  const quarantinedAccounts: string[] = []
+  const isolate = (account: string, reason: string, errorForAudit: string): void => {
+    if (deps.isQuarantined?.(account) !== true) {
+      deps.quarantineAccount?.(account, reason)
+    }
+    quarantinedAccounts.push(account)
+    log.error(`[eterna-access] 账号 ${account} 已隔离（${reason}）；其他账号继续运行，不触发全实例降级`)
+    deps.audit({
+      kind: 'access.tenant',
+      account,
+      ok: false,
+      detail: { action: 'isolation.quarantine', error: errorForAudit, reason },
+    })
+  }
   for (const user of deps.listUsers()) {
     if (!isValidAccountName(user.account)) {
-      const message = `账号名非法（${String(user.account)}），跳过隔离自检并进入降级模式`
-      log.error(`[eterna-access] ${message}`)
-      failures.push(message)
-      deps.audit({ kind: 'access.tenant', account: String(user.account), ok: false, detail: { action: 'os.identity', error: message } })
+      isolate(String(user.account), '账号名非法', `账号名非法（${String(user.account)}）`)
+      continue
+    }
+    if (deps.isQuarantined?.(user.account) === true) {
+      quarantinedAccounts.push(user.account)
+      log.log(`[eterna-access] 跳过已隔离账号 ${user.account}（不参与启动自检/子进程解析）`)
       continue
     }
     const root = safeRoot(deps.tenantRoot, user.account)
     if (root === undefined) {
-      const message = `账号根路径非法（${user.account}），跳过隔离自检并进入降级模式`
-      log.error(`[eterna-access] ${message}`)
-      failures.push(message)
-      deps.audit({ kind: 'access.tenant', account: user.account, ok: false, detail: { action: 'os.identity', error: message } })
+      isolate(user.account, '账号根路径非法', `账号根路径非法（${user.account}）`)
       continue
     }
     try {
@@ -119,20 +135,8 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
       accounts.push({ account: user.account, userId: user.id, uid: ensured.uid, gid: ensured.gid, root })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      log.error(`[eterna-access] 账号 ${user.account} 的 OS 身份补分配失败：${message}`)
-      failures.push(`账号 ${user.account} OS 身份补分配失败：${message}`)
-      deps.audit({ kind: 'access.tenant', account: user.account, ok: false, detail: { action: 'os.identity', error: message } })
+      isolate(user.account, `OS 身份补分配失败：${message}`, `OS 身份补分配失败：${message}`)
     }
-  }
-  if (failures.length > 0) {
-    forceDegraded(env)
-    log.error(`[eterna-access] 隔离基线账号准备失败，进入降级模式（已强制 ETERNA_ALLOW_FULL_ACCESS=0）：${failures.join('; ')}`)
-    deps.audit({
-      kind: 'access.isolation.selfcheck',
-      ok: false,
-      detail: { ok: false, degraded: true, reason: 'account-identity', checks: [], errors: failures },
-    })
-    return { degraded: true, immediate: false }
   }
 
   try {
@@ -141,17 +145,37 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
       tenantRoot: deps.tenantRoot,
       accounts,
     })
+    // 自检识别出的账号根异常账号同样按账号隔离（不拉全实例失败）。
+    for (const isolated of result.isolatedAccounts ?? []) {
+      if (deps.isQuarantined?.(isolated) !== true) {
+        deps.quarantineAccount?.(isolated, '自检账号根异常（已隔离）')
+      }
+      if (!quarantinedAccounts.includes(isolated)) quarantinedAccounts.push(isolated)
+      deps.audit({
+        kind: 'access.tenant',
+        account: isolated,
+        ok: false,
+        detail: { action: 'isolation.quarantine', reason: '自检账号根异常' },
+      })
+    }
     if (!result.ok) {
       forceDegraded(env)
       const summary = result.checks.map(c => `${c.name}:${c.ok ? 'ok' : c.skipped ? 'skipped' : 'FAIL'}(${c.detail})`).join('; ')
       log.error(`[eterna-access] 隔离基线自检未通过，进入降级模式（已强制 ETERNA_ALLOW_FULL_ACCESS=0）：${summary}`)
     } else {
-      log.log(`[eterna-access] 隔离基线自检通过（降级模式=关闭，完全访问=${fullAccessAllowed(env) ? '允许' : '禁用'}）`)
+      const isolatedNote = quarantinedAccounts.length > 0 ? `；隔离账号=${quarantinedAccounts.join(',')}` : ''
+      log.log(`[eterna-access] 隔离基线自检通过（降级模式=关闭，完全访问=${fullAccessAllowed(env) ? '允许' : '禁用'}${isolatedNote}）`)
     }
     deps.audit({
       kind: 'access.isolation.selfcheck',
       ok: result.ok,
-      detail: { ok: result.ok, degraded: result.degraded, checks: result.checks, warnings: result.warnings },
+      detail: {
+        ok: result.ok,
+        degraded: result.degraded,
+        checks: result.checks,
+        warnings: result.warnings,
+        ...(quarantinedAccounts.length > 0 ? { quarantinedAccounts } : {}),
+      },
     })
     return { degraded: !result.ok, immediate: false, selfcheck: result }
   } catch (error) {
@@ -168,6 +192,7 @@ export interface IdentityResolverDeps {
   ensureOsIdentity: (userId: number) => { uid: number; gid: number }
   cache?: Map<number, { uid: number; gid: number }>
   isDegradedMode?: (env: EternaEnv) => boolean
+  isQuarantined?: (account: string) => boolean
   audit?: (event: AccessAuditEvent) => void
   logError?: (message: string, error: unknown) => void
 }
@@ -182,6 +207,8 @@ export function createIdentityResolver(
   const logError = deps.logError ?? ((message: string, error: unknown) => { console.error(message, error) })
   return (userId, account) => {
     if (isDegraded(env)) return undefined
+    if (!isValidAccountName(account)) return undefined
+    if (deps.isQuarantined?.(account) === true) return undefined
     const cached = cache.get(userId)
     if (cached !== undefined) return cached
     try {
@@ -211,6 +238,7 @@ export interface AccountPathResolverDeps {
   listUsers: () => readonly IsolationUser[]
   identityOf: (userId: number, account: string) => { uid: number; gid: number } | undefined
   isDegradedMode?: (env: EternaEnv) => boolean
+  isQuarantined?: (account: string) => boolean
   safeRoot?: (tenantRoot: string, account: string) => string | undefined
 }
 
@@ -229,6 +257,7 @@ export function createAccountPathResolver(
     if (typeof path !== 'string' || path.length === 0 || path.includes('\0')) return undefined
     const resolved = resolve(path)
     for (const user of deps.listUsers()) {
+      if (deps.isQuarantined?.(user.account) === true) continue
       const root = safeRoot(deps.tenantRoot, user.account)
       if (root === undefined || !withinRoot(resolved, root)) continue
       const identity = deps.identityOf(user.id, user.account)
@@ -258,8 +287,8 @@ export interface SandboxWiringDeps {
   installBoundary?: typeof installSandboxBoundary
   installSubprocess?: typeof installSubprocessDrop
   installLauncher?: typeof installLandlockLauncherWrap
-  subprocessChownPath?: SubprocessDropDeps['chownPath']
-  subprocessLstatPath?: SubprocessDropDeps['lstatPath']
+  subprocessFchown?: SubprocessDropDeps['fchown']
+  subprocessLandlockLauncher?: SubprocessDropDeps['landlockLauncher']
   subprocessAllowlist?: SubprocessDropDeps['allowlist']
   launcherDeps?: Omit<LandlockLauncherWrapDeps, 'log'>
 }
@@ -276,7 +305,9 @@ export function createEnsureSandbox(deps: SandboxWiringDeps): () => void {
   const installBoundary = deps.installBoundary ?? installSandboxBoundary
   const installSubprocess = deps.installSubprocess ?? installSubprocessDrop
   const installLauncher = deps.installLauncher ?? installLandlockLauncherWrap
-  const ctx = deps.reflect as SubprocessDropContext & LandlockLauncherWrapContext
+  // 上游插件 ctx 以 `ctx.reflect.get(...)` 暴露服务；这里显式包成 { reflect } 供
+  // installSubprocessDrop / installLandlockLauncherWrap 解析服务（m-8）。
+  const ctx = { reflect: deps.reflect } as SubprocessDropContext & LandlockLauncherWrapContext
   let done = false
   return () => {
     if (done) return
@@ -294,8 +325,8 @@ export function createEnsureSandbox(deps: SandboxWiringDeps): () => void {
         resolveAccountForPath: deps.resolveAccountForPath,
         env,
         log: (message: string) => { warn(`[eterna-access] ${message}`) },
-        chownPath: deps.subprocessChownPath,
-        lstatPath: deps.subprocessLstatPath,
+        fchown: deps.subprocessFchown,
+        landlockLauncher: deps.subprocessLandlockLauncher,
         allowlist: deps.subprocessAllowlist,
       })
       if (subprocessDispose !== undefined) deps.addDisposer(subprocessDispose)

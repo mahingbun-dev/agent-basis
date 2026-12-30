@@ -50,11 +50,18 @@ export function installLandlockLauncherWrap(
   // 显式参数 > ETERNA_LANDLOCK_LAUNCHER > 镜像兜底路径。
   const env = deps.env ?? process.env
   const envLauncher = env['ETERNA_LANDLOCK_LAUNCHER']
-  const launcher = deps.launcher ?? (envLauncher !== undefined && envLauncher.length > 0 ? envLauncher : DEFAULT_LAUNCHER)
+  const explicit = deps.launcher !== undefined ? deps.launcher : envLauncher
+  const explicitLauncher = explicit !== undefined && explicit.trim().length > 0 ? explicit : undefined
+  const launcher = explicitLauncher ?? DEFAULT_LAUNCHER
   const has = deps.exists ?? existsSync
   const log = deps.log ?? (() => {})
   if (!has(launcher)) {
-    log(`landlock-launcher-wrap: 启动器不存在，保持上游路径（${launcher}；来源=${deps.launcher !== undefined ? '参数' : envLauncher ? 'ETERNA_LANDLOCK_LAUNCHER' : '默认'}）`)
+    // m-7：显式指定（参数或非空 ETERNA_LANDLOCK_LAUNCHER）却缺失 → fail-closed；
+    // 仅默认兜底路径缺失时保持上游路径。
+    if (explicitLauncher !== undefined) {
+      throw new Error(`landlock-launcher-wrap: 显式启动器不存在（${launcher}）`)
+    }
+    log(`landlock-launcher-wrap: 默认启动器不存在，保持上游路径（${launcher}）`)
     return undefined
   }
   const sandbox = ctx.reflect?.get('sandbox', false)

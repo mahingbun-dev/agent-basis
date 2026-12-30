@@ -19,12 +19,17 @@
  * - 历史文件：m-9 `HISTFILE` 改写到账号 `.tmp`，`removeHistory` 删除目标同步改写；
  * - 降级模式不安装（保持上游行为并记录告警）。
  */
-import { chownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import {
+  closeSync, constants, existsSync, fchmodSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
+  realpathSync, rmSync, writeSync,
+} from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { isValidAccountName, safeAccountRoot } from './account-name.ts'
 import { currentCallerSession } from './caller-context.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { dropPrivilegesArgv, envWhitelist } from './os-identity.ts'
+import { validatedUserRoot } from './account-root.ts'
 import { withinRoot } from './within-root.ts'
 
 interface ReflectLike {
@@ -68,10 +73,10 @@ export interface SubprocessDropDeps {
   parentEnv?: Record<string, string | undefined>
   log?: (message: string) => void
   allowlist?: readonly SystemAllowlistEntry[] | undefined
-  /** 测试注入；默认 chownSync。 */
-  chownPath?: ((path: string, uid: number, gid: number) => void) | undefined
-  /** 测试注入；默认真实 lstat。 */
-  lstatPath?: ((path: string) => { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }) | undefined
+  /** 测试注入；默认 fchownSync（必须基于已安全打开的 fd，不做路径版 chown）。 */
+  fchown?: ((fd: number, uid: number, gid: number) => void) | undefined
+  /** git 子进程的 landlock-run 启动器（缺省取 ETERNA_LANDLOCK_LAUNCHER 或镜像兜底路径）。 */
+  landlockLauncher?: string | undefined
 }
 
 interface SubprocessServiceLike {
@@ -137,6 +142,53 @@ const GIT_ENV_ALLOWED = new Set([
   'GIT_LITERAL_PATHSPECS',
 ])
 const POPPLER_SETPRIV = '/usr/bin/setpriv'
+const DEFAULT_LANDLOCK_LAUNCHER = '/usr/local/libexec/eterna/landlock-run'
+const constantsWithCloexec = constants as typeof constants & { O_CLOEXEC?: number }
+const NO_FLAGS = constantsWithCloexec.O_CLOEXEC ?? 0
+const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | NO_FLAGS
+const FILE_RO_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | NO_FLAGS
+const FILE_EXCL_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | NO_FLAGS
+const HAS_PROC_FD = existsSync('/proc/self/fd')
+
+/** 基于父目录 fd 的子项路径（Linux 走 /proc/self/fd 等价 openat；其他平台回退显式路径）。 */
+function fdChildPath(parentFd: number, name: string, fallback: string): string {
+  return HAS_PROC_FD ? `/proc/self/fd/${String(parentFd)}/${name}` : fallback
+}
+
+function openDirNoFollow(path: string): number {
+  const fd = openSync(path, DIR_FLAGS)
+  try {
+    if (!fstatSync(fd).isDirectory()) throw new Error(`不是真实目录（${path}）`)
+    return fd
+  } catch (error) {
+    try { closeSync(fd) } catch { /* ignore */ }
+    throw error
+  }
+}
+
+function lstatDirFile(path: string, what: string): void {
+  let st: ReturnType<typeof lstatSync>
+  try {
+    st = lstatSync(path)
+  } catch {
+    throw new Error(`拒绝启动子进程（fail-closed）：${what} 不存在（${path}）`)
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`拒绝启动子进程（fail-closed）：${what} 不是真实文件（${path}）`)
+  }
+}
+
+function writeAllFd(fd: number, data: string): void {
+  const buffer = Buffer.from(data, 'utf8')
+  let offset = 0
+  while (offset < buffer.length) {
+    offset += writeSync(fd, buffer, offset, buffer.length - offset)
+  }
+}
+
+function realRootForCheck(tenantRoot: string, accountRoot: string): string {
+  return join(realpathSync(tenantRoot), basename(accountRoot))
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -250,9 +302,11 @@ class ShellActivityTracker {
   private state: 'idle' | 'busy' | 'unknown' = 'unknown'
 
   private readonly directory: string
+  private dirFd: number | undefined
 
-  constructor(directory: string) {
+  constructor(directory: string, dirFd?: number) {
     this.directory = directory
+    this.dirFd = dirFd
   }
 
   invalidate(): void {
@@ -275,6 +329,10 @@ class ShellActivityTracker {
   }
 
   dispose(): void {
+    if (this.dirFd !== undefined) {
+      try { closeSync(this.dirFd) } catch { /* ignore */ }
+      this.dirFd = undefined
+    }
     try {
       rmSync(this.directory, { recursive: true, force: true })
     } catch {
@@ -283,10 +341,23 @@ class ShellActivityTracker {
   }
 
   private read(): string {
+    let fd: number | undefined
     try {
-      return readFileSync(join(this.directory, 'state'), 'utf8')
+      const path = this.dirFd !== undefined
+        ? fdChildPath(this.dirFd, 'state', join(this.directory, 'state'))
+        : join(this.directory, 'state')
+      fd = openSync(path, FILE_RO_FLAGS)
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.size > 4096) return ''
+      const buffer = Buffer.alloc(stat.size)
+      const read = stat.size === 0 ? 0 : readSync(fd, buffer, 0, buffer.length, 0)
+      return buffer.subarray(0, read).toString('utf8')
     } catch {
       return ''
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
     }
   }
 }
@@ -299,12 +370,15 @@ interface PreparedActivity {
 
 /**
  * m-8：在上游 subprocess-local 之前把账号终端的 shell 启动参数补上 activity rc，
- * 复刻上游 `prepareShellActivity`（bash `--rcfile` / zsh `ZDOTDIR`），目录建在
- * 账号 `.tmp` 下并 chown 给账号 uid。只处理 `shellActivity === true` 且末尾为
- * `[bash|zsh, -i]` 的启动（允许前面带 landlock 等包装前缀）。
+ * 复刻上游 `prepareShellActivity`（bash `--rcfile` / zsh `ZDOTDIR`）。
+ *
+ * B-3：`.tmp` 与 activity 目录全程走 `O_DIRECTORY|O_NOFOLLOW`/fd 相对路径，
+ * 文件 `O_CREAT|O_EXCL|O_NOFOLLOW` 创建后用 `fchown`/`fchmod` 设属主权限，
+ * 不做任何路径版 chown。
  */
 function prepareTerminalActivity(
   argv: readonly string[],
+  account: string,
   accountRoot: string,
   uid: number,
   gid: number,
@@ -316,79 +390,133 @@ function prepareTerminalActivity(
   if (typeof shellPath !== 'string') return undefined
   const shell = basename(shellPath)
   if (shell !== 'bash' && shell !== 'zsh') return undefined
-  const chown = deps.chownPath ?? ((path: string, owner: number, group: number): void => { chownSync(path, owner, group) })
+  const fchown = deps.fchown ?? ((fd: number, owner: number, group: number): void => { fchownSync(fd, owner, group) })
   let directory: string | undefined
+  let tmpFd: number | undefined
+  let childFd: number | undefined
   try {
+    const expected = validatedUserRoot(deps.tenantRoot, account)
+    if (resolve(expected) !== resolve(accountRoot)) throw new Error('账号根不一致')
+    const rootStat = lstatSync(accountRoot)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error('账号根不是真实目录')
+    if (realpathSync(accountRoot) !== realRootForCheck(deps.tenantRoot, accountRoot)) {
+      throw new Error('账号根路径越界')
+    }
     const tmpBase = join(accountRoot, '.tmp')
-    mkdirSync(tmpBase, { recursive: true, mode: 0o700 })
-    directory = mkdtempSync(join(tmpBase, 'dsh-shell-'))
+    try {
+      lstatSync(tmpBase)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      mkdirSync(tmpBase, { mode: 0o700 })
+    }
+    tmpFd = openDirNoFollow(tmpBase)
+    fchmodSync(tmpFd, 0o700)
+    fchown(tmpFd, uid, gid)
+
+    let name = ''
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      name = `dsh-shell-${randomBytes(8).toString('hex')}`
+      const candidate = fdChildPath(tmpFd, name, join(tmpBase, name))
+      try {
+        mkdirSync(candidate, { mode: 0o700 })
+        break
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt === 15) throw error
+      }
+    }
+    directory = join(tmpBase, name)
+    childFd = openDirNoFollow(fdChildPath(tmpFd, name, directory))
     const state = shellQuote(join(directory, 'state'))
     const guards = shellQuote(join(directory, 'guards'))
     const prefix = argv.slice(0, -2)
     if (shell === 'bash') {
-      const rc = join(directory, 'bashrc')
-      writeFileSync(rc, [
-        '[[ ! -r ~/.bashrc ]] || builtin source ~/.bashrc',
-        'if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) && [[ ! $(declare -p PROMPT_COMMAND PS0 2>/dev/null) =~ declare\\ -[^[:space:]]*r ]]; then',
-        '  __dsh_shell_pid=$BASHPID; __dsh_shell_sequence=0',
-        '  __dsh_shell_idle() {',
-        '    local result=$?',
-        '    if [[ $BASHPID == "$__dsh_shell_pid" ]]; then',
-        '      (( ++__dsh_shell_sequence ))',
-        '      local activity=idle',
-        `      builtin trap -p >| ${guards}`,
-        `      [[ ! -s ${guards} ]] || activity=unknown`,
-        `      builtin printf '%s:%s:%s\\n' "$BASHPID" "$__dsh_shell_sequence" "$activity" >| ${state}`,
-        '    fi',
-        '    return "$result"',
-        '  }',
-        '  if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a "* ]]; then',
-        '    PROMPT_COMMAND+=(__dsh_shell_idle)',
-        '  else',
-        '    PROMPT_COMMAND="${PROMPT_COMMAND}"$\'\\n\'"__dsh_shell_idle"',
-        '  fi',
-        `  PS0+=${shellQuote(`$(builtin printf '%s:%s:busy' "$__dsh_shell_pid" "$__dsh_shell_sequence" >| ${state})`)}`,
-        'fi',
-        '',
-      ].join('\n'), { mode: 0o600, flag: 'wx' })
-      chown(rc, uid, gid)
-      const tracker = new ShellActivityTracker(directory)
-      chown(directory, uid, gid)
+      const rcName = 'bashrc'
+      const rc = join(directory, rcName)
+      const rcFd = openSync(fdChildPath(childFd, rcName, rc), FILE_EXCL_FLAGS, 0o600)
+      try {
+        writeAllFd(rcFd, [
+          '[[ ! -r ~/.bashrc ]] || builtin source ~/.bashrc',
+          'if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) && [[ ! $(declare -p PROMPT_COMMAND PS0 2>/dev/null) =~ declare\\ -[^[:space:]]*r ]]; then',
+          '  __dsh_shell_pid=$BASHPID; __dsh_shell_sequence=0',
+          '  __dsh_shell_idle() {',
+          '    local result=$?',
+          '    if [[ $BASHPID == "$__dsh_shell_pid" ]]; then',
+          '      (( ++__dsh_shell_sequence ))',
+          '      local activity=idle',
+          `      builtin trap -p >| ${guards}`,
+          `      [[ ! -s ${guards} ]] || activity=unknown`,
+          `      builtin printf '%s:%s:%s\\n' "$BASHPID" "$__dsh_shell_sequence" "$activity" >| ${state}`,
+          '    fi',
+          '    return "$result"',
+          '  }',
+          '  if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a "* ]]; then',
+          '    PROMPT_COMMAND+=(__dsh_shell_idle)',
+          '  else',
+          '    PROMPT_COMMAND="${PROMPT_COMMAND}"$\'\\n\'"__dsh_shell_idle"',
+          '  fi',
+          `  PS0+=${shellQuote(`$(builtin printf '%s:%s:busy' "$__dsh_shell_pid" "$__dsh_shell_sequence" >| ${state})`)}`,
+          'fi',
+          '',
+        ].join('\n'))
+        fchown(rcFd, uid, gid)
+        fchmodSync(rcFd, 0o600)
+      } finally {
+        closeSync(rcFd)
+      }
+      fchown(childFd, uid, gid)
+      fchmodSync(childFd, 0o700)
+      const tracker = new ShellActivityTracker(directory, childFd)
+      childFd = undefined
       return { argv: [...prefix, shellPath, '--rcfile', rc, '-i'], activity: { tracker, env: {} } }
     }
-    writeFileSync(join(directory, '.zshenv'), [
-      'unset ZDOTDIR',
-      '[[ ! -r ${ZDOTDIR:-$HOME}/.zshenv ]] || builtin source "${ZDOTDIR:-$HOME}/.zshenv"',
-      'typeset -g __dsh_shell_pid=$$ __dsh_shell_sequence=0',
-      '__dsh_shell_activity() {',
-      '  (( ZSH_SUBSHELL == 0 && $$ == __dsh_shell_pid )) || return',
-      '  (( ++__dsh_shell_sequence ))',
-      `  builtin printf '%s:%s:%s\\n' "$$" "$__dsh_shell_sequence" "$1" >| ${state}`,
-      '  return 0',
-      '}',
-      '__dsh_shell_idle() {',
-      `  { builtin trap; zle -F; } >| ${guards}`,
-      '  if [[ $CONTEXT != start || -n $BUFFER ]]; then __dsh_shell_activity busy',
-      `  elif [[ -s ${guards}` + ' || -n ${(k)functions[(I)TRAP*]} ]]; then __dsh_shell_activity unknown',
-      '  else __dsh_shell_activity idle; fi',
-      '}',
-      '__dsh_shell_busy() { __dsh_shell_activity busy }',
-      '__dsh_shell_init() {',
-      '  autoload -Uz add-zle-hook-widget add-zsh-hook',
-      '  add-zle-hook-widget line-init __dsh_shell_idle',
-      '  add-zle-hook-widget line-finish __dsh_shell_busy',
-      '  add-zsh-hook preexec __dsh_shell_busy',
-      '  precmd_functions=(${precmd_functions:#__dsh_shell_init})',
-      '}',
-      'typeset -ga precmd_functions',
-      'precmd_functions+=(__dsh_shell_init)',
-      '',
-    ].join('\n'), { mode: 0o600, flag: 'wx' })
-    chown(join(directory, '.zshenv'), uid, gid)
-    chown(directory, uid, gid)
-    const tracker = new ShellActivityTracker(directory)
+    const zshName = '.zshenv'
+    const zshFd = openSync(fdChildPath(childFd, zshName, join(directory, zshName)), FILE_EXCL_FLAGS, 0o600)
+    try {
+      writeAllFd(zshFd, [
+        'unset ZDOTDIR',
+        '[[ ! -r ${ZDOTDIR:-$HOME}/.zshenv ]] || builtin source "${ZDOTDIR:-$HOME}/.zshenv"',
+        'typeset -g __dsh_shell_pid=$$ __dsh_shell_sequence=0',
+        '__dsh_shell_activity() {',
+        '  (( ZSH_SUBSHELL == 0 && $$ == __dsh_shell_pid )) || return',
+        '  (( ++__dsh_shell_sequence ))',
+        `  builtin printf '%s:%s:%s\\n' "$$" "$__dsh_shell_sequence" "$1" >| ${state}`,
+        '  return 0',
+        '}',
+        '__dsh_shell_idle() {',
+        `  { builtin trap; zle -F; } >| ${guards}`,
+        '  if [[ $CONTEXT != start || -n $BUFFER ]]; then __dsh_shell_activity busy',
+        `  elif [[ -s ${guards}` + ' || -n ${(k)functions[(I)TRAP*]} ]]; then __dsh_shell_activity unknown',
+        '  else __dsh_shell_activity idle; fi',
+        '}',
+        '__dsh_shell_busy() { __dsh_shell_activity busy }',
+        '__dsh_shell_init() {',
+        '  autoload -Uz add-zle-hook-widget add-zsh-hook',
+        '  add-zle-hook-widget line-init __dsh_shell_idle',
+        '  add-zle-hook-widget line-finish __dsh_shell_busy',
+        '  add-zsh-hook preexec __dsh_shell_busy',
+        '  precmd_functions=(${precmd_functions:#__dsh_shell_init})',
+        '}',
+        'typeset -ga precmd_functions',
+        'precmd_functions+=(__dsh_shell_init)',
+        '',
+      ].join('\n'))
+      fchown(zshFd, uid, gid)
+      fchmodSync(zshFd, 0o600)
+    } finally {
+      closeSync(zshFd)
+    }
+    fchown(childFd, uid, gid)
+    fchmodSync(childFd, 0o700)
+    const tracker = new ShellActivityTracker(directory, childFd)
+    childFd = undefined
     return { argv: [...argv], activity: { tracker, env: { ZDOTDIR: directory } } }
   } catch (error) {
+    if (childFd !== undefined) {
+      try { closeSync(childFd) } catch { /* ignore */ }
+    }
+    if (tmpFd !== undefined) {
+      try { closeSync(tmpFd) } catch { /* ignore */ }
+    }
     if (directory !== undefined) {
       try { rmSync(directory, { recursive: true, force: true }) } catch { /* ignore */ }
     }
@@ -568,9 +696,11 @@ export function installSubprocessDrop(
     log('subprocess-drop: 子进程服务缺少 spawn/spawnTerminal，跳过安装')
     return undefined
   }
-  const chownPath = deps.chownPath ?? ((path: string, uid: number, gid: number): void => { chownSync(path, uid, gid) })
-  const lstatPath = deps.lstatPath
-    ?? ((path: string): { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean } => lstatSync(path))
+  const fchown = deps.fchown ?? ((fd: number, uid: number, gid: number): void => { fchownSync(fd, uid, gid) })
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const envLauncher = env['ETERNA_LANDLOCK_LAUNCHER']
+  const landlockLauncher = deps.landlockLauncher
+    ?? (envLauncher !== undefined && envLauncher.length > 0 ? envLauncher : DEFAULT_LANDLOCK_LAUNCHER)
   const parentEnv = deps.parentEnv ?? process.env
   /** m-9：终端历史文件名 → 改写后的账号 `.tmp` 绝对路径。 */
   const historyTargets = new Map<string, string>()
@@ -620,13 +750,20 @@ export function installSubprocessDrop(
     return { account: resolution.account, accountRoot, uid: resolution.uid, gid: resolution.gid }
   }
 
-  /** M-3：校验并交出 workspace-changes 私有 scratch 目录中 git 需要写的路径。 */
+  /**
+   * M-3/B-4：校验并交出 workspace-changes 私有 scratch 目录中 git 需要写的路径。
+   *
+   * scratch 根保持 root 属主 0711（仅可穿越，不可列目录/rename/创建条目）；
+   * captures 保持 root 私有 0700；只对 git 真正需要的 objects / index-* 目录与
+   * index 文件以 fd + fchown/fchmod 授给账号 uid。所有校验与属主变更都基于
+   * O_NOFOLLOW 打开的 fd，不做路径版 chown。
+   */
   const prepareGitScratch = (
     rawEnv: Record<string, unknown>,
     accountRoot: string,
     uid: number,
     gid: number,
-  ): Record<string, string> => {
+  ): { env: Record<string, string>; scratchRoot?: string | undefined } => {
     const result: Record<string, string> = {}
     for (const [key, value] of Object.entries(rawEnv)) {
       if (!GIT_ENV_ALLOWED.has(key)) {
@@ -670,9 +807,9 @@ export function installSubprocessDrop(
       scratchRoot = candidate
     }
     const lstatDir = (path: string, what: string): void => {
-      let st: { isDirectory(): boolean; isSymbolicLink(): boolean }
+      let st: ReturnType<typeof lstatSync>
       try {
-        st = lstatPath(path)
+        st = lstatSync(path)
       } catch {
         throw new Error(`拒绝启动子进程（fail-closed）：${what} 不存在（${path}）`)
       }
@@ -704,7 +841,7 @@ export function installSubprocessDrop(
       lstatDir(scratch, 'git scratch 根')
       lstatDir(indexDir, 'git 临时索引目录')
       try {
-        const st = lstatPath(indexFile)
+        const st = lstatSync(indexFile)
         if (st.isSymbolicLink() || !st.isFile()) {
           throw new Error(`拒绝启动子进程（fail-closed）：git 临时索引不是真实文件（${indexFile}）`)
         }
@@ -714,23 +851,89 @@ export function installSubprocessDrop(
         // 新建仓库尚无索引文件：首次 git add 会在该目录创建。
       }
     }
+    const openCheckedDir = (path: string, what: string): number => {
+      lstatDir(path, what)
+      let fd: number
+      try {
+        fd = openDirNoFollow(path)
+      } catch {
+        throw new Error(`拒绝启动子进程（fail-closed）：${what} 不是真实目录（${path}）`)
+      }
+      return fd
+    }
     if (scratchRoot !== undefined) {
-      // scratch 根由 Node(root) mkdtemp 创建（0700）；git 以账号 uid 运行需写权限。
-      chownPath(scratchRoot, uid, gid)
-      if (objectDirectory !== undefined) chownPath(objectDirectory, uid, gid)
+      // scratch 根 root 属主 0711：可穿越但不可列目录/写目录项，租户无法替换子项。
+      const rootFd = openCheckedDir(scratchRoot, 'git scratch 根')
+      try {
+        const st = fstatSync(rootFd)
+        if (currentUid !== undefined && st.uid !== currentUid) {
+          throw new Error('拒绝启动子进程（fail-closed）：git scratch 根属主异常（必须 root 私有）')
+        }
+        fchmodSync(rootFd, 0o711)
+      } finally {
+        closeSync(rootFd)
+      }
+      // captures 保持 root 私有 0700（防预置 symlink 与跨账号读取）。
+      const captures = join(scratchRoot, 'captures')
+      let captureStat: ReturnType<typeof lstatSync>
+      try {
+        captureStat = lstatSync(captures)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        mkdirSync(captures, { mode: 0o700 })
+        captureStat = lstatSync(captures)
+      }
+      if (captureStat.isSymbolicLink() || !captureStat.isDirectory()) {
+        throw new Error(`拒绝启动子进程（fail-closed）：git 捕获目录不是真实目录（${captures}）`)
+      }
+      const capturesFd = openCheckedDir(captures, 'git 捕获目录')
+      try {
+        const st = fstatSync(capturesFd)
+        if (currentUid !== undefined && st.uid !== currentUid) {
+          throw new Error('拒绝启动子进程（fail-closed）：git 捕获目录属主异常（必须 root 私有）')
+        }
+        fchmodSync(capturesFd, 0o700)
+      } finally {
+        closeSync(capturesFd)
+      }
+      const grantDir = (path: string, what: string): void => {
+        const fd = openCheckedDir(path, what)
+        try {
+          fchown(fd, uid, gid)
+          fchmodSync(fd, 0o700)
+        } finally {
+          closeSync(fd)
+        }
+      }
+      if (objectDirectory !== undefined) grantDir(objectDirectory, 'git 对象目录')
       if (indexFile !== undefined) {
         const indexDir = dirname(indexFile)
-        chownPath(indexDir, uid, gid)
+        grantDir(indexDir, 'git 临时索引目录')
         try {
-          lstatPath(indexFile)
-          chownPath(indexFile, uid, gid)
+          lstatSync(indexFile)
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          // 索引文件尚未创建。
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { env: result, scratchRoot }
+          throw error
+        }
+        lstatDirFile(indexFile, 'git 临时索引')
+        let fileFd: number
+        try {
+          fileFd = openSync(indexFile, FILE_RO_FLAGS)
+        } catch {
+          throw new Error(`拒绝启动子进程（fail-closed）：git 临时索引不是真实文件（${indexFile}）`)
+        }
+        try {
+          if (!fstatSync(fileFd).isFile()) {
+            throw new Error(`拒绝启动子进程（fail-closed）：git 临时索引不是真实文件（${indexFile}）`)
+          }
+          fchown(fileFd, uid, gid)
+          fchmodSync(fileFd, 0o600)
+        } finally {
+          closeSync(fileFd)
         }
       }
     }
-    return result
+    return { env: result, scratchRoot }
   }
 
   const prepare = (
@@ -797,10 +1000,17 @@ export function installSubprocessDrop(
             throw new Error('拒绝启动子进程（fail-closed）：git 工作目录与调用会话不属于同一账号')
           }
         }
-        const gitEnv = prepareGitScratch(specEnv, account.accountRoot, account.uid, account.gid)
+        const gitPrepared = prepareGitScratch(specEnv, account.accountRoot, account.uid, account.gid)
         const droppedEnv = buildDroppedEnv(account.account, account.accountRoot, account.uid, account.gid, {}, deps, () => {})
-        Object.assign(droppedEnv, gitEnv)
-        const prefix = dropPrivilegesArgv(account.uid, account.gid)
+        Object.assign(droppedEnv, gitPrepared.env)
+        const grants = ['--ro', '/', '--rw', '/dev/null', '--rw', account.accountRoot]
+        if (gitPrepared.scratchRoot !== undefined) grants.push('--rw', gitPrepared.scratchRoot)
+        const prefix = [
+          ...dropPrivilegesArgv(account.uid, account.gid),
+          landlockLauncher,
+          ...grants,
+          '--',
+        ]
         log(`subprocess-drop: 系统允许清单命中（以账号 uid 运行）id=${allowMatch.id} account=${account.account} argv0=${basename(argv[0] ?? '')}`)
         return {
           allowRoot: false,
@@ -862,7 +1072,7 @@ export function installSubprocessDrop(
     let activity: PreparedActivity | undefined
     let extraEnv: Record<string, string> = {}
     if (terminal && spec['shellActivity'] === true) {
-      const preparedActivity = prepareTerminalActivity(argv, accountRoot, resolved.uid, resolved.gid, deps, log)
+      const preparedActivity = prepareTerminalActivity(argv, resolved.account, accountRoot, resolved.uid, resolved.gid, deps, log)
       if (preparedActivity !== undefined) {
         finalArgv = preparedActivity.argv
         activity = preparedActivity.activity

@@ -213,16 +213,28 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 ### 7.1 隔离基线、降级模式与升级前置（隔离 Phase 0）
 
 容器启动时 entrypoint 在 `flock $DSH_HOME/.profile-render.lock` 内依次执行：
-`prepare_runtime`（自检前置 → landlock launcher 校验 → 启动自检 → 收紧管理面权限 → 幂等迁移）→
+`prepare_runtime`（目录准备 → landlock launcher 校验 → 幂等迁移 → 启动自检 → 收紧管理面权限）→
 profile 渲染。**升级到含隔离修复的镜像前**：
 
 ```bash
-# 1) 确认数据根与实例根权限满足 B-1（/data 与 /data/workspaces 需 0711 仅穿越，不能是 0700）
+# 1) 确认数据根与实例根权限满足 B-1（/data 与 /data/workspaces 需 0711 仅穿越）
 #    宿主侧路径：${ETERNA_DATA_ROOT}/<实例> 与其下 workspaces
 #    新版 entrypoint 会在自检前自动 mkdir + chmod 711；旧版 init-data-dirs.sh 曾把它们设 0700，
-#    升级时请用新版脚本（幂等，会把实例根/workspaces 纠正为 0711，其余管理面子目录 0700）：
+#    entrypoint 会先纠正为 0711，不会因此直接降级；仍请用新版脚本（幂等，会把实例根/workspaces
+#    纠正为 0711，其余管理面子目录 0700）：
 bash deploy/init-data-dirs.sh super
-# 2) 冷备后重启；查看启动日志是否出现 selfcheck PASS 与 isolation runtime 非降级/降级摘要
+# 2) M-3 账号名前置检查：扫描旧规则（^[A-Za-z0-9_.-]{2,32}$）合法但新规则
+#    （^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$，首字符必须为字母/数字）非法的存量账号，
+#    包括 _ops / -svc / .bot / .. 等；脚本统一输出账号列表、改名 SQL、工作区目录重命名
+#    与 OS 用户 eterna-u<id> 迁移说明（exit 1 表示需要先处理，处理前后可重复运行）
+node deploy/check-accounts.mjs "${ETERNA_DATA_ROOT:-$HOME/eterna-data}/super"
+#    改名步骤：1) 更新 users 表（例如 UPDATE users SET account='ops' WHERE id=<id>）；
+#    2) mv "<实例目录>/workspaces/<旧名>" "<实例目录>/workspaces/<新名>"（目录不存在可跳过）；
+#    3) OS 用户名 eterna-u<id> 不随账号名变化，若需同步 /etc/passwd 注释/主目录按输出指引处理，
+#       并 chown -R eterna-u<id>:eterna-u<id> 新目录；4) 重跑 check-accounts 与迁移。
+#    未改名账号在启动迁移时会被单账号隔离（不进已迁移名单、不建 OS 用户/不 chown，
+#    拒登录/终端/子进程），不会触发 exit 1 或全局降级；正常账号不受影响
+# 3) 冷备后重启；查看启动日志是否出现 isolation runtime 非降级/降级摘要与 selfcheck 结果
 bash deploy/pre-restart-check.sh && bash deploy/backup-data.sh
 docker compose up -d && docker logs --tail 100 eterna-agent
 ```
@@ -231,7 +243,7 @@ docker compose up -d && docker logs --tail 100 eterna-agent
 读写账号工作区随机探针）、账号根可写且属主=账号 uid、Landlock 只读路径（默认 `/dev/shm`）写入被拒
 且必须有 EACCES/EPERM 证据、降权真实性（`id -u` 为账号 uid 且 root 0700 目录不可读）、跨账号读/写
 被拒；任一项失败或 stderr 证据不足 → 降级。自检 stderr 落 `$DSH_HOME/access/isolation-selfcheck.log`，
-JSON `warnings` 会逐条打印。`/data` 0700（父目录不可穿越）会明确记入 detail。
+JSON `warnings` 会逐条打印；`/data` 或 `/data/workspaces` 不可穿越时 entrypoint 已先纠正为 0711，若运行时仍缺 x 权限会在 detail 中给出「父目录不可穿越」。
 
 **完全访问档（P0-3）**：`ETERNA_ALLOW_FULL_ACCESS` 默认 `0`（未设/任何非 `1` 值均关闭），
 仅当「目标存储满足隔离基线 + 隔离① 在目标存储验收通过 + 启动自检通过」三者同时满足后才由部署方
@@ -250,12 +262,20 @@ JSON `warnings` 会逐条打印。`/data` 0700（父目录不可穿越）会明�
 | `ETERNA_SKIP_ISOLATION_MIGRATE` | 空 | `1` 跳过启动迁移（调试/回滚） |
 | `ETERNA_MIGRATE_WORKSPACE_PERMS` | `1` | `0` 时迁移跳过 0644/0755 归一（仍做 OS 用户/属主/目录与 `.tmp` 0700）；降级模式忽略 |
 
-**降级模式行为**（自检失败、缺 `setpriv`/`useradd`、迁移失败、显式 `ETERNA_DEGRADED_MODE=1` 或
-`ETERNA_SKIP_ISOLATION_SELFCHECK=1`）：不建 OS 用户、不 chmod/chown `/repo` `/app` 与管理面目录、不跑
-迁移、不安装子进程降权与工作区权限归一；强制 `ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计
-`access.isolation.selfcheck`。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），
-仅允许发布降级模式允许项；`scripts/check-lockdown-config.mjs` 在本分支不存在（评审 M-1 提到的该脚本
-未随本分支提供，账号名校验当前由 `packages/access/src/account-name.ts` 与各调用方/测试保证）。
+**降级模式行为**（环境级自检/迁移失败、缺 `setpriv`/`useradd`、显式 `ETERNA_DEGRADED_MODE=1` 或
+`ETERNA_SKIP_ISOLATION_SELFCHECK=1`）：保留启动早期已完成的目录权限收紧（`DSH_HOME`/`TENANT_ROOT`
+0711、`access` 0700）与迁移先于自检时已成功迁移账号的 OS 用户/属主；降级分支不再做进一步
+`useradd`/chmod/chown、不收紧 `/repo` `/app` 与管理面目录、不安装子进程降权与工作区权限归一；强制
+`ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计 `access.isolation.selfcheck`。**单账号异常不降级**：
+账号根异常/`.tmp` 非目录可安全修复则修复，否则（或迁移/自检发现不健康账号）写入
+`$DSH_HOME/access/isolation-quarantine.json` 并拒绝该账号登录/会话/终端/子进程，其他账号继续非降级
+运行。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），且读文件工具路径钳制为
+Phase T 待做项、降级下未生效；仅允许发布降级模式允许项。`docker/profile/check-lockdown-config.mjs`
+由 #261 提供并由其 entrypoint 调用，本分支不含该文件；账号名校验本分支由
+`packages/access/src/account-name.ts`（`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`，首字符必须为字母/数字）
+与 `deploy/check-accounts.mjs` 前置检查保证；旧规则合法但新规则非法的遗留账号（`_ops`/`-svc`/`.bot`/`..` 等）
+在 `check-accounts`、迁移与自检中均按单账号隔离并统一输出改名步骤（SQL + 目录重命名 + OS 用户
+`eterna-u<id>` 说明），不触发全局降级；登录路径与目录枚举/文件路由同样拒绝非规范账号。
 
 ## 8. 故障排查
 

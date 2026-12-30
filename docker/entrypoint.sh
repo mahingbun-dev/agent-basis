@@ -126,17 +126,19 @@ esac
 # ── 0.3 隔离修复 Phase 0（开发 83/84）：prepare_runtime ──────────────────
 # 在 profile 渲染前调用（渲染结果需要按有效 ETERNA_ALLOW_FULL_ACCESS 处理）：
 #   - 显式 ETERNA_DEGRADED_MODE=1 / ETERNA_SKIP_ISOLATION_SELFCHECK=1 / setpriv
-#     或 useradd 缺失 / 启动自检失败 / 迁移失败 → 降级模式（export DEGRADED=1 +
-#     ALLOW_FULL_ACCESS=0，不做任何 chmod/chown/OS 用户/迁移动作）；
-#   - 非降级模式启动顺序（B-1 / m-11 / m-14）：
+#     或 useradd 缺失 / 迁移全局致命失败 / 启动自检失败 → 降级模式（export DEGRADED=1 +
+#     ALLOW_FULL_ACCESS=0）；降级保留已完成的前置目录权限收紧（DSH_HOME/TENANT_ROOT 0711、
+#     access 0700）及迁移已写入的部分结果，不再继续后续迁移/自检/管理面收紧；
+#   - 非降级模式启动顺序（B-1/B-5/m-11/m-14）：
 #     ① 自检前置条件：mkdir -p "$TENANT_ROOT"；只对 $DSH_HOME / $TENANT_ROOT 授予
 #        穿越权 0711（不放宽内容读）；管理面 access 目录建为 0700；
 #     ② landlock-run 校验/兜底安装（必须在自检之前；源路径匹配 linux 平台包；
 #        安装前 --probe 校验；统一尊重 ETERNA_LANDLOCK_LAUNCHER）；
-#     ③ 启动自检（stderr 落 $DSH_HOME/access/isolation-selfcheck.log，JSON warnings
-#        逐条打印）；
-#     ④ 自检通过后才收紧 /repo /app 0700、管理面目录全部 mkdir -p + chmod 0700；
-#     ⑤ migrate-isolation.mjs 幂等迁移（失败有限重试后强制降级）。
+#     ②.5 migrate-isolation.mjs 幂等迁移（先于自检；单账号错误只隔离该账号并记入
+#        隔离名单，退出码仍 0；仅全局致命错误有限重试后强制降级）；
+#     ③ 启动自检（跳过已隔离/不健康账号；stderr 落 $DSH_HOME/access/isolation-selfcheck.log，
+#        JSON warnings 逐条打印；自检失败强制降级）；
+#     ④ 自检通过后才收紧 /repo /app 0700、管理面目录全部 mkdir -p + chmod 0700。
 LAUNCHER_DEFAULT=/usr/local/libexec/eterna/landlock-run
 find_landlock_launcher_src() {
   _dsh_pkg="${DSH_PKG:-}"
@@ -179,20 +181,20 @@ ensure_landlock_launcher() {
   chmod 0755 "$(dirname "$LAUNCHER")" 2>/dev/null || true
   if install -m 0755 -o root -g root "$LAUNCHER_SRC" "$LAUNCHER" 2>/dev/null     || { cp "$LAUNCHER_SRC" "$LAUNCHER" && chown root:root "$LAUNCHER" && chmod 0755 "$LAUNCHER"; }; then
     if "$LAUNCHER" --probe >/dev/null 2>&1; then
-      log "[entrypoint] landlock launcher 兜底安装完成（--probe 通过；源=$LAUNCHER_SRC）：$LAUNCHER"
+      log "[entrypoint] landlock launcher 兜底安装完成（--probe 通过；源=${LAUNCHER_SRC}）：$LAUNCHER"
       return 0
     fi
     log "[entrypoint] ERROR landlock launcher 副本 --probe 未通过：$LAUNCHER"
     return 1
   fi
-  log "[entrypoint] ERROR landlock launcher 兜底安装失败：$LAUNCHER（源=$LAUNCHER_SRC）"
+  log "[entrypoint] ERROR landlock launcher 兜底安装失败：${LAUNCHER}（源=${LAUNCHER_SRC}）"
   return 1
 }
 emit_degraded_banner() {
   log "[entrypoint] ============================================================"
-  log "[entrypoint] 降级模式已启用（reason=$DEGRADED_REASON）；ETERNA_ALLOW_FULL_ACCESS 强制 0"
-  log "[entrypoint] 降级清单：不建 OS 用户 / 不改权限属主 / 不迁移 / 不安装降权与 P0-1 归一包装 / 不渲染 danger-full-access 预设"
-  log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制（独立项）仍生效"
+  log "[entrypoint] 降级模式已启用（reason=${DEGRADED_REASON}）；ETERNA_ALLOW_FULL_ACCESS 强制 0"
+  log "[entrypoint] 降级行为：保留已完成的前置目录权限收紧（DSH_HOME/TENANT_ROOT 0711、access 0700）及迁移已写入结果；不再继续后续迁移/自检/管理面收紧；不安装子进程降权与 P0-1 归一包装；不渲染 danger-full-access 预设"
+  log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制属于 Phase T 待做项，降级下未生效"
   log "[entrypoint] ============================================================"
 }
 prepare_runtime() {
@@ -218,16 +220,84 @@ prepare_runtime() {
       log "[entrypoint] ERROR 缺少 useradd（passwd）——隔离基线不满足，进入降级模式"
     fi
     if [ "$DEGRADED" = "0" ]; then
-      # ① B-1 自检前置条件：只授予穿越权 0711（不放宽内容读）；access 日志目录 0700
+      # ① B-1/B-5 前置条件：只授予穿越权 0711（不放宽内容读）；access 日志目录 0700
       mkdir -p "$TENANT_ROOT" 2>/dev/null || log "[entrypoint] WARNING mkdir -p $TENANT_ROOT 失败"
       chmod 711 "$DSH_HOME" "$TENANT_ROOT" 2>/dev/null || log "[entrypoint] WARNING chmod 711 $DSH_HOME $TENANT_ROOT 失败"
       mkdir -p "$DSH_HOME/access" 2>/dev/null || true
       chmod 700 "$DSH_HOME/access" 2>/dev/null || true
       # ② m-10/m-11 launcher 校验/安装必须在自检之前（自检硬依赖该路径）
       ensure_landlock_launcher || log "[entrypoint] WARNING landlock launcher 不可用，将由自检给出失败结论"
-      # ③ 启动自检（stderr 保留到日志，不丢弃）
+      # ②.5 B-5：迁移先于自检（修复账号根属主/权限/.tmp 后再自检，避免租户 chmod 自根
+      # 触发永久降级）；单账号错误只隔离该账号（退出码仍 0），仅全局致命错误才降级。
+      if [ "${ETERNA_SKIP_ISOLATION_MIGRATE:-0}" = "1" ]; then
+        log "[entrypoint] migrate-isolation: 跳过（ETERNA_SKIP_ISOLATION_MIGRATE=1）"
+      else
+        mkdir -p "$DSH_HOME/access" 2>/dev/null || true
+        chmod 700 "$DSH_HOME/access" 2>/dev/null || true
+        MIGRATE_LOG="$DSH_HOME/access/isolation-migrate.log"
+        MIGRATE_RC=1
+        MIGRATE_JSON=""
+        MIGRATE_SUMMARY=""
+        MIGRATE_ATTEMPT=1
+        while [ "$MIGRATE_ATTEMPT" -le 2 ]; do
+          set +e
+          MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs 2>>"$MIGRATE_LOG")"
+          MIGRATE_RC=$?
+          set -e
+          MIGRATE_SUMMARY="$(printf '%s' "$MIGRATE_JSON" | node -e '
+            let s = "";
+            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+              try {
+                const j = JSON.parse(s);
+                process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " quarantined=" + (j.quarantined || []).length + " fatal=" + ((j.fatalErrors || []).length) + " permNormalize=" + (j.permNormalize ? "1" : "0"));
+              } catch { process.stdout.write(""); }
+            });
+          ' 2>/dev/null || true)"
+          if [ "$MIGRATE_RC" = "0" ]; then break; fi
+          if [ "$MIGRATE_ATTEMPT" -lt 2 ]; then
+            log "[entrypoint] WARNING migrate-isolation 第 $MIGRATE_ATTEMPT 次失败（exit=${MIGRATE_RC}），1s 后重试"
+            sleep 1
+          fi
+          MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
+        done
+        if [ "$MIGRATE_RC" = "0" ]; then
+          log "[entrypoint] migrate-isolation: OK${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
+          QUARANTINE_WARNINGS="$(printf '%s' "$MIGRATE_JSON" | node -e '
+            let s = "";
+            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+              try {
+                const j = JSON.parse(s);
+                for (const a of (j.accounts || [])) {
+                  if (a && a.quarantined) process.stdout.write(String(a.account || a.userId) + "：" + String((a.errors || []).join("；") || "isolated") + "\n");
+                }
+              } catch {}
+            });
+          ' 2>/dev/null || true)"
+          if [ -n "$QUARANTINE_WARNINGS" ]; then
+            printf '%s\n' "$QUARANTINE_WARNINGS" | while IFS= read -r qline; do
+              if [ -n "$qline" ]; then log "[entrypoint] migrate-isolation QUARANTINE: $qline"; fi
+            done
+          fi
+        else
+          printf '%s' "$MIGRATE_JSON" | node -e '
+            let s = "";
+            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+              try {
+                const j = JSON.parse(s);
+                for (const e of (j.fatalErrors || j.errors || [])) process.stderr.write("[entrypoint] migrate-isolation error: " + String(e) + "\n");
+              } catch {}
+            });
+          ' 2>>"$MIGRATE_LOG" || true
+          log "[entrypoint] ERROR migrate-isolation 全局失败（exit=${MIGRATE_RC}）${MIGRATE_SUMMARY}——详见 ${MIGRATE_LOG}；按 fail-closed 进入降级模式"
+          DEGRADED=1
+          DEGRADED_REASON="migration failed (exit=$MIGRATE_RC)"
+        fi
+      fi
+    fi
+    if [ "$DEGRADED" = "0" ]; then
+      # ③ 启动自检（stderr 保留到日志，不丢弃；脚本读取隔离名单跳过已隔离账号）
       SELFCHECK_LOG="$DSH_HOME/access/isolation-selfcheck.log"
-      log "[entrypoint] isolation selfcheck: 开始（降权探针 / 账号根可写 / 只读写拒绝 / 降权真实性 / 跨账号；stderr=$SELFCHECK_LOG）"
+      log "[entrypoint] isolation selfcheck: 开始（降权探针 / 账号根可写 / 只读写拒绝 / 降权真实性 / 跨账号；stderr=${SELFCHECK_LOG}）"
       set +e
       SELFCHECK_JSON="$(node /repo/scripts/isolation-selfcheck.mjs --json 2>>"$SELFCHECK_LOG")"
       SELFCHECK_RC=$?
@@ -238,7 +308,8 @@ prepare_runtime() {
           try {
             const j = JSON.parse(s);
             const parts = (j.checks || []).map((c) => c.name + ":" + (c.ok ? (c.skipped ? "skipped" : "ok") : "FAIL") + "(" + c.detail + ")");
-            process.stdout.write(" [" + parts.join("; ") + "]");
+            const iso = (j.isolatedAccounts || []).length > 0 ? " isolated=" + (j.isolatedAccounts || []).join(",") : "";
+            process.stdout.write(" [" + parts.join("; ") + "]" + iso);
           } catch { process.stdout.write(""); }
         });
       ' 2>/dev/null || true)"
@@ -257,11 +328,11 @@ prepare_runtime() {
         done
       fi
       if [ "$SELFCHECK_RC" = "0" ]; then
-        log "[entrypoint] isolation selfcheck: PASS${SELFCHECK_SUMMARY}（日志：$SELFCHECK_LOG）"
+        log "[entrypoint] isolation selfcheck: PASS${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）"
       else
         DEGRADED=1
         DEGRADED_REASON="selfcheck failed (exit=$SELFCHECK_RC)"
-        log "[entrypoint] ERROR 隔离基线自检未通过（exit=$SELFCHECK_RC）${SELFCHECK_SUMMARY}（日志：$SELFCHECK_LOG）——进入降级模式"
+        log "[entrypoint] ERROR 隔离基线自检未通过（exit=${SELFCHECK_RC}）${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）——进入降级模式"
       fi
     fi
   fi
@@ -281,7 +352,7 @@ prepare_runtime() {
     ETERNA_ALLOW_FULL_ACCESS=0
   fi
   export ETERNA_DEGRADED_MODE ETERNA_ALLOW_FULL_ACCESS
-  log "[entrypoint] isolation runtime: 非降级模式（ETERNA_ALLOW_FULL_ACCESS=$ETERNA_ALLOW_FULL_ACCESS）"
+  log "[entrypoint] isolation runtime: 非降级模式（ETERNA_ALLOW_FULL_ACCESS=${ETERNA_ALLOW_FULL_ACCESS}）"
 
   # ④ 自检通过后的收紧动作（仅非降级模式）
   for d in /repo /app; do
@@ -290,66 +361,22 @@ prepare_runtime() {
     fi
   done
   chmod 711 "$DSH_HOME" "$TENANT_ROOT" 2>/dev/null || log "[entrypoint] WARNING chmod 711 $DSH_HOME $TENANT_ROOT 失败"
-  # M-2：先 mkdir -p 全量管理面目录再统一 0700（全新空 /data 首启也不留 0755 窗口）
-  for d in "$DSH_HOME/access" "$DSH_HOME/.eterna" "$DSH_HOME/agents" "$DSH_AGENTS_HOME"            "$DSH_HOME/sessions" "$DSH_HOME/storages" "$DSH_HOME/attachments" "$DSH_HOME/plugins-promoted"; do
+  # M-1：管理面目录清单单一来源 = deploy/init-data-dirs.sh 的 SUBDIRS（缺文件时回退完整清单）；
+  # 跳过 workspaces（保持 0711 仅穿越），其余目录 mkdir -p + chmod 700，另保 DSH_AGENTS_HOME。
+  DATA_MGMT_SUBDIRS="$(sed -n 's/^SUBDIRS="\(.*\)"$/\1/p' "$REPO/deploy/init-data-dirs.sh" 2>/dev/null | head -n 1)"
+  if [ -z "$DATA_MGMT_SUBDIRS" ]; then
+    DATA_MGMT_SUBDIRS=".eterna access agents attachments cache logs market memory-distill office-kit plugins-promoted profiles sessions storages workspaces eterna-prompt-studio knowledge-admin knowledge.wiki"
+  fi
+  for sub in $DATA_MGMT_SUBDIRS; do
+    if [ "$sub" = "workspaces" ]; then continue; fi
+    d="$DSH_HOME/$sub"
     mkdir -p "$d" 2>/dev/null || log "[entrypoint] WARNING mkdir -p $d 失败"
     chmod 700 "$d" 2>/dev/null || log "[entrypoint] WARNING chmod 700 $d 失败"
   done
-
-  # ⑤ 幂等迁移（OS 身份 / os_uid / .tmp / chown -R / P0-1 权限归一）
-  if [ "${ETERNA_SKIP_ISOLATION_MIGRATE:-0}" = "1" ]; then
-    log "[entrypoint] migrate-isolation: 跳过（ETERNA_SKIP_ISOLATION_MIGRATE=1）"
-  else
-    mkdir -p "$DSH_HOME/access" 2>/dev/null || true
-    chmod 700 "$DSH_HOME/access" 2>/dev/null || true
-    MIGRATE_LOG="$DSH_HOME/access/isolation-migrate.log"
-    MIGRATE_RC=1
-    MIGRATE_JSON=""
-    MIGRATE_SUMMARY=""
-    MIGRATE_ATTEMPT=1
-    while [ "$MIGRATE_ATTEMPT" -le 2 ]; do
-      set +e
-      MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs 2>>"$MIGRATE_LOG")"
-      MIGRATE_RC=$?
-      set -e
-      MIGRATE_SUMMARY="$(printf '%s' "$MIGRATE_JSON" | node -e '
-        let s = "";
-        process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-          try {
-            const j = JSON.parse(s);
-            process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " permNormalize=" + (j.permNormalize ? "1" : "0"));
-          } catch { process.stdout.write(""); }
-        });
-      ' 2>/dev/null || true)"
-      if [ "$MIGRATE_RC" = "0" ]; then break; fi
-      if [ "$MIGRATE_ATTEMPT" -lt 2 ]; then
-        log "[entrypoint] WARNING migrate-isolation 第 $MIGRATE_ATTEMPT 次失败（exit=$MIGRATE_RC），1s 后重试"
-        sleep 1
-      fi
-      MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
-    done
-    if [ "$MIGRATE_RC" = "0" ]; then
-      log "[entrypoint] migrate-isolation: OK${MIGRATE_SUMMARY}（日志：$MIGRATE_LOG）"
-    else
-      printf '%s' "$MIGRATE_JSON" | node -e '
-        let s = "";
-        process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-          try {
-            const j = JSON.parse(s);
-            for (const e of (j.errors || [])) process.stderr.write("[entrypoint] migrate-isolation error: " + String(e) + "\n");
-          } catch {}
-        });
-      ' 2>>"$MIGRATE_LOG" || true
-      log "[entrypoint] ERROR migrate-isolation 失败（exit=$MIGRATE_RC）${MIGRATE_SUMMARY}——详见 $MIGRATE_LOG；按 fail-closed 进入降级模式"
-      DEGRADED=1
-      DEGRADED_REASON="migration failed (exit=$MIGRATE_RC)"
-      ETERNA_DEGRADED_MODE=1
-      ETERNA_ALLOW_FULL_ACCESS=0
-      export ETERNA_DEGRADED_MODE ETERNA_ALLOW_FULL_ACCESS
-      emit_degraded_banner
-      return 0
-    fi
+  if [ -d "$DSH_AGENTS_HOME" ]; then
+    chmod 700 "$DSH_AGENTS_HOME" 2>/dev/null || log "[entrypoint] WARNING chmod 700 $DSH_AGENTS_HOME 失败"
   fi
+  chmod 700 "$PROFILE_DIR" 2>/dev/null || true
 }
 
 # danger-full-access 预设块后处理（每次启动按有效 env 修正，不受模板哈希门控限制）
@@ -371,7 +398,7 @@ apply_full_access_preset() {
   rc=$?
   set -e
   if [ "$rc" != "0" ]; then
-    log "[entrypoint] WARNING full-access preset 后处理失败（exit=$rc）"
+    log "[entrypoint] WARNING full-access preset 后处理失败（exit=${rc}）"
     if [ "$allow" = "1" ]; then
       # m-5：allow=1 失败时按实际文件内容记录 enabled/disabled/unknown，不伪装 disabled
       if [ ! -r "$target" ]; then
@@ -469,6 +496,10 @@ ensure_rendered() {
 #   → 2.6 治理规则 → 3/3.5 symlink 与旧卷清理 → 4 @deepseek-ai 链。
 # 4.5 relay 与 5 启动不在函数内(ACP 不做 relay/web)。
 render_profile() {
+  # M-1：渲染期 umask 077（管理面 profile 目录/文件默认 0700/0600，不暴露 RELAY_TOKEN）；
+  # 函数结束恢复。
+  RENDER_OLD_UMASK="$(umask)"
+  umask 077
   # ── 1. profile 骨架(不覆盖既有会话数据) ───────────────────────────────
   mkdir -p "$PROFILE_DIR/node_modules/@eterna" "$PROFILE_DIR/node_modules/@deepseek-ai"
 
@@ -504,6 +535,8 @@ render_profile() {
     PREV_ARG="$PREV_PATCH"
   fi
   ensure_rendered "$PATCH_TEMPLATE" "$PROFILE_DIR/cordis.patch.yml" "$PROFILE_DIR/.rendered.cordis.patch.yml.sha256" patch "$PROFILE_DIR/.rendered.cordis.patch.template.snapshot"
+  chmod 700 "$PROFILE_DIR" 2>/dev/null || true
+  chmod 600 "$PROFILE_DIR/cordis.patch.yml" 2>/dev/null || true
   # acp:模板无 preset/工坊托管行(ACP 不挂 prompt-studio),跳过移植,避免无谓写读。
   if [ "$ETERNA_FORM" = "acp" ]; then
     log "[entrypoint] form=acp:跳过工坊托管值移植(ACP 模板无 preset/studio 行)"
@@ -600,7 +633,7 @@ render_profile() {
 
   # ── 2.6 治理规则渲染(2026-11-10「完全权限全拒」事故修复,方案 A)──────────
   # governance-plugin 读 process.cwd()/.eterna/governance.rules.yml(governance-plugin.ts:74)。
-  # 容器 working_dir=/data(compose:23)= $DSH_HOME——渲染目标必须是 ${DSH_HOME}/.eterna/。
+  # 容器 working_dir=/data(compose:23)= ${DSH_HOME}——渲染目标必须是 ${DSH_HOME}/.eterna/。
   # 【2026-11-10 I2 事故修正】原实现按「WORKDIR=/repo」的错误假设渲染到 /repo/.eterna/,
   # 插件读不到 → 空规则集 → fail-closed 默认 ask × 完全权限预设 approval=never = 同毫秒全拒
   # (cherry 会话 session-6b03c31d 实证)。规则集随镜像入仓
@@ -758,7 +791,7 @@ KBADMIN_LEGACY_PATCH
       log "[entrypoint] dsh-agent-preset -> $RESOLVED_SUBPKG"
     else
       rm -f "$DSH_PRESET_DST"
-      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-agent-preset（DSH_PKG=$DSH_PKG）——preset 解析将失效(镜像应自带同版依赖)"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-agent-preset（DSH_PKG=${DSH_PKG}）——preset 解析将失效(镜像应自带同版依赖)"
     fi
 
     MCP_CLI_DST="$PROFILE_DIR/node_modules/@deepseek-ai/dsh-mcp-client"
@@ -774,7 +807,7 @@ KBADMIN_LEGACY_PATCH
       fi
     else
       rm -f "$MCP_CLI_DST"
-      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-mcp-client（DSH_PKG=$DSH_PKG）——mcp-browser 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-mcp-client（DSH_PKG=${DSH_PKG}）——mcp-browser 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
     fi
 
     # WP3.2/D13 会话检索工具（根 sessionQuery 实例，eterna-session-query insert 行引用）
@@ -791,11 +824,13 @@ KBADMIN_LEGACY_PATCH
       fi
     else
       rm -f "$SESSION_QUERY_TOOL_DST"
-      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-tool-session-query（DSH_PKG=$DSH_PKG）——eterna-session-query 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
+      log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-tool-session-query（DSH_PKG=${DSH_PKG}）——eterna-session-query 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
     fi
   fi
 
   apply_full_access_preset
+  chmod 600 "$PROFILE_DIR/cordis.patch.yml" 2>/dev/null || true
+  umask "$RENDER_OLD_UMASK"
 }
 
 # flock 互斥(T42):web 与 ACP 共享同一 /data,同时首启会并发写 profile
@@ -864,7 +899,7 @@ probe_sandbox() {
     fi
   fi
   if [ "$SANDBOX_PROBE" = "full" ]; then
-    log "[entrypoint] sandbox runner: landlock full（$_probe_launcher）"
+    log "[entrypoint] sandbox runner: landlock full（${_probe_launcher}）"
   else
     log "[entrypoint] WARNING sandbox runner probe: $SANDBOX_PROBE — 沙箱可能 fail-closed(全拒)或降级,请检查内核"
   fi
@@ -905,6 +940,7 @@ fi
 # patch 渲染期 mcp-browser env 的容器内凭据（LLM base 渲染在步骤 2，token 生成在其后的
 # 4.5 段——故此处对已落卷的 patch 做第二遍 sed 替换占位）
 sed -i "s|__ETERNA_RELAY_TOKEN__|$RELAY_TOKEN|g" "$PROFILE_DIR/cordis.patch.yml"
+chmod 600 "$PROFILE_DIR/cordis.patch.yml" 2>/dev/null || true
 (
   while true; do
     node /repo/packages/browser-relay/dist/cli.mjs $RELAY_ARGS || true

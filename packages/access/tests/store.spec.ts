@@ -39,6 +39,10 @@ describe('UserStore 用户存储', () => {
     expect(store.verifyLogin('alice', 'password8')?.nickname).toBe('Alice')
     expect(store.verifyLogin('alice', 'wrong-pass')).toBeNull()
     expect(store.verifyLogin('nobody', 'password8')).toBeNull()
+    // 非规范/遗留账号名一律视为登录失败（不因库中残留记录放行）
+    for (const bad of ['_ops', '-svc', '.bot', '..', '.admin']) {
+      expect(store.verifyLogin(bad, 'password8'), bad).toBeNull()
+    }
   })
 
   it('D11:基名可用直用;重名后缀从 01 递增', () => {

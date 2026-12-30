@@ -20,7 +20,7 @@ import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
 import { classifyModelCapability, readHostModelCatalog } from './model-catalog.ts'
-import { userRootFor } from './tenant.ts'
+import { WorkspaceRootError, validatedUserRoot } from './account-root.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
 export const MODEL_POLICY_ROUTE_PREFIX = '/access/api/model-policy/'
@@ -216,10 +216,29 @@ function catalogGroupsOf(groups: readonly unknown[]): CatalogGroupView[] {
   return [...byProvider].map(([provider, models]) => ({ provider, models }))
 }
 
-/** 账号工作区根(与 tenant.ts 登录开通同一布局:<tenantRoot>/<account>)。 */
-function workspaceOf(deps: AccessDeps, account: string): string | undefined {
+/** 账号工作区根(与 #260 account-root.ts 同源:<tenantRoot>/<account>)。 */
+function workspaceOf(deps: AccessDeps, account: string, ip: string): string | undefined {
   const tenantRoot = deps.tenantRoot
-  return tenantRoot === undefined ? undefined : userRootFor(tenantRoot, account, { guard: true })
+  if (tenantRoot === undefined) return undefined
+  try {
+    return validatedUserRoot(tenantRoot, account)
+  } catch (error) {
+    if (!(error instanceof WorkspaceRootError)) throw error
+    console.error(JSON.stringify({
+      event: 'access.model-policy.denied',
+      account,
+      ip,
+      reason: error.message,
+    }))
+    deps.audit({
+      kind: 'access.model-policy.denied',
+      account,
+      ip,
+      ok: false,
+      detail: { action: 'workspace', reason: error.message },
+    })
+    return undefined
+  }
 }
 
 /** 请求体字段读取(board-routes 同风格)。 */
@@ -252,7 +271,7 @@ export async function handleModelPolicyRequest(deps: AccessDeps, req: AccessRequ
   if (user === undefined) return reject(401, '未登录')
   const face = deps.modelPolicy?.()
   if (face === undefined) return reject(503, '任务内核未就绪')
-  const workspaceRoot = workspaceOf(deps, user.account)
+  const workspaceRoot = workspaceOf(deps, user.account, ip)
   if (workspaceRoot === undefined) return reject(503, '账号工作区未开通')
 
   const action = req.pathname.slice(MODEL_POLICY_ROUTE_PREFIX.length)

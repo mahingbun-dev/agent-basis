@@ -53,11 +53,16 @@ interface AccountStats {
   rootMode?: ModeStats
   tmpMode?: ModeStats
   fastPath?: boolean
+  quarantined?: boolean
+  remediatedTmp?: boolean
   errors: string[]
 }
 
 interface MigrationStats {
   ok: boolean
+  fatal: boolean
+  fatalErrors: string[]
+  quarantined: string[]
   degraded: boolean
   skipped: boolean
   dryRun: boolean
@@ -66,6 +71,14 @@ interface MigrationStats {
   errors: string[]
   reason?: string
   accountFilter?: string
+  legacyAccounts?: Array<{
+    id: number
+    account: string
+    suggestedAccount: string
+    renameSql: string
+    renameDirectory: string
+    osUser: string
+  }>
 }
 
 interface LookupResult {
@@ -362,7 +375,7 @@ describe('migrate-isolation 脚本', () => {
     expect(alice2.tmpMode).toMatchObject({ desired: '0700', changed: false })
   })
 
-  it('--account 过滤只处理指定账号；未找到/非法账号名/非法用户编号记错误', async () => {
+  it('--account 过滤只处理指定账号并保留其他 marker；未找到 fatal；非法账号名/用户编号按账号隔离', async () => {
     createUsersDb(dbPath, [
       { id: 1, account: 'alice' },
       { id: 2, account: 'bob' },
@@ -380,19 +393,53 @@ describe('migrate-isolation 脚本', () => {
     const rowsAfterFilter = dbOsRows(dbPath)
     expect(rowsAfterFilter.find(r => r.account === 'alice')?.os_uid).toBeNull()
     expect(rowsAfterFilter.find(r => r.account === 'bob')?.os_uid).toBe(tmpUid)
+    // --account 只更新 bob marker，保留已有其他账号 marker
+    const statePath = join(dshHome, 'access', 'isolation-migrate-state.json')
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts: Record<string, unknown> }
+    expect(Object.keys(state.accounts)).toEqual(['bob'])
+    const rawState = new DatabaseSync(dbPath)
+    rawState.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+      .run(4, 'carol', 'carol', 'hash', 'user')
+    rawState.close()
+    const carolRun = await mod.runMigration({ DSH_HOME: dshHome }, { account: 'carol', lookup: existingIdentity() })
+    expect(carolRun.ok).toBe(true)
+    const state2 = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts: Record<string, unknown> }
+    expect(Object.keys(state2.accounts).sort()).toEqual(['bob', 'carol'])
 
     const unknown = await mod.runMigration(
       { DSH_HOME: dshHome },
       { account: 'ghost', lookup: existingIdentity() },
     )
     expect(unknown.ok).toBe(false)
+    expect(unknown.fatal).toBe(true)
+    expect(unknown.fatalErrors.join('\n')).toContain('未找到账号：ghost')
     expect(unknown.errors.join('\n')).toContain('未找到账号：ghost')
 
+    // 单账号非法账号名只隔离该账号，不触发全局失败（ok=true / fatal=false）
     const all = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
-    expect(all.ok).toBe(false)
+    expect(all.ok).toBe(true)
+    expect(all.fatal).toBe(false)
     const bad = all.accounts.find(a => a.account === 'bad!name')
     expect(bad?.errors.join('\n')).toContain('非法账号名')
+    expect(bad?.quarantined).toBe(true)
     expect(all.errors.join('\n')).toContain('非法账号名')
+    expect(all.quarantined).toContain('bad!name')
+    const quarantine = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
+      accounts: Record<string, { reason: string }>
+    }
+    expect(quarantine.accounts['bad!name']?.reason).toContain('非法账号名')
+    expect(quarantine.accounts['alice']).toBeUndefined()
+    // 迁移成功后清掉历史隔离记录
+    const rawClear = new DatabaseSync(dbPath)
+    rawClear.prepare('DELETE FROM users WHERE account = ?').run('bad!name')
+    rawClear.close()
+    const afterClear = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(afterClear.ok).toBe(true)
+    expect(afterClear.quarantined).toEqual([])
+    const quarantine2 = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
+      accounts: Record<string, unknown>
+    }
+    expect(quarantine2.accounts['bad!name']).toBeUndefined()
 
     const legacyWithZero = join(dir, 'zero.db')
     createUsersDb(legacyWithZero, [])
@@ -406,8 +453,10 @@ describe('migrate-isolation 脚本', () => {
       { DSH_HOME: dshHome, ETERNA_ACCESS_DIR: join(dir, 'zero-access') },
       { lookup: existingIdentity() },
     )
-    expect(zeroRun.ok).toBe(false)
+    expect(zeroRun.ok).toBe(true)
+    expect(zeroRun.fatal).toBe(false)
     expect(zeroRun.errors.join('\n')).toContain('非法用户编号')
+    expect(zeroRun.quarantined).toContain('zero')
   })
 
   it('账号名边界：. / .. / .tmp 拒绝对租户外或 .tmp 目标 chmod/chown；符号链接 .tmp 重建且不跟随', async () => {
@@ -424,10 +473,14 @@ describe('migrate-isolation 脚本', () => {
     symlinkSync(outside, join(aliceRoot, '.tmp'))
 
     const stats = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
-    expect(stats.ok).toBe(false)
+    // 单账号错误只隔离这些账号，alice 正常迁移不全局降级
+    expect(stats.ok).toBe(true)
+    expect(stats.fatal).toBe(false)
     expect(stats.errors.join('\n')).toMatch(/非法账号名/u)
     expect(stats.accounts.some(a => a.account === '..')).toBe(true)
     expect(stats.accounts.some(a => a.account === '.tmp')).toBe(true)
+    expect(stats.quarantined).toEqual(expect.arrayContaining(['..', '.tmp']))
+    expect(stats.quarantined).not.toContain('alice')
     // .tmp 符号链接被移除并重建为 0700 真实目录；外部目标不变
     expect(lstatSync(join(aliceRoot, '.tmp')).isSymbolicLink()).toBe(false)
     expect(lstatSync(join(aliceRoot, '.tmp')).isDirectory()).toBe(true)
@@ -445,14 +498,133 @@ describe('migrate-isolation 脚本', () => {
       .run(4, 'bob', 'bob', 'hash', 'user')
     rawDb.close()
     const stats2 = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
-    expect(stats2.ok).toBe(false)
+    expect(stats2.ok).toBe(true)
+    expect(stats2.fatal).toBe(false)
     const bob = stats2.accounts.find(a => a.account === 'bob')
-    expect(bob?.errors.join('\n')).toMatch(/账号根不是真实目录/u)
+    expect(bob?.errors.join('\n')).toMatch(/账号路径越界|账号根不是真实目录/u)
+    expect(bob?.quarantined).toBe(true)
+    expect(stats2.quarantined).toContain('bob')
     expect(lstatSync(bobLinkTarget).mode & 0o777).toBe(0o755)
     expect(lstatSync(join(tenantRoot, 'bob')).isSymbolicLink()).toBe(true)
   })
 
-  it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2；错误摘要写 stderr', async () => {
+  it('.tmp 为普通文件/FIFO 时安全移除并重建 0700；旧 . 开头账号给出改名指引并被隔离', async () => {
+    createUsersDb(dbPath, [
+      { id: 1, account: 'alice' },
+      { id: 2, account: 'bob' },
+      { id: 3, account: '.admin' },
+    ])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    writeFileSync(join(aliceRoot, '.tmp'), 'not a dir')
+    chmodSync(join(aliceRoot, '.tmp'), 0o644)
+    const bobRoot = join(tenantRoot, 'bob')
+    mkdirSync(bobRoot, { recursive: true })
+    const mkfifo = spawnSync('mkfifo', [join(bobRoot, '.tmp')], { encoding: 'utf8' })
+    expect(mkfifo.status).toBe(0)
+
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(stats.ok).toBe(true)
+    expect(stats.fatal).toBe(false)
+    const alice = stats.accounts.find(a => a.account === 'alice') as AccountStats & { remediatedTmp?: boolean }
+    const bob = stats.accounts.find(a => a.account === 'bob') as AccountStats & { remediatedTmp?: boolean }
+    expect(alice.errors).toEqual([])
+    expect(alice.remediatedTmp).toBe(true)
+    expect(bob.errors).toEqual([])
+    expect(bob.remediatedTmp).toBe(true)
+    for (const name of ['alice', 'bob']) {
+      const tmp = lstatSync(join(tenantRoot, name, '.tmp'))
+      expect(tmp.isDirectory()).toBe(true)
+      expect(tmp.isSymbolicLink()).toBe(false)
+      expect(tmp.mode & 0o777).toBe(0o700)
+    }
+    const legacy = stats.accounts.find(a => a.account === '.admin')
+    expect(legacy?.quarantined).toBe(true)
+    expect(legacy?.errors.join('\n')).toContain("UPDATE users SET account='admin' WHERE id=3")
+    expect(stats.quarantined).toEqual(['.admin'])
+    const rows = dbOsRows(dbPath)
+    expect(rows.find(r => r.account === '.admin')?.os_uid).toBeNull()
+    expect(rows.find(r => r.account === 'alice')?.os_uid).toBe(tmpUid)
+  })
+
+  it('M-3：遗留账号 _ops/-svc/.bot/.. 单账号隔离跳过并统一输出改名报告；不 exit1/不全局降级，正常账号成功', async () => {
+    createUsersDb(dbPath, [
+      { id: 1, account: 'alice' },
+      { id: 2, account: '_ops' },
+      { id: 3, account: '-svc' },
+      { id: 4, account: '.bot' },
+      { id: 5, account: '..' },
+    ])
+    // 预置遗留账号目录为 0755，确认迁移跳过时既不建 OS 用户也不 chown/chmod。
+    const legacyRoot = join(tenantRoot, '_ops')
+    mkdirSync(legacyRoot, { recursive: true })
+    chmodSync(legacyRoot, 0o755)
+    const lookups: string[] = []
+    const lookup = (name: string): LookupResult => {
+      lookups.push(name)
+      return { uid: tmpUid, gid: tmpGid, user: name }
+    }
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { lookup })
+    expect(stats.ok).toBe(true)
+    expect(stats.fatal).toBe(false)
+    expect(stats.degraded).toBe(false)
+    expect(stats.quarantined).toEqual(expect.arrayContaining(['_ops', '-svc', '.bot', '..']))
+    expect(stats.quarantined).not.toContain('alice')
+    expect(stats.legacyAccounts?.map(item => item.account)).toEqual(['_ops', '-svc', '.bot', '..'])
+    for (const item of stats.legacyAccounts ?? []) {
+      expect(item.renameSql).toBe(`UPDATE users SET account='${item.suggestedAccount}' WHERE id=${String(item.id)}`)
+      expect(item.osUser).toBe(`eterna-u${String(item.id)}`)
+    }
+    const legacyStats = stats.accounts.filter(a => ['_ops', '-svc', '.bot', '..'].includes(a.account))
+    expect(legacyStats.every(a => a.quarantined === true)).toBe(true)
+    expect(legacyStats.every(a => a.errors.join('\n').includes('UPDATE users SET account='))).toBe(true)
+    expect(legacyStats.every(a => a.osUser === undefined && a.uid === undefined)).toBe(true)
+    // 只为正常账号 alice(id=1) 做 OS 身份查询，遗留账号不建 OS 用户。
+    expect(lookups.length).toBeGreaterThan(0)
+    expect(lookups.every(name => name === 'eterna-u1')).toBe(true)
+    expect(lstatSync(legacyRoot).mode & 0o777).toBe(0o755)
+    const rows = dbOsRows(dbPath)
+    expect(rows.find(r => r.account === 'alice')?.os_uid).toBe(tmpUid)
+    for (const name of ['_ops', '-svc', '.bot', '..']) {
+      expect(rows.find(r => r.account === name)?.os_uid).toBeNull()
+    }
+    const quarantine = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
+      accounts: Record<string, { reason: string }>
+    }
+    for (const name of ['_ops', '-svc', '.bot', '..']) {
+      expect(quarantine.accounts[name]?.reason).toContain('遗留非法账号名')
+    }
+    expect(quarantine.accounts.alice).toBeUndefined()
+
+    // CLI 实际运行（仅遗留账号，避免依赖宿主 useradd）仍退出 0 并在 stderr 输出统一改名报告。
+    const legacyHome = join(dir, 'legacy-cli-home')
+    const legacyDb = join(legacyHome, 'access', 'users.db')
+    createUsersDb(legacyDb, [
+      { id: 2, account: '_ops' },
+      { id: 3, account: '-svc' },
+      { id: 4, account: '.bot' },
+      { id: 5, account: '..' },
+    ])
+    const env = { ...process.env, DSH_HOME: legacyHome }
+    Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
+    const cli = spawnSync(process.execPath, [migrateScriptPath], { encoding: 'utf8', env })
+    expect(cli.status, cli.stderr + cli.stdout).toBe(0)
+    expect(cli.stderr).toContain('遗留账号报告')
+    expect(cli.stderr).toContain('账号列表')
+    for (const name of ['_ops', '-svc', '.bot', '..']) {
+      expect(cli.stderr).toContain(name)
+    }
+    expect(cli.stderr).toContain('改名 SQL：UPDATE users SET account=')
+    expect(cli.stderr).toContain('目录迁移：mv ')
+    expect(cli.stderr).toContain('OS 用户迁移')
+    expect(cli.stderr).toContain('eterna-u2')
+    const parsed = JSON.parse(cli.stdout) as MigrationStats
+    expect(parsed).toMatchObject({ ok: true, fatal: false, degraded: false })
+    expect(parsed.legacyAccounts).toHaveLength(4)
+    expect(parsed.quarantined).toEqual(['_ops', '-svc', '.bot', '..'])
+  })
+
+  it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2；隔离/致命错误摘要写 stderr 且退出码分级', async () => {
     createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
     const env = { ...process.env, DSH_HOME: dshHome }
     Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
@@ -469,9 +641,25 @@ describe('migrate-isolation 脚本', () => {
     badDb.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
       .run(2, 'bad!name', 'bad', 'hash', 'user')
     badDb.close()
-    const failed = spawnSync(process.execPath, [migrateScriptPath, '--dry-run'], { encoding: 'utf8', env })
-    expect(failed.status).toBe(1)
-    expect(failed.stderr).toContain('[migrate-isolation] ERROR bad!name：非法账号名')
+    const quarantined = spawnSync(process.execPath, [migrateScriptPath, '--dry-run'], { encoding: 'utf8', env })
+    expect(quarantined.status).toBe(0)
+    expect(quarantined.stderr).toContain('[migrate-isolation] QUARANTINE bad!name：非法账号名')
+    // dry-run 不写隔离名单
+    expect(existsSync(join(dshHome, 'access', 'isolation-quarantine.json'))).toBe(false)
+
+    // 致命错误（users 表不存在）退出 1，stderr 用 ERROR 前缀
+    const fatalHome = join(dir, 'fatal-home')
+    mkdirSync(join(fatalHome, 'access'), { recursive: true })
+    const emptyDb = new DatabaseSync(join(fatalHome, 'access', 'users.db'))
+    emptyDb.exec('CREATE TABLE other (id INTEGER PRIMARY KEY)')
+    emptyDb.close()
+    const fatal = spawnSync(process.execPath, [migrateScriptPath], {
+      encoding: 'utf8',
+      env: { ...env, DSH_HOME: fatalHome },
+    })
+    expect(fatal.status).toBe(1)
+    expect(fatal.stderr).toContain('[migrate-isolation] ERROR')
+    expect(fatal.stderr).toContain('no such table: users')
   })
 })
 

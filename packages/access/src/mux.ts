@@ -57,12 +57,12 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
 import { withinRoot } from './within-root.ts'
-import { safeAccountRoot } from './account-name.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
 export interface EternaUserPrincipal {
@@ -323,19 +323,41 @@ export function fileRoutePathOf(rawUrl: unknown): string | undefined {
  *  实测 `/etc/hosts` 302→200)。此处把读面限制在登录用户自己的租户根与本人登记的
  *  工作区根内(`withinRoot` 双侧 realpath,防 `..`/symlink 逃逸),其余 403。
  *  返回 undefined=放行;400=缺/非法 path;403=越界或用户缺席(fail-closed)。 */
-export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: unknown): 400 | 403 | undefined {
+export function fileRouteRejection(
+  deps: Pick<MuxPolicyDeps, 'store' | 'tenantRoot'>, userId: number, rawUrl: unknown,
+): 400 | 403 | undefined {
   const target = fileRoutePathOf(rawUrl)
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
-  const accountRoot = deps.tenantRoot === undefined || deps.tenantRoot === ''
-    ? undefined : safeAccountRoot(deps.tenantRoot, user.account)
-  if (accountRoot !== undefined && withinRoot(target, accountRoot)) return undefined
+  const tenantRoot = deps.tenantRoot
+  const hasTenantRoot = tenantRoot !== undefined && tenantRoot !== ''
+  let userRoot: string | undefined
+  if (hasTenantRoot) {
+    try {
+      userRoot = validatedUserRoot(tenantRoot, user.account)
+    } catch (error) {
+      if (!(error instanceof WorkspaceRootError)) throw error
+      // 存量不合规账号(如 `..`/`_x`)不能经 /api/file 落回 tenantRoot 或任意裸 join 路径。
+      console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${JSON.stringify(user.account)} reason=${error.message}`)
+      return 403
+    }
+    if (withinRoot(target, userRoot)) return undefined
+  }
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
-    if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {
-      return undefined
+    if (workspacePath === undefined || workspacePath === '') continue
+    const resolved = resolve(workspacePath)
+    if (!hasTenantRoot) {
+      // 无 tenantRoot 的旧部署面:维持仅本人登记工作区可用(回归契约)。
+      if (withinRoot(target, resolved)) return undefined
+      continue
     }
+    // 登记的 workspace 必须真实落在 tenantRoot 内、不能是 tenantRoot 本身，且必须位于
+    // 本人账号根内（不能借登记条目放行全租户共享根或他人账号根）。
+    if (resolved === resolve(tenantRoot) || !withinRoot(resolved, tenantRoot)) continue
+    if (userRoot === undefined || !withinRoot(resolved, userRoot)) continue
+    if (withinRoot(target, resolved)) return undefined
   }
   return 403
 }

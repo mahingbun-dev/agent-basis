@@ -192,7 +192,7 @@ describe('tenant.userRootFor 权限/属主', () => {
     const opts = { env: {}, log: (m: string) => { logs.push(m) } }
     for (const bad of ['..', '.', '.hidden', 'a/b', '../evil', '', 'x'.repeat(40)]) {
       expect(() => userRootFor(tenantRoot, bad, { ...opts, chmod: () => { throw new Error('should not chmod') } }))
-        .toThrow(/非法账号路径/)
+        .toThrow(/账号工作区根不可用/)
     }
     // 账号根是符号链接
     const outside = join(dir, 'outside')
@@ -201,7 +201,7 @@ describe('tenant.userRootFor 权限/属主', () => {
     mkdirSync(linked, { recursive: true })
     symlinkSync(outside, join(linked, 'alice'))
     expect(() => userRootFor(linked, 'alice', opts)).toThrow(WorkspaceRootError)
-    expect(() => userRootFor(linked, 'alice', opts)).toThrow(/账号根路径越界/)
+    expect(() => userRootFor(linked, 'alice', opts)).toThrow(/账号工作区根不可用|账号根路径越界/)
     // 账号根是普通文件
     writeFileSync(join(linked, 'bob'), 'x')
     expect(() => userRootFor(linked, 'bob', opts)).toThrow(/不是真实目录/)
@@ -229,16 +229,16 @@ describe('tenant.userRootFor 权限/属主', () => {
     expect(chownSpy).not.toHaveBeenCalled()
   })
 
-  it('validatedUserRoot 统一账号规则并 fail-closed；非法账号不 mkdir', () => {
+  it('validatedUserRoot 统一账号规则并 fail-closed；非法账号不 mkdir；兄弟账号符号链接拒绝', () => {
     expect(validatedUserRoot(tenantRoot, 'Mr.Ma')).toBe(join(tenantRoot, 'Mr.Ma'))
     expect(validatedUserRoot(tenantRoot, 'a.b-c_1')).toBe(join(tenantRoot, 'a.b-c_1'))
-    for (const bad of ['..', '_x', '.x', '-x']) {
+    for (const bad of ['..', '.x', '.hidden', 'a/b', 'x'.repeat(33), '_ops', '-bot', '-svc', '.bot', '.admin']) {
       expect(() => validatedUserRoot(tenantRoot, bad), bad).toThrow(WorkspaceRootError)
     }
     // 只校验不建目录
     expect(existsSync(join(tenantRoot, 'Mr.Ma'))).toBe(false)
     const missingTenant = join(dir, 'never-created')
-    for (const bad of ['..', '_x', '.x', '-x']) {
+    for (const bad of ['..', '.x', '.hidden', 'a/b', '_ops']) {
       expect(() => userRootFor(missingTenant, bad, { env: {}, chmod: () => {}, chown: () => {} }), bad)
         .toThrow(WorkspaceRootError)
     }
@@ -251,6 +251,17 @@ describe('tenant.userRootFor 权限/属主', () => {
     const chmod = vi.fn()
     expect(() => userRootFor(tenantRoot, 'symlinked', { env: {}, chmod })).toThrow(WorkspaceRootError)
     expect(chmod).not.toHaveBeenCalled()
+    // 兄弟账号符号链接 `<tenantRoot>/bob -> alice`：lstat 拒绝（不能因 withinRoot 通过而放行）
+    mkdirSync(join(tenantRoot, 'alice'), { recursive: true })
+    symlinkSync(join(tenantRoot, 'alice'), join(tenantRoot, 'bob'))
+    expect(() => validatedUserRoot(tenantRoot, 'bob')).toThrow(WorkspaceRootError)
+    expect(() => userRootFor(tenantRoot, 'bob', { env: {}, chmod })).toThrow(WorkspaceRootError)
+    // 真实目录放行；普通文件/悬空链接拒绝
+    writeFileSync(join(tenantRoot, 'carol-file'), 'x')
+    expect(validatedUserRoot(tenantRoot, 'alice')).toBe(join(tenantRoot, 'alice'))
+    expect(() => validatedUserRoot(tenantRoot, 'carol-file')).toThrow(WorkspaceRootError)
+    symlinkSync(join(dir, 'missing-target'), join(tenantRoot, 'dangling'))
+    expect(() => validatedUserRoot(tenantRoot, 'dangling')).toThrow(WorkspaceRootError)
   })
 
   it('chmod/chown 失败只回调/记日志不抛出，目录仍创建成功', () => {
@@ -275,14 +286,30 @@ describe('tenant.userRootFor 权限/属主', () => {
 describe('landlock-launcher-wrap（V-ISO-2 兜底）', () => {
   const launcher = '/usr/local/libexec/eterna/landlock-run'
 
-  it('启动器缺失/sandbox 缺席/confine 缺席时跳过并记日志', () => {
-    const log: string[] = []
-    const svc = { confine: vi.fn() }
+  it('显式启动器缺失 fail-closed；默认启动器缺失/sandbox 缺席/confine 缺席时跳过并记日志', () => {
+    expect(() => installLandlockLauncherWrap(
+      { reflect: { get: () => ({ confine: vi.fn() }) } },
+      { launcher, exists: () => false },
+    )).toThrow(/显式启动器不存在/)
+    expect(() => installLandlockLauncherWrap(
+      { reflect: { get: () => ({ confine: vi.fn() }) } },
+      { env: { ETERNA_LANDLOCK_LAUNCHER: '/env/missing-landlock-run' }, exists: () => false },
+    )).toThrow(/显式启动器不存在/)
+
+    const logDefault: string[] = []
     expect(installLandlockLauncherWrap(
-      { reflect: { get: () => svc } },
-      { launcher, exists: () => false, log: (m: string) => { log.push(m) } },
+      { reflect: { get: () => ({ confine: vi.fn() }) } },
+      { env: {}, exists: () => false, log: (m: string) => { logDefault.push(m) } },
     )).toBeUndefined()
-    expect(log.join('\n')).toContain('启动器不存在')
+    expect(logDefault.join('\n')).toContain('默认启动器不存在')
+
+    // m-7：ETERNA_LANDLOCK_LAUNCHER 为空串按未设置处理，默认缺失时不抛错。
+    const logEmpty: string[] = []
+    expect(installLandlockLauncherWrap(
+      { reflect: { get: () => ({ confine: vi.fn() }) } },
+      { env: { ETERNA_LANDLOCK_LAUNCHER: '' }, exists: () => false, log: (m: string) => { logEmpty.push(m) } },
+    )).toBeUndefined()
+    expect(logEmpty.join('\n')).toContain('默认启动器不存在')
 
     const log2: string[] = []
     expect(installLandlockLauncherWrap(

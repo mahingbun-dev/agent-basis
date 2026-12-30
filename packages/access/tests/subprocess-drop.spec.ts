@@ -2,7 +2,7 @@
  * 隔离① 子进程降权包装（开发 84 §2.1 / 设计 83 §6.3）：身份来源、cwd 一致性、
  * fail-closed、允许清单、env 白名单 + tombstone、HISTFILE、disposer 还原。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -296,9 +296,9 @@ describe('subprocess-drop', () => {
     expect(Object.prototype.hasOwnProperty.call(service, 'spawnTerminal')).toBe(true)
   })
 
-  it('M-3 workspace-changes git：无会话按 cwd 所属账号以 uid 运行、scratch chown、拒绝越界/非法形状', () => {
+  it('M-3/B-4 workspace-changes git：无会话按 cwd 所属账号以 uid 运行、scratch 根不归租户、仅 objects/index fd fchown、拒绝越界/非法形状', () => {
     const log: string[] = []
-    const chowns: Array<{ path: string; uid: number; gid: number }> = []
+    const chowns: Array<{ ino: number; uid: number; gid: number }> = []
     const scratch = mkdtempSync(join(dir, 'dsh-workspace-changes-'))
     const objects = join(scratch, 'objects')
     mkdirSync(objects)
@@ -313,9 +313,11 @@ describe('subprocess-drop', () => {
       if (path === aliceRoot || path.startsWith(`${aliceRoot}/`)) return { account: 'alice', uid: 1001, gid: 1001 }
       return undefined
     }
+    const launcher = join(dir, 'landlock-run')
     install({
       resolveAccountForPath: resolver,
-      chownPath: (path, uid, gid) => { chowns.push({ path, uid, gid }) },
+      fchown: (fd, uid, gid) => { chowns.push({ ino: fstatSync(fd).ino, uid, gid }) },
+      landlockLauncher: launcher,
       log: (m: string) => { log.push(m) },
     })
     const gitEnv = {
@@ -334,21 +336,35 @@ describe('subprocess-drop', () => {
     })
     const prepared = captured[0] as SpawnSpec
     expect(prepared.argv.slice(0, 6)).toEqual([
-      'setpriv', '--reuid=1001', '--regid=1001', '--clear-groups', '--', '/usr/bin/git',
+      'setpriv', '--reuid=1001', '--regid=1001', '--clear-groups', '--', launcher,
     ])
-    expect(prepared.argv[6]).toBe('rev-parse')
+    const sep = prepared.argv.indexOf('--', 6)
+    const grants = prepared.argv.slice(6, sep)
+    expect(grants).toEqual([
+      '--ro', '/', '--rw', '/dev/null', '--rw', aliceRoot, '--rw', scratch,
+    ])
+    expect(grants).not.toContain('/dev/shm')
+    expect(grants).not.toContain('/var/tmp')
+    expect(prepared.argv[sep + 1]).toBe('/usr/bin/git')
+    expect(prepared.argv[sep + 2]).toBe('rev-parse')
     expect(prepared.cwd).toBe(repo)
     expect(prepared.env?.['HOME']).toBe(aliceRoot)
     expect(prepared.env?.['GIT_OBJECT_DIRECTORY']).toBe(objects)
     expect(prepared.env?.['GIT_INDEX_FILE']).toBe(indexFile)
     expect(prepared.env?.['GIT_DIR']).toBeUndefined()
     expect(prepared.env?.['SECRET_TOKEN']).toBeUndefined()
-    expect(chowns).toEqual([
-      { path: scratch, uid: 1001, gid: 1001 },
-      { path: objects, uid: 1001, gid: 1001 },
-      { path: indexDir, uid: 1001, gid: 1001 },
-      { path: indexFile, uid: 1001, gid: 1001 },
+    expect(statSync(scratch).mode & 0o777).toBe(0o711)
+    expect(statSync(join(scratch, 'captures')).mode & 0o777).toBe(0o700)
+    expect(statSync(objects).mode & 0o777).toBe(0o700)
+    expect(statSync(indexDir).mode & 0o777).toBe(0o700)
+    expect(statSync(indexFile).mode & 0o777).toBe(0o600)
+    expect(chowns.map(row => row.ino)).toEqual([
+      lstatSync(objects).ino,
+      lstatSync(indexDir).ino,
+      lstatSync(indexFile).ino,
     ])
+    expect(chowns.some(row => row.ino === lstatSync(scratch).ino)).toBe(false)
+    expect(chowns.every(row => row.uid === 1001 && row.gid === 1001)).toBe(true)
     expect(log.join('\n')).toContain('系统允许清单命中（以账号 uid 运行）id=workspace-changes-git account=alice')
 
     // 有会话（ALS）且同账号 → 允许；跨账号 → fail-closed
@@ -385,30 +401,61 @@ describe('subprocess-drop', () => {
     })).toThrow(/备用对象目录越出账号工作区/u)
   })
 
-  it('M-3 workspace-changes git：scratch 目录为符号链接时拒绝（lstat 校验）', () => {
-    const scratch = mkdtempSync(join(dir, 'dsh-workspace-changes-'))
-    const objects = join(scratch, 'objects')
-    mkdirSync(objects)
+  it('B-4 workspace-changes git：scratch/objects/indexDir/indexFile/captures 为符号链接时拒绝且不 chown 目标', () => {
+    const target = join(dir, 'chown-target')
+    mkdirSync(target)
+    const targetStat = lstatSync(target)
+    const chowns: number[] = []
     install({
       resolveAccountForPath: () => ({ account: 'alice', uid: 1001, gid: 1001 }),
-      chownPath: () => {},
-      lstatPath: path => ({
-        isDirectory: () => true,
-        isFile: () => true,
-        isSymbolicLink: () => path === objects,
-      }),
+      fchown: (fd) => { chowns.push(fstatSync(fd).ino) },
     })
-    expect(() => service.spawn({
-      argv: ['/usr/bin/git', 'rev-parse'],
-      cwd: aliceRoot,
-      env: {
-        GIT_CONFIG_COUNT: '0',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_OPTIONAL_LOCKS: '0',
-        LC_ALL: 'C',
-        GIT_OBJECT_DIRECTORY: objects,
-      },
-    })).toThrow(/git 对象目录 不是真实目录/u)
+    const baseEnv = {
+      GIT_CONFIG_COUNT: '0',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS: '0',
+      LC_ALL: 'C',
+    }
+    const makeScratch = (): string => mkdtempSync(join(dir, 'dsh-workspace-changes-'))
+    const spawnGit = (env: Record<string, string>): void => {
+      service.spawn({ argv: ['/usr/bin/git', 'rev-parse'], cwd: aliceRoot, env: { ...baseEnv, ...env } })
+    }
+
+    // 1) scratch 根自身为符号链接
+    const realScratch = makeScratch()
+    const scratchLink = join(dir, `dsh-workspace-changes-${String(Math.random()).slice(2)}`)
+    symlinkSync(realScratch, scratchLink)
+    expect(() => { spawnGit({ GIT_OBJECT_DIRECTORY: join(scratchLink, 'objects') }) })
+      .toThrow(/git scratch 根 不是真实目录/u)
+
+    // 2) objects 为符号链接
+    const s2 = makeScratch()
+    symlinkSync(target, join(s2, 'objects'))
+    expect(() => { spawnGit({ GIT_OBJECT_DIRECTORY: join(s2, 'objects') }) })
+      .toThrow(/git 对象目录 不是真实目录/u)
+
+    // 3) indexDir 为符号链接
+    const s3 = makeScratch()
+    symlinkSync(target, join(s3, 'index-x'))
+    expect(() => { spawnGit({ GIT_INDEX_FILE: join(s3, 'index-x', 'index') }) })
+      .toThrow(/git 临时索引目录 不是真实目录/u)
+
+    // 4) indexFile 为符号链接
+    const s4 = makeScratch()
+    const idx4 = join(s4, 'index-y')
+    mkdirSync(idx4)
+    symlinkSync(join(target, 'secret'), join(idx4, 'index'))
+    expect(() => { spawnGit({ GIT_INDEX_FILE: join(idx4, 'index') }) })
+      .toThrow(/git 临时索引不是真实文件/u)
+
+    // 5) captures 预置为符号链接（原 /api/changes.diff 读链入口）
+    const s5 = makeScratch()
+    mkdirSync(join(s5, 'objects'))
+    symlinkSync(target, join(s5, 'captures'))
+    expect(() => { spawnGit({ GIT_OBJECT_DIRECTORY: join(s5, 'objects') }) })
+      .toThrow(/git 捕获目录不是真实目录/u)
+
+    expect(chowns).not.toContain(targetStat.ino)
   })
 
   it('m-7 office-kit poppler：无会话以 root、cwd=/、env 全 tombstone；有会话以账号 uid 运行；拒绝形状/stdio/env 不符', () => {
@@ -479,8 +526,8 @@ describe('subprocess-drop', () => {
     }))).toThrow(/无归属账号/u)
   })
 
-  it('m-8 终端 shell activity：bash --rcfile 与 zsh ZDOTDIR，目录在账号 .tmp 且 chown；inspectActivity/invalidate/terminate', async () => {
-    const chowns: Array<{ path: string; uid: number; gid: number }> = []
+  it('m-8 终端 shell activity：bash --rcfile 与 zsh ZDOTDIR，目录在账号 .tmp 且 fd fchown；inspectActivity/invalidate/terminate', async () => {
+    const chowns: Array<{ ino: number; uid: number; gid: number }> = []
     const stateWrites: string[] = []
     const handle: Record<string, unknown> = {
       pid: 4242,
@@ -498,7 +545,7 @@ describe('subprocess-drop', () => {
       return Promise.resolve(handle)
     }
     install({
-      chownPath: (path, uid, gid) => { chowns.push({ path, uid, gid }) },
+      fchown: (fd, uid, gid) => { chowns.push({ ino: fstatSync(fd).ino, uid, gid }) },
     })
     const wrapped = await service.spawnTerminal?.({
       argv: ['bash', '-i'],
@@ -521,8 +568,13 @@ describe('subprocess-drop', () => {
     expect(rc.startsWith(activityDir)).toBe(true)
     expect(rc.split('/').some(part => part.startsWith('dsh-shell-'))).toBe(true)
     expect(readFileSync(rc, 'utf8')).toContain('PROMPT_COMMAND')
-    expect(chowns.some(c => c.path === rc && c.uid === 1001 && c.gid === 1001)).toBe(true)
-    expect(chowns.some(c => c.path === rc.slice(0, rc.lastIndexOf('/')) && c.uid === 1001 && c.gid === 1001)).toBe(true)
+    const rcDir = rc.slice(0, rc.lastIndexOf('/'))
+    expect(chowns.some(c => c.ino === lstatSync(rc).ino && c.uid === 1001 && c.gid === 1001)).toBe(true)
+    expect(chowns.some(c => c.ino === lstatSync(rcDir).ino && c.uid === 1001 && c.gid === 1001)).toBe(true)
+    expect(chowns.some(c => c.ino === lstatSync(activityDir).ino && c.uid === 1001 && c.gid === 1001)).toBe(true)
+    expect(statSync(activityDir).mode & 0o777).toBe(0o700)
+    expect(statSync(rcDir).mode & 0o777).toBe(0o700)
+    expect(statSync(rc).mode & 0o777).toBe(0o600)
     expect(prepared?.env?.['ZDOTDIR']).toBeUndefined()
 
     // 无状态文件 → unknown；shell 写 idle → idle；write 输入后 invalidate → unknown，新 state 再恢复
@@ -555,7 +607,7 @@ describe('subprocess-drop', () => {
     const zdotdir = zshPrepared?.env?.['ZDOTDIR'] ?? ''
     expect(zdotdir.startsWith(activityDir)).toBe(true)
     expect(existsSync(join(zdotdir, '.zshenv'))).toBe(true)
-    expect(chowns.some(c => c.path === join(zdotdir, '.zshenv') && c.uid === 1001)).toBe(true)
+    expect(chowns.some(c => c.ino === lstatSync(join(zdotdir, '.zshenv')).ino && c.uid === 1001)).toBe(true)
   })
 
   it('m-8 终端 shell activity：上游 busy 优先合并；非 shellActivity / 未知 shell 保持原 argv', async () => {
@@ -564,7 +616,7 @@ describe('subprocess-drop', () => {
       inspectActivity: async () => ({ state: 'busy', revision: 4 }),
     }
     service.spawnTerminal = () => Promise.resolve(baseHandle)
-    install({ chownPath: () => {} })
+    install({ fchown: () => {} })
     const wrapped = await service.spawnTerminal?.({
       argv: ['bash', '-i'],
       cwd: aliceRoot,
@@ -586,6 +638,50 @@ describe('subprocess-drop', () => {
       shellActivity: true,
     })
     expect(fish).toBe(baseHandle)
+  })
+
+
+  it('B-3 终端 activity：.tmp 为符号链接/普通文件时拒绝且不改目标；无路径 chown', async () => {
+    const log: string[] = []
+    const target = join(dir, 'etc-like')
+    mkdirSync(target)
+    const targetStat = lstatSync(target)
+    const fchowns: Array<{ ino: number; uid: number }> = []
+    rmSync(join(aliceRoot, '.tmp'), { recursive: true, force: true })
+    symlinkSync(target, join(aliceRoot, '.tmp'))
+    install({
+      fchown: (fd, uid) => { fchowns.push({ ino: fstatSync(fd).ino, uid }) },
+      log: (m: string) => { log.push(m) },
+    })
+    const wrapped = await service.spawnTerminal?.({
+      argv: ['bash', '-i'],
+      cwd: aliceRoot,
+      env: { DSH_SESSION_ID: 's-alice' },
+      shellActivity: true,
+    })
+    expect(wrapped).toEqual({ terminal: true })
+    const prepared = captured[0] as SpawnSpec
+    expect(prepared.argv).toEqual([
+      'setpriv', '--reuid=1001', '--regid=1001', '--clear-groups', '--', 'bash', '-i',
+    ])
+    expect(fchowns.some(row => row.ino === targetStat.ino)).toBe(false)
+    expect(lstatSync(join(aliceRoot, '.tmp')).isSymbolicLink()).toBe(true)
+    expect(log.join('\n')).toContain('终端 shell activity 初始化失败')
+
+    // .tmp 为非目录普通文件
+    rmSync(join(aliceRoot, '.tmp'), { force: true })
+    writeFileSync(join(aliceRoot, '.tmp'), 'not a directory')
+    const wrapped2 = await service.spawnTerminal?.({
+      argv: ['bash', '-i'],
+      cwd: aliceRoot,
+      env: { DSH_SESSION_ID: 's-alice' },
+      shellActivity: true,
+    })
+    expect(wrapped2).toEqual({ terminal: true })
+    expect((captured[1] as SpawnSpec).argv).toEqual([
+      'setpriv', '--reuid=1001', '--regid=1001', '--clear-groups', '--', 'bash', '-i',
+    ])
+    expect(log.join('\n')).toContain('终端 shell activity 初始化失败')
   })
 
   it('m-9 removeHistory：HISTFILE 改写到账号 .tmp 后，rm 目标同步改写为同一路径（仍以 root 运行）', async () => {

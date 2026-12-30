@@ -5,14 +5,17 @@
  * 专用自检账号复用（m-1）、随机探针与清理（m-2）、父目录不可穿越 detail（B-1）、
  * launcher 回退上游与 ETERNA_LANDLOCK_LAUNCHER（m-11）、preflight 0711。
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   prepareSelfcheckPrerequisites,
+  resolveUpstreamLandlockLauncher,
   runIsolationSelfcheck,
   type IsolationSelfcheckDeps,
+  type SelfcheckExecResult,
   type StatLike,
 } from '../src/isolation-selfcheck.ts'
 
@@ -113,7 +116,11 @@ describe('runIsolationSelfcheck', () => {
       exists: (path: string): boolean => path === LAUNCHER || path === WORLD || existsSync(path),
       chown: (): void => {},
       stat: (): StatLike => statLike(),
-      lstat: (): StatLike => statLike({ mode: 0o700 }),
+      lstat: (path: string): StatLike => {
+        if (path === workspaceA) return statLike({ uid: 501, gid: 501, mode: 0o700 })
+        if (path === workspaceB) return statLike({ uid: 502, gid: 502, mode: 0o700 })
+        return statLike({ uid: 501, gid: 501, mode: 0o700 })
+      },
       exec,
       ...overrides,
     }
@@ -172,8 +179,20 @@ describe('runIsolationSelfcheck', () => {
   })
 
   it('account-root-write：属主不匹配/符号链接/写入失败均判失败；父目录不可穿越给出独立 detail（B-1）', () => {
+    // 选择阶段健康、检查阶段属主被改（租户 chmod/chown 场景）→ check② 报属主不匹配
+    let ownerCalls = 0
     const wrongOwner = runIsolationSelfcheck({
-      ...baseDeps(okExec(), { lstat: () => statLike({ uid: 0, mode: 0o700 }) }),
+      ...baseDeps(okExec(), {
+        lstat: (path: string) => {
+          if (path === workspaceA) {
+            ownerCalls += 1
+            return ownerCalls === 1
+              ? statLike({ uid: 501, gid: 501, mode: 0o700 })
+              : statLike({ uid: 0, gid: 501, mode: 0o700 })
+          }
+          return statLike({ uid: 0, gid: 0, mode: 0o700 })
+        },
+      }),
       accounts: bothAccounts.slice(0, 1),
     })
     expect(wrongOwner.ok).toBe(false)
@@ -182,11 +201,42 @@ describe('runIsolationSelfcheck', () => {
     expect(rootCheck?.detail).toContain('账号根属主不匹配')
     expect(rootCheck?.detail).toContain('迁移未完成或失败')
 
+    let linkCalls = 0
     const symlinkRoot = runIsolationSelfcheck({
-      ...baseDeps(okExec(), { lstat: () => statLike({ isSymbolicLink: () => true }) }),
+      ...baseDeps(okExec(), {
+        lstat: (path: string) => {
+          if (path === workspaceA) {
+            linkCalls += 1
+            return linkCalls === 1
+              ? statLike({ uid: 501, gid: 501, mode: 0o700 })
+              : statLike({ isSymbolicLink: () => true })
+          }
+          return statLike({ uid: 0, gid: 0, mode: 0o700 })
+        },
+      }),
       accounts: bothAccounts.slice(0, 1),
     })
     expect(symlinkRoot.checks.find(c => c.name === 'account-root-write')?.detail).toContain('不是真实目录')
+
+    // B-5：账号根不健康（属主不符/权限被租户改成 0755）→ 该账号隔离，不拉全实例失败
+    const isolated = runIsolationSelfcheck({
+      ...baseDeps(okExec([], {
+        id: () => ({ status: 0, stdout: '502\n' }),
+        touchDenied: cmd => (cmd.includes(workspaceB) ? { status: 0 } : undefined),
+      }), {
+        lstat: (path: string) => {
+          if (path === workspaceA) return statLike({ uid: 0, gid: 501, mode: 0o755 })
+          if (path === workspaceB) return statLike({ uid: 502, gid: 502, mode: 0o700 })
+          return statLike({ uid: 0, gid: 0, mode: 0o700 })
+        },
+      }),
+      accounts: bothAccounts,
+    })
+    expect(isolated.ok).toBe(true)
+    expect(isolated.isolatedAccounts).toEqual(['alice'])
+    expect(isolated.warnings.join('\n')).toContain('账号根属主不匹配')
+    const remainA = isolated.checks.find(c => c.name === 'drop-privileges')
+    expect(remainA?.detail).toContain('uid=502')
 
     const writeDenied = runIsolationSelfcheck({
       ...baseDeps(okExec([], {
@@ -352,12 +402,22 @@ describe('runIsolationSelfcheck', () => {
     // 非法账号被过滤 → 进入专用自检账号分支（lookup 无结果 → useradd 失败）
     expect(result.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('专用自检账号创建失败')
 
+    expect(result.isolatedAccounts).toContain('..')
+    expect(result.warnings.join('\n')).toContain('账号名不符合白名单')
+
     const mismatch = runIsolationSelfcheck({
-      ...baseDeps(okExec()),
+      ...baseDeps(okExec(), {
+        lookup: () => undefined,
+        exec: (file, args) => (file === 'useradd'
+          ? { status: 1, stderr: 'useradd failed' }
+          : okExec()(file, args)),
+      }),
       accounts: [{ account: 'alice', uid: 501, gid: 501, root: workspaceB }],
     })
     expect(mismatch.ok).toBe(false)
-    expect(mismatch.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('工作区路径越界或账号名非法')
+    expect(mismatch.isolatedAccounts).toContain('alice')
+    expect(mismatch.warnings.join('\n')).toContain('工作区路径越界')
+    expect(mismatch.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('专用自检账号创建失败')
   })
 
   it('显式 launcher 缺失不回退上游、不执行探针；ETERNA_LANDLOCK_LAUNCHER 生效', () => {
@@ -423,6 +483,22 @@ describe('runIsolationSelfcheck', () => {
     })
     expect(explicitMissing.ok).toBe(false)
     expect(explicitMissing.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('/missing/explicit')
+  })
+
+  it('m-7：ETERNA_LANDLOCK_LAUNCHER 为空串按未设置处理，默认缺失时仍回退上游', () => {
+    const calls: ExecCall[] = []
+    const result = runIsolationSelfcheck({
+      ...baseDeps(okExec(calls), {
+        env: { ETERNA_LANDLOCK_LAUNCHER: '' },
+        exists: path => path === '/upstream/node-addon/bin/landlock-run' || path === WORLD || existsSync(path),
+        resolveUpstreamLauncher: () => '/upstream/node-addon/bin/landlock-run',
+      }),
+      launcher: undefined,
+      accounts: bothAccounts.slice(0, 1),
+    })
+    expect(result.ok).toBe(true)
+    expect(result.warnings.join('\n')).toContain('回退上游 launcherPath')
+    expect(calls[0]?.args[4]).toBe('/upstream/node-addon/bin/landlock-run')
   })
 
   it('无账号时创建专用自检账号与随机工作区，结束后 userdel + 清理目录', () => {
@@ -550,5 +626,143 @@ describe('prepareSelfcheckPrerequisites（B-1 preflight）', () => {
       chmod: (path, mode) => { chmods2.push({ path, mode }) },
     })
     expect(chmods2.map(c => c.mode)).toEqual([0o711, 0o711])
+  })
+})
+
+describe('真实文件系统集成（m-15：0700 父目录 + 真实 preflight + 真实自检）', () => {
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'eterna-selfcheck-real-'))
+  })
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('实例根（tenantRoot 父目录）初始 0700，真实 preflight 纠正为 0711 后真实自检非降级通过', () => {
+    const uid = process.getuid?.() ?? 501
+    const gid = process.getgid?.() ?? 501
+    // 模拟旧部署：实例根 /data 与 workspaces 均为 0700（租户 uid 无法穿越）。
+    const dshHome = join(root, 'data')
+    const tenantRoot = join(dshHome, 'workspaces')
+    mkdirSync(dshHome, { mode: 0o700 })
+    mkdirSync(tenantRoot, { mode: 0o700 })
+    chmodSync(dshHome, 0o700)
+    chmodSync(tenantRoot, 0o700)
+    const workspaceA = join(tenantRoot, 'alice')
+    mkdirSync(workspaceA, { mode: 0o700 })
+    chmodSync(workspaceA, 0o700)
+    const launcherPath = join(root, 'landlock-run')
+    writeFileSync(launcherPath, '#!/bin/sh\n', { mode: 0o755 })
+    const worldWritable = join(root, 'world-writable')
+    mkdirSync(worldWritable, { mode: 0o777 })
+    chmodSync(worldWritable, 0o777)
+    const protectedDir = join(dshHome, 'protected')
+    mkdirSync(protectedDir, { mode: 0o700 })
+    chmodSync(protectedDir, 0o700)
+    writeFileSync(join(protectedDir, 'probe'), MARKER, { mode: 0o600 })
+
+    // 真实 preflight（不注入 exists/mkdir/chmod，直接操作真实文件系统）。
+    prepareSelfcheckPrerequisites({ dshHome, tenantRoot })
+    expect(statSync(dshHome).mode & 0o777).toBe(0o711)
+    expect(statSync(tenantRoot).mode & 0o777).toBe(0o711)
+
+    const commands: string[] = []
+    // 仅 exec 由桩模拟 setpriv/landlock（macOS 无容器 root），其余 fs 操作全部走真实实现。
+    const exec = (file: string, args: string[]): SelfcheckExecResult => {
+      const command = COMMAND_OF(args)
+      commands.push(`${file} ${args.join(' ')}`)
+      if (command === 'id -u') return { status: 0, stdout: `${String(uid)}\n` }
+      if (command.includes(`touch '${worldWritable}/`)) {
+        return { status: 1, stderr: 'touch: Permission denied' }
+      }
+      if (command.includes(`cat ${shellQuoteOf(join(protectedDir, 'probe'))}`)) {
+        return { status: 1, stderr: 'cat: Permission denied' }
+      }
+      // 账号根内探针与 touch 用真实 shell 落盘，验证真实目录可写与清理。
+      const shell = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8' })
+      return {
+        status: shell.status,
+        stdout: shell.stdout,
+        stderr: shell.stderr,
+        ...(shell.error !== undefined ? { error: shell.error } : {}),
+      }
+    }
+
+    const result = runIsolationSelfcheck({
+      tenantRoot,
+      dshHome,
+      launcher: launcherPath,
+      protectedDir,
+      worldWritablePath: worldWritable,
+      accounts: [{ account: 'alice', uid, gid, root: workspaceA }],
+      chown: () => {},
+      exec,
+    })
+    expect(result.ok).toBe(true)
+    expect(result.degraded).toBe(false)
+    expect(result.checks.map(check => [check.name, check.ok])).toEqual([
+      ['drop-privileges', true],
+      ['account-root-write', true],
+      ['landlock-ro-write-deny', true],
+      ['authenticity', true],
+      ['cross-account', true],
+    ])
+    expect(readdirSync(workspaceA)).toEqual([])
+    expect(commands.some(line => line.includes(launcherPath))).toBe(true)
+  })
+})
+
+function shellQuoteOf(value: string): string {
+  return `'${value.replace(/'/gu, "'\\''")}'`
+}
+
+describe('resolveUpstreamLandlockLauncher（m-4 真实 pnpm 依赖链布局）', () => {
+  let root: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'eterna-launcher-layout-'))
+  })
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const writePkg = (dir: string, name: string): void => {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name }))
+    writeFileSync(join(dir, 'index.js'), 'module.exports = {}\n')
+  }
+
+  it('沿 dsh → dsh-sandbox-local → node-addon-system → 平台包逐级解析（平台包不在根 node_modules）', () => {
+    writePkg(root, 'fixture-root')
+    const dshDir = join(root, 'node_modules/@deepseek-ai/dsh')
+    writePkg(dshDir, '@deepseek-ai/dsh')
+    const sandboxDir = join(dshDir, 'node_modules/@deepseek-ai/dsh-sandbox-local')
+    writePkg(sandboxDir, '@deepseek-ai/dsh-sandbox-local')
+    const addonDir = join(sandboxDir, 'node_modules/@deepseek-ai/node-addon-system')
+    writePkg(addonDir, '@deepseek-ai/node-addon-system')
+    const platformDir = join(addonDir, 'node_modules/@deepseek-ai/node-addon-system-linux-x64')
+    writePkg(platformDir, '@deepseek-ai/node-addon-system-linux-x64')
+    const binary = join(platformDir, 'bin/landlock-run')
+    mkdirSync(join(platformDir, 'bin'), { recursive: true })
+    writeFileSync(binary, '#!/bin/sh\n', { mode: 0o755 })
+
+    // 平台包仅存在于 node-addon-system 的嵌套 node_modules，根 node_modules 解析不到；
+    // 旧实现直接 createRequire(root) 解析平台包会 MODULE_NOT_FOUND，这里必须命中真实链。
+    expect(resolveUpstreamLandlockLauncher({ roots: [root], platform: 'linux', arch: 'x64' })).toBe(realpathSync(binary))
+    expect(resolveUpstreamLandlockLauncher({ roots: [root], platform: 'linux', arch: 'arm64' })).toBeUndefined()
+    expect(resolveUpstreamLandlockLauncher({
+      roots: [root],
+      platform: 'linux',
+      arch: 'x64',
+      exists: () => false,
+    })).toBeUndefined()
+  })
+
+  it('根没有 @deepseek-ai/dsh 时返回 undefined 不抛异常', () => {
+    writePkg(root, 'empty-root')
+    expect(resolveUpstreamLandlockLauncher({ roots: [root], platform: 'linux', arch: 'x64' })).toBeUndefined()
   })
 })

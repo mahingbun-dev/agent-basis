@@ -6,10 +6,11 @@
  * - 未登记会话返回 undefined(不猜、不退默认账号);
  * - pinned 缺省恒 false(access 不跨域猜测任务活动)。
  */
-import { afterEach, describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { createAccountDirectory } from '../src/account-directory.ts'
 import { UserStore } from '../src/store.ts'
 
@@ -54,6 +55,46 @@ describe('createAccountDirectory.list', () => {
     writeFileSync(join(root, 'alice'), 'not a dir')
     expect(createAccountDirectory({ store, tenantRoot: root }).list()).toEqual([])
   })
+
+  it('遗留非法账号（_ops/-svc/.bot/..）跳过且一次日志；正常账号照常枚举', () => {
+    const { store, root } = storeWith(['alice', 'bob', 'carol', 'dave', 'erin'])
+    const raw = new DatabaseSync(join(root, '..', 'users.db'))
+    try {
+      raw.exec("UPDATE users SET account='_ops' WHERE account='bob'")
+      raw.exec("UPDATE users SET account='-svc' WHERE account='carol'")
+      raw.exec("UPDATE users SET account='.bot' WHERE account='dave'")
+      raw.exec("UPDATE users SET account='..' WHERE account='erin'")
+    } finally {
+      raw.close()
+    }
+    for (const dir of ['alice', '_ops', '-svc', '.bot']) mkdirSync(join(root, dir), { recursive: true })
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.join(' ')) })
+    try {
+      const directory = createAccountDirectory({ store, tenantRoot: root })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      // 每个非法账号只记一次日志（即使重复枚举）
+      for (const account of ['_ops', '-svc', '.bot', '..']) {
+        expect(errors.filter(line => line.includes(JSON.stringify(account))), account).toHaveLength(1)
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('账号根为符号链接（含兄弟账号链接 bob -> alice）时跳过', () => {
+    const { store, root } = storeWith(['alice', 'bob'])
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    symlinkSync(join(root, 'alice'), join(root, 'bob'))
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const directory = createAccountDirectory({ store, tenantRoot: root })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })
 
 describe('createAccountDirectory.ofSession', () => {
@@ -76,6 +117,23 @@ describe('createAccountDirectory.ofSession', () => {
     const { store, root } = storeWith(['alice'], { 's-a': 'alice' })
     const directory = createAccountDirectory({ store, tenantRoot: root })
     expect(directory.ofSession('s-a')).toBeUndefined()
+  })
+
+  it('遗留非法账号会话 fail-closed（不猜测、不返回默认账号）', () => {
+    const { store, root } = storeWith(['alice', 'legacy'], { 's-legacy': 'legacy' })
+    const raw = new DatabaseSync(join(root, '..', 'users.db'))
+    try {
+      raw.exec("UPDATE users SET account='_ops' WHERE account='legacy'")
+    } finally {
+      raw.close()
+    }
+    mkdirSync(join(root, '_ops'), { recursive: true })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(createAccountDirectory({ store, tenantRoot: root }).ofSession('s-legacy')).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 

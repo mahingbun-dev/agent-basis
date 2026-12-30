@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { isValidAccountName } from './account-name.ts'
 import { hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
 import { decayBias } from './thinking-score.ts'
 
@@ -468,8 +469,9 @@ export class UserStore {
     throw new SuffixExhaustedError(`账号 ${input.account} 的后缀候选已耗尽`)
   }
 
-  /** 登录校验:无此号/密码错一律 null(不区分,防枚举)。 */
+  /** 登录校验:无此号/密码错/非规范账号一律 null(不区分,防枚举)。 */
   verifyLogin(account: string, password: string): UserRow | null {
+    if (!isValidAccountName(account)) return null
     const row = this.db.prepare(
       'SELECT id, account, nickname, role, password_hash, password_version FROM users WHERE account = ?',
     ).get(account) as StoredRow | undefined

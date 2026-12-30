@@ -4,16 +4,21 @@
  *
  * 仅非降级模式执行（`ETERNA_DEGRADED_MODE=1` → 跳过并输出 JSON）。
  * 幂等：遍历 users.db 的全部账号（可用 `--account <name>` 限定）：
- *   1. ensureAccountUser（已有 OS 用户只查不建；缺失则 useradd / 兜底写 passwd）
- *   2. 写回 users.os_uid / users.os_user（缺列先 ALTER TABLE ADD COLUMN）
- *   3. 建账号根与每账号 0700 临时目录 `<tenantRoot>/<账号>/.tmp`
- *   4. 单次遍历同时做 chown（lstat，跳过符号链接）与 P0-1 权限归一
+ *   1. 账号根与 `.tmp` 校验/修复：账号根必须是非符号链接真实目录；`.tmp` 为符号链接
+ *      或非目录（普通文件/FIFO 等）时 `lstat` 确认后安全 unlink 并重建 0700 真实目录
+ *   2. ensureAccountUser（已有 OS 用户只查不建；缺失则 useradd / 兜底写 passwd）
+ *   3. 单次遍历同时做 chown（lstat，跳过符号链接）与 P0-1 权限归一
  *      （账号根 0700 / .tmp 0700 / 目录 0755 / 文件 0644，有 x → 0755）
  *      `ETERNA_MIGRATE_WORKSPACE_PERMS=0` 跳过归一，只 chown 并保账号根/.tmp 0700
+ *   4. 成功后才写回 users.os_uid / users.os_user（缺列先 ALTER TABLE ADD COLUMN）；
+ *      失败账号不写 os_uid/UPD 并进入账号级隔离名单 `access/isolation-quarantine.json`
+ *      （不导致全实例降级；登录/终端/子进程解析拒绝该账号）
  *   5. 版本/完成标记快路径：`access/isolation-migrate-state.json` 命中且账号根/.tmp
- *      仍为真实目录 0700、属主一致时跳过全树遍历；新账号或 `--force` 重跑
- * `--dry-run` 不写文件、不改权限/属主、不建 OS 用户、不改 users.db。
- * 统计以 JSON 输出到 stdout；日志与错误写 stderr。退出码 0 成功 / 1 失败 / 2 参数错误。
+ *      仍为真实目录 0700、属主一致时跳过全树遍历；新账号或 `--force` 重跑；
+ *      `--account` 只更新该账号并保留其他账号 marker
+ * `--dry-run` 不写状态/隔离名单/权限/属主、不建 OS 用户、不改 users.db。
+ * 统计以 JSON 输出到 stdout；日志与错误写 stderr。
+ * 退出码 0 = 无全局致命错误（单账号隔离仍为 0）；1 = 全局错误（DB/表/事务等）；2 参数错误。
  */
 import { spawnSync } from 'node:child_process'
 import {
@@ -33,9 +38,13 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { ensureAccountUser } from '../packages/access/src/os-identity.ts'
 import { normalizeWorkspaceTree } from '../packages/access/src/workspace-permissions.ts'
-
-/** 与 packages/access/src/account-name.ts 同源（.mjs 无法直接导入 TS）：首字符字母/数字。 */
-const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
+import {
+  ACCOUNT_NAME_PATTERN,
+  isLegacyInvalidAccountName,
+  suggestedAccountName,
+} from '../packages/access/src/account-name.ts'
+import { validatedUserRoot } from '../packages/access/src/account-root.ts'
+import { loadQuarantine, updateQuarantine } from '../packages/access/src/isolation-quarantine.ts'
 const MIGRATION_STATE_VERSION = 1
 const MIGRATION_STATE_FILE = 'isolation-migrate-state.json'
 
@@ -103,15 +112,13 @@ function ensureOsColumns(db) {
   }
 }
 
-/** 账号根路径边界（M-1）：必须严格等于 `<tenantRoot>/<account>` 且位于 tenantRoot 之下。 */
+/** 账号根路径边界（M-1 / M-2）：与运行期共用 validatedUserRoot 唯一来源。 */
 function safeAccountRoot(tenantRoot, account) {
-  if (!ACCOUNT_NAME_PATTERN.test(account)) return undefined
-  const resolvedRoot = resolve(tenantRoot, account)
-  const expected = join(tenantRoot, account)
-  if (resolvedRoot !== expected) return undefined
-  const prefix = tenantRoot.endsWith(sep) ? tenantRoot : tenantRoot + sep
-  if (!resolvedRoot.startsWith(prefix)) return undefined
-  return resolvedRoot
+  try {
+    return validatedUserRoot(tenantRoot, account)
+  } catch {
+    return undefined
+  }
 }
 
 function chownRecursive(root, uid, gid, options) {
@@ -245,12 +252,17 @@ export async function runMigration(env = process.env, options = {}) {
   const permNormalize = env['ETERNA_MIGRATE_WORKSPACE_PERMS'] !== '0'
   const stats = {
     ok: true,
+    fatal: false,
     degraded: false,
     skipped: false,
     dryRun,
     permNormalize,
+    tenantRoot,
     accounts: [],
     errors: [],
+    fatalErrors: [],
+    quarantined: [],
+    legacyAccounts: [],
   }
   if (accountFilter !== undefined) stats.accountFilter = accountFilter
 
@@ -269,8 +281,12 @@ export async function runMigration(env = process.env, options = {}) {
   const envForNormalize = { ...env, ETERNA_TENANT_ROOT: tenantRoot, ETERNA_DEGRADED_MODE: '0' }
   const osLookup = typeof options.lookup === 'function' ? options.lookup : lookupOsUserByName
   const migrationState = loadMigrationState(statePath)
-  const nextAccountsState = {}
+  const existingQuarantine = loadQuarantine(accessDir)
+  const nextAccountsState = { ...migrationState.accounts }
+  const quarantineUpdates = {}
+  const quarantineClears = []
   let stateDirty = false
+  let fatalError = false
 
   let db
   try {
@@ -283,7 +299,9 @@ export async function runMigration(env = process.env, options = {}) {
     if (!dryRun) ensureOsColumns(db)
     const columns = db.prepare('PRAGMA table_info(users)').all()
     if (!Array.isArray(columns) || columns.length === 0) {
+      stats.fatal = true
       stats.ok = false
+      stats.fatalErrors.push('users 表不存在')
       stats.errors.push('users 表不存在')
       return stats
     }
@@ -298,7 +316,9 @@ export async function runMigration(env = process.env, options = {}) {
       ? rows
       : rows.filter(row => String(row.account) === accountFilter)
     if (accountFilter !== undefined && targets.length === 0) {
+      stats.fatal = true
       stats.ok = false
+      stats.fatalErrors.push(`未找到账号：${accountFilter}`)
       stats.errors.push(`未找到账号：${accountFilter}`)
       return stats
     }
@@ -324,27 +344,135 @@ export async function runMigration(env = process.env, options = {}) {
           tmpMode: undefined,
           errors: [],
         }
+        stats.accounts.push(accountStats)
+
+        const quarantineAccount = (message, extra = {}) => {
+          accountStats.errors.push(message)
+          accountStats.quarantined = true
+          Object.assign(accountStats, extra)
+          stats.errors.push(`${account || String(row.id)}：${message}`)
+          if (!dryRun) {
+            stats.quarantined.push(account)
+            quarantineUpdates[account] = message
+            // 失败账号不得残留在已迁移名单中（半迁移状态下次可重试）。
+            if (account in nextAccountsState) {
+              delete nextAccountsState[account]
+              stateDirty = true
+            }
+          } else {
+            stats.quarantined.push(account)
+          }
+        }
+
         if (!Number.isSafeInteger(userId) || userId <= 0) {
-          accountStats.errors.push('非法用户编号')
-          stats.errors.push(`${account || String(row.id)}：非法用户编号`)
-          stats.accounts.push(accountStats)
+          quarantineAccount('非法用户编号')
           continue
         }
         if (!ACCOUNT_NAME_PATTERN.test(account)) {
-          accountStats.errors.push('非法账号名')
-          stats.errors.push(`${account || String(userId)}：非法账号名`)
-          stats.accounts.push(accountStats)
+          if (isLegacyInvalidAccountName(account)) {
+            const suggestion = suggestedAccountName(account, userId)
+            const sql = `UPDATE users SET account='${suggestion.replaceAll("'", "''")}' WHERE id=${String(userId)}`
+            const message = `遗留非法账号名（旧规则合法但新规则要求首字符为字母/数字；已隔离并跳过迁移，不建 OS 用户/不 chown）：请改名后重试：${sql}`
+            quarantineAccount(message, {
+              legacyAccount: true,
+              suggestedAccount: suggestion,
+              renameSql: sql,
+            })
+            stats.legacyAccounts.push({
+              id: userId,
+              account,
+              suggestedAccount: suggestion,
+              renameSql: sql,
+              renameDirectory: `mv "${tenantRoot}/${account}" "${tenantRoot}/${suggestion}"`,
+              osUser: `eterna-u${String(userId)}`,
+            })
+          } else {
+            quarantineAccount('非法账号名')
+          }
           continue
         }
         const root = safeAccountRoot(tenantRoot, account)
         if (root === undefined) {
-          accountStats.errors.push('账号路径越界（拒绝 chmod/chown）')
-          stats.errors.push(`${account}：账号路径越界（拒绝 chmod/chown）`)
-          stats.accounts.push(accountStats)
+          quarantineAccount('账号路径越界（拒绝 chmod/chown）')
           continue
         }
         const tmpDir = join(root, '.tmp')
 
+        // ── 1. 账号根 / .tmp 预先校验与可修复重建（在 OS 用户/DB 写入之前）──
+        let rootExists = false
+        try {
+          const rootStat = lstatSync(root)
+          rootExists = true
+          if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+            quarantineAccount(`账号根不是真实目录（拒绝符号链接/非目录）：${root}`)
+            continue
+          }
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+            quarantineAccount(`lstat 账号根失败：${error instanceof Error ? error.message : String(error)}`)
+            continue
+          }
+        }
+        if (dryRun && !rootExists) {
+          accountStats.createdRoot = true
+        }
+        let tmpExists = false
+        let tmpSymlink = false
+        let remediatedTmp = false
+        if (rootExists) {
+          let tmpStat
+          try {
+            tmpStat = lstatSync(tmpDir)
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+              quarantineAccount(`lstat .tmp 失败：${error instanceof Error ? error.message : String(error)}`)
+              continue
+            }
+          }
+          if (tmpStat !== undefined) {
+            if (tmpStat.isSymbolicLink() || !tmpStat.isDirectory()) {
+              tmpSymlink = tmpStat.isSymbolicLink()
+              remediatedTmp = true
+              if (dryRun) {
+                accountStats.remediatedTmp = true
+                accountStats.createdTmp = true
+              } else {
+                try {
+                  // lstat 已确认非目录（符号链接/普通文件/FIFO 等）；unlink 删除目录项本身，
+                  // 不跟随符号链接、不触碰目标。
+                  unlinkSync(tmpDir)
+                  accountStats.remediatedTmp = true
+                } catch (error) {
+                  quarantineAccount(`移除 .tmp 符号链接/非目录失败：${error instanceof Error ? error.message : String(error)}`)
+                  continue
+                }
+              }
+            } else {
+              tmpExists = true
+            }
+          }
+        }
+        if (!dryRun) {
+          try {
+            if (!rootExists) {
+              mkdirSync(root, { recursive: true, mode: 0o700 })
+              accountStats.createdRoot = true
+              rootExists = true
+            }
+            if (!tmpExists) {
+              mkdirSync(tmpDir, { mode: 0o700 })
+              accountStats.createdTmp = true
+              tmpExists = true
+            }
+          } catch (error) {
+            quarantineAccount(`创建目录失败：${error instanceof Error ? error.message : String(error)}`)
+            continue
+          }
+        } else {
+          if (!tmpExists && !tmpSymlink) accountStats.createdTmp = true
+        }
+
+        // ── 2. OS 身份（失败按账号隔离，不影响其他账号）──
         let identity
         let lookupBefore
         try {
@@ -366,131 +494,39 @@ export async function runMigration(env = process.env, options = {}) {
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          accountStats.errors.push(`OS 身份处理失败：${message}`)
-          stats.errors.push(`${account}：OS 身份处理失败：${message}`)
+          quarantineAccount(`OS 身份处理失败：${message}`)
+          continue
         }
         if (identity !== undefined) {
           accountStats.osUser = identity.user ?? `eterna-u${String(userId)}`
           accountStats.uid = identity.uid
           accountStats.gid = identity.gid
-          const changedUid = row.os_uid !== identity.uid || row.os_user !== accountStats.osUser
-          if (changedUid) {
-            if (dryRun) {
-              accountStats.osUidUpdated = true
-            } else {
-              try {
-                if (updateStatement === undefined) {
-                  updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
-                }
-                updateStatement.run(identity.uid, accountStats.osUser, userId)
-                accountStats.osUidUpdated = true
-              } catch (error) {
-                const message = error instanceof Error ? error.message : String(error)
-                accountStats.errors.push(`写回 os_uid 失败：${message}`)
-                stats.errors.push(`${account}：写回 os_uid 失败：${message}`)
-              }
-            }
-          }
         }
 
-        // 账号根/.tmp 类型校验：拒绝符号链接或非目录的账号根；.tmp 符号链接在开通/迁移
-        // 路径（非 dry-run）unlink 后重建真实 0700 目录，绝不跟随目标 chmod/chown。
-        let rootExists = false
-        try {
-          const rootStat = lstatSync(root)
-          rootExists = true
-          if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-            const message = `账号根不是真实目录（拒绝符号链接/非目录）：${root}`
-            accountStats.errors.push(message)
-            stats.errors.push(`${account}：${message}`)
-            stats.accounts.push(accountStats)
-            continue
-          }
-        } catch (error) {
-          if (error instanceof Error && 'code' in error && error.code !== 'ENOENT') {
-            const message = `lstat 账号根失败：${error.message}`
-            accountStats.errors.push(message)
-            stats.errors.push(`${account}：${message}`)
-            stats.accounts.push(accountStats)
-            continue
-          }
-        }
-        let tmpExists = false
-        let tmpSymlink = false
-        if (rootExists) {
-          try {
-            const tmpStat = lstatSync(tmpDir)
-            tmpExists = true
-            if (tmpStat.isSymbolicLink()) {
-              tmpSymlink = true
-              tmpExists = false
-              if (dryRun) {
-                accountStats.remediatedTmp = true
-                accountStats.createdTmp = true
-              } else {
-                try {
-                  unlinkSync(tmpDir)
-                  accountStats.remediatedTmp = true
-                  accountStats.createdTmp = true
-                  mkdirSync(tmpDir, { mode: 0o700 })
-                  tmpExists = true
-                } catch (error) {
-                  const message = `移除 .tmp 符号链接失败：${error instanceof Error ? error.message : String(error)}`
-                  accountStats.errors.push(message)
-                  stats.errors.push(`${account}：${message}`)
-                  stats.accounts.push(accountStats)
-                  continue
-                }
-              }
-            } else if (!tmpStat.isDirectory()) {
-              const message = `.tmp 不是真实目录（拒绝符号链接/非目录）：${tmpDir}`
-              accountStats.errors.push(message)
-              stats.errors.push(`${account}：${message}`)
-              stats.accounts.push(accountStats)
-              continue
-            }
-          } catch (error) {
-            if (error instanceof Error && 'code' in error && error.code !== 'ENOENT') {
-              const message = `lstat .tmp 失败：${error.message}`
-              accountStats.errors.push(message)
-              stats.errors.push(`${account}：${message}`)
-              stats.accounts.push(accountStats)
-              continue
-            }
-          }
-        }
-        if (!dryRun) {
-          try {
-            if (!rootExists) {
-              mkdirSync(root, { recursive: true, mode: 0o700 })
-              accountStats.createdRoot = true
-              rootExists = true
-            }
-            if (!tmpExists) {
-              mkdirSync(tmpDir, { mode: 0o700 })
-              accountStats.createdTmp = true
-              tmpExists = true
-            }
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            accountStats.errors.push(`创建目录失败：${message}`)
-            stats.errors.push(`${account}：创建目录失败：${message}`)
-            stats.accounts.push(accountStats)
-            continue
-          }
-        } else {
-          if (!rootExists) accountStats.createdRoot = true
-          if (!tmpExists && !tmpSymlink) accountStats.createdTmp = true
-        }
-
+        // ── 3. 快路径或全量 chown / P0-1 权限归一 ──
+        const changedUid = identity !== undefined
+          && (row.os_uid !== identity.uid || row.os_user !== accountStats.osUser)
         const canSkip = !dryRun && !force && accountFilter === undefined && identity !== undefined
+          && !remediatedTmp && !(account in existingQuarantine)
           && canFastPath({ ...migrationState.accounts[account], account }, identity, tenantRoot, permNormalize)
         if (canSkip) {
           accountStats.fastPath = true
           accountStats.chown = { visited: 0, changed: 0, skipped: 0, errors: [] }
           accountStats.permissions = { scanned: 0, changed: 0, skipped: 0, skippedByEnv: false, fastPath: true }
           nextAccountsState[account] = migrationState.accounts[account]
-          stats.accounts.push(accountStats)
+          if (changedUid) {
+            try {
+              if (updateStatement === undefined) {
+                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+              }
+              updateStatement.run(identity.uid, accountStats.osUser, userId)
+              accountStats.osUidUpdated = true
+            } catch (error) {
+              quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+              continue
+            }
+          }
+          quarantineClears.push(account)
           continue
         }
 
@@ -549,7 +585,41 @@ export async function runMigration(env = process.env, options = {}) {
             else accountStats.permissions = { skippedByEnv: true }
           }
         }
-        if (!dryRun && identity !== undefined && permNormalize && accountStats.errors.length === accountErrorsBefore) {
+
+        if (accountStats.errors.length !== accountErrorsBefore) {
+          accountStats.quarantined = true
+          if (!dryRun) {
+            const reason = accountStats.errors.join('；')
+            stats.quarantined.push(account)
+            quarantineUpdates[account] = reason
+            if (account in nextAccountsState) {
+              delete nextAccountsState[account]
+              stateDirty = true
+            }
+          } else {
+            stats.quarantined.push(account)
+          }
+          continue
+        }
+
+        // ── 4. 成功后才写回 os_uid/os_user 与完成标记；清掉历史隔离记录 ──
+        if (identity !== undefined && !dryRun) {
+          if (changedUid) {
+            try {
+              if (updateStatement === undefined) {
+                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+              }
+              updateStatement.run(identity.uid, accountStats.osUser, userId)
+              accountStats.osUidUpdated = true
+            } catch (error) {
+              quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+              continue
+            }
+          }
+        } else if (identity !== undefined && dryRun && changedUid) {
+          accountStats.osUidUpdated = true
+        }
+        if (!dryRun && identity !== undefined && permNormalize) {
           nextAccountsState[account] = {
             account,
             uid: identity.uid,
@@ -560,10 +630,15 @@ export async function runMigration(env = process.env, options = {}) {
             version: MIGRATION_STATE_VERSION,
           }
           stateDirty = true
-        } else if (identity !== undefined && accountStats.errors.length !== accountErrorsBefore) {
-          stateDirty = true
+          quarantineClears.push(account)
         }
-        stats.accounts.push(accountStats)
+      }
+      if (!dryRun && accountFilter === undefined) {
+        // 全量运行：已从 users 表删除的账号不再保留隔离记录。
+        const present = new Set(rows.map(row => String(row.account)))
+        for (const account of Object.keys(existingQuarantine.accounts)) {
+          if (!present.has(account)) quarantineClears.push(account)
+        }
       }
       if (!dryRun) db.exec('COMMIT')
     } catch (error) {
@@ -580,11 +655,26 @@ export async function runMigration(env = process.env, options = {}) {
         accounts: nextAccountsState,
       })
     }
-    stats.ok = stats.errors.length === 0
+    if (!dryRun && (Object.keys(quarantineUpdates).length > 0 || quarantineClears.length > 0)) {
+      try {
+        updateQuarantine(accessDir, { quarantine: quarantineUpdates, clear: quarantineClears })
+      } catch (error) {
+        // 隔离名单写失败属全局安全状态错误：fatal 降级比静默继续安全。
+        const message = `写隔离名单失败：${error instanceof Error ? error.message : String(error)}`
+        stats.fatal = true
+        stats.fatalErrors.push(message)
+        stats.errors.push(message)
+      }
+    }
+    stats.ok = stats.fatalErrors.length === 0
     return stats
   } catch (error) {
+    fatalError = true
+    const message = error instanceof Error ? error.message : String(error)
+    stats.fatal = true
     stats.ok = false
-    stats.errors.push(error instanceof Error ? error.message : String(error))
+    stats.fatalErrors.push(message)
+    stats.errors.push(message)
     return stats
   } finally {
     try {
@@ -615,8 +705,20 @@ async function main() {
   })
   if (stats.degraded) process.stderr.write('[migrate-isolation] 降级模式：跳过迁移/权限归一\n')
   // m-13：错误摘要同步写 stderr（entrypoint 重定向进 isolation-migrate.log）。
+  // 单账号错误只隔离该账号（stats.fatal=false，退出码 0），不会触发全实例降级。
   for (const message of stats.errors ?? []) {
-    process.stderr.write(`[migrate-isolation] ERROR ${message}\n`)
+    const prefix = (stats.fatalErrors ?? []).includes(message) ? 'ERROR' : 'QUARANTINE'
+    process.stderr.write(`[migrate-isolation] ${prefix} ${message}\n`)
+  }
+  const legacyAccounts = stats.legacyAccounts ?? []
+  if (legacyAccounts.length > 0) {
+    process.stderr.write(`[migrate-isolation] 遗留账号报告：共 ${String(legacyAccounts.length)} 个账号名不符合新规则（旧规则合法但新规则非法），已按账号隔离并跳过迁移（不触发全实例降级）：\n`)
+    for (const item of legacyAccounts) {
+      process.stderr.write(`  - 账号列表：id=${String(item.id)} account=${JSON.stringify(item.account)} → 建议新账号名 ${JSON.stringify(item.suggestedAccount)}\n`)
+      process.stderr.write(`    改名 SQL：${item.renameSql};\n`)
+      process.stderr.write(`    目录迁移：${item.renameDirectory}（目录不存在可跳过；改名后重新运行迁移以收紧属主/权限 0700）\n`)
+      process.stderr.write(`    OS 用户迁移：OS 身份按用户 id 命名（${item.osUser}），不随账号名变化；若此前按旧账号名手工建过 OS 用户/组，请按新账号名同步并 chown -R ${item.osUser} "<实例目录>/workspaces/${item.suggestedAccount}"\n`)
+    }
   }
   process.stdout.write(`${JSON.stringify(stats)}\n`)
   process.exitCode = stats.ok ? 0 : 1

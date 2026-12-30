@@ -2,7 +2,7 @@
  * Skill 管理端点:登录门、个人隔离、共享 admin 写门、停用共享对非 admin 不可见、
  * 信封校验、no-store、审计不含正文。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -40,6 +40,7 @@ describe('Skill 管理 RPC', () => {
     users = new UserStore(join(dir, 'users.db'))
     session = new SessionService(Buffer.from('skills-route-test-secret-000000'))
     skills = new SkillStore({ tenantRoot: join(dir, 'tenant'), accessDir: join(dir, 'access') })
+    for (const account of ['alice', 'bob', 'admin']) mkdirSync(join(dir, 'tenant', account), { recursive: true, mode: 0o700 })
     const alice = users.createUserWithSuffix({ account: 'alice', password: 'password8' })
     const bob = users.createUserWithSuffix({ account: 'bob', password: 'password8' })
     const admin = users.createUserWithSuffix({ account: 'admin', password: 'password8', role: 'admin' })

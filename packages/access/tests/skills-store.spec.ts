@@ -157,4 +157,41 @@ describe('SkillStore', () => {
     expect(existsSync(skillsRoot)).toBe(false)
     expect(store.listPersonal('alice')).toEqual([])
   })
+
+  it('B-2 拒绝跨账号 .eterna 符号链接：alice 不能读/写/删 bob 个人技能', () => {
+    store.save('personal', 'bob', skillMd('bob-secret'))
+    const bobSkill = join(store.personalRoot('bob'), 'bob-secret', 'SKILL.md')
+    expect(existsSync(bobSkill)).toBe(true)
+
+    const aliceEterna = join(root, 'tenant', 'alice', '.eterna')
+    rmSync(aliceEterna, { recursive: true, force: true })
+    symlinkSync('../bob/.eterna', aliceEterna)
+
+    expect(() => store.listPersonal('alice')).toThrow(SkillStoreError)
+    expect(() => store.read('personal', 'alice', 'bob-secret')).toThrow(SkillStoreError)
+    expect(() => store.save('personal', 'alice', skillMd('injected'))).toThrow(SkillStoreError)
+    expect(() => { store.delete('personal', 'alice', 'bob-secret') }).toThrow(SkillStoreError)
+    expect(() => { store.toggle('personal', 'alice', 'bob-secret', false) }).toThrow(SkillStoreError)
+    expect(() => { store.removeUserRoots('alice') }).not.toThrow()
+
+    // bob 的数据未受影响
+    expect(store.listPersonal('bob').map(row => row.name)).toEqual(['bob-secret'])
+    expect(existsSync(bobSkill)).toBe(true)
+    expect(store.read('personal', 'bob', 'bob-secret').markdown).toContain('bob-secret')
+  })
+
+  it('B-2 账号根为符号链接或 skills 链被替换时拒绝', () => {
+    const bobRoot = join(root, 'tenant', 'bob')
+    const fake = join(root, 'fake-alice')
+    mkdirSync(join(fake, '.eterna', 'skills', 'x'), { recursive: true })
+    writeFileSync(join(fake, '.eterna', 'skills', 'x', 'SKILL.md'), skillMd('x'))
+    // 账号根本身为符号链接
+    rmSync(join(root, 'tenant', 'alice'), { recursive: true, force: true })
+    symlinkSync(fake, join(root, 'tenant', 'alice'))
+    expect(() => store.listPersonal('alice')).toThrow(SkillStoreError)
+    expect(() => store.save('personal', 'alice', skillMd('new'))).toThrow(SkillStoreError)
+    // bob 正常
+    expect(store.listPersonal('bob')).toEqual([])
+    expect(bobRoot.endsWith('bob')).toBe(true)
+  })
 })
