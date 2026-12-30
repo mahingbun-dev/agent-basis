@@ -1765,6 +1765,10 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
   const target = deps.store.getUserById(id)
   if (target === undefined) return errorReply(404, '用户不存在')
+  // n-1(PR #261 第二轮):自删守卫必须先于可信名单拦截——否则可信管理员删自己会得到
+  //「先从名单移除并重启后再删除」的无效指引(重启后仍被 SelfDeleteError 拒绝,且名单
+  // 因此变空还会触发启动预检 FATAL)。文案与 store.deleteUser 的 SelfDeleteError 一致。
+  if (target.id === admin.id) return errorReply(400, '不能删除自己的账号')
   // 临时止血(设计文档 85 / PR #261 评审 B1):开启期间删除任何可信名单内账号都会
   // 让启动预检与 users.db 脱节(删掉非最后一位后,下次重启预检按名单校验会 FATAL 锁死:
   //「名单账号不存在于 users.db」)。故一律拒绝,须先从名单移除并重启再删。
@@ -1783,15 +1787,30 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   } catch (error) {
     return storeErrorToReply(error)
   }
+  // m-4:清理回调(个人技能目录 + companion 设备令牌吊销)失败不能当干净成功——
+  // 用户行已删除,但若静默返回 {ok:true},旧 companion 令牌仍会被 relay 接受。
+  // 这里落 ok:false 审计(不写成功审计)并在响应中显式标记 cleanupFailed。
+  let cleanupError: unknown
   try {
     deps.onUserDeleted?.({ id: target.id, account: target.account })
   } catch (error) {
+    cleanupError = error
+  }
+  if (cleanupError !== undefined) {
+    const message = cleanupError instanceof Error
+      ? cleanupError.message
+      : typeof cleanupError === 'string' ? cleanupError : '非 Error 异常'
     deps.audit({
       kind: 'access.user.delete',
       account: target.account,
-      ok: false,
       ip,
-      detail: { cleanup: error instanceof Error ? error.message : String(error) },
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message },
+    })
+    return jsonResponse(200, {
+      ok: true,
+      cleanupFailed: true,
+      warning: '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请检查日志并重试清理',
     })
   }
   deps.audit({ kind: 'access.user.delete', account: target.account, ip })

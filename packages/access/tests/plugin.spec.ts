@@ -3,15 +3,17 @@
  * 已有工作区不重复开通;控制器缺席/异常不阻断(吞异常+审计留痕)。
  * provisionTenantWorkspace 现为导出函数,reflect 用记录器替身(与 tenant.spec 同构)。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { Readable } from 'node:stream'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { defineAccessPlugin, provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
 import { LOCKDOWN_SWITCH_ENV, LOCKDOWN_TRUSTED_ENV } from '../src/lockdown.ts'
-import { TERMINAL_PAUSED_REASON } from '../src/terminal.ts'
+import { TERMINAL_PAUSED_REASON, rawServiceOf } from '../src/terminal.ts'
 import { UserStore } from '../src/store.ts'
+import { companionDevicesOf, createCompanionDevice } from '../src/companion.ts'
 
 describe('登录开通 provisionTenantWorkspace', () => {
   let dir: string
@@ -133,26 +135,35 @@ describe('writeReplyHeaders(Set-Cookie 多值聚合)', () => {
   })
 })
 
-describe('B5:终端守卫生命周期(按服务实例幂等 + inject 清理)', () => {
-  type FakeSvc = {
-    ctx: { invocation?: { peer?: { principal?: { kind: string; userId: number } } } }
-    list: (sessionId: string) => unknown
+describe('B5(M-1):终端守卫生命周期(真实 @deepseek-ai/cordis 服务代理)', () => {
+  type RawTerminal = {
+    ctx?: unknown
+    list: (...args: unknown[]) => unknown
     shells: () => unknown
+    [key: string]: unknown
   }
 
-  function makeSvc(userId: number): { svc: FakeSvc; calls: string[] } {
-    const calls: string[] = []
-    const svc: FakeSvc = {
-      ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId } } } },
-      list: (sessionId: string) => { calls.push(`list:${sessionId}`); return [] },
-      shells: () => { calls.push('shells'); return [] },
+  function makeRawTerminal(ctx: unknown, label: string, calls: string[]): RawTerminal {
+    const raw: RawTerminal = {
+      list: (sessionId: unknown) => { calls.push(`${label}:list:${String(sessionId)}`); return [label] },
+      shells: () => { calls.push(`${label}:shells`); return [label] },
     }
-    return { svc, calls }
+    // 与真实 Service 同构:带 tracker 元数据,令 cordis reflect.get 返回 traceable Proxy
+    Object.defineProperty(raw, Symbol.for('cordis.tracker'), {
+      value: { associate: 'terminalController', property: 'ctx' },
+      enumerable: false,
+    })
+    raw.ctx = ctx
+    return raw
   }
 
-  it('provide → withdraw → re-provide 新实例:paused 仍抛中文原因,旧清理恢复原方法并移除登记,审计 install/uninstall', async () => {
-    const { installTerminalTenant, TERMINAL_PAUSED_REASON } = await import('../src/terminal.ts')
+  const tick = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 10) })
+
+  it('provide → inject 安装 → withdraw 清理 → re-provide:raw 还原、paused 生效、install/uninstall 审计各 1 次', async () => {
+    const { Context } = await import('@deepseek-ai/cordis')
+    const { installTerminalTenant } = await import('../src/terminal.ts')
     const { createTerminalGuardRegistry } = await import('../src/plugin.ts')
+    const ctx = new Context()
     const auditEvents: AccessAuditEvent[] = []
     const disposers: Array<() => void> = []
     const registry = createTerminalGuardRegistry({
@@ -165,80 +176,102 @@ describe('B5:终端守卫生命周期(按服务实例幂等 + inject 清理)', (
       disposers,
       paused: true,
     })
-    // 服务缺席:不装、不登记
-    expect(registry.installOn(undefined)).toBeUndefined()
-    expect(disposers).toHaveLength(0)
-    expect(auditEvents).toHaveLength(0)
+    const fiber = ctx.inject(['terminalController'], (inner) => {
+      const cleanup = registry.installOn(rawServiceOf(inner.reflect.get('terminalController', false)))
+      return cleanup === undefined ? undefined : () => { cleanup() }
+    })
 
-    const first = makeSvc(7)
-    const cleanup1 = registry.installOn(first.svc)
-    expect(cleanup1).toBeDefined()
-    expect(disposers).toEqual([cleanup1])
-    // 同一实例重复 installOn 幂等(不重复包装、不重复审计)
-    expect(registry.installOn(first.svc)).toBe(cleanup1)
-    expect(disposers).toHaveLength(1)
+    const calls1: string[] = []
+    const raw1 = makeRawTerminal(ctx, 'one', calls1)
+    const original1 = { list: raw1.list, shells: raw1.shells }
+    const dispose1 = ctx.provide('terminalController', raw1 as never)
+    await tick()
     expect(auditEvents).toHaveLength(1)
-    expect(auditEvents[0]).toMatchObject({ kind: 'access.terminal.install', detail: { tenant: true, ptySandbox: 'upstream', paused: true } })
-    expect(() => first.svc.list('s-a')).toThrow(TERMINAL_PAUSED_REASON)
-    expect(first.calls).toEqual([])
+    expect(auditEvents[0]).toMatchObject({
+      kind: 'access.terminal.install',
+      detail: { tenant: true, ptySandbox: 'upstream', paused: true },
+    })
+    expect(disposers).toHaveLength(1)
+    const proxy1 = ctx.reflect.get('terminalController', false) as RawTerminal
+    expect(proxy1).not.toBe(raw1)
+    expect(Reflect.get(proxy1, Symbol.for('cordis.original'))).toBe(raw1)
+    // 代理与 raw 归一化:同一实例重复 installOn 幂等(返回同一 cleanup,不重复审计/包装)
+    expect(registry.installOn(proxy1)).toBe(disposers[0])
+    expect(auditEvents).toHaveLength(1)
+    expect(() => { proxy1.shells() }).toThrow(TERMINAL_PAUSED_REASON)
+    expect(calls1).toEqual([])
 
-    // withdraw:注入 fiber 清理 → 旧实例恢复原方法、从 disposers 移除、审计 uninstall
-    cleanup1?.()
-    expect(first.svc.list('s-a')).toEqual([])
-    expect(first.svc.shells()).toEqual([])
-    expect(first.calls).toEqual(['list:s-a', 'shells'])
+    // withdraw → inject 清理:raw 原始方法恢复、disposers 移除、uninstall 审计一次
+    dispose1()
+    await tick()
+    expect(raw1.list).toBe(original1.list)
+    expect(raw1.shells).toBe(original1.shells)
     expect(disposers).toHaveLength(0)
+    expect(auditEvents.map(e => e.kind)).toEqual(['access.terminal.install', 'access.terminal.uninstall'])
     expect(auditEvents[1]).toMatchObject({ kind: 'access.terminal.uninstall', detail: { tenant: true, paused: true } })
-    // cleanup 幂等(重复调用不再恢复/审计/删项)
-    cleanup1?.()
-    expect(auditEvents).toHaveLength(2)
 
-    // re-provide 新实例:重新包装,paused 仍生效
-    const second = makeSvc(8)
-    const cleanup2 = registry.installOn(second.svc)
-    expect(cleanup2).toBeDefined()
-    expect(cleanup2).not.toBe(cleanup1)
-    expect(disposers).toEqual([cleanup2])
-    expect(() => second.svc.shells()).toThrow(TERMINAL_PAUSED_REASON)
-    expect(second.calls).toEqual([])
+    // re-provide 新实例:重新包裹,paused 生效,审计再记一次 install
+    const calls2: string[] = []
+    const raw2 = makeRawTerminal(ctx, 'two', calls2)
+    const original2 = { list: raw2.list, shells: raw2.shells }
+    const dispose2 = ctx.provide('terminalController', raw2 as never)
+    await tick()
     expect(auditEvents.map(e => e.kind)).toEqual([
       'access.terminal.install', 'access.terminal.uninstall', 'access.terminal.install',
     ])
-    // 旧实例清理后不被误恢复第二次
-    cleanup2?.()
-    expect(second.svc.shells()).toEqual([])
-    expect(second.calls).toEqual(['shells'])
+    expect(raw2.list).not.toBe(original2.list)
+    const proxy2 = ctx.reflect.get('terminalController', false) as RawTerminal
+    expect(() => { proxy2.shells() }).toThrow(TERMINAL_PAUSED_REASON)
+    expect(calls2).toEqual([])
+
+    dispose2()
+    await tick()
+    expect(raw2.list).toBe(original2.list)
+    expect(raw2.shells).toBe(original2.shells)
+    expect(auditEvents.map(e => e.kind)).toEqual([
+      'access.terminal.install', 'access.terminal.uninstall', 'access.terminal.install', 'access.terminal.uninstall',
+    ])
+    expect(disposers).toHaveLength(0)
+    await fiber?.dispose?.()
   })
 
-  it('非 paused 重装后租户校验仍在(他人会话 terminal/tenant-denied)', async () => {
+  it('cleanup 仅在当前方法仍是本次 guarded 时恢复,不覆盖后续包装者', async () => {
+    const { Context } = await import('@deepseek-ai/cordis')
     const { installTerminalTenant } = await import('../src/terminal.ts')
     const { createTerminalGuardRegistry } = await import('../src/plugin.ts')
+    const ctx = new Context()
+    const auditEvents: AccessAuditEvent[] = []
     const disposers: Array<() => void> = []
     const registry = createTerminalGuardRegistry({
       installTenant: (svc, options) => installTerminalTenant(
-        { sessionOwner: id => (id === 's-a' ? 7 : undefined), accountOf: () => 'alice' },
+        { sessionOwner: () => undefined, accountOf: () => undefined },
         svc as never,
         options,
       ),
-      audit: () => {},
+      audit: event => auditEvents.push(event),
       disposers,
-      paused: false,
+      paused: true,
     })
-    const first = makeSvc(7)
-    const cleanup1 = registry.installOn(first.svc)
-    cleanup1?.()
-    const second = makeSvc(8)
-    const cleanup2 = registry.installOn(second.svc)
-    let caught: unknown
-    try { second.svc.list('s-a') } catch (error) { caught = error }
-    expect(caught).toBeInstanceOf(Error)
-    expect((caught as { code?: string }).code).toBe('terminal/tenant-denied')
-    expect(second.calls).toEqual([])
-    cleanup2?.()
-    expect(second.svc.list('s-a')).toEqual([])
+    const raw = makeRawTerminal(ctx, 'one', [])
+    const original = { list: raw.list, shells: raw.shells }
+    const dispose = ctx.provide('terminalController', raw as never)
+    await tick()
+    const proxy = ctx.reflect.get('terminalController', false) as RawTerminal
+    const cleanup = registry.installOn(proxy)
+    expect(cleanup).toBeDefined()
+    const afterInstallList = raw.list
+    const sentinel = (): string => 'sentinel'
+    raw.list = sentinel
+    cleanup?.()
+    expect(raw.list).toBe(sentinel)
+    expect(raw.list).not.toBe(afterInstallList)
+    expect(raw.shells).toBe(original.shells)
+    expect(auditEvents.filter(e => e.kind === 'access.terminal.uninstall')).toHaveLength(1)
+    raw.list = original.list
+    dispose()
+    await tick()
   })
 })
-
 
 describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
   const ENV_KEYS = [
@@ -271,15 +304,18 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
 
   type Listener = (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
 
+  type RouteRegistration = { path: string; handler: (req: unknown, res: unknown) => Promise<void> }
   function fakeHost(): {
     ctx: Record<string, unknown>
     listeners: Array<{ event: string; listener: Listener }>
     injects: Array<{ deps: readonly string[]; callback: (inner: unknown) => unknown }>
     provides: Map<string, unknown>
+    registrations: RouteRegistration[]
   } {
     const listeners: Array<{ event: string; listener: Listener }> = []
     const injects: Array<{ deps: readonly string[]; callback: (inner: unknown) => unknown }> = []
     const provides = new Map<string, unknown>()
+    const registrations: RouteRegistration[] = []
     const reflectValues: Record<string, unknown> = {
       audit: { report: (entry: Record<string, unknown>) => { audits.push(entry); return [] } },
     }
@@ -293,7 +329,12 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
     const ctx: Record<string, unknown> = {
       reflect,
       webServer: {
-        register: (_spec: unknown) => (): void => {},
+        register: (spec: { path?: string; handler?: (req: unknown, res: unknown) => Promise<void> }) => {
+          if (typeof spec.path === 'string' && typeof spec.handler === 'function') {
+            registrations.push({ path: spec.path, handler: spec.handler })
+          }
+          return (): void => {}
+        },
         tapIndex: (_fn: unknown) => (): void => {},
       },
       connection,
@@ -326,7 +367,7 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
       emit: () => {},
       isolate: () => ctx,
     }
-    return { ctx, listeners, injects, provides }
+    return { ctx, listeners, injects, provides, registrations }
   }
 
   async function denyByPreExecute(listeners: Array<{ event: string; listener: Listener }>, tool: string): Promise<unknown[]> {
@@ -388,6 +429,91 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
     cleanup()
   })
 
+  async function invokeRoute(
+    handler: (req: unknown, res: unknown) => Promise<void>,
+    init: { method: string; url: string; headers?: Record<string, string>; body?: string },
+  ): Promise<{ status: number; headers: Map<string, string[]>; body: string }> {
+    const req = Readable.from(init.body === undefined ? [] : [Buffer.from(init.body)]) as unknown as Record<string, unknown>
+    req.method = init.method
+    req.url = init.url
+    req.headers = init.headers ?? {}
+    const headers = new Map<string, string[]>()
+    const chunks: Buffer[] = []
+    let resolveEnd: () => void = () => {}
+    const ended = new Promise<void>((resolve) => { resolveEnd = resolve })
+    const res: Record<string, unknown> = {
+      statusCode: 200,
+      headersSent: false,
+      setHeader: (name: string, value: string | string[]) => {
+        headers.set(name.toLowerCase(), Array.isArray(value) ? value : [value])
+      },
+      write: (chunk: string | Buffer) => { chunks.push(Buffer.from(chunk)); return true },
+      end: (chunk?: string | Buffer) => {
+        if (chunk !== undefined) chunks.push(Buffer.from(chunk))
+        resolveEnd()
+      },
+      destroy: () => {},
+    }
+    await handler(req, res)
+    await ended
+    return { status: res.statusCode as number, headers, body: Buffer.concat(chunks).toString('utf8') }
+  }
+
+  it('C1 装配级:预置两用户 companion 令牌,经真实路由删除其一后该用户令牌消失、他人保留', async () => {
+    process.env.ETERNA_ACCESS_DIR = dir
+    process.env.ETERNA_ACCESS_ADMIN_USER = 'admin'
+    process.env.ETERNA_ACCESS_ADMIN_PASSWORD = 'password8'
+    process.env.ETERNA_TENANT_ROOT = join(dir, 'workspaces')
+    process.env[LOCKDOWN_SWITCH_ENV] = '0'
+    const host = fakeHost()
+    const cleanup = defineAccessPlugin({ dir }).apply(host.ctx as never)
+    try {
+      const db = new UserStore(join(dir, 'users.db'))
+      try {
+        const adminId = db.userIdByAccount('admin')
+        if (adminId === undefined) throw new Error('seeded admin missing')
+        const alice = db.createUserWithSuffix({ account: 'alice', password: 'password8' }).user
+        const bob = db.createUserWithSuffix({ account: 'bob', password: 'password8' }).user
+        const adminDevice = createCompanionDevice(dir, adminId, 'AdminMac')
+        const aliceDevice = createCompanionDevice(dir, alice.id, 'AliceMac')
+        const bobDevice = createCompanionDevice(dir, bob.id, 'BobMac')
+        expect(adminDevice).toBeDefined()
+        expect(aliceDevice).toBeDefined()
+        expect(bobDevice).toBeDefined()
+
+        const handler = host.registrations.find(entry => entry.path === '/login')?.handler
+        if (handler === undefined) throw new Error('route handler not registered')
+        const login = await invokeRoute(handler, {
+          method: 'POST',
+          url: '/login',
+          headers: { host: 'localhost:3210', 'content-type': 'application/json' },
+          body: JSON.stringify({ account: 'admin', password: 'password8' }),
+        })
+        expect(login.status).toBe(200)
+        const setCookie = login.headers.get('set-cookie') ?? []
+        const sessionCookie = setCookie.map(line => line.split(';')[0]).find(part => part?.startsWith('eterna_session='))
+        if (sessionCookie === undefined) throw new Error('login did not set session cookie')
+
+        const del = await invokeRoute(handler, {
+          method: 'DELETE',
+          url: `/access/api/users/${alice.id}`,
+          headers: { host: 'localhost:3210', cookie: sessionCookie },
+        })
+        expect(del.status).toBe(200)
+        expect(JSON.parse(del.body)).toEqual({ ok: true })
+        // 被删用户令牌消失;管理员与 bob 的设备令牌保留
+        expect(companionDevicesOf(dir, alice.id)).toEqual([])
+        expect(companionDevicesOf(dir, adminId).map(d => d.token)).toEqual([adminDevice!.token])
+        expect(companionDevicesOf(dir, bob.id).map(d => d.token)).toEqual([bobDevice!.token])
+        expect(db.getUserById(alice.id)).toBeUndefined()
+      } finally {
+        db.close()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
   it('非法开关值:console.error [eterna-access] FATAL + exit(1),不创建 users.db', () => {
     class ExitSignal extends Error {}
     const exitCodes: Array<number | undefined> = []
@@ -420,6 +546,27 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
     expect(exitCodes).toEqual([1])
     expect(error).toHaveBeenCalledWith(expect.stringContaining('不存在于 users.db: ghost'))
     expect(audits.some(entry => entry.kind === 'access.lockdown')).toBe(false)
+  })
+
+  it('m-2:初始化异常(new UserStore 失败等)也 fail-closed FATAL + exit(1),不继续半初始化', () => {
+    class ExitSignal extends Error {}
+    const exitCodes: Array<number | undefined> = []
+    vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exitCodes.push(code)
+      throw new ExitSignal('exit')
+    }) as never)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // ETERNA_ACCESS_DIR 指向普通文件:new UserStore(join(dir,'users.db')) 的 mkdirSync 失败
+    const notDir = join(dir, 'not-a-dir')
+    writeFileSync(notDir, 'x')
+    process.env.ETERNA_ACCESS_DIR = notDir
+    process.env[LOCKDOWN_SWITCH_ENV] = '0'
+    const host = fakeHost()
+    expect(() => defineAccessPlugin().apply(host.ctx as never)).toThrow(ExitSignal)
+    expect(exitCodes).toEqual([1])
+    const logged = error.mock.calls.flat().join('\n')
+    expect(logged).toContain('[eterna-access] FATAL 初始化失败,拒绝启动')
+    expect(audits).toHaveLength(0)
   })
 
   it('B2:seedAdmin 抛错(密码过短)→ console.error FATAL + exit(1),不写 seed 审计', () => {

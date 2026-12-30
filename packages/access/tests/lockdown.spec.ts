@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { type AccessReply, type AccessRequest } from '../src/http.ts'
 import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
@@ -241,9 +241,10 @@ describe('临时止血:登录/注册/删除账号路由', () => {
     expect(store.userIdByAccount('newbie2')).toBeUndefined()
   })
 
-  it('开启期间可信名单内账号一律不可删(不论是否最后一位);非可信账号可删', () => {
+  it('开启期间可信名单内账号一律不可删(不论是否最后一位);自删先于名单拦截;非可信账号可删', () => {
     auditEvents.length = 0
-    const deps = makeDeps()
+    const onUserDeleted = vi.fn()
+    const deps = makeDeps({ onUserDeleted })
     const message = '该账号在可信名单中，请先从 ETERNA_TRUSTED_ACCOUNTS 移除并重启后再删除'
     // 非最后一位可信账号 alice 同样被拒(否则重启预检会因名单账号缺失 FATAL 锁死)
     const delAlice = handleAccessRequest(deps, req({
@@ -258,15 +259,17 @@ describe('临时止血:登录/注册/删除账号路由', () => {
       account: 'alice',
       detail: { reason: 'lockdown-trusted-account' },
     })
-    // 最后一位可信账号 rootadmin 同样被拒(先于自删守卫)
+    // 可信管理员删自己:n-1 自删守卫先命中,返回「不能删除自己的账号」而不是无效的名单指引
     const delAdmin = handleAccessRequest(deps, req({
       method: 'DELETE',
       pathname: `/access/api/users/${admin.user.id}`,
       cookie: cookieFor(admin.user),
     }))
     expect(delAdmin.status).toBe(400)
-    expect(jsonBody(delAdmin).error).toBe(message)
+    expect(jsonBody(delAdmin).error).toBe('不能删除自己的账号')
     expect(store.getUserById(admin.user.id)).toBeDefined()
+    // 被拒的两次删除都不得触发清理回调(否则会误删令牌/技能)
+    expect(onUserDeleted).not.toHaveBeenCalled()
     // 非可信账号可删
     const delBob = handleAccessRequest(deps, req({
       method: 'DELETE',
@@ -275,6 +278,8 @@ describe('临时止血:登录/注册/删除账号路由', () => {
     }))
     expect(delBob.status).toBe(200)
     expect(store.getUserById(bob.user.id)).toBeUndefined()
+    expect(onUserDeleted).toHaveBeenCalledTimes(1)
+    expect(onUserDeleted).toHaveBeenCalledWith({ id: bob.user.id, account: 'bob' })
   })
 
   it('措施关闭(lockdown 缺席):登录/创建/删除行为与历史一致', () => {

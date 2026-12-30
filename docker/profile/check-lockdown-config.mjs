@@ -11,7 +11,8 @@
  *   node check-lockdown-config.mjs --access-dir <dir> [--env-keys 便于测试?]
  * 直接用 process.env;可导出纯函数供 node --test 调用。
  */
-import { existsSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -20,7 +21,7 @@ export const LOCKDOWN_SWITCH_ENV = 'ETERNA_LOCKDOWN_TRUSTED_ONLY'
 export const LOCKDOWN_TRUSTED_ENV = 'ETERNA_TRUSTED_ACCOUNTS'
 // 与 packages/access/src/password.ts 的 ACCOUNT_PATTERN / PASSWORD_MIN / PASSWORD_MAX
 // 必须一致(测试 parity 断言;跨 PR 调整正则时两边同步改)。
-export const ACCOUNT_RE = /^[A-Za-z0-9_.-]{2,32}$/
+export const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 export const PASSWORD_MIN = 8
 export const PASSWORD_MAX = 128
 
@@ -41,7 +42,7 @@ export function validateAdminSeed(env) {
     return undefined
   }
   if (!ACCOUNT_RE.test(user)) {
-    return `ETERNA_ACCESS_ADMIN_USER 账号名不合法: ${user}(须为 2-32 位字母/数字/点/下划线/连字符)`
+    return `ETERNA_ACCESS_ADMIN_USER 账号名不合法: ${user}(须为 2-32 位字母/数字/点/下划线/连字符，且首字符须为字母或数字)`
   }
   if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
     return `ETERNA_ACCESS_ADMIN_PASSWORD 长度不合法(当前 ${password.length} 位,须在 ${PASSWORD_MIN}-${PASSWORD_MAX} 位之间)`
@@ -105,10 +106,37 @@ export function parseLockdownEnv(env) {
 /**
  * 读取 users.db 的账号集合(只读);库不存在/表不存在/表空按「空账号集」处理
  * (对应首启场景),不创建/修改数据库文件。数据库损坏/查询失败 → 抛错。
+ *
+ * m-8:绝不在数据目录创建 `-wal`/`-shm` 旁路，只读目录也能预检：
+ * - 无待重放 WAL 时以 `file:...?immutable=1` 只读打开（不生成任何 sidecar，只读目录可用）；
+ * - 存在非空 `-wal` 时（异常退出残留）把 db+wal 复制到临时目录打开重放，原目录零写入。
  */
 export function readExistingAccounts(dbPath) {
   if (!existsSync(dbPath)) return { accounts: [], empty: true, seeded: false }
-  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const walPath = `${dbPath}-wal`
+  let hasPendingWal = false
+  try {
+    hasPendingWal = existsSync(walPath) && statSync(walPath).size > 0
+  } catch {
+    hasPendingWal = false
+  }
+  if (!hasPendingWal) {
+    return readAccountsFromDb(dbPath, true)
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), 'lockdown-config-wal-'))
+  try {
+    copyFileSync(dbPath, join(tmpDir, 'users.db'))
+    copyFileSync(walPath, join(tmpDir, 'users.db-wal'))
+    // 临时副本可写：sqlite 在临时目录重建 -shm 并重放 WAL，不触碰原数据目录。
+    return readAccountsFromDb(join(tmpDir, 'users.db'), false)
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+function readAccountsFromDb(dbPath, immutable) {
+  const target = immutable ? `${pathToFileURL(dbPath).href}?immutable=1` : dbPath
+  const db = new DatabaseSync(target, { readOnly: immutable })
   try {
     let accounts = []
     try {

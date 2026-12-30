@@ -335,6 +335,26 @@ describe('T2 换血:admit 包装', () => {
     install?.dispose()
   })
 
+  it('B-3/B-4 officeKit/desktopFiles 一元 RPC:无 cookie 401、非 admin 403、admin 原 admit(owner Peer)', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    for (const path of ['/api/officeKit/render', '/api/desktopFiles/open', '/api/desktopFiles/applications']) {
+      expect(admitOf(connection)(marketReq(path)).rejection, path).toBe(401)
+      expect(admitOf(connection)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
+      expect(admitOf(connection)(marketReq(path, adminCookie)).peer, path).toBe('owner-peer')
+    }
+    // 角色逐请求现查:同一包装提升 admin 后即刻放行,降级后恢复 403
+    store.setUserRole(aliceId, 'admin')
+    expect(admitOf(connection)(marketReq('/api/officeKit/render', aliceCookie)).peer).toBe('owner-peer')
+    store.setUserRole(aliceId, 'user')
+    expect(admitOf(connection)(marketReq('/api/officeKit/render', aliceCookie)).rejection).toBe(403)
+    // 近形路径不受本门影响(仍走通用 /api 产品会话门后 owner Peer)
+    expect(admitOf(connection)(marketReq('/api/officeKitX/render', aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(marketReq('/api/desktopFilesX/open', aliceCookie)).peer).toBe('owner-peer')
+    expect(connection.created).toHaveLength(0)
+    install?.dispose()
+  })
+
   it('dispose 还原 admit 并 dispose per-user Peer;策略注销', () => {
     const connection = fakeConnection()
     const disposePolicy = vi.fn()
@@ -476,6 +496,20 @@ describe('T2 换血:admit 包装', () => {
       expect(adminMcp).toMatchObject({ kind: 'allow' })
       expect((adminMcp as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: adminId })
       expect(install?.authorize(authorizeReq('/api/mcpManager/probe'), 'required')).toEqual({ kind: 'deny', status: 401 })
+      install?.dispose()
+    })
+
+    it('B-3/B-4 officeKit/desktopFiles:无产品会话 401、非 admin 403、admin owner Peer 放行', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      for (const path of ['/api/officeKit/render', '/api/desktopFiles/open']) {
+        expect(install?.authorize(authorizeReq(path), 'required'), path).toEqual({ kind: 'deny', status: 401 })
+        expect(install?.authorize(authorizeReq(path, aliceCookie), 'required'), path).toEqual({ kind: 'deny', status: 403 })
+        expect(install?.authorize(authorizeReq(path, adminCookie), 'required'), path)
+          .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      }
+      expect(install?.authorize(authorizeReq('/api/officeKitX/render', aliceCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
       install?.dispose()
     })
 

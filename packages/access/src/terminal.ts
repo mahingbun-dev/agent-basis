@@ -149,19 +149,36 @@ function invocationOf(holder: unknown, fallback: TerminalServiceLike): Invocatio
  * 抛 `terminal/paused`(中文「终端暂时停用」),对可信账号/owner/无 principal 同样拒绝。
  * 返回 disposer。
  */
+export function rawServiceOf(service: unknown): object | undefined {
+  if (service === null || service === undefined) return undefined
+  if (typeof service !== 'object' && typeof service !== 'function') return undefined
+  let raw: unknown
+  try {
+    raw = Reflect.get(service, Symbol.for('cordis.original'))
+  } catch {
+    raw = undefined
+  }
+  if (raw !== null && (typeof raw === 'object' || typeof raw === 'function')) return raw
+  return service
+}
+
 export function installTerminalTenant(
   deps: TerminalDeps,
   terminalService: TerminalServiceLike | undefined,
   options: { readonly paused?: boolean } = {},
 ): (() => void) | undefined {
-  if (terminalService === undefined) return undefined
-  const originals = new Map<string, unknown>()
-  const wrapped: Array<() => void> = []
+  // M-1(PR #261 第二轮评审):`ctx.reflect.get`/`ctx.provide` 返回的是 Cordis 的
+  // traceable Proxy——对函数属性的每次读取都会生成新 shadow,写回/比较相等都应
+  // 落在 `Symbol.for('cordis.original')` 指向的原始实例上,否则 WeakMap 幂等键
+  // 不稳定且 dispose 的 `=== guarded` 还原校验失效。
+  const raw = rawServiceOf(terminalService) as (TerminalServiceLike & Record<string, unknown>) | undefined
+  if (raw === undefined) return undefined
+  const slots = raw as unknown as Record<string, unknown>
+  const wrapped: Array<{ readonly method: string; readonly guarded: unknown; readonly original: unknown }> = []
   for (const method of TERMINAL_METHODS) {
-    const original = terminalService[method]
+    const original = slots[method]
     if (typeof original !== 'function') continue
     const target = original as (...args: unknown[]) => unknown
-    originals.set(method, original)
     // 非箭头函数:网关以 receiverContext(内含 invocation)为 this 调用方法,
     // 身份面必须从调用点 this.ctx.invocation 读(实例自身 ctx 恒无 invocation)。
     // 同理,上游本体必须用**调用点的 this** 执行——bind 到服务实例会把 cordis 的
@@ -169,20 +186,28 @@ export function installTerminalTenant(
     // 将退化为 undefined("Terminal attachment requires a Remote invocation")。
     const guarded = function (this: unknown, ...args: unknown[]): unknown {
       if (options.paused === true) throw terminalPaused()
-      const principal = principalOf(invocationOf(this, terminalService))
+      const principal = principalOf(invocationOf(this, raw))
       if (principal?.kind === 'eterna-user' && typeof principal.userId === 'number') {
         const sessionId = sessionIdOf(args)
         const ownerId = sessionId === undefined ? undefined : deps.sessionOwner(sessionId)
         if (ownerId !== principal.userId) throw tenantDenied()
       }
-      return Reflect.apply(target, this ?? terminalService, args)
+      return Reflect.apply(target, this ?? raw, args)
     }
-    ;(terminalService as Record<string, unknown>)[method] = guarded
-    wrapped.push(() => { (terminalService as Record<string, unknown>)[method] = original })
+    try {
+      slots[method] = guarded
+    } catch {
+      continue
+    }
+    wrapped.push({ method, guarded, original })
   }
+  if (wrapped.length === 0) return undefined
   return () => {
-    for (const restore of wrapped) restore()
-    void originals
+    // 仅当当前方法仍是本次写入的 guarded 才恢复:若期间有其它包装者覆盖,
+    // 不覆盖他人的包装(同 history-window.ts 的 === wrapped 约定)。
+    for (const { method, guarded, original } of wrapped) {
+      if (slots[method] === guarded) slots[method] = original
+    }
   }
 }
 

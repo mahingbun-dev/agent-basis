@@ -3,7 +3,7 @@
 // 多连接 status 汇总、按令牌探测的设备视图。
 // 起真实 http server（随机端口），ws 用 ws 库客户端。
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
@@ -40,6 +40,7 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
   const tokensFile = join(dir, 'companion-tokens.json')
   let server: RelayServer
   let port = 0
+  const logs: string[] = []
 
   beforeAll(async () => {
     // 混合形态：v2 用户（两台设备，同账号两条令牌）+ v1 遗留用户（单条令牌）——
@@ -61,7 +62,7 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
       port: 0,
       token: 'tok-primary',
       tokensFile,
-      log: () => {},
+      log: (line: string) => { logs.push(line) },
     })
     await server.start()
     // listen(0) 后取实际端口
@@ -262,5 +263,41 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
         '8': { token: 'tok-legacy-8', createdAt: '2026-11-11T00:00:00Z' },
       }))
     }
+  })
+
+  it('m-4:令牌簿损坏 → 用户令牌 fail-closed(401)且告警一次;恢复后可重新鉴权', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    logs.length = 0
+    writeFileSync(tokensFile, '{ broken json')
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const res = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(res.status).toBe(401)
+      }
+      // 主 token 仍可用(不依赖令牌簿)
+      const primary = await fetch(`${base()}/api/tools`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-primary' },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      expect(primary.status).toBe(200)
+      const warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('JSON 解析失败')
+      // 告警不落令牌值
+      expect(logs.join('\n')).not.toContain('tok-user-7-a')
+    } finally {
+      writeFileSync(tokensFile, validBook)
+    }
+    const restored = await fetch(`${base()}/api/tools`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+      body: '{"name":"browser_snapshot","args":{}}',
+    })
+    expect(restored.status).toBe(200)
   })
 })

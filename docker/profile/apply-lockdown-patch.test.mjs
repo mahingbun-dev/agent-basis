@@ -207,7 +207,7 @@ test('B3.5:显式 disabled:false → 覆盖为 true 并记录原值,strip 精确
   const falseBlock = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  config:\n    foo: bar\n  disabled: false\n`
   const enabled = enableLockdownBlock(falseBlock)
   assert.equal(enabled.changed, true)
-  assert.ok(enabled.text.includes('restore=disabled:false'))
+  assert.ok(enabled.text.includes('restore=line:'))
   const parsed = parsePatch(enabled.text)
   assert.equal(effectiveDisabled(parsed), true)
   assert.equal(parsed[1].config.foo, 'bar')
@@ -297,4 +297,198 @@ test('B3:真实模板(cordis.patch.yml.template)enable → 解析合法且终端
   assert.equal(effectiveDisabled(parsed), true)
   const stripped = stripLockdownBlock(enabled.text)
   assert.equal(stripped.text, template)
+})
+
+/** 复刻上游 writePluginEnabled(patch.js):setIn disabled / deleteIn + commentBefore 迁移。 */
+function upstreamRewrite(text, { deleteRow = false, enabled = false } = {}) {
+  const yaml = loadYaml()
+  const doc = yaml.parseDocument(text, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }] })
+  if (doc.errors.length > 0) throw new Error(doc.errors[0].message)
+  const items = doc.contents.items
+  const index = items.findLastIndex(item => yaml.isMap(item) && item.get('id') === LOCKDOWN_TERMINAL_ROW_ID)
+  assert.ok(index >= 0, 'row not found')
+  const target = items[index]
+  if (deleteRow) {
+    const comment = target.commentBefore
+    doc.deleteIn([index])
+    if (comment) {
+      const rest = doc.contents.items
+      if (index < rest.length) {
+        const next = rest[index]
+        next.commentBefore = next.commentBefore ? `${comment}\n${next.commentBefore}` : comment
+      } else if (rest.length === 0) {
+        doc.contents.commentBefore = doc.contents.commentBefore ? `${comment}\n${doc.contents.commentBefore}` : comment
+      } else {
+        doc.comment = doc.comment ? `${comment}\n${doc.comment}` : comment
+      }
+    }
+  } else {
+    doc.setIn([index, 'disabled'], enabled)
+  }
+  return String(doc)
+}
+
+test('B-2/m-5:上游插件页改写(setIn disabled:false)后 strip 不 FATAL,保留外部值并清 marker;可再次 enable→strip 往返', () => {
+  const enabled = enableLockdownBlock(BASE).text
+  const rewritten = upstreamRewrite(enabled, { enabled: false })
+  assert.ok(rewritten.includes(LOCKDOWN_TERMINAL_BEGIN))
+  const stripped = stripLockdownBlock(rewritten)
+  assert.equal(stripped.changed, true)
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_END))
+  const parsed = parsePatch(stripped.text)
+  assert.equal(parsed.length, 2)
+  assert.equal(effectiveDisabled(parsed), false)
+  // 外部已把 UI 条目标成 disabled:false(接管):再次 enable 重新停用,strip 恢复外部 false
+  const reEnabled = enableLockdownBlock(stripped.text)
+  assert.equal(effectiveDisabled(parsePatch(reEnabled.text)), true)
+  assert.ok(reEnabled.text.includes('restore=line:'))
+  const reStripped = stripLockdownBlock(reEnabled.text)
+  assert.equal(effectiveDisabled(parsePatch(reStripped.text)), false)
+  assert.equal(reStripped.text, stripped.text)
+})
+
+test('B-2:上游插件页 deleteIn(条目删除并迁移注释)后 strip 不 FATAL,条目保持删除;可重新 enable→strip 往返', () => {
+  const enabled = enableLockdownBlock(BASE).text
+  const rewritten = upstreamRewrite(enabled, { deleteRow: true })
+  const stripped = stripLockdownBlock(rewritten)
+  assert.equal(stripped.changed, true)
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_END))
+  const parsed = parsePatch(stripped.text)
+  assert.deepEqual(parsed.map(x => x.id), ['eterna-access'])
+  // 重新开启:追加 standalone 块 → strip 精确回到被接管后的文本
+  const reEnabled = enableLockdownBlock(stripped.text)
+  assert.equal(reEnabled.changed, true)
+  assert.equal(effectiveDisabled(parsePatch(reEnabled.text)), true)
+  const reStripped = stripLockdownBlock(reEnabled.text)
+  assert.equal(reStripped.text, stripped.text)
+  // 多轮往返稳定
+  assert.equal(stripLockdownBlock(enableLockdownBlock(reStripped.text).text).text, reStripped.text)
+})
+
+test('B-2/m-5:外部 setIn disabled:false 改写显式行(在 marker 之间)时 strip 只清 marker,不恢复旧值', () => {
+  const block = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: false\n`
+  const enabled = enableLockdownBlock(block).text
+  const rewritten = upstreamRewrite(enabled, { enabled: false })
+  const stripped = stripLockdownBlock(rewritten)
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  assert.equal(effectiveDisabled(parsePatch(stripped.text)), false)
+  // 切回 true(仍保留 marker)时 strip 恢复原始行
+  const rewrittenTrue = upstreamRewrite(enabled, { enabled: true })
+  assert.equal(stripLockdownBlock(rewrittenTrue).text, block)
+})
+
+test('m-5:显式 disabled:False + 行尾注释 + CRLF 保存原行 base64url 并精确恢复', () => {
+  const crlfBase = '# sample\r\n- id: eterna-access\r\n  name: \'@eterna/access\'\r\n'
+  const originalLine = '  disabled: False   # keep me'
+  const block = `${crlfBase}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\r\n${originalLine}\r\n`
+  const enabled = enableLockdownBlock(block)
+  assert.equal(enabled.changed, true)
+  assert.ok(enabled.text.includes('\r\n'))
+  assert.ok(!/[^\r]\n/.test(enabled.text), '注入行也必须使用 CRLF')
+  const markerLine = enabled.text.split('\r\n').find(l => l.includes('restore=line:'))
+  const token = markerLine.slice(markerLine.indexOf('restore=line:') + 'restore=line:'.length).trim()
+  assert.equal(Buffer.from(token, 'base64url').toString('utf8'), originalLine)
+  const parsed = parsePatch(enabled.text)
+  assert.equal(effectiveDisabled(parsed), true)
+  assert.equal(enableLockdownBlock(enabled.text).changed, false)
+  const stripped = stripLockdownBlock(enabled.text)
+  assert.equal(stripped.text, block)
+})
+
+test('m-6:块标量/注释里的 marker 同文文本不被识别为 marker(不误报不成对/残留)', () => {
+  const text = [
+    '# sample',
+    '- id: eterna-access',
+    "  name: '@eterna/access'",
+    '  config:',
+    '    script: |',
+    '      echo hi',
+    `      ${LOCKDOWN_TERMINAL_BEGIN}`,
+    `      ${LOCKDOWN_TERMINAL_END}`,
+    '',
+  ].join('\n')
+  const enabled = enableLockdownBlock(text)
+  assert.equal(enabled.changed, true)
+  assert.equal(effectiveDisabled(parsePatch(enabled.text)), true)
+  assert.equal(stripLockdownBlock(enabled.text).text, text)
+  // 仅有块标量内同文文本、无真实 marker:strip 零写不抛错
+  const plain = stripLockdownBlock(text)
+  assert.equal(plain.changed, false)
+  assert.equal(plain.text, text)
+})
+
+test('m-7:AST 判定接受 %YAML 指令、... 结束符、根缩进 block 序列;flow/[] 仍拒绝', () => {
+  const inputs = [
+    '%YAML 1.2\n---\n- id: eterna-access\n  name: x\n',
+    '- id: eterna-access\n  name: x\n...\n',
+    '  - id: eterna-access\n    name: x\n',
+  ]
+  for (const input of inputs) {
+    const enabled = enableLockdownBlock(input)
+    assert.equal(enabled.changed, true, JSON.stringify(input))
+    assert.equal(effectiveDisabled(parsePatch(enabled.text)), true, JSON.stringify(input))
+    const stripped = stripLockdownBlock(enabled.text)
+    assert.equal(stripped.text, input, JSON.stringify(input))
+  }
+  for (const bad of ['[]\n', '[ { id: ui-sidebar-terminal } ]\n', 'id: x\n', 'plain\n']) {
+    assert.throws(() => enableLockdownBlock(bad), /block 序列/, bad)
+  }
+})
+
+test('B-2 脚本级:entrypoint 迁移 heredoc 不吞顶层注释/marker;enable 在迁移之后且 lockdown=0 只 strip', () => {
+  const entrypoint = readFileSync(join(HERE, '..', 'entrypoint.sh'), 'utf8')
+  const enableIdx = entrypoint.indexOf('apply-lockdown-patch.mjs enable')
+  const migrationEndIdx = entrypoint.indexOf('\nKBADMIN_LEGACY_PATCH\n')
+  const section4Idx = entrypoint.indexOf('# ── 4. @deepseek-ai')
+  assert.ok(enableIdx > 0 && migrationEndIdx > 0 && section4Idx > 0)
+  assert.ok(enableIdx > migrationEndIdx, 'enable 必须在 KBADMIN 迁移之后')
+  assert.ok(enableIdx < section4Idx, 'enable 必须在第 4 步之前')
+  // strip 必须无条件在 render_profile 开头(无 LOCKDOWN_SWITCH 条件),且早于 ensure_rendered
+  const stripIdx = entrypoint.indexOf('apply-lockdown-patch.mjs strip')
+  assert.ok(stripIdx > 0 && stripIdx < entrypoint.indexOf('ensure_rendered "$PATCH_TEMPLATE"'))
+  const stripBlock = entrypoint.slice(entrypoint.lastIndexOf('\n  if ', stripIdx), stripIdx)
+  assert.ok(!stripBlock.includes('LOCKDOWN_SWITCH'), 'strip 不能受 LOCKDOWN_SWITCH 条件限制')
+
+  // 提取并执行 entrypoint 真实的 KBADMIN 迁移 heredoc:legacy 条目后的顶层注释/marker/条目必须保留
+  const heredoc = /node - "\$PROFILE_DIR\/cordis\.patch\.yml" <<'KBADMIN_LEGACY_PATCH'\n([\s\S]*?)\nKBADMIN_LEGACY_PATCH/.exec(entrypoint)
+  assert.ok(heredoc, '未找到 KBADMIN_LEGACY_PATCH heredoc')
+  const dir = mkdtempSync(join(tmpdir(), 'lockdown-entrypoint-'))
+  try {
+    const file = join(dir, 'cordis.patch.yml')
+    const migratedInput = [
+      '# top comment',
+      '- id: eterna-knowledge-admin',
+      '  name: legacy',
+      '- id: eterna-access',
+      '  name: x',
+      '# __ETERNA_LOCKDOWN_TERMINAL_BEGIN__',
+      '- id: ui-sidebar-terminal',
+      '  disabled: true',
+      '# __ETERNA_LOCKDOWN_TERMINAL_END__',
+      '',
+    ].join('\n')
+    writeFileSync(file, migratedInput)
+    const run = spawnSync(process.execPath, ['-', file], { input: heredoc[1], encoding: 'utf8' })
+    assert.equal(run.status, 0, run.stderr)
+    const afterMigrate = readFileSync(file, 'utf8')
+    assert.ok(!afterMigrate.includes('eterna-knowledge-admin'))
+    assert.ok(afterMigrate.includes('# top comment'))
+    assert.ok(afterMigrate.includes(LOCKDOWN_TERMINAL_BEGIN))
+    assert.ok(afterMigrate.includes(LOCKDOWN_TERMINAL_END))
+    assert.ok(afterMigrate.includes('- id: eterna-access'))
+
+    // lockdown=0 启动路径:开头 strip 清掉上次 marker(无 enable),条目被清理且内容无损
+    const stripRun = spawnSync(process.execPath, [SCRIPT, 'strip', file], { encoding: 'utf8' })
+    assert.equal(stripRun.status, 0, stripRun.stderr)
+    const clean = readFileSync(file, 'utf8')
+    assert.ok(!clean.includes(LOCKDOWN_TERMINAL_BEGIN))
+    assert.ok(!clean.includes(LOCKDOWN_TERMINAL_END))
+    assert.ok(!clean.includes('ui-sidebar-terminal'))
+    assert.ok(clean.includes('- id: eterna-access'))
+    assert.ok(clean.includes('# top comment'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

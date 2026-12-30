@@ -382,10 +382,11 @@ describe('T3:installToolClamp', () => {
     }
   })
 
-  it('A1:`~` 家目录前缀路径一律拒绝(read/read_image/document_*/write/edit),普通相对路径不回归', async () => {
+  it('A1:`~` 家目录前缀路径一律拒绝(read/read_image/document_*/write/edit/bash/pwsh/terminal_open/glob/grep,含 ~user),普通相对路径不回归', async () => {
     expect(hasHomePrefix('~')).toBe(true)
     expect(hasHomePrefix('~/x')).toBe(true)
     expect(hasHomePrefix('~\\..')).toBe(true)
+    expect(hasHomePrefix('~root/.ssh/id_rsa')).toBe(true)
     expect(hasHomePrefix('/tmp/a')).toBe(false)
     expect(HOME_PREFIX_DENIED_REASON).toContain('~')
     const { call } = setup()
@@ -394,12 +395,21 @@ describe('T3:installToolClamp', () => {
       ['read', { file_path: '~/../data/access/users.db' }, '~/../data/access/users.db'],
       ['read', { file_path: '~/x' }, '~/x'],
       ['read', { file_path: '~\\..' }, '~\\..'],
+      ['read', { file_path: '~root/secret' }, '~root/secret'],
       ['read_image', { file_path: '~/../data/a.png' }, '~/../data/a.png'],
+      ['read_image', { file_path: '~root/a.png' }, '~root/a.png'],
       ['document_render', { input: '~/../data/a.pdf' }, '~/../data/a.pdf'],
       ['document_convert', { input: '~/a.docx', format: 'pdf' }, '~/a.docx'],
       ['document_recalculate', { input: '~\\..\\b.xlsx', format: 'xlsx' }, '~\\..\\b.xlsx'],
       ['write', { file_path: '~/../data/x', content: 'x' }, '~/../data/x'],
       ['edit', { file_path: '~/x', old_string: 'a', new_string: 'b' }, '~/x'],
+      ['bash', { command: 'x', workdir: '~/../x' }, '~/../x'],
+      ['bash', { command: 'x', workdir: '~root' }, '~root'],
+      ['pwsh', { command: 'x', workdir: '~\\..\\x' }, '~\\..\\x'],
+      ['terminal_open', { type: 'shell', cwd: '~/x' }, '~/x'],
+      ['terminal_open', { type: 'shell', cwd: '~root' }, '~root'],
+      ['glob', { pattern: '**/*', path: '~/x' }, '~/x'],
+      ['grep', { pattern: 'x', path: '~root/secret' }, '~root/secret'],
     ]
     audit.mockClear()
     for (const [tool, args, raw] of inputs) {
@@ -415,24 +425,54 @@ describe('T3:installToolClamp', () => {
     expect(await call('read', { file_path: 'sub/file.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
     expect(await call('write', { file_path: 'sub/a.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
     expect(await call('edit', { file_path: 'sub/a.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(await call('bash', { command: 'x', workdir: 'sub' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(await call('glob', { pattern: '*', path: 'sub' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
     expect(await call('document_render', { input: 'sub/a.pdf' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
     expect(audit).not.toHaveBeenCalled()
   })
 
-  it('A1:根内 symlink 指根外 + `/..` → deny(物理语义,旧词法折叠会误放行)', async () => {
+  it('A1:根内 symlink 指根外 + `/..` → deny(物理语义,旧词法折叠会误放行),并记录审计字段', async () => {
     const { call } = setup()
     const outside = join(dir, 'outside')
     mkdirSync(outside, { recursive: true })
     writeFileSync(join(dir, 'outside-secret.txt'), 'secret')
     symlinkSync(outside, join(aliceRoot, 'escape'))
-    for (const [tool, args] of [
-      ['read', { file_path: `${aliceRoot}/escape/../outside-secret.txt` }],
-      ['write', { file_path: `${aliceRoot}/escape/../outside-secret.txt`, content: 'x' }],
-      ['document_render', { input: `${aliceRoot}/escape/../outside-secret.txt` }],
-    ] as const) {
+    audit.mockClear()
+    const cases = [
+      ['read', { file_path: `${aliceRoot}/escape/../outside-secret.txt` }, `${aliceRoot}/escape/../outside-secret.txt`],
+      ['write', { file_path: `${aliceRoot}/escape/../outside-secret.txt`, content: 'x' }, `${aliceRoot}/escape/../outside-secret.txt`],
+      ['document_render', { input: `${aliceRoot}/escape/../outside-secret.txt` }, `${aliceRoot}/escape/../outside-secret.txt`],
+      ['glob', { pattern: '*', path: `${aliceRoot}/escape/../outside` }, `${aliceRoot}/escape/../outside`],
+      ['grep', { pattern: 'x', path: `${aliceRoot}/escape/../outside` }, `${aliceRoot}/escape/../outside`],
+      ['bash', { command: 'x', workdir: `${aliceRoot}/escape/../outside` }, `${aliceRoot}/escape/../outside`],
+      ['terminal_open', { type: 'shell', cwd: `${aliceRoot}/escape/../outside` }, `${aliceRoot}/escape/../outside`],
+    ] as const
+    for (const [tool, args, raw] of cases) {
       const r = await call(tool, args, { sessionId: aliceSessionId })
       expect(r, tool).toMatchObject({ kind: 'deny' })
+      expect(denyReason(r), tool).toContain('必须在你的目录')
+      expect(audit, tool).toHaveBeenCalledWith({ tool, path: raw, decision: 'deny' })
     }
+    expect(audit).toHaveBeenCalledTimes(cases.length)
+  })
+
+  it('B-1:省略 path 的 glob/grep 以上游会话工作区(header.cwd)为 cwd——cwd 若逃出根外钳制按设计放行,故必须由 session/create 拒绝根外 cwd', async () => {
+    const { call } = setup()
+    const outside = join(dir, 'outside')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'secret.txt'), 'secret')
+    // 上游 search-core 以 header.cwd 为 rg cwd;钳制 extractClampPaths 对缺省 path 返回 []
+    expect(extractClampPaths('glob', { pattern: '**/*' })).toEqual([])
+    expect(extractClampPaths('grep', { pattern: 'secret' })).toEqual([])
+    audit.mockClear()
+    // 若 session/create 的 cwd 校验被绕过写入根外 header.cwd,省略 path 的 glob/grep 会原样放行
+    // (无法从工具参数侧兜底)——B-1 的修复点即 session/create 用物理语义校验原始 cwd 并拒绝。
+    expect(await call('glob', { pattern: '**/*' }, { sessionId: aliceSessionId, cwd: outside })).toEqual({ kind: 'allow' })
+    expect(await call('grep', { pattern: 'secret' }, { sessionId: aliceSessionId, cwd: outside })).toEqual({ kind: 'allow' })
+    expect(audit).not.toHaveBeenCalled()
+    // 对照:显式传根外 path(即使 cwd 在根内)必拒并审计
+    expect(await call('glob', { pattern: '**/*', path: outside }, { sessionId: aliceSessionId, cwd: aliceRoot })).toMatchObject({ kind: 'deny' })
+    expect(audit).toHaveBeenCalledWith({ tool: 'glob', path: outside, decision: 'deny' })
   })
 
   it('根内 symlink 指根外 → deny(realpath 实解析,write/edit 回归)', async () => {

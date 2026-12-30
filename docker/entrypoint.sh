@@ -332,14 +332,6 @@ render_profile() {
   cp "$GOV_SRC" "$DSH_HOME/.eterna/governance.rules.yml"
   log "[entrypoint] governance rules: $GOV_SRC -> $DSH_HOME/.eterna/governance.rules.yml (cwd=$(pwd))"
 
-  # 临时止血(设计文档 85):措施开启时向渲染后 patch 追加「隐藏网页终端 UI」覆盖行
-  # (id=ui-sidebar-terminal disabled:true)。放在 2.5 裁剪/2.6 之后、第 4 步及 4.5
-  # relay sed 之前:不在 render_profile 之外改动 patch,后续步骤只读它。
-  if [ "$ETERNA_FORM" != "acp" ] && [ "$LOCKDOWN_SWITCH" = "1" ]; then
-    node /repo/docker/profile/apply-lockdown-patch.mjs enable "$PROFILE_DIR/cordis.patch.yml" \
-      || { printf '%s\n' "[entrypoint] FATAL 临时限制 patch enable 失败——拒启(设计文档 85)" >&2; exit 1; }
-  fi
-
   # ── 3. 插件 symlink(本仓 @eterna/*;形态即清单,40 号 S-5)────────────────
   # compaction(2026-11-12 fork 的上下文压缩家族)必须在此清单内,否则容器内解析不到。
   # attachments(2026-11-12 附件入口,客户端双面包)同理——缺 symlink 即 insert 行静默 disable。
@@ -427,9 +419,12 @@ try {
     if (match) { skipIndent = match[1].length; continue }
     if (skipIndent >= 0) {
       const trimmed = line.trim()
+      if (trimmed === '') continue
       const indent = /^\s*/.exec(line)[0].length
-      // 行块内续行(更深缩进或同缩进的 key)一并删除;同缩进的 `- ` 是新行,停止跳过
-      if (trimmed === '' || indent > skipIndent || (indent === skipIndent && !trimmed.startsWith('- '))) continue
+      // 只跳过该条目的更深缩进续行;同/更浅缩进的任何非空行(下一个 `- ` 条目、
+      // 顶层注释或 lockdown marker)都结束跳过并保留——旧逻辑会把同缩进注释/
+      // marker 当续行吞掉(B-2)。
+      if (indent > skipIndent) continue
       skipIndent = -1
     }
     out.push(line)
@@ -443,6 +438,16 @@ try {
   console.log('[entrypoint] 警告: patch 迁移失败 ' + error.message)
 }
 KBADMIN_LEGACY_PATCH
+
+  # 临时止血(设计文档 85):措施开启时向渲染后 patch 追加「隐藏网页终端 UI」覆盖行
+  # (id=ui-sidebar-terminal disabled:true)。放在 3.5 KBADMIN 迁移之后(迁移不得
+  # 吞 marker/注释,且 enable 必须晚于所有会重写/裁剪 patch 的步骤)、第 4 步及
+  # 4.5 relay sed 之前:后续步骤只读它。lockdown=0 时此处不执行;上次注入的
+  # marker 已由 render_profile 开头的 strip 清除,关闭措施无痕恢复。
+  if [ "$ETERNA_FORM" != "acp" ] && [ "$LOCKDOWN_SWITCH" = "1" ]; then
+    node /repo/docker/profile/apply-lockdown-patch.mjs enable "$PROFILE_DIR/cordis.patch.yml" \
+      || { printf '%s\n' "[entrypoint] FATAL 临时限制 patch enable 失败——拒启(设计文档 85)" >&2; exit 1; }
+  fi
 
   # ── 4. @deepseek-ai 家族 → dsh 自带同版拷贝 ─────────────────────────────
   # preset 必须指 dsh 自带拷贝（版本与运行内核严格一致——指向别处会静默 disable）；

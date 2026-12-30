@@ -3,7 +3,7 @@
  * ≥5 例:根内 symlink→根外(拒)/根内 symlink→根内(放)/.. 串联(拒)/绝对路径逃逸(拒)/普通路径(放)。
  * realpath 双侧实解析:路径存在即解析,不存在退回 resolve 原判。
  */
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -103,6 +103,10 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       expect(withinRoot(`${root}/alice/escape-link/../secret.txt`, root)).toBe(false)
       // escape-link/../outside/secret.txt → dir/outside/secret.txt 同样越界
       expect(withinRoot(`${root}/alice/escape-link/../outside/secret.txt`, root)).toBe(false)
+      // B-1 字面形状:symlink 指向 / 时 `<根>/alice/link/../etc` 物理落到 /etc(根外)
+      symlinkSync('/', join(root, 'alice', 'link-to-root'))
+      expect(withinRoot(`${root}/alice/link-to-root/../etc`, root)).toBe(false)
+      expect(withinRoot(`${root}/alice/link-to-root/../etc/passwd`, root)).toBe(false)
       // 纯词法 ../.. 越界仍拒
       expect(withinRoot(`${root}/alice/../../outside`, root)).toBe(false)
       // 根内普通路径与指向根内的 symlink 放行
@@ -123,6 +127,85 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       mkdirSync(join(root, 'a'), { recursive: true })
       symlinkSync(join(root, 'a', 'b'), join(root, 'a', 'b'))
       expect(withinRoot(join(root, 'a', 'b', 'x'), root)).toBe(false)
+      // 间接环 a→b、b→a 同样拒绝
+      mkdirSync(join(root, 'loop'), { recursive: true })
+      symlinkSync(join(root, 'loop', 'b'), join(root, 'loop', 'a'))
+      symlinkSync(join(root, 'loop', 'a'), join(root, 'loop', 'b'))
+      expect(withinRoot(join(root, 'loop', 'a', 'x'), root)).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('相对目标 symlink:相对根外逃逸拒绝;相对根内别名放行', async () => {
+    const { withinRoot } = await import('../src/within-root.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-within-rel-'))
+    try {
+      const root = join(dir, 'workspaces')
+      mkdirSync(join(root, 'alice', 'inside-b'), { recursive: true })
+      mkdirSync(join(dir, 'outside'), { recursive: true })
+      writeFileSync(join(dir, 'secret.txt'), 'secret')
+      // 相对目标 `../../outside` → dir/outside(根外)
+      symlinkSync('../../outside', join(root, 'alice', 'rel-escape'))
+      // 相对目标 `inside-b` → root/alice/inside-b(根内)
+      symlinkSync('inside-b', join(root, 'alice', 'rel-inside'))
+      expect(withinRoot(`${root}/alice/rel-escape/../secret.txt`, root)).toBe(false)
+      expect(withinRoot(join(root, 'alice', 'rel-escape'), root)).toBe(false)
+      expect(withinRoot(join(root, 'alice', 'rel-inside'), root)).toBe(true)
+      expect(withinRoot(join(root, 'alice', 'rel-inside', 'nested.txt'), root)).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('MAX_SYMLINKS 精确边界:40 层放行、41 层拒绝(链尾均在根内)', async () => {
+    const { withinRoot } = await import('../src/within-root.ts')
+    // macOS tmpdir(/var→/private/var)本身是 symlink,不先 realpath 会多计 1 层
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'eterna-within-max-')))
+    try {
+      const root = join(dir, 'root')
+      mkdirSync(join(root, 'real'), { recursive: true })
+      // 构造两条独立链:chain40 经 40 个 symlink 落到 real;chain41 经 41 个。
+      const build = (prefix: string, count: number): string => {
+        let prev = join(root, 'real')
+        let last = ''
+        for (let i = 0; i < count; i++) {
+          last = join(root, `${prefix}${i}`)
+          symlinkSync(prev, last)
+          prev = last
+        }
+        return last
+      }
+      const chain40 = build('c40-', 40)
+      const chain41 = build('c41-', 41)
+      expect(withinRoot(chain40, root)).toBe(true)
+      expect(withinRoot(chain41, root)).toBe(false)
+      // 非 symlink 的实目录对照
+      expect(withinRoot(join(root, 'real'), root)).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('缺失祖先目录的 /.. 用例:字面回退不越根,再 ../ 越根拒绝', async () => {
+    const { withinRoot } = await import('../src/within-root.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-within-missing-'))
+    try {
+      const root = join(dir, 'root')
+      mkdirSync(join(root, 'alice'), { recursive: true })
+      // 缺失段按字面接续:alice/missing/.. → alice,仍在根内
+      expect(withinRoot(`${root}/alice/missing/..`, root)).toBe(true)
+      expect(withinRoot(`${root}/alice/missing/../ok`, root)).toBe(true)
+      // alice/missing/../../outside → root/outside,仍在根内
+      expect(withinRoot(`${root}/alice/missing/../../outside`, root)).toBe(true)
+      // alice/missing/../../../outside → dir/outside,越根拒绝
+      expect(withinRoot(`${root}/alice/missing/../../../outside`, root)).toBe(false)
+      // 根自身缺失段再 /.. 到父目录 → 拒绝
+      expect(withinRoot(`${root}/missing/..`, root)).toBe(true)
+      expect(withinRoot(`${root}/missing/../..`, root)).toBe(false)
+      // 另一账号根不是本账号根的子路径:拒绝
+      mkdirSync(join(root, 'bob'), { recursive: true })
+      expect(withinRoot(join(root, 'bob'), join(root, 'alice'))).toBe(false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

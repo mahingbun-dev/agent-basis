@@ -8,21 +8,35 @@
  *   node apply-lockdown-patch.mjs strip <cordis.patch.yml>
  *   node apply-lockdown-patch.mjs enable <cordis.patch.yml>
  *
- * 约束(与 transplant-profile.mjs 配合;2026-12-30 PR #261 评审 B3 加固):
+ * 约束(与 transplant-profile.mjs 配合;2026-12-30 PR #261 第二轮评审 B-2/m-5/m-6/m-7):
  * - 注入块必须带成对 BEGIN/END marker,并在 entrypoint 每次 render_profile 开头、
  *   PREV_PATCH 复制与 ensure_rendered 之前先 strip——否则 marker 块会被当成用户行
  *   移植或显式停用标记保留,关闭措施后删不掉;
- * - strip 只移除本工具注入的精确内容(marker、注入的 `- id: ui-sidebar-terminal`
- *   与 `disabled: true`,或恢复被改写的显式行),marker 之间其它行(如插件管理器/
- *   用户追加的条目)原样保留;
- * - 半截/重复/顺序错误的 marker 一律抛错(enable/strip 双向校验),绝不静默叠加;
- * - 顶层必须是 block 序列(`- id: ...`);`[]`/flow 序列/映射/标量等无法安全追加
- *   block 条目 → FATAL 拒绝;
- * - 显式 `disabled: false` 条目块(直接子行 indent 2):覆盖为 true 并在 marker 记录
- *   `restore=disabled:false`,strip 时恢复原值;无显式行则在 `- id:` 后插入并记录
+ * - **对外部改写健壮(B-2)**:插件页开关 `ui-sidebar-terminal` 会经上游
+ *   `dsh-plugin-manager` 的 `writePluginEnabled` 整文档重写(deleteIn 删除条目并把
+ *   commentBefore 迁移到下一项/文末,或 setIn disabled:false|true)。strip 只移除
+ *   marker 自身;若 marker 之间仍是本工具注入的形态则精确还原/移除,若已被外部改写
+ *   (条目被删、disabled 被改成 false、或追加了别的条目)则按「已被外部接管」处理:
+ *   **仅清理 marker 行,保留外部写入的条目/值,不 throw**;仅 marker 自身不成对/
+ *   重复/顺序错误/附带无法识别的恢复信息才抛错(enable/strip 双向校验);
+ * - marker 恢复信息(m-5):改写已有 disabled 行时在 BEGIN 行保存**原始行** base64url
+ *   (`restore=line:<b64url>`),strip 原样写回(保留原大小写/行尾注释/缩进);
+ *   向后兼容旧 `restore=disabled:false`(按 `  disabled: false` 还原);无显式行则
+ *   `restore=absent`;无条目块追加的整块为无负载 standalone。CRLF 文件按原行尾处理,
+ *   不把 `\r` 误当内容/注释;
+ * - marker 识别(m-6):只认**独立注释行**(行首空白后 `# __ETERNA...`),并用 YAML AST
+ *   的标量区段排除块标量/多行引号字符串内出现的同文文本;strip 后残留检查同样走
+ *   结构化识别(块标量里的 marker 文本不算残留);
+ * - 顶层结构(m-7)按 YAML 解析结果判定:空/仅注释文档可追加;必须是 block 序列
+ *   (`doc.contents` 为 YAMLSeq 且非 flow),`[]`/flow 序列/映射/标量/FATAL 拒绝;
+ *   `%YAML` 指令、文档结束符 `...` 与根缩进 block 序列(如 `  - id:`)合法,追加
+ *   新块时尊重根缩进并插在 `...` 之前;
+ * - 显式 `disabled: false`(或 `False`/行尾注释)条目直接子行:覆盖为 true 并在
+ *   marker 记录原行,strip 时恢复原值;无显式行则在 `- id:` 后插入并记录
  *   `restore=absent`;已有显式 `disabled: true` 则幂等不追加;嵌套块里的 disabled
- *   (indent > 2)不参与判定;重复 ui-sidebar-terminal 条目块 → FATAL;
- * - enable 幂等(已有 marker 块且有效则零写入);strip 幂等(无 marker 块则零写入);
+ *   (更深缩进)不参与判定;重复 ui-sidebar-terminal 条目块 → FATAL;
+ * - enable 幂等(已有 marker 块且有效则零写入;marker 残留但外部已接管时先清理再
+ *   重新注入);strip 幂等(无 marker 块则零写入);
  * - 写盘走同目录临时文件 + rename + 保留原权限(崩溃不会留下半截文件致启动 FATAL);
  * - 最终渲染必须以 YAML 解析校验且 `ui-sidebar-terminal` 实际 disabled === true
  *   (安全优先);失败(文件缺失/读写失败/YAML 非法)非 0 退出,由 entrypoint 按 FATAL 拒启。
@@ -41,7 +55,7 @@ export const LOCKDOWN_TERMINAL_END = '# __ETERNA_LOCKDOWN_TERMINAL_END__'
 /** 必须隐藏的客户端行(唯一终端 UI bundle;4 个槽位 + terminal.new 快捷键均在其中)。 */
 export const LOCKDOWN_TERMINAL_ROW_ID = 'ui-sidebar-terminal'
 
-/** 无显式条目块时追加的 marker 块(顶层 block 序列)。 */
+/** 无显式条目块时追加的 marker 块(顶层 block 序列,根缩进 0)。 */
 export const LOCKDOWN_TERMINAL_BLOCK_LINES = [
   LOCKDOWN_TERMINAL_BEGIN,
   `- id: ${LOCKDOWN_TERMINAL_ROW_ID}`,
@@ -63,81 +77,172 @@ function loadYaml() {
   return yamlModule
 }
 
-function parsePatchYaml(text) {
+function requireYaml() {
   const yaml = loadYaml()
   if (yaml === null || yaml === undefined) {
     throw new Error('找不到 yaml 解析库,无法校验 cordis.patch.yml 结构(拒绝写入)')
   }
+  return yaml
+}
+
+function parsePatchDocument(text) {
+  const yaml = requireYaml()
   const doc = yaml.parseDocument(text, { customTags: YAML_JS_TAG })
   if (doc.errors.length > 0) {
     throw new Error(`cordis.patch.yml YAML 解析失败: ${doc.errors[0].message}`)
   }
-  return doc.toJS()
+  return { yaml, doc }
+}
+
+function parsePatchYaml(text) {
+  return parsePatchDocument(text).doc.toJS()
+}
+
+/** 去掉 CRLF 文件行尾的 `\r`,用于内容比较/正则(保留原数组行不改写)。 */
+function bodyOf(line) {
+  return line.endsWith('\r') ? line.slice(0, -1) : line
+}
+
+/** 行尾后缀:按文件是否含 CRLF 决定新插入行是否带 `\r`(split('\n') 语义)。 */
+function crlfSuffix(text) {
+  return text.includes('\r\n') ? '\r' : ''
 }
 
 /**
- * 校验顶层为 block 序列(或空文档),返回解析后的值。`[]`/`[ ... ]`、映射/标量等
- * 非 block 序列无法在末尾安全追加 `- id:` 条目 → 抛错(FATAL)。
+ * 顶层为 block 序列(或空/仅注释文档)的 AST 判定(m-7),并返回根条目缩进。
+ * `[]`/`[ ... ]` 解析为 flow YAMLSeq;映射/标量等非 YAMLSeq;空文档/仅注释/仅指令
+ * `doc.contents` 为 null/undefined。`%YAML`、`...` 由 yaml 解析器正常处理。
  */
 function assertBlockSequence(text, action) {
-  const value = parsePatchYaml(text)
-  if (value !== null && value !== undefined && !Array.isArray(value)) {
-    throw new Error(`cordis.patch.yml 顶层不是序列(block array),拒绝${action}`)
+  const { yaml, doc } = parsePatchDocument(text)
+  const value = doc.toJS()
+  const contents = doc.contents
+  if (contents === null || contents === undefined) {
+    return { value, rootIndent: 0, empty: true }
   }
-  const meaningful = text.split('\n').filter(line => {
-    const trimmed = line.trim()
-    return trimmed !== '' && !trimmed.startsWith('#') && trimmed !== '---' && trimmed !== '...'
-  })
-  if (meaningful.length === 0) return value
-  const first = meaningful[0]
-  if (!/^-(?:\s|$)/.test(first)) {
+  if (!yaml.isSeq(contents) || contents.flow === true) {
     throw new Error(
-      `cordis.patch.yml 顶层不是 block 序列(如 [] / [ ... ] / 映射/标量),无法安全${action};` +
+      `cordis.patch.yml 顶层不是 block 序列(block array;[] / flow 序列 / 映射 / 标量均不支持),无法安全${action};` +
       '请使用逐项 "- id: ..." 的 block 序列写法',
     )
   }
-  return value
+  const rangeStart = Array.isArray(contents.range) ? contents.range[0] : undefined
+  let rootIndent = 0
+  if (typeof rangeStart === 'number' && rangeStart >= 0) {
+    const lineStart = text.lastIndexOf('\n', rangeStart - 1) + 1
+    const prefix = text.slice(lineStart, rangeStart)
+    if (/^ *$/.test(prefix)) rootIndent = prefix.length
+  }
+  return { value, rootIndent, empty: false }
 }
 
-function splitBlocks(lines) {
-  const out = []
-  let start = -1
-  for (let i = 0; i <= lines.length; i++) {
-    const line = i < lines.length ? lines[i] : '- '
-    if (/^- /.test(line) && start >= 0) {
-      out.push({ lines: lines.slice(start, i), start, end: i })
-      start = -1
+/**
+ * 收集多行 Scalar(块标量/多行引号字符串)的文本区间,用于 m-6 排除其内部的
+ * 伪 marker 文本(如 config.script 的块标量里写了 `# __ETERNA...` 示例)。
+ */
+function multilineScalarRanges(text) {
+  const ranges = []
+  let doc
+  try {
+    doc = requireYaml().parseDocument(text, { customTags: YAML_JS_TAG })
+  } catch {
+    return ranges
+  }
+  if (doc.errors.length > 0) return ranges
+  const visit = node => {
+    if (node === null || node === undefined) return
+    const yaml = requireYaml()
+    if (yaml.isScalar(node)) {
+      const range = node.range
+      if (Array.isArray(range) && typeof range[0] === 'number' && typeof range[1] === 'number') {
+        const start = range[0]
+        const end = range[1]
+        if (end > start && text.slice(start, end).includes('\n')) ranges.push([start, end])
+      }
+      return
     }
-    if (i < lines.length && /^- /.test(line)) start = i
+    if (yaml.isMap(node)) {
+      for (const pair of node.items) {
+        visit(pair.key)
+        visit(pair.value)
+      }
+      return
+    }
+    if (yaml.isSeq(node)) {
+      for (const item of node.items) visit(item)
+    }
   }
-  return out
+  visit(doc.contents)
+  return ranges
 }
 
-function blockIdOf(blockLines) {
-  const m = /^- id:\s*(.*?)\s*$/.exec(blockLines[0] ?? '')
-  if (m === null) return null
-  let id = m[1]
-  if ((id.startsWith('"') && id.endsWith('"')) || (id.startsWith("'") && id.endsWith("'"))) {
-    id = id.slice(1, -1)
+/** 行首字符偏移表(不含行尾换行),对应 lines = text.split('\n')。 */
+function lineStartOffsets(lines) {
+  const offsets = []
+  let offset = 0
+  for (const line of lines) {
+    offsets.push(offset)
+    offset += line.length + 1
   }
-  return id
+  return offsets
+}
+
+function excludedLineSet(text, lines) {
+  const ranges = multilineScalarRanges(text)
+  if (ranges.length === 0) return new Set()
+  const offsets = lineStartOffsets(lines)
+  const excluded = new Set()
+  for (let i = 0; i < lines.length; i++) {
+    const start = offsets[i]
+    if (ranges.some(([from, to]) => start > from && start < to)) excluded.add(i)
+  }
+  return excluded
+}
+
+const BEGIN_SINGLE_PREFIX = `${LOCKDOWN_TERMINAL_BEGIN} `
+const BEGIN_TAB_PREFIX = `${LOCKDOWN_TERMINAL_BEGIN}\t`
+
+function isBeginLine(body) {
+  const trimmedStart = body.replace(/^[ \t]+/, '')
+  return trimmedStart === LOCKDOWN_TERMINAL_BEGIN
+    || trimmedStart.startsWith(BEGIN_SINGLE_PREFIX)
+    || trimmedStart.startsWith(BEGIN_TAB_PREFIX)
+}
+
+function isEndLine(body) {
+  return body.replace(/^[ \t]+/, '') === LOCKDOWN_TERMINAL_END
+}
+
+function decodeOriginalLine(token) {
+  if (!/^[A-Za-z0-9_-]+$/.test(token)) {
+    throw new Error(`lockdown marker 的原始行编码损坏: ${token.slice(0, 24)}`)
+  }
+  let decoded
+  try {
+    decoded = Buffer.from(token, 'base64url').toString('utf8')
+  } catch {
+    throw new Error('lockdown marker 的原始行无法解码(可能已损坏)')
+  }
+  if (decoded === '' || decoded.includes('\n') || decoded.includes('\r') || !/^\s*disabled:/i.test(decoded)) {
+    throw new Error('lockdown marker 的原始行解码结果不是合法 disabled 行(可能已损坏)')
+  }
+  return decoded
 }
 
 /**
  * 解析 marker 行:必须严格成对且唯一(半截/重复/顺序错误均抛错,enable/strip 双向)。
- * 返回 null(无 marker)或 { beginIdx, endIdx, restore, indent }。
+ * 结构化识别:只认独立注释行且不在块标量/多行字符串内(m-6)。
+ * 返回 null(无 marker)或 { beginIdx, endIdx, restore, originalLine, beginIndent }。
  */
-function analyzeMarkers(lines) {
+function analyzeMarkers(lines, text) {
+  const excluded = excludedLineSet(text, lines)
   const begins = []
   const ends = []
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim()
-    if (trimmed === LOCKDOWN_TERMINAL_BEGIN
-      || trimmed.startsWith(`${LOCKDOWN_TERMINAL_BEGIN} `)
-      || trimmed.startsWith(`${LOCKDOWN_TERMINAL_BEGIN}\t`)) {
-      begins.push(i)
-    }
-    if (trimmed === LOCKDOWN_TERMINAL_END) ends.push(i)
+    if (excluded.has(i)) continue
+    const body = bodyOf(lines[i])
+    if (isBeginLine(body)) begins.push(i)
+    else if (isEndLine(body)) ends.push(i)
   }
   if (begins.length === 0 && ends.length === 0) return null
   if (begins.length !== 1 || ends.length !== 1) {
@@ -150,16 +255,28 @@ function analyzeMarkers(lines) {
   if (beginIdx > endIdx) {
     throw new Error('lockdown marker 顺序错误(END 出现在 BEGIN 之前),拒绝处理')
   }
-  const beginLine = lines[beginIdx]
-  const indentMatch = /^( *)/.exec(beginLine)
-  const indent = indentMatch === null ? 0 : indentMatch[1].length
-  const rest = beginLine.trim().slice(LOCKDOWN_TERMINAL_BEGIN.length).trim()
+  const beginBody = bodyOf(lines[beginIdx])
+  const indentMatch = /^( *)/.exec(beginBody)
+  const beginIndent = indentMatch === null ? 0 : indentMatch[1].length
+  const trimmed = beginBody.replace(/^[ \t]+/, '')
+  const rest = trimmed.slice(LOCKDOWN_TERMINAL_BEGIN.length).trim()
   let restore
-  if (rest === '') restore = 'standalone'
-  else if (rest === 'restore=disabled:false') restore = 'disabled:false'
-  else if (rest === 'restore=absent') restore = 'absent'
-  else throw new Error(`lockdown marker 附带无法识别的信息: ${rest}`)
-  return { beginIdx, endIdx, restore, indent }
+  let originalLine
+  if (rest === '') {
+    restore = 'standalone'
+  } else if (rest === 'restore=absent') {
+    restore = 'absent'
+  } else if (rest === 'restore=disabled:false') {
+    // 向后兼容旧 marker(未保存原行);按标准两空格缩进还原。
+    restore = 'line'
+    originalLine = '  disabled: false'
+  } else if (rest.startsWith('restore=line:')) {
+    restore = 'line'
+    originalLine = decodeOriginalLine(rest.slice('restore=line:'.length))
+  } else {
+    throw new Error(`lockdown marker 附带无法识别的信息: ${rest}`)
+  }
+  return { beginIdx, endIdx, restore, originalLine, beginIndent }
 }
 
 function effectiveTerminalDisabled(value) {
@@ -196,57 +313,114 @@ export function writeFileAtomic(file, text) {
   }
 }
 
+/** 条目块内直接子行的常见缩进(取块内首个子行的缩进;无则 rootIndent+2)。 */
+function directChildIndent(lines, block, rootIndent) {
+  for (let i = block.start + 1; i < block.end; i++) {
+    const body = bodyOf(lines[i])
+    if (body.trim() === '' || body.trimStart().startsWith('#')) continue
+    const m = /^( *)/.exec(body)
+    if (m !== null && m[1].length > rootIndent) return m[1].length
+    break
+  }
+  return rootIndent + 2
+}
+
+function splitBlocks(lines, rootIndent) {
+  const prefix = ' '.repeat(rootIndent)
+  const itemRe = new RegExp(`^${prefix}-(?: |$)`)
+  const out = []
+  let start = -1
+  for (let i = 0; i <= lines.length; i++) {
+    const body = i < lines.length ? bodyOf(lines[i]) : `${prefix}- `
+    if (itemRe.test(body) && start >= 0) {
+      out.push({ lines: lines.slice(start, i), start, end: i })
+      start = -1
+    }
+    if (i < lines.length && itemRe.test(body)) start = i
+  }
+  return out
+}
+
+function blockIdOf(blockLines, rootIndent) {
+  const prefix = ' '.repeat(rootIndent)
+  const first = bodyOf(blockLines[0] ?? '')
+  const m = new RegExp(`^${prefix}- id:\\s*(.*?)\\s*$`).exec(first)
+  if (m === null) return null
+  let id = m[1]
+  if ((id.startsWith('"') && id.endsWith('"')) || (id.startsWith("'") && id.endsWith("'"))) {
+    id = id.slice(1, -1)
+  }
+  return id
+}
+
 /**
  * 移除本工具注入的精确内容并恢复被改写/插入的显式行;marker 之间其它行必须保留。
- * 返回 { text, changed }。无 marker 原样返回;残缺/损坏 marker 抛错。
+ * B-2:外部改写(插件页开关导致条目被删/值被改)时按「已被外部接管」仅清理 marker,
+ * 保留外部写入内容,不 throw。返回 { text, changed }。无 marker 原样返回;
+ * 残缺/损坏 marker 抛错。
  */
 export function stripLockdownBlock(text) {
   const lines = text.split('\n')
-  const markers = analyzeMarkers(lines)
+  const markers = analyzeMarkers(lines, text)
   if (markers === null) return { text, changed: false }
-  const { beginIdx, endIdx, restore } = markers
+  const { beginIdx, endIdx, restore, originalLine } = markers
   const inner = lines.slice(beginIdx + 1, endIdx)
-  let kept
+  let kept = inner
   if (restore === 'standalone') {
-    const isRow = line => /^- id:\s*ui-sidebar-terminal\s*$/.test(line)
-    const isDisabledTrue = line => /^ {2}disabled:\s*true\s*$/.test(line)
+    // 注入形态:BEGIN / `- id` / `  disabled: true` / END(根缩进可能非 0)。
     const pairs = []
     for (let i = 0; i + 1 < inner.length; i++) {
-      if (isRow(inner[i]) && isDisabledTrue(inner[i + 1])) pairs.push(i)
+      const first = bodyOf(inner[i])
+      const second = bodyOf(inner[i + 1])
+      if (/^ *- id:\s*(?:"ui-sidebar-terminal"|'ui-sidebar-terminal'|ui-sidebar-terminal)\s*$/.test(first)
+        && /^ *disabled:\s*true\s*(?:#.*)?$/i.test(second)) {
+        pairs.push(i)
+      }
     }
-    if (pairs.length !== 1) {
-      throw new Error(
-        `lockdown marker 块内未找到唯一的注入行(- id: ${LOCKDOWN_TERMINAL_ROW_ID} / disabled: true),拒绝 strip`,
-      )
+    if (pairs.length === 1) {
+      const pairStart = pairs[0]
+      kept = inner.filter((_, i) => i !== pairStart && i !== pairStart + 1)
+    } else {
+      // 条目被删 / 改成 disabled:false / 格式已被外部接管 → 只清理 marker。
+      kept = inner
     }
-    const pairStart = pairs[0]
-    kept = inner.filter((_, i) => i !== pairStart && i !== pairStart + 1)
-  } else if (restore === 'disabled:false') {
-    const indexes = inner.flatMap((line, i) => (/^ {2}disabled:\s*true\s*$/.test(line) ? [i] : []))
-    if (indexes.length !== 1) {
-      throw new Error('lockdown marker 块内未找到唯一的注入 disabled: true 行(restore=disabled:false),拒绝 strip')
+  } else if (restore === 'line') {
+    const target = originalLine ?? '  disabled: false'
+    const nonblank = inner.flatMap((line, i) => (bodyOf(line).trim() !== '' ? [i] : []))
+    if (nonblank.length === 1) {
+      const idx = nonblank[0]
+      const body = bodyOf(inner[idx])
+      if (/^ *disabled:\s*true\s*(?:#.*)?$/i.test(body)) {
+        const suffix = inner[idx].endsWith('\r') ? '\r' : (crlfSuffix(text))
+        kept = inner.map((line, i) => (i === idx ? `${target}${suffix}` : line))
+      } else {
+        // 外部把 disabled 改成 false 或其它值 → 已被外部接管,保留其值只清理 marker。
+        kept = inner
+      }
+    } else {
+      kept = inner
     }
-    const target = indexes[0]
-    kept = inner.map((line, i) => {
-      if (i !== target) return line
-      const indent = /^( *)/.exec(line)?.[1] ?? '  '
-      return `${indent}disabled: false`
-    })
   } else {
     // restore === 'absent'
-    const indexes = inner.flatMap((line, i) => (/^ {2}disabled:\s*true\s*$/.test(line) ? [i] : []))
-    if (indexes.length !== 1) {
-      throw new Error('lockdown marker 块内未找到唯一的注入 disabled: true 行(restore=absent),拒绝 strip')
+    const nonblank = inner.flatMap((line, i) => (bodyOf(line).trim() !== '' ? [i] : []))
+    if (nonblank.length === 1) {
+      const body = bodyOf(inner[nonblank[0]])
+      if (/^ *disabled:\s*true\s*(?:#.*)?$/i.test(body)) {
+        kept = inner.filter((_, i) => i !== nonblank[0])
+      }
+    } else if (nonblank.length > 0) {
+      // 外部追加了其它内容 → 保留,不猜哪一行是本工具插入的。
+      kept = inner
     }
-    const target = indexes[0]
-    kept = inner.filter((_, i) => i !== target)
   }
   const next = [
     ...lines.slice(0, beginIdx),
     ...kept,
     ...lines.slice(endIdx + 1),
   ].join('\n')
-  if (next.includes(LOCKDOWN_TERMINAL_BEGIN) || next.includes(LOCKDOWN_TERMINAL_END)) {
+  // m-6:残留检查按结构化 marker 识别(块标量内的同文文本不算残留)。
+  const nextLines = next.split('\n')
+  if (analyzeMarkers(nextLines, next) !== null) {
     throw new Error('strip 后仍残留 lockdown marker,拒绝写入')
   }
   parsePatchYaml(next)
@@ -254,26 +428,64 @@ export function stripLockdownBlock(text) {
 }
 
 /**
+ * 在文末追加 block 序列块;若文档存在显式结束行 `...`,插在其之前(否则 yaml 会把
+ * `...` 之后的内容解析成第二个文档并报错)。尊重根缩进/CRLF。
+ */
+function appendBlockLines(text, blockBodies, rootIndent) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
+  const indented = blockBodies.map(body => (rootIndent === 0 || body === '' ? body : `${' '.repeat(rootIndent)}${body}`))
+  const blockText = indented.join(eol) + eol
+  const lines = text.split('\n')
+  let endMarkerIdx = -1
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const body = bodyOf(lines[i])
+    if (body.trim() === '') continue
+    if (/^\.\.\.\s*(?:#.*)?$/.test(body)) { endMarkerIdx = i; break }
+    if (body.trimStart().startsWith('#')) continue
+    break
+  }
+  if (endMarkerIdx >= 0) {
+    const before = lines.slice(0, endMarkerIdx)
+    const after = lines.slice(endMarkerIdx)
+    const beforeText = before.length > 0 ? `${before.join('\n')}\n` : ''
+    return `${beforeText}${blockText}${after.join('\n')}`
+  }
+  if (text === '') return blockText
+  const separator = text.endsWith('\n') ? '' : eol
+  return `${text}${separator}${blockText}`
+}
+
+/**
  * 启用:保证最终渲染中 ui-sidebar-terminal 为 disabled: true。
- * - 已有完整 marker 块:校验其确实生效后幂等返回;
- * - 无 marker:解析顶层形态,定位顶层 `- id: ui-sidebar-terminal` 条目块(重复→FATAL),
- *   按显式 disabled 行(仅直接子行 indent 2)覆盖/插入并写 marker;无条目块则末尾追加。
+ * - 已有完整 marker 块且生效:幂等返回;
+ * - marker 残留但已被外部改写(如插件页把 disabled 改为 false):先清理 marker 再重装;
+ * - 无 marker:解析顶层形态(AST),定位顶层 `- id: ui-sidebar-terminal` 条目块
+ *   (重复→FATAL),按显式 disabled 直接子行覆盖/插入并写 marker(原行 base64url);
+ *   无条目块则末尾追加(插在 `...` 之前)。
  * 返回 { text, changed }。
  */
 export function enableLockdownBlock(text) {
-  const lines = text.split('\n')
-  const markers = analyzeMarkers(lines)
-  const value = assertBlockSequence(text, '启用临时限制')
-  if (markers !== null) {
-    if (effectiveTerminalDisabled(value) !== true) {
-      throw new Error(
-        'lockdown marker 块存在但 ui-sidebar-terminal 未处于 disabled: true(可能被手工改写),拒绝继续',
-      )
+  const initialMarkers = analyzeMarkers(text.split('\n'), text)
+  const initial = assertBlockSequence(text, '启用临时限制')
+  if (initialMarkers !== null) {
+    if (effectiveTerminalDisabled(initial.value) === true) {
+      return { text, changed: false }
     }
-    return { text, changed: false }
+    // 外部改写留下 stale marker(如插件页 setIn disabled:false 但注释仍在):
+    // 清理 marker(外部值保留)后按正常流程重新注入。
+    const stripped = stripLockdownBlock(text)
+    if (!stripped.changed) {
+      throw new Error('lockdown marker 存在但无法清理,拒绝启用')
+    }
+    const retried = enableLockdownBlock(stripped.text)
+    return { text: retried.text, changed: true }
   }
 
-  const rowBlocks = splitBlocks(lines).filter(block => blockIdOf(block.lines) === LOCKDOWN_TERMINAL_ROW_ID)
+  const lines = text.split('\n')
+  const rootIndent = initial.rootIndent
+  const suffix = crlfSuffix(text)
+  const rowBlocks = splitBlocks(lines, rootIndent)
+    .filter(block => blockIdOf(block.lines, rootIndent) === LOCKDOWN_TERMINAL_ROW_ID)
   if (rowBlocks.length > 1) {
     throw new Error(
       `cordis.patch.yml 存在多个 ${LOCKDOWN_TERMINAL_ROW_ID} 条目块(${rowBlocks.length} 个),请先消除重复后再启用临时限制`,
@@ -281,19 +493,26 @@ export function enableLockdownBlock(text) {
   }
   let next
   if (rowBlocks.length === 0) {
-    const block = LOCKDOWN_TERMINAL_BLOCK_LINES.join('\n') + '\n'
-    const separator = text === '' || text.endsWith('\n') ? '' : '\n'
-    next = `${text}${separator}${block}`
+    const blockBodies = [
+      LOCKDOWN_TERMINAL_BEGIN,
+      `- id: ${LOCKDOWN_TERMINAL_ROW_ID}`,
+      '  disabled: true',
+      LOCKDOWN_TERMINAL_END,
+    ]
+    next = appendBlockLines(text, blockBodies, rootIndent)
   } else {
     const block = rowBlocks[0]
+    const childIndent = directChildIndent(lines, block, rootIndent)
+    const childPrefix = ' '.repeat(childIndent)
+    const directDisabledRe = new RegExp(`^ {${childIndent}}disabled:(.*)$`)
     const directDisabled = []
     for (let i = block.start + 1; i < block.end; i++) {
-      const line = lines[i]
-      // 只认该条目块的直接子行(indent 2);嵌套块(如 config 下)里的 disabled 不参与判定。
-      if (!/^ {2}disabled:/.test(line)) continue
-      const m = /^ {2}disabled:\s*(true|false)\s*(?:#.*)?$/i.exec(line)
+      const body = bodyOf(lines[i])
+      const dm = directDisabledRe.exec(body)
+      if (dm === null) continue
+      const m = /^\s*(true|false)\s*(?:#.*)?$/i.exec(dm[1])
       if (m === null) {
-        throw new Error(`cordis.patch.yml 中 ${LOCKDOWN_TERMINAL_ROW_ID} 的 disabled 值无法识别: ${line.trim()}`)
+        throw new Error(`cordis.patch.yml 中 ${LOCKDOWN_TERMINAL_ROW_ID} 的 disabled 值无法识别: ${body.trim()}`)
       }
       directDisabled.push({ index: i, value: m[1].toLowerCase() })
     }
@@ -302,21 +521,21 @@ export function enableLockdownBlock(text) {
     }
     if (directDisabled.length === 1 && directDisabled[0].value === 'true') {
       // 已有显式 disabled: true → 幂等不追加
-      if (effectiveTerminalDisabled(value) !== true) {
+      if (effectiveTerminalDisabled(initial.value) !== true) {
         throw new Error('无法确认 ui-sidebar-terminal 已停用(存在后续覆盖条目),拒绝启用')
       }
       return { text, changed: false }
     }
-    const indent = '  '
-    const beginIndented = `${indent}${LOCKDOWN_TERMINAL_BEGIN}`
-    const endIndented = `${indent}${LOCKDOWN_TERMINAL_END}`
+    const mk = body => `${body}${suffix}`
     if (directDisabled.length === 1) {
-      // 显式 disabled: false → 覆盖为 true 并记录原值,strip 时恢复
+      // 显式 disabled: false(可含行尾注释/大小写)→ 覆盖为 true 并在 marker 保存原行
       const target = directDisabled[0].index
+      const originalBody = bodyOf(lines[target])
+      const token = Buffer.from(originalBody, 'utf8').toString('base64url')
       const replacement = [
-        `${beginIndented} restore=disabled:false`,
-        `${indent}disabled: true`,
-        endIndented,
+        mk(`${childPrefix}${LOCKDOWN_TERMINAL_BEGIN} restore=line:${token}`),
+        mk(`${childPrefix}disabled: true`),
+        mk(`${childPrefix}${LOCKDOWN_TERMINAL_END}`),
       ]
       next = [
         ...lines.slice(0, target),
@@ -326,9 +545,9 @@ export function enableLockdownBlock(text) {
     } else {
       // 无显式 disabled 行 → 在 `- id:` 行后插入并记录 restore=absent
       const replacement = [
-        `${beginIndented} restore=absent`,
-        `${indent}disabled: true`,
-        endIndented,
+        mk(`${childPrefix}${LOCKDOWN_TERMINAL_BEGIN} restore=absent`),
+        mk(`${childPrefix}disabled: true`),
+        mk(`${childPrefix}${LOCKDOWN_TERMINAL_END}`),
       ]
       next = [
         ...lines.slice(0, block.start + 1),
@@ -337,7 +556,7 @@ export function enableLockdownBlock(text) {
       ].join('\n')
     }
   }
-  const nextValue = assertBlockSequence(next, '启用临时限制')
+  const nextValue = assertBlockSequence(next, '启用临时限制').value
   if (effectiveTerminalDisabled(nextValue) !== true) {
     throw new Error('启用后 YAML 校验未确认 ui-sidebar-terminal 为 disabled: true,拒绝写入')
   }

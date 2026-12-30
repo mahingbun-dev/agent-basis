@@ -53,6 +53,18 @@ function physical(input: string, state: { links: number } = { links: 0 }): strin
   return resolved
 }
 
+/**
+ * 物理解析结果(逐段解析符号链接、`..` 按已解析真实父目录,同 withinRoot 语义)。
+ * 解析失败(符号链接成环等)返回 undefined;供宿主读面守卫额外检查物理目标文件名。
+ */
+export function resolvePhysical(input: string): string | undefined {
+  try {
+    return physical(input)
+  } catch {
+    return undefined
+  }
+}
+
 export function withinRoot(path: string, root: string): boolean {
   try {
     const resolved = physical(path)

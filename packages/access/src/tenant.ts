@@ -444,7 +444,10 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     }
     const root = userRoot(ctx)
     const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined
-    const cwd = typeof request?.cwd === 'string' ? resolve(request.cwd) : undefined
+    // B-1(2026-12-30):守卫必须校验**将要转发的同一个原始字符串**,不能先 resolve。
+    // Node resolve 会词法折叠 `..`(`<根>/link/../etc` 折成 `<根>/etc` 放行),而上游按
+    // 原串做真实路径遍历,物理上落到根外。withinRoot 自身按物理语义解析相对路径。
+    const cwd = typeof request?.cwd === 'string' ? request.cwd : undefined
     if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
       return deniedFrame(rpcId, '该工作区不属于你：请在左侧点击你自己的工作区（家目录）新建会话')
     }

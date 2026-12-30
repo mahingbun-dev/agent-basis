@@ -152,6 +152,10 @@ export class RelayServer {
     this.handleHttp(req, res)
   })
   private readonly log: (line: string) => void
+  /** 令牌簿最近一次读取是否损坏/失败（m-4：失败时 fail-closed，连无主 token 的开发放行也收紧）。 */
+  private tokensFileBroken = false
+  /** 损坏告警只打一次，避免每个请求刷屏；读取恢复正常后重置。 */
+  private tokensFileWarned = false
 
   constructor(private readonly opts: RelayServerOptions) {
     this.log = opts.log ?? ((line) => {
@@ -206,7 +210,7 @@ export class RelayServer {
     const hasPrimary = primary !== undefined && primary !== ''
     if (hasPrimary && presented === primary) return true
     const list = this.readUserTokens()
-    if (list.size === 0) return !hasPrimary && presented === null
+    if (list.size === 0) return !hasPrimary && presented === null && !this.tokensFileBroken
     if (presented === null) return false
     for (const entry of list.values()) {
       if (entry.token === presented) return true
@@ -225,39 +229,72 @@ export class RelayServer {
   private readUserTokens(): Map<string, { token: string; createdAt?: string }> {
     const path = this.opts.tokensFile
     if (path === undefined || path === '') return new Map()
+    let text: string
     try {
-      const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
-      const out = new Map<string, { token: string; createdAt?: string }>()
-      const addToken = (token: unknown, createdAt: unknown): void => {
-        if (typeof token !== 'string' || token === '') return
-        const entry: { token: string; createdAt?: string } = { token }
-        if (typeof createdAt === 'string') entry.createdAt = createdAt
-        out.set(token, entry)
+      text = readFileSync(path, 'utf8')
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code === 'ENOENT') {
+        // 文件尚未生成（无人添加设备）属正常状态，不算损坏。
+        this.tokensFileBroken = false
+        this.tokensFileWarned = false
+        return new Map()
       }
-      // v2 users 段（存在即收，不 early-return——半迁移文件里可能残留 v1 形状条目）
-      const users = raw['users']
-      if (raw['version'] === 2 && users !== null && users !== undefined && typeof users === 'object') {
-        for (const userEntry of Object.values(users as Record<string, unknown>)) {
-          if (userEntry === null || typeof userEntry !== 'object') continue
-          const devices = (userEntry as { devices?: unknown }).devices
-          if (!Array.isArray(devices)) continue
-          for (const device of devices) {
-            if (device === null || typeof device !== 'object') continue
-            const d = device as { token?: unknown; createdAt?: unknown }
-            addToken(d.token, d.createdAt)
-          }
-        }
-      }
-      // v1 顶层 `{ "<userId>": { token, createdAt } }`（v2 文件里 version/users 键自动跳过）
-      for (const [key, entry] of Object.entries(raw)) {
-        if (key === 'version' || key === 'users' || entry === null || typeof entry !== 'object') continue
-        const e = entry as { token?: unknown; createdAt?: unknown }
-        addToken(e.token, e.createdAt)
-      }
-      return out
-    } catch {
+      this.markTokensFileBroken('读取失败', error)
       return new Map()
     }
+    let raw: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(text) as unknown
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        this.markTokensFileBroken('顶层结构非法', undefined)
+        return new Map()
+      }
+      raw = parsed as Record<string, unknown>
+    } catch (error) {
+      this.markTokensFileBroken('JSON 解析失败', error)
+      return new Map()
+    }
+    this.tokensFileBroken = false
+    this.tokensFileWarned = false
+    const out = new Map<string, { token: string; createdAt?: string }>()
+    const addToken = (token: unknown, createdAt: unknown): void => {
+      if (typeof token !== 'string' || token === '') return
+      const entry: { token: string; createdAt?: string } = { token }
+      if (typeof createdAt === 'string') entry.createdAt = createdAt
+      out.set(token, entry)
+    }
+    // v2 users 段（存在即收，不 early-return——半迁移文件里可能残留 v1 形状条目）
+    const users = raw['users']
+    if (raw['version'] === 2 && users !== null && users !== undefined && typeof users === 'object') {
+      for (const userEntry of Object.values(users as Record<string, unknown>)) {
+        if (userEntry === null || typeof userEntry !== 'object') continue
+        const devices = (userEntry as { devices?: unknown }).devices
+        if (!Array.isArray(devices)) continue
+        for (const device of devices) {
+          if (device === null || typeof device !== 'object') continue
+          const d = device as { token?: unknown; createdAt?: unknown }
+          addToken(d.token, d.createdAt)
+        }
+      }
+    }
+    // v1 顶层 `{ "<userId>": { token, createdAt } }`（v2 文件里 version/users 键自动跳过）
+    for (const [key, entry] of Object.entries(raw)) {
+      if (key === 'version' || key === 'users' || entry === null || typeof entry !== 'object') continue
+      const e = entry as { token?: unknown; createdAt?: unknown }
+      addToken(e.token, e.createdAt)
+    }
+    return out
+  }
+
+  /** m-4：令牌簿不可解析/不可读时 fail-closed 并告警（只打一次，不落文件内容/令牌）。 */
+  private markTokensFileBroken(reason: string, error: unknown): void {
+    this.tokensFileBroken = true
+    if (this.tokensFileWarned) return
+    this.tokensFileWarned = true
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code
+    const detail = code !== undefined ? `${reason}(${code})` : reason
+    this.log(`用户令牌簿不可用：${detail}，已按 fail-closed 处理（拒绝全部用户令牌）；路径 ${this.opts.tokensFile ?? ''}`)
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {

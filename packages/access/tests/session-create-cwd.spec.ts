@@ -2,7 +2,7 @@
  * T1(G5 修复):session/create defaultCwd 钳制——不带 workspaceId 且不带 cwd 时,
  * 守卫强制注入 cwd=用户根(上游缺省落宿主 defaultCwd,多用户下即落共享宿主目录)。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -92,5 +92,37 @@ describe('T1(G5):session/create defaultCwd 钳制', () => {
     const r = await create({ agentPreset: 'eterna-adviser' })
     expect(JSON.stringify(r)).not.toContain('tenant/denied')
     expect(lastCreatePayload?.agentPreset).toBe('eterna-adviser')
+  })
+
+  // B-1(2026-12-30):校验与转发必须是同一个原始字符串;symlink+`..` 不得因词法折叠被放行。
+  it('账号根内 symlink 指向 / + /.. → 拒绝(不再先 resolve 折回根内)', async () => {
+    mkdirSync(root, { recursive: true })
+    const aliceRoot = join(root, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    symlinkSync('/', join(aliceRoot, 'escape'))
+    const raw = `${join(aliceRoot, 'escape')}/../etc`
+    const r = await create({ cwd: raw })
+    expect(JSON.stringify(r)).toContain('tenant/denied')
+    expect(lastCreatePayload).toBeUndefined()
+  })
+
+  it('账号根内相对 symlink 指向根外 + /.. → 拒绝', async () => {
+    const aliceRoot = join(root, 'alice')
+    const outside = join(dir, 'outside')
+    mkdirSync(aliceRoot, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    symlinkSync('../outside', join(aliceRoot, 'rel-escape'))
+    const r = await create({ cwd: `${join(aliceRoot, 'rel-escape')}/../outside` })
+    expect(JSON.stringify(r)).toContain('tenant/denied')
+    expect(lastCreatePayload).toBeUndefined()
+  })
+
+  it('根内合法路径原样转发(不替换为 resolve 后的带 .. 折叠值)', async () => {
+    const aliceRoot = join(root, 'alice')
+    mkdirSync(join(aliceRoot, 'sub'), { recursive: true })
+    const raw = `${join(aliceRoot, 'sub')}/../sub`
+    const r = await create({ cwd: raw })
+    expect(JSON.stringify(r)).not.toContain('tenant/denied')
+    expect(lastCreatePayload?.cwd).toBe(raw)
   })
 })

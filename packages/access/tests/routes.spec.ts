@@ -279,12 +279,47 @@ describe('access 路由核心', () => {
 
   it('删除用户护栏:删自己 400、末位 admin 400、普通用户可删、未知 404+审计', () => {
     const carol = store.createUserWithSuffix({ account: 'carol', password: 'password8' }).user
-    expect(handleAccessRequest(deps, req({ method: 'DELETE', pathname: `/access/api/users/${adminId}`, cookie: adminCookie })).status).toBe(400)
+    const selfDelete = handleAccessRequest(deps, req({ method: 'DELETE', pathname: `/access/api/users/${adminId}`, cookie: adminCookie }))
+    expect(selfDelete.status).toBe(400)
+    expect(bodyOf(selfDelete).error).toBe('不能删除自己的账号')
     expect(handleAccessRequest(deps, req({ method: 'DELETE', pathname: '/access/api/users/99999', cookie: adminCookie })).status).toBe(404)
     const del = handleAccessRequest(deps, req({ method: 'DELETE', pathname: `/access/api/users/${carol.id}`, cookie: adminCookie }))
     expect(del.status).toBe(200)
     expect(auditEvents.some(e => e.kind === 'access.user.delete' && e.account === 'carol')).toBe(true)
     expect(handleAccessRequest(deps, req({ method: 'DELETE', pathname: `/access/api/users/${carol.id}`, cookie: adminCookie })).status).toBe(404)
+  })
+
+  it('C1/m-4:删除成功精确调用 onUserDeleted({id,account});清理失败响应显式 cleanupFailed 且只落失败审计', () => {
+    const carol = store.createUserWithSuffix({ account: 'carol2', password: 'password8' }).user
+    const calls: Array<{ id: number; account: string }> = []
+    const withCb: AccessDeps = {
+      ...deps,
+      onUserDeleted: (user: { id: number; account: string }) => { calls.push(user) },
+    }
+    const ok = handleAccessRequest(withCb, req({ method: 'DELETE', pathname: `/access/api/users/${carol.id}`, cookie: adminCookie }))
+    expect(ok.status).toBe(200)
+    expect(bodyOf(ok)).toEqual({ ok: true })
+    expect(calls).toEqual([{ id: carol.id, account: 'carol2' }])
+
+    const dave = store.createUserWithSuffix({ account: 'dave', password: 'password8' }).user
+    auditEvents.length = 0
+    const failing: AccessDeps = {
+      ...deps,
+      onUserDeleted: () => { throw new Error('令牌簿损坏') },
+    }
+    const reply = handleAccessRequest(failing, req({ method: 'DELETE', pathname: `/access/api/users/${dave.id}`, cookie: adminCookie }))
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toMatchObject({ ok: true, cleanupFailed: true })
+    expect(String(bodyOf(reply).warning)).toContain('清理失败')
+    // 响应不再只是干净 {ok:true};审计只有一条 ok:false(cleanup-failed),不写成功审计
+    const deleteEvents = auditEvents.filter(e => e.kind === 'access.user.delete')
+    expect(deleteEvents).toHaveLength(1)
+    expect(deleteEvents[0]).toMatchObject({
+      ok: false,
+      account: 'dave',
+      detail: { reason: 'cleanup-failed', cleanup: '令牌簿损坏' },
+    })
+    expect(store.getUserById(dave.id)).toBeUndefined()
   })
 
   // ── WS-C(37 号 M-3):角色变更端点 + 建号 approver 档 + 审计 ─────────────────

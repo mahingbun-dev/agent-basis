@@ -21,16 +21,34 @@ describe('password 密码服务', () => {
     expect(verifyPassword('x', 's1$short$hash')).toBe(false)
   })
 
-  it('账号规则:兼容预置管理员 Mr.Ma 形态', () => {
+  it('账号规则:兼容预置管理员 Mr.Ma 形态;首字符须为字母/数字(禁止前导点号与 `..`)', () => {
     expect(ACCOUNT_PATTERN.test('Mr.Ma')).toBe(true)
     expect(ACCOUNT_PATTERN.test('zhangsan01')).toBe(true)
     expect(ACCOUNT_PATTERN.test('a')).toBe(false)
+    // n-2:收紧后的规则拒绝前导点/下划线/连字符(含 `..` 与 `..hidden`)
+    for (const bad of ['..', '.hidden', '-dash', '_under', 'a'.repeat(33), '']) {
+      expect(ACCOUNT_PATTERN.test(bad), bad).toBe(false)
+      expect(() => { validateAccount(bad) }).toThrow(PasswordPolicyError)
+    }
+    for (const ok of ['a1', 'ab', 'A_b-c.d']) {
+      expect(ACCOUNT_PATTERN.test(ok), ok).toBe(true)
+      expect(() => { validateAccount(ok) }).not.toThrow()
+    }
     expect(() => { validateAccount('有中文') }).toThrow(PasswordPolicyError)
-    expect(() => { validateAccount(''.padEnd(33, 'a')) }).toThrow(PasswordPolicyError)
   })
 
-  it('密码策略:8 位下限', () => {
-    expect(() => { validatePassword('short') }).toThrow(PasswordPolicyError)
-    expect(() => { validatePassword('longenough8') }).not.toThrow()
+  it('m-9 密码策略边界:7 拒绝 / 8 通过 / 128 通过 / 129 拒绝', () => {
+    for (const len of [0, 7]) {
+      expect(() => { validatePassword('x'.repeat(len)) }, String(len)).toThrow(PasswordPolicyError)
+    }
+    for (const len of [8, 128]) {
+      expect(() => { validatePassword('x'.repeat(len)) }, String(len)).not.toThrow()
+      // hashPassword 走同一校验策略
+      const hash = hashPassword('x'.repeat(len))
+      expect(verifyPassword('x'.repeat(len), hash)).toBe(true)
+    }
+    expect(() => { validatePassword('x'.repeat(129)) }).toThrow(PasswordPolicyError)
+    expect(() => { hashPassword('x'.repeat(129)) }).toThrow(PasswordPolicyError)
+    expect(() => { hashPassword('x'.repeat(7)) }).toThrow(PasswordPolicyError)
   })
 })
