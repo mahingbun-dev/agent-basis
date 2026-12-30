@@ -134,11 +134,15 @@ esac
 #        穿越权 0711（不放宽内容读）；管理面 access 目录建为 0700；
 #     ② landlock-run 校验/兜底安装（必须在自检之前；源路径匹配 linux 平台包；
 #        安装前 --probe 校验；统一尊重 ETERNA_LANDLOCK_LAUNCHER）；
-#     ②.5 migrate-isolation.mjs 幂等迁移（先于自检；单账号错误只隔离该账号并记入
-#        隔离名单，退出码仍 0；仅全局致命错误有限重试后强制降级）；
+#     ②.5 migrate-isolation.mjs --prepare 自检前最小修复（m-6 分界：只做账号根/.tmp
+#        校验/重建、OS 身份补分配、账号根/.tmp 属主与 0700 修复、写回 os_uid；不做全树
+#        chown/P0-1 归一/不写完成标记；单账号错误只隔离该账号，退出码仍 0；全局致命错误
+#        有限重试后强制降级，理由 migration-prepare failed）；
 #     ③ 启动自检（跳过已隔离/不健康账号；stderr 落 $DSH_HOME/access/isolation-selfcheck.log，
 #        JSON warnings 逐条打印；自检失败强制降级）；
-#     ④ 自检通过后才收紧 /repo /app 0700、管理面目录全部 mkdir -p + chmod 0700。
+#     ③.5 自检通过后才执行 migrate-isolation.mjs 全量迁移（全树 chown + P0-1 权限归一
+#        + 写完成标记 + 清历史隔离记录；全局致命错误有限重试后强制降级，理由 migration failed）；
+#     ④ 自检与全量迁移通过后才收紧 /repo /app 0700、管理面目录全部 mkdir -p + chmod 0700。
 LAUNCHER_DEFAULT=/usr/local/libexec/eterna/landlock-run
 find_landlock_launcher_src() {
   _dsh_pkg="${DSH_PKG:-}"
@@ -197,6 +201,79 @@ emit_degraded_banner() {
   log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制属于 Phase T 待做项，降级下未生效"
   log "[entrypoint] ============================================================"
 }
+# m-6 两阶段迁移共用实现：phase=prepare（自检前最小修复）或 full（自检通过后全量迁移）。
+# 单账号错误只隔离该账号（退出码仍 0），仅全局致命错误重试 1 次后置 DEGRADED=1。
+run_isolation_migration() {
+  _migrate_phase="$1"
+  mkdir -p "$DSH_HOME/access" 2>/dev/null || true
+  chmod 700 "$DSH_HOME/access" 2>/dev/null || true
+  MIGRATE_LOG="$DSH_HOME/access/isolation-migrate.log"
+  MIGRATE_RC=1
+  MIGRATE_JSON=""
+  MIGRATE_SUMMARY=""
+  MIGRATE_ATTEMPT=1
+  while [ "$MIGRATE_ATTEMPT" -le 2 ]; do
+    set +e
+    if [ "$_migrate_phase" = "prepare" ]; then
+      MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs --prepare 2>>"$MIGRATE_LOG")"
+    else
+      MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs 2>>"$MIGRATE_LOG")"
+    fi
+    MIGRATE_RC=$?
+    set -e
+    MIGRATE_SUMMARY="$(printf '%s' "$MIGRATE_JSON" | node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " warnings=" + (j.warnings || []).length + " quarantined=" + (j.quarantined || []).length + " fatal=" + ((j.fatalErrors || []).length) + " permNormalize=" + (j.permNormalize ? "1" : "0"));
+        } catch { process.stdout.write(""); }
+      });
+    ' 2>/dev/null || true)"
+    if [ "$MIGRATE_RC" = "0" ]; then break; fi
+    if [ "$MIGRATE_ATTEMPT" -lt 2 ]; then
+      log "[entrypoint] WARNING migrate-isolation(${_migrate_phase}) 第 $MIGRATE_ATTEMPT 次失败（exit=${MIGRATE_RC}），1s 后重试"
+      sleep 1
+    fi
+    MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
+  done
+  if [ "$MIGRATE_RC" = "0" ]; then
+    log "[entrypoint] migrate-isolation(${_migrate_phase}): OK${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
+    QUARANTINE_WARNINGS="$(printf '%s' "$MIGRATE_JSON" | node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          for (const a of (j.accounts || [])) {
+            if (a && a.quarantined) process.stdout.write(String(a.account || a.userId) + "：" + String((a.errors || []).join("；") || "isolated") + "\n");
+          }
+        } catch {}
+      });
+    ' 2>/dev/null || true)"
+    if [ -n "$QUARANTINE_WARNINGS" ]; then
+      printf '%s\n' "$QUARANTINE_WARNINGS" | while IFS= read -r qline; do
+        if [ -n "$qline" ]; then log "[entrypoint] migrate-isolation QUARANTINE: $qline"; fi
+      done
+    fi
+  else
+    printf '%s' "$MIGRATE_JSON" | node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          for (const e of (j.fatalErrors || j.errors || [])) process.stderr.write("[entrypoint] migrate-isolation error: " + String(e) + "\n");
+        } catch {}
+      });
+    ' 2>>"$MIGRATE_LOG" || true
+    log "[entrypoint] ERROR migrate-isolation(${_migrate_phase}) 全局失败（exit=${MIGRATE_RC}）${MIGRATE_SUMMARY}——详见 ${MIGRATE_LOG}；按 fail-closed 进入降级模式"
+    DEGRADED=1
+    if [ "$_migrate_phase" = "prepare" ]; then
+      DEGRADED_REASON="migration-prepare failed (exit=$MIGRATE_RC)"
+    else
+      DEGRADED_REASON="migration failed (exit=$MIGRATE_RC)"
+    fi
+  fi
+}
 prepare_runtime() {
   TENANT_ROOT="${ETERNA_TENANT_ROOT:-$DSH_HOME/workspaces}"
   DEGRADED=0
@@ -227,71 +304,11 @@ prepare_runtime() {
       chmod 700 "$DSH_HOME/access" 2>/dev/null || true
       # ② m-10/m-11 launcher 校验/安装必须在自检之前（自检硬依赖该路径）
       ensure_landlock_launcher || log "[entrypoint] WARNING landlock launcher 不可用，将由自检给出失败结论"
-      # ②.5 B-5：迁移先于自检（修复账号根属主/权限/.tmp 后再自检，避免租户 chmod 自根
-      # 触发永久降级）；单账号错误只隔离该账号（退出码仍 0），仅全局致命错误才降级。
+      # ②.5 m-6：自检前最小修复（--prepare；只修账号根/.tmp 顶层，不做全树归一）。
       if [ "${ETERNA_SKIP_ISOLATION_MIGRATE:-0}" = "1" ]; then
         log "[entrypoint] migrate-isolation: 跳过（ETERNA_SKIP_ISOLATION_MIGRATE=1）"
       else
-        mkdir -p "$DSH_HOME/access" 2>/dev/null || true
-        chmod 700 "$DSH_HOME/access" 2>/dev/null || true
-        MIGRATE_LOG="$DSH_HOME/access/isolation-migrate.log"
-        MIGRATE_RC=1
-        MIGRATE_JSON=""
-        MIGRATE_SUMMARY=""
-        MIGRATE_ATTEMPT=1
-        while [ "$MIGRATE_ATTEMPT" -le 2 ]; do
-          set +e
-          MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs 2>>"$MIGRATE_LOG")"
-          MIGRATE_RC=$?
-          set -e
-          MIGRATE_SUMMARY="$(printf '%s' "$MIGRATE_JSON" | node -e '
-            let s = "";
-            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-              try {
-                const j = JSON.parse(s);
-                process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " quarantined=" + (j.quarantined || []).length + " fatal=" + ((j.fatalErrors || []).length) + " permNormalize=" + (j.permNormalize ? "1" : "0"));
-              } catch { process.stdout.write(""); }
-            });
-          ' 2>/dev/null || true)"
-          if [ "$MIGRATE_RC" = "0" ]; then break; fi
-          if [ "$MIGRATE_ATTEMPT" -lt 2 ]; then
-            log "[entrypoint] WARNING migrate-isolation 第 $MIGRATE_ATTEMPT 次失败（exit=${MIGRATE_RC}），1s 后重试"
-            sleep 1
-          fi
-          MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
-        done
-        if [ "$MIGRATE_RC" = "0" ]; then
-          log "[entrypoint] migrate-isolation: OK${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
-          QUARANTINE_WARNINGS="$(printf '%s' "$MIGRATE_JSON" | node -e '
-            let s = "";
-            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-              try {
-                const j = JSON.parse(s);
-                for (const a of (j.accounts || [])) {
-                  if (a && a.quarantined) process.stdout.write(String(a.account || a.userId) + "：" + String((a.errors || []).join("；") || "isolated") + "\n");
-                }
-              } catch {}
-            });
-          ' 2>/dev/null || true)"
-          if [ -n "$QUARANTINE_WARNINGS" ]; then
-            printf '%s\n' "$QUARANTINE_WARNINGS" | while IFS= read -r qline; do
-              if [ -n "$qline" ]; then log "[entrypoint] migrate-isolation QUARANTINE: $qline"; fi
-            done
-          fi
-        else
-          printf '%s' "$MIGRATE_JSON" | node -e '
-            let s = "";
-            process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-              try {
-                const j = JSON.parse(s);
-                for (const e of (j.fatalErrors || j.errors || [])) process.stderr.write("[entrypoint] migrate-isolation error: " + String(e) + "\n");
-              } catch {}
-            });
-          ' 2>>"$MIGRATE_LOG" || true
-          log "[entrypoint] ERROR migrate-isolation 全局失败（exit=${MIGRATE_RC}）${MIGRATE_SUMMARY}——详见 ${MIGRATE_LOG}；按 fail-closed 进入降级模式"
-          DEGRADED=1
-          DEGRADED_REASON="migration failed (exit=$MIGRATE_RC)"
-        fi
+        run_isolation_migration prepare
       fi
     fi
     if [ "$DEGRADED" = "0" ]; then
@@ -333,6 +350,12 @@ prepare_runtime() {
         DEGRADED=1
         DEGRADED_REASON="selfcheck failed (exit=$SELFCHECK_RC)"
         log "[entrypoint] ERROR 隔离基线自检未通过（exit=${SELFCHECK_RC}）${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）——进入降级模式"
+      fi
+    fi
+    if [ "$DEGRADED" = "0" ]; then
+      # ③.5 m-6：自检通过后才做全量迁移（全树 chown / P0-1 归一 / 写完成标记 / 清隔离记录）。
+      if [ "${ETERNA_SKIP_ISOLATION_MIGRATE:-0}" != "1" ]; then
+        run_isolation_migration full
       fi
     fi
   fi

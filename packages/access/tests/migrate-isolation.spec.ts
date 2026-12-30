@@ -4,7 +4,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
   statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -55,6 +55,9 @@ interface AccountStats {
   fastPath?: boolean
   quarantined?: boolean
   remediatedTmp?: boolean
+  prepared?: boolean
+  markerState?: string
+  markerDrift?: boolean
   errors: string[]
 }
 
@@ -66,7 +69,10 @@ interface MigrationStats {
   degraded: boolean
   skipped: boolean
   dryRun: boolean
+  prepare: boolean
   permNormalize: boolean
+  tenantRoot?: string
+  warnings: string[]
   accounts: AccountStats[]
   errors: string[]
   reason?: string
@@ -90,9 +96,9 @@ interface LookupResult {
 interface MigrateModule {
   runMigration: (
     env: Record<string, string | undefined>,
-    options?: { dryRun?: boolean; force?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
+    options?: { dryRun?: boolean; force?: boolean; prepare?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
   ) => Promise<MigrationStats>
-  parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; force: boolean; account: string | undefined }
+  parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; force: boolean; prepare: boolean; account: string | undefined }
 }
 
 async function loadMigrateModule(): Promise<MigrateModule> {
@@ -189,12 +195,14 @@ describe('migrate-isolation 脚本', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('parseArgs：默认/--dry-run/--force/--account 两种写法/--help/非法参数', () => {
-    expect(mod.parseArgs([])).toEqual({ help: false, dryRun: false, force: false, account: undefined })
-    expect(mod.parseArgs(['--dry-run', '--account', 'alice'])).toEqual({ help: false, dryRun: true, force: false, account: 'alice' })
-    expect(mod.parseArgs(['--force'])).toEqual({ help: false, dryRun: false, force: true, account: undefined })
-    expect(mod.parseArgs(['--account=bob'])).toEqual({ help: false, dryRun: false, force: false, account: 'bob' })
-    expect(mod.parseArgs(['--help'])).toEqual({ help: true, dryRun: false, force: false, account: undefined })
+  it('parseArgs：默认/--dry-run/--force/--prepare/--account 两种写法/--help/非法参数', () => {
+    expect(mod.parseArgs([])).toEqual({ help: false, dryRun: false, force: false, prepare: false, account: undefined })
+    expect(mod.parseArgs(['--dry-run', '--account', 'alice'])).toEqual({ help: false, dryRun: true, force: false, prepare: false, account: 'alice' })
+    expect(mod.parseArgs(['--force'])).toEqual({ help: false, dryRun: false, force: true, prepare: false, account: undefined })
+    expect(mod.parseArgs(['--prepare'])).toEqual({ help: false, dryRun: false, force: false, prepare: true, account: undefined })
+    expect(mod.parseArgs(['--prepare', '--account=bob'])).toEqual({ help: false, dryRun: false, force: false, prepare: true, account: 'bob' })
+    expect(mod.parseArgs(['--account=bob'])).toEqual({ help: false, dryRun: false, force: false, prepare: false, account: 'bob' })
+    expect(mod.parseArgs(['--help'])).toEqual({ help: true, dryRun: false, force: false, prepare: false, account: undefined })
     expect(() => mod.parseArgs(['--account'])).toThrow(/缺少账号名/u)
     expect(() => mod.parseArgs(['--bogus'])).toThrow(/未知参数/u)
     expect(() => mod.parseArgs(['--account', '../x'])).toThrow(/非法账号名/u)
@@ -622,6 +630,197 @@ describe('migrate-isolation 脚本', () => {
     expect(parsed).toMatchObject({ ok: true, fatal: false, degraded: false })
     expect(parsed.legacyAccounts).toHaveLength(4)
     expect(parsed.quarantined).toEqual(['_ops', '-svc', '.bot', '..'])
+  })
+
+  it('m-6 --prepare：只做账号根/.tmp 顶层最小修复，不做全树归一、不写完成标记；CLI 同样生效', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+    mkdirSync(join(aliceRoot, 'sub'))
+    chmodSync(join(aliceRoot, 'sub'), 0o777)
+
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { prepare: true, lookup: existingIdentity() })
+    expect(stats.ok).toBe(true)
+    expect(stats.prepare).toBe(true)
+    expect(stats.errors).toEqual([])
+    const alice = stats.accounts.find(a => a.account === 'alice') as AccountStats
+    expect(alice).toMatchObject({
+      prepared: true,
+      osUserAction: 'existing',
+      osUidUpdated: true,
+      createdTmp: true,
+      errors: [],
+    })
+    expect(alice.rootMode).toMatchObject({ desired: '0700', changed: true })
+    expect(alice.tmpMode).toMatchObject({ desired: '0700', changed: false })
+    expect(alice.permissions).toMatchObject({ scanned: 0, changed: 0, prepare: true })
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    // 全树归一留给自检通过后的全量迁移：文件/子目录权限与完成标记均未动
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+    expect(lstatSync(join(aliceRoot, 'sub')).mode & 0o777).toBe(0o777)
+    expect(existsSync(join(dshHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+    expect(dbOsRows(dbPath)[0]).toMatchObject({ os_uid: tmpUid, os_user: 'eterna-u1' })
+
+    // 再次 --prepare 幂等
+    const second = await mod.runMigration({ DSH_HOME: dshHome }, { prepare: true, lookup: existingIdentity() })
+    const alice2 = second.accounts[0] as AccountStats
+    expect(alice2.rootMode).toMatchObject({ desired: '0700', changed: false })
+    expect(alice2.tmpMode).toMatchObject({ desired: '0700', changed: false })
+    expect(alice2.osUidUpdated).toBe(false)
+
+    // CLI --prepare：退出 0，JSON prepare=true，全树权限保持
+    const cliHome = join(dir, 'prepare-cli-home')
+    const cliDb = join(cliHome, 'access', 'users.db')
+    createUsersDb(cliDb, [{ id: 1, account: 'alice' }])
+    const cliRoot = join(cliHome, 'workspaces', 'alice')
+    mkdirSync(cliRoot, { recursive: true })
+    chmodSync(cliRoot, 0o755)
+    writeFileSync(join(cliRoot, 'notes.txt'), 'x')
+    chmodSync(join(cliRoot, 'notes.txt'), 0o666)
+    const fakeBin = join(dir, 'fake-getent-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(
+      join(fakeBin, 'getent'),
+      `#!/bin/sh\nif [ "$1" = "passwd" ] && [ "$2" = "eterna-u1" ]; then printf 'eterna-u1:x:${String(tmpUid)}:${String(tmpGid)}::/nonexistent:/bin/sh\\n'; exit 0; fi\nexit 2\n`,
+      { mode: 0o755 },
+    )
+    chmodSync(join(fakeBin, 'getent'), 0o755)
+    const env = { ...process.env, DSH_HOME: cliHome, PATH: `${fakeBin}:${process.env.PATH ?? ''}` }
+    Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
+    const cli = spawnSync(process.execPath, [migrateScriptPath, '--prepare'], { encoding: 'utf8', env })
+    expect(cli.status, cli.stderr + cli.stdout).toBe(0)
+    const parsed = JSON.parse(cli.stdout) as MigrationStats
+    expect(parsed).toMatchObject({ ok: true, prepare: true, warnings: [] })
+    expect(lstatSync(cliRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(cliRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(cliRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+    expect(existsSync(join(cliHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+  })
+
+  it('m-6 完成标记存在但账号根漂移：prepare/full 均按账号隔离且不自动修复；人工修复后 prepare 清隔离并可恢复', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }])
+    const first = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(first.ok).toBe(true)
+    const statePath = join(dshHome, 'access', 'isolation-migrate-state.json')
+    const beforeMarker = JSON.parse(readFileSync(statePath, 'utf8')) as { accounts: Record<string, unknown> }
+    expect(Object.keys(beforeMarker.accounts).sort()).toEqual(['alice', 'bob'])
+    const bobRoot = join(tenantRoot, 'bob')
+    chmodSync(bobRoot, 0o755)
+
+    const prep = await mod.runMigration({ DSH_HOME: dshHome }, { prepare: true, lookup: existingIdentity() })
+    expect(prep.ok).toBe(true)
+    expect(prep.fatal).toBe(false)
+    expect(prep.quarantined).toEqual(['bob'])
+    const bobPrep = prep.accounts.find(a => a.account === 'bob') as AccountStats
+    const alicePrep = prep.accounts.find(a => a.account === 'alice') as AccountStats
+    expect(bobPrep).toMatchObject({ quarantined: true, markerDrift: true })
+    expect(bobPrep.errors.join('\n')).toContain('迁移完成标记已存在但账号根/.tmp 异常')
+    expect(bobPrep.errors.join('\n')).toContain('不自动修复')
+    expect(alicePrep).toMatchObject({ prepared: true, markerState: 'complete-healthy' })
+    expect(alicePrep.quarantined).toBeUndefined()
+    // 不自动修复漂移的权限，且完成标记保留（下次启动仍 fail-closed）
+    expect(lstatSync(bobRoot).mode & 0o777).toBe(0o755)
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).accounts.bob).toBeDefined()
+    const quarantine = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
+      accounts: Record<string, { reason: string }>
+    }
+    expect(quarantine.accounts.bob?.reason).toContain('迁移完成标记已存在但账号根/.tmp 异常')
+    expect(quarantine.accounts.alice).toBeUndefined()
+
+    // 全量路径同样 fail-closed，alice 仍走快路径正常
+    const fullDrift = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(fullDrift.ok).toBe(true)
+    expect(fullDrift.quarantined).toEqual(['bob'])
+    expect(fullDrift.accounts.find(a => a.account === 'bob')).toMatchObject({ quarantined: true, markerDrift: true })
+    expect(fullDrift.accounts.find(a => a.account === 'alice')).toMatchObject({ fastPath: true })
+    expect(lstatSync(bobRoot).mode & 0o777).toBe(0o755)
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).accounts.bob).toBeDefined()
+
+    // 人工修复属主/权限后，--prepare 确认健康并清除隔离（可恢复，不永久锁死）
+    chmodSync(bobRoot, 0o700)
+    const healed = await mod.runMigration({ DSH_HOME: dshHome }, { prepare: true, lookup: existingIdentity() })
+    expect(healed.ok).toBe(true)
+    expect(healed.quarantined).toEqual([])
+    expect(healed.accounts.find(a => a.account === 'bob')).toMatchObject({ prepared: true, markerState: 'complete-healthy' })
+    const quarantineAfter = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-quarantine.json'), 'utf8')) as {
+      accounts: Record<string, unknown>
+    }
+    expect(quarantineAfter.accounts.bob).toBeUndefined()
+    const afterHeal = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(afterHeal.accounts.find(a => a.account === 'bob')).toMatchObject({ fastPath: true })
+  })
+
+  it('m-6 半迁移（有 os_uid/身份但无完成标记且账号根 0755、文件未归一）：prepare 修复顶层后 full 归一补写完成标记，不永久锁死', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = 1').run(tmpUid, 'eterna-u1')
+    raw.close()
+    const aliceRoot = join(tenantRoot, 'alice')
+    makeTree(aliceRoot)
+    chmodSync(aliceRoot, 0o755)
+
+    const prep = await mod.runMigration({ DSH_HOME: dshHome }, { prepare: true, lookup: existingIdentity() })
+    expect(prep.ok).toBe(true)
+    expect(prep.quarantined).toEqual([])
+    expect(prep.accounts[0]).toMatchObject({ prepared: true })
+    expect(prep.accounts[0]?.quarantined).toBeUndefined()
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+    expect(existsSync(join(dshHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+
+    const full = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(full.ok).toBe(true)
+    expect(full.quarantined).toEqual([])
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o644)
+    expect(lstatSync(join(aliceRoot, 'sub')).mode & 0o777).toBe(0o755)
+    const state = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-migrate-state.json'), 'utf8')) as {
+      accounts: Record<string, { uid: number; gid: number }>
+    }
+    expect(state.accounts.alice).toMatchObject({ uid: tmpUid, gid: tmpGid })
+    expect(dbOsRows(dbPath)[0]).toMatchObject({ os_uid: tmpUid, os_user: 'eterna-u1' })
+  })
+
+  it('m-12 完成标记写入失败：非致命 WARNING、退出 0、保留已提交权限/os_uid 并清理临时文件', async () => {
+    const cliHome = join(dir, 'marker-fail-home')
+    const cliDb = join(cliHome, 'access', 'users.db')
+    createUsersDb(cliDb, [{ id: 1, account: 'alice' }])
+    const aliceRoot = join(cliHome, 'workspaces', 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+    // 把完成标记路径做成目录，使 renameSync 失败
+    const statePath = join(cliHome, 'access', 'isolation-migrate-state.json')
+    mkdirSync(statePath)
+    const fakeBin = join(dir, 'fake-getent-marker')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(
+      join(fakeBin, 'getent'),
+      `#!/bin/sh\nif [ "$1" = "passwd" ] && [ "$2" = "eterna-u1" ]; then printf 'eterna-u1:x:${String(tmpUid)}:${String(tmpGid)}::/nonexistent:/bin/sh\\n'; exit 0; fi\nexit 2\n`,
+      { mode: 0o755 },
+    )
+    chmodSync(join(fakeBin, 'getent'), 0o755)
+    const env = { ...process.env, DSH_HOME: cliHome, PATH: `${fakeBin}:${process.env.PATH ?? ''}` }
+    Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
+    const cli = spawnSync(process.execPath, [migrateScriptPath], { encoding: 'utf8', env })
+    expect(cli.status, cli.stderr + cli.stdout).toBe(0)
+    const parsed = JSON.parse(cli.stdout) as MigrationStats
+    expect(parsed).toMatchObject({ ok: true, fatal: false, prepare: false, errors: [], quarantined: [] })
+    expect(parsed.warnings.join('\n')).toContain('写迁移完成标记失败')
+    expect(parsed.warnings.join('\n')).toContain('已提交的权限/属主/os_uid 修改保留')
+    expect(cli.stderr).toContain('[migrate-isolation] WARNING 写迁移完成标记失败')
+    // 已提交的权限/属主/os_uid 修改保留
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o644)
+    expect(dbOsRows(cliDb)[0]).toMatchObject({ os_uid: tmpUid, os_user: 'eterna-u1' })
+    expect(lstatSync(statePath).isDirectory()).toBe(true)
+    expect(readdirSync(join(cliHome, 'access')).filter(name => name.includes('.tmp-'))).toEqual([])
   })
 
   it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2；隔离/致命错误摘要写 stderr 且退出码分级', async () => {

@@ -68,14 +68,25 @@ function makeFakeNode(binDir) {
 case "\${1-}" in
   -e|-|--*) exec "${realNode}" "$@" ;;
 esac
-basename "$1" >> "$ORDER_LOG"
+case "\${2-}" in
+  --*) printf '%s %s\\n' "$(basename "$1")" "$2" >> "$ORDER_LOG" ;;
+  *) printf '%s\\n' "$(basename "$1")" >> "$ORDER_LOG" ;;
+esac
 case "$1" in
   *migrate-isolation.mjs)
+    if [ "\${2-}" = "--prepare" ]; then
+      if [ "\${FAKE_MIGRATE_PREPARE_FAIL:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":false,"prepare":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake prepare fatal"]}'
+        exit 2
+      fi
+      printf '%s\\n' '{"ok":true,"prepare":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+      exit 0
+    fi
     if [ "\${FAKE_MIGRATE_FAIL:-0}" = "1" ]; then
-      printf '%s\\n' '{"ok":false,"accounts":[],"errors":[],"quarantined":[],"fatalErrors":["fake fatal"]}'
+      printf '%s\\n' '{"ok":false,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake fatal"]}'
       exit 2
     fi
-    printf '%s\\n' '{"ok":true,"accounts":[],"errors":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+    printf '%s\\n' '{"ok":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
     ;;
   *isolation-selfcheck.mjs)
     if [ "\${FAKE_SELFCHECK_FAIL:-0}" = "1" ]; then
@@ -208,19 +219,26 @@ function readDirSorted(path) {
   return spawnSync('ls', ['-A', path], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
 }
 
-test('entrypoint B-1/B-5/m-5：函数边界切片、preflight→launcher→迁移→自检→收紧顺序', () => {
+test('entrypoint B-1/B-5/m-5/m-6：函数边界切片、preflight→launcher→prepare→自检→full→收紧顺序', () => {
   const body = extractFunction('prepare_runtime')
+  const helper = extractFunction('run_isolation_migration')
   assert.ok(!body.includes('emit_degraded_banner() {'), 'prepare_runtime 切片越界到下一个函数（m-5）')
   const idxPre = body.indexOf('chmod 711 "$DSH_HOME" "$TENANT_ROOT"')
   const idxLauncher = body.indexOf('ensure_landlock_launcher ||')
-  const idxMigrate = body.indexOf('migrate-isolation.mjs')
+  const idxPrepare = body.indexOf('run_isolation_migration prepare')
   const idxSelfcheck = body.indexOf('isolation-selfcheck.mjs --json')
+  const idxFull = body.indexOf('run_isolation_migration full')
   const idxTighten = body.indexOf('for sub in $DATA_MGMT_SUBDIRS')
   assert.ok(idxPre >= 0, '缺少 0711 自检前置')
   assert.ok(idxLauncher > idxPre, 'launcher 校验应在 0711 前置之后')
-  assert.ok(idxMigrate > idxLauncher, '迁移应晚于 launcher 校验（B-5）')
-  assert.ok(idxSelfcheck > idxMigrate, '自检必须在迁移之后（B-5）')
-  assert.ok(idxTighten > idxSelfcheck, '管理面收紧应在自检通过后')
+  assert.ok(idxPrepare > idxLauncher, '自检前最小修复应晚于 launcher 校验（B-5）')
+  assert.ok(idxSelfcheck > idxPrepare, '自检必须在自检前最小修复之后（B-5/m-6）')
+  assert.ok(idxFull > idxSelfcheck, '全量迁移必须在自检通过之后（m-6）')
+  assert.ok(idxTighten > idxFull, '管理面收紧应在自检与全量迁移之后')
+  assert.match(helper, /migrate-isolation\.mjs --prepare 2>>"\$MIGRATE_LOG"/)
+  assert.match(helper, /migrate-isolation\.mjs 2>>"\$MIGRATE_LOG"/)
+  assert.match(helper, /migration-prepare failed \(exit=/)
+  assert.match(helper, /migration failed \(exit=/)
   const beforeSelfcheck = body.slice(0, idxSelfcheck)
   assert.ok(!/chmod 700 "\$DSH_HOME"/.test(beforeSelfcheck))
   assert.ok(!/chmod 700 "\$TENANT_ROOT"/.test(beforeSelfcheck))
@@ -258,6 +276,7 @@ test('entrypoint 执行级（B-5/M-1/m-6/m-13）：空 /data 首启迁移先于�
       extractFunction('find_landlock_launcher_src'),
       extractFunction('ensure_landlock_launcher'),
       extractFunction('emit_degraded_banner'),
+      extractFunction('run_isolation_migration'),
       extractFunction('prepare_runtime'),
     ].join('\n')
     const launcher = join(base, 'landlock-run')
@@ -294,10 +313,10 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
       }
     }
 
-    // 非降级：迁移先于自检，空实例的全部管理面目录 0700，workspaces 0711。
+    // 非降级：自检前最小修复（--prepare）→ 自检 → 全量迁移，空实例的全部管理面目录 0700，workspaces 0711。
     const normal = runPrepare('normal')
     assert.match(normal.result.stdout, /STATE=0\|0\|0/)
-    assert.deepEqual(normal.order, ['migrate-isolation.mjs', 'isolation-selfcheck.mjs'])
+    assert.deepEqual(normal.order, ['migrate-isolation.mjs --prepare', 'isolation-selfcheck.mjs --json', 'migrate-isolation.mjs'])
     assert.equal(mode(normal.data), 0o711)
     assert.equal(mode(join(normal.data, 'workspaces')), 0o711)
     for (const sub of subdirsOfInitScript()) {
@@ -317,10 +336,23 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.ok(!existsSync(join(degraded.data, 'workspaces')))
     assert.equal(mode(degraded.data), 0o700)
 
-    // 迁移全局失败：重试后降级，不跑自检、不做管理面收紧。
+    // 自检前准备全局失败：重试后降级，不跑自检/全量迁移/管理面收紧。
+    const prepareFail = runPrepare('prepare-fail', { FAKE_MIGRATE_PREPARE_FAIL: '1' })
+    assert.match(prepareFail.result.stdout, /STATE=1\|0\|1/)
+    assert.deepEqual(prepareFail.order, ['migrate-isolation.mjs --prepare', 'migrate-isolation.mjs --prepare'])
+    assert.match(prepareFail.result.stdout, /migration-prepare failed \(exit=2\)/)
+    assert.ok(!existsSync(join(prepareFail.data, 'cache')))
+    assert.equal(mode(prepareFail.data), 0o711)
+
+    // 全量迁移全局失败：prepare 与自检已通过，全量重试后降级，不做管理面收紧。
     const migrateFail = runPrepare('migrate-fail', { FAKE_MIGRATE_FAIL: '1' })
     assert.match(migrateFail.result.stdout, /STATE=1\|0\|1/)
-    assert.deepEqual(migrateFail.order, ['migrate-isolation.mjs', 'migrate-isolation.mjs'])
+    assert.deepEqual(migrateFail.order, [
+      'migrate-isolation.mjs --prepare',
+      'isolation-selfcheck.mjs --json',
+      'migrate-isolation.mjs',
+      'migrate-isolation.mjs',
+    ])
     assert.match(migrateFail.result.stdout, /migration failed \(exit=2\)/)
     assert.ok(!existsSync(join(migrateFail.data, 'cache')))
     assert.equal(mode(migrateFail.data), 0o711)
@@ -338,6 +370,7 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.equal(mode(join(selfcheckFail.data, 'cache')), 0o755)
     assert.equal(mode(join(selfcheckFail.data, 'workspaces')), 0o711)
     assert.match(selfcheckFail.result.stdout, /selfcheck failed \(exit=1\)/)
+    assert.deepEqual(selfcheckFail.order, ['migrate-isolation.mjs --prepare', 'isolation-selfcheck.mjs --json'])
   } finally {
     rmSync(base, { recursive: true, force: true })
     rmSync(binDir, { recursive: true, force: true })

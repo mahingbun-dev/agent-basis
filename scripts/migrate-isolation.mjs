@@ -3,6 +3,13 @@
  * 隔离① + P0-1 上线迁移脚本（开发 84 §2.1 / §2.4 / §5.3）。
  *
  * 仅非降级模式执行（`ETERNA_DEGRADED_MODE=1` → 跳过并输出 JSON）。
+ * 两阶段（m-6）：
+ * - `--prepare`（自检前最小修复）：只做账号根/.tmp 校验/重建、OS 身份补分配、账号根/.tmp
+ *   属主与 0700 修复、写回 os_uid；不做全树 chown/权限归一、不写完成标记、不清历史隔离记录。
+ *   已完成迁移（完成标记存在且身份一致）但账号根/.tmp 权限/属主/类型异常的账号按账号隔离，
+ *   不自动修复（fail-closed）；人工修复后再次运行 --prepare 会清掉该隔离记录。
+ * - 默认（自检通过后全量迁移）：全树 chown + P0-1 权限归一 + 写完成标记并清隔离记录；
+ *   同样对“完成标记存在但账号根/.tmp 漂移”的账号隔离且不自动修复。
  * 幂等：遍历 users.db 的全部账号（可用 `--account <name>` 限定）：
  *   1. 账号根与 `.tmp` 校验/修复：账号根必须是非符号链接真实目录；`.tmp` 为符号链接
  *      或非目录（普通文件/FIFO 等）时 `lstat` 确认后安全 unlink 并重建 0700 真实目录
@@ -15,10 +22,14 @@
  *      （不导致全实例降级；登录/终端/子进程解析拒绝该账号）
  *   5. 版本/完成标记快路径：`access/isolation-migrate-state.json` 命中且账号根/.tmp
  *      仍为真实目录 0700、属主一致时跳过全树遍历；新账号或 `--force` 重跑；
- *      `--account` 只更新该账号并保留其他账号 marker
+ *      `--account` 只更新该账号并保留其他账号 marker。
+ *      完成标记只在“非 dry-run + 非 --prepare + 全量迁移成功 + P0-1 归一启用
+ *      （ETERNA_MIGRATE_WORKSPACE_PERMS!=0）”时写入；`--force` 成功同样写入。
  * `--dry-run` 不写状态/隔离名单/权限/属主、不建 OS 用户、不改 users.db。
  * 统计以 JSON 输出到 stdout；日志与错误写 stderr。
- * 退出码 0 = 无全局致命错误（单账号隔离仍为 0）；1 = 全局错误（DB/表/事务等）；2 参数错误。
+ * 退出码 0 = 无全局致命错误（单账号隔离、完成标记写入失败仍为 0；标记写入失败只记
+ * WARNING 到 stderr/JSON `warnings`，不撤销已提交的权限/属主/os_uid 修改，下次启动全量重跑）；
+ * 1 = 全局错误（DB/表/事务/隔离名单写入失败等）；2 参数错误。
  */
 import { spawnSync } from 'node:child_process'
 import {
@@ -51,11 +62,13 @@ const MIGRATION_STATE_FILE = 'isolation-migrate-state.json'
 function parseArgs(argv) {
   let dryRun = false
   let force = false
+  let prepare = false
   let account
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--dry-run') dryRun = true
     else if (arg === '--force') force = true
+    else if (arg === '--prepare') prepare = true
     else if (arg === '--account') {
       const value = argv[i + 1]
       if (value === undefined) throw new Error('--account 缺少账号名')
@@ -64,7 +77,7 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--account=')) {
       account = arg.slice('--account='.length)
     } else if (arg === '--help' || arg === '-h') {
-      return { help: true, dryRun, force, account }
+      return { help: true, dryRun, force, prepare, account }
     } else {
       const error = new Error(`未知参数：${arg}`)
       error.code = 'ARGS'
@@ -76,7 +89,7 @@ function parseArgs(argv) {
     error.code = 'ARGS'
     throw error
   }
-  return { help: false, dryRun, force, account }
+  return { help: false, dryRun, force, prepare, account }
 }
 
 function lookupOsUserByName(name) {
@@ -213,9 +226,122 @@ function saveMigrationState(statePath, state) {
       // 保留创建模式。
     }
     renameSync(tmp, statePath)
+    return undefined
   } catch (error) {
-    process.stderr.write(`[migrate-isolation] 写迁移完成标记失败：${error instanceof Error ? error.message : String(error)}\n`)
+    try {
+      unlinkSync(tmp)
+    } catch {
+      // 临时文件可能未创建或已清理。
+    }
+    return error instanceof Error ? error.message : String(error)
   }
+}
+
+function lookupIdentity(osLookup, name) {
+  try {
+    const found = osLookup(name)
+    if (found !== undefined && found !== null
+      && Number.isSafeInteger(found.uid) && found.uid > 0
+      && Number.isSafeInteger(found.gid) && found.gid > 0) {
+      return found
+    }
+  } catch {
+    // 查询失败按身份未知处理（走未完成迁移路径，由 ensureAccountUser 重试/报错）。
+  }
+  return undefined
+}
+
+function modeText(mode) {
+  return `0${(mode & 0o7777).toString(8).padStart(3, '0')}`
+}
+
+/** 完成标记健康条件：账号根与 .tmp 均为真实目录、0700、属主一致。返回失败原因。 */
+function checkMarkerRootHealth(root, tmpDir, identity) {
+  const targets = [[root, '账号根'], [tmpDir, '.tmp']]
+  for (const [target, label] of targets) {
+    let stats
+    try {
+      stats = lstatSync(target)
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        return { healthy: false, detail: `${label}缺失` }
+      }
+      return { healthy: false, detail: `lstat ${label}失败：${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      return { healthy: false, detail: `${label}不是真实目录` }
+    }
+    if ((stats.mode & 0o7777) !== 0o700) {
+      return { healthy: false, detail: `${label}权限异常（mode=${modeText(stats.mode)}，期望 0700）` }
+    }
+    if (stats.uid !== identity.uid || stats.gid !== identity.gid) {
+      return { healthy: false, detail: `${label}属主不匹配（期望 ${String(identity.uid)}:${String(identity.gid)}，实际 ${String(stats.uid)}:${String(stats.gid)}）` }
+    }
+  }
+  return { healthy: true, detail: 'ok' }
+}
+
+/** --prepare 最小修复：只修账号根与 .tmp 的属主/0700（自检前置），不遍历子树。 */
+function repairAccountRootTopLevel(root, tmpDir, identity, options) {
+  const result = {
+    rootMode: { desired: '0700', changed: false },
+    tmpMode: { desired: '0700', changed: false },
+    errors: [],
+  }
+  for (const [target, label, key] of [[root, '账号根', 'rootMode'], [tmpDir, '.tmp', 'tmpMode']]) {
+    let stats
+    try {
+      stats = lstatSync(target)
+    } catch (error) {
+      if (options.dryRun && error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        result[key] = { desired: '0700', changed: true }
+        continue
+      }
+      const message = `lstat ${label}失败：${error instanceof Error ? error.message : String(error)}`
+      result[key] = { desired: '0700', changed: false, error: message }
+      result.errors.push(message)
+      continue
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      const message = `${label}不是真实目录`
+      result[key] = { desired: '0700', changed: false, error: message }
+      result.errors.push(message)
+      continue
+    }
+    let chownError
+    if (stats.uid !== identity.uid || stats.gid !== identity.gid) {
+      if (options.dryRun) {
+        result[key].chownChanged = true
+      } else {
+        try {
+          chownSync(target, identity.uid, identity.gid)
+        } catch (error) {
+          chownError = `chown ${label}失败：${error instanceof Error ? error.message : String(error)}`
+          result.errors.push(chownError)
+        }
+      }
+    }
+    let modeChanged = false
+    let chmodError
+    if ((stats.mode & 0o7777) !== 0o700) {
+      modeChanged = true
+      if (!options.dryRun) {
+        try {
+          chmodSync(target, 0o700)
+        } catch (error) {
+          chmodError = `chmod ${label}失败：${error instanceof Error ? error.message : String(error)}`
+          result.errors.push(chmodError)
+        }
+      }
+    }
+    result[key] = {
+      desired: '0700',
+      changed: modeChanged,
+      ...(chownError ? { error: chownError } : {}),
+      ...(chmodError ? { error: chmodError } : {}),
+    }
+  }
+  return result
 }
 
 /** 快路径前置：标记版本/uid/gid/tenantRoot 匹配，且账号根与 .tmp 仍为真实 0700 目录、属主一致。 */
@@ -226,23 +352,13 @@ function canFastPath(entry, identity, tenantRoot, permNormalize) {
   if (entry.uid !== identity.uid || entry.gid !== identity.gid) return false
   const root = safeAccountRoot(tenantRoot, entry.account)
   if (root === undefined) return false
-  try {
-    const rootStats = lstatSync(root)
-    const tmpStats = lstatSync(join(root, '.tmp'))
-    if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) return false
-    if (!tmpStats.isDirectory() || tmpStats.isSymbolicLink()) return false
-    if ((rootStats.mode & 0o7777) !== 0o700 || (tmpStats.mode & 0o7777) !== 0o700) return false
-    if (rootStats.uid !== identity.uid || rootStats.gid !== identity.gid) return false
-    if (tmpStats.uid !== identity.uid || tmpStats.gid !== identity.gid) return false
-    return true
-  } catch {
-    return false
-  }
+  return checkMarkerRootHealth(root, join(root, '.tmp'), identity).healthy
 }
 
 export async function runMigration(env = process.env, options = {}) {
   const dryRun = options.dryRun === true
   const force = options.force === true
+  const prepare = options.prepare === true
   const accountFilter = options.account
   const dshHome = resolve(env['DSH_HOME'] ?? process.cwd())
   const tenantRoot = resolve(env['ETERNA_TENANT_ROOT'] ?? join(dshHome, 'workspaces'))
@@ -256,11 +372,13 @@ export async function runMigration(env = process.env, options = {}) {
     degraded: false,
     skipped: false,
     dryRun,
+    prepare,
     permNormalize,
     tenantRoot,
     accounts: [],
     errors: [],
     fatalErrors: [],
+    warnings: [],
     quarantined: [],
     legacyAccounts: [],
   }
@@ -363,6 +481,16 @@ export async function runMigration(env = process.env, options = {}) {
             stats.quarantined.push(account)
           }
         }
+        // “完成标记存在但账号根/.tmp 漂移”：保留完成标记（下次启动仍按漂移隔离，必须人工修复
+        // 属主/权限后才会恢复），不自动修复。
+        const quarantineDriftAccount = (message) => {
+          accountStats.errors.push(message)
+          accountStats.quarantined = true
+          accountStats.markerDrift = true
+          stats.errors.push(`${account || String(row.id)}：${message}`)
+          stats.quarantined.push(account)
+          if (!dryRun) quarantineUpdates[account] = message
+        }
 
         if (!Number.isSafeInteger(userId) || userId <= 0) {
           quarantineAccount('非法用户编号')
@@ -397,6 +525,60 @@ export async function runMigration(env = process.env, options = {}) {
           continue
         }
         const tmpDir = join(root, '.tmp')
+
+        // ── 0. 已完成迁移标记识别（m-6/C-1）：标记版本/tenantRoot/账号/uid/gid 均与当前
+        // OS 身份一致 = 该账号此前已完成全量迁移。此时账号根或 .tmp 被改权限/属主/类型/缺失，
+        // 一律按账号隔离且不自动修复（no false allow）；人工修复权限/属主后再次运行 --prepare
+        // 会确认健康并清除该隔离记录（可恢复，不永久锁死）。
+        const markerEntry = migrationState.accounts[account]
+        const markerCandidate = markerEntry !== null && typeof markerEntry === 'object'
+          && markerEntry.version === MIGRATION_STATE_VERSION
+          && markerEntry.tenantRoot === tenantRoot
+          && markerEntry.account === account
+        const markerPreLookup = markerCandidate ? lookupIdentity(osLookup, `eterna-u${String(userId)}`) : undefined
+        const markerMatchesIdentity = markerPreLookup !== undefined
+          && Number(markerEntry.uid) === markerPreLookup.uid
+          && Number(markerEntry.gid) === markerPreLookup.gid
+        if (markerMatchesIdentity) {
+          const health = checkMarkerRootHealth(root, tmpDir, markerPreLookup)
+          if (!health.healthy) {
+            quarantineDriftAccount(`迁移完成标记已存在但账号根/.tmp 异常（已隔离，不自动修复；请人工修复属主/权限后重启）：${health.detail}`)
+            continue
+          }
+          if (prepare) {
+            accountStats.prepared = true
+            accountStats.markerState = 'complete-healthy'
+            accountStats.osUserAction = 'existing'
+            accountStats.osUser = markerPreLookup.user ?? `eterna-u${String(userId)}`
+            accountStats.uid = markerPreLookup.uid
+            accountStats.gid = markerPreLookup.gid
+            accountStats.chown = { visited: 0, changed: 0, skipped: 0, errors: [] }
+            accountStats.permissions = { scanned: 0, changed: 0, skipped: 0, skippedByEnv: false, fastPath: true }
+            const markerChangedUid = row.os_uid !== markerPreLookup.uid || row.os_user !== accountStats.osUser
+            if (markerChangedUid) {
+              if (dryRun) {
+                accountStats.osUidUpdated = true
+              } else {
+                try {
+                  if (updateStatement === undefined) {
+                    updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                  }
+                  updateStatement.run(markerPreLookup.uid, accountStats.osUser, userId)
+                  accountStats.osUidUpdated = true
+                } catch (error) {
+                  quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+                  continue
+                }
+              }
+            }
+            if (!dryRun) quarantineClears.push(account)
+            continue
+          }
+        }
+        if (markerCandidate && !markerMatchesIdentity) {
+          quarantineDriftAccount('迁移完成标记已存在但 OS 身份缺失或与标记不一致（已隔离，不自动修复；请人工核查后重启）')
+          continue
+        }
 
         // ── 1. 账号根 / .tmp 预先校验与可修复重建（在 OS 用户/DB 写入之前）──
         let rootExists = false
@@ -503,9 +685,59 @@ export async function runMigration(env = process.env, options = {}) {
           accountStats.gid = identity.gid
         }
 
-        // ── 3. 快路径或全量 chown / P0-1 权限归一 ──
+        // ── 3a. --prepare：仅账号根/.tmp 最小修复（不做全树归一/不写完成标记）──
         const changedUid = identity !== undefined
           && (row.os_uid !== identity.uid || row.os_user !== accountStats.osUser)
+        if (prepare) {
+          accountStats.prepared = true
+          if (identity === undefined) {
+            quarantineAccount('OS 身份不可用（无法修复账号根属主）')
+            continue
+          }
+          const top = repairAccountRootTopLevel(root, tmpDir, identity, { dryRun })
+          accountStats.rootMode = top.rootMode
+          accountStats.tmpMode = top.tmpMode
+          accountStats.chown = { visited: 0, changed: 0, skipped: 0, errors: [] }
+          accountStats.permissions = { scanned: 0, changed: 0, skipped: 0, skippedByEnv: false, prepare: true }
+          for (const message of top.errors) {
+            accountStats.errors.push(message)
+            stats.errors.push(`${account}：${message}`)
+          }
+          if (accountStats.errors.length > 0) {
+            accountStats.quarantined = true
+            if (!dryRun) {
+              const reason = accountStats.errors.join('；')
+              stats.quarantined.push(account)
+              quarantineUpdates[account] = reason
+              if (account in nextAccountsState) {
+                delete nextAccountsState[account]
+                stateDirty = true
+              }
+            } else {
+              stats.quarantined.push(account)
+            }
+            continue
+          }
+          if (changedUid) {
+            if (dryRun) {
+              accountStats.osUidUpdated = true
+            } else {
+              try {
+                if (updateStatement === undefined) {
+                  updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                }
+                updateStatement.run(identity.uid, accountStats.osUser, userId)
+                accountStats.osUidUpdated = true
+              } catch (error) {
+                quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+                continue
+              }
+            }
+          }
+          continue
+        }
+
+        // ── 3b. 快路径或全量 chown / P0-1 权限归一 ──
         const canSkip = !dryRun && !force && accountFilter === undefined && identity !== undefined
           && !remediatedTmp && !(account in existingQuarantine)
           && canFastPath({ ...migrationState.accounts[account], account }, identity, tenantRoot, permNormalize)
@@ -619,7 +851,7 @@ export async function runMigration(env = process.env, options = {}) {
         } else if (identity !== undefined && dryRun && changedUid) {
           accountStats.osUidUpdated = true
         }
-        if (!dryRun && identity !== undefined && permNormalize) {
+        if (!dryRun && !prepare && identity !== undefined && permNormalize && !accountStats.quarantined) {
           nextAccountsState[account] = {
             account,
             uid: identity.uid,
@@ -633,7 +865,7 @@ export async function runMigration(env = process.env, options = {}) {
           quarantineClears.push(account)
         }
       }
-      if (!dryRun && accountFilter === undefined) {
+      if (!dryRun && !prepare && accountFilter === undefined) {
         // 全量运行：已从 users 表删除的账号不再保留隔离记录。
         const present = new Set(rows.map(row => String(row.account)))
         for (const account of Object.keys(existingQuarantine.accounts)) {
@@ -647,13 +879,20 @@ export async function runMigration(env = process.env, options = {}) {
       }
       throw error
     }
-    if (!dryRun && stateDirty) {
-      saveMigrationState(statePath, {
+    if (!dryRun && !prepare && stateDirty) {
+      const markerError = saveMigrationState(statePath, {
         version: MIGRATION_STATE_VERSION,
         tenantRoot,
         permNormalize,
         accounts: nextAccountsState,
       })
+      if (markerError !== undefined) {
+        // m-12：完成标记写失败不撤销已提交的权限/属主/os_uid 修改，按非致命告警处理
+        // （退出码 0）；无标记时下次启动自动全量重跑。
+        const message = `写迁移完成标记失败（已提交的权限/属主/os_uid 修改保留；下次启动将全量重跑）：${markerError}`
+        stats.warnings.push(message)
+        process.stderr.write(`[migrate-isolation] WARNING ${message}\n`)
+      }
     }
     if (!dryRun && (Object.keys(quarantineUpdates).length > 0 || quarantineClears.length > 0)) {
       try {
@@ -695,12 +934,13 @@ async function main() {
     return
   }
   if (parsed.help) {
-    process.stdout.write('usage: migrate-isolation.mjs [--dry-run] [--force] [--account <name>]\n')
+    process.stdout.write('usage: migrate-isolation.mjs [--dry-run] [--force] [--prepare] [--account <name>]\n')
     return
   }
   const stats = await runMigration(process.env, {
     dryRun: parsed.dryRun,
     force: parsed.force,
+    prepare: parsed.prepare,
     ...(parsed.account !== undefined ? { account: parsed.account } : {}),
   })
   if (stats.degraded) process.stderr.write('[migrate-isolation] 降级模式：跳过迁移/权限归一\n')
@@ -709,6 +949,11 @@ async function main() {
   for (const message of stats.errors ?? []) {
     const prefix = (stats.fatalErrors ?? []).includes(message) ? 'ERROR' : 'QUARANTINE'
     process.stderr.write(`[migrate-isolation] ${prefix} ${message}\n`)
+  }
+  for (const message of stats.warnings ?? []) {
+    if (!message.startsWith('写迁移完成标记失败')) {
+      process.stderr.write(`[migrate-isolation] WARNING ${message}\n`)
+    }
   }
   const legacyAccounts = stats.legacyAccounts ?? []
   if (legacyAccounts.length > 0) {
