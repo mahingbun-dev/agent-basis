@@ -3,7 +3,7 @@
  * ≥5 例:根内 symlink→根外(拒)/根内 symlink→根内(放)/.. 串联(拒)/绝对路径逃逸(拒)/普通路径(放)。
  * realpath 双侧实解析:路径存在即解析,不存在退回 resolve 原判。
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -261,6 +261,31 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       expect(resolvePhysical(join(root, 'alice', 'escape'))).toBe('/')
       expect(resolvePhysical(join(root, 'alice', 'missing'))).toBe(join(root, 'alice', 'missing'))
       expect(resolvePhysical(`${root}/alice/missing/..`)).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('非 ENOENT/ENOTDIR 的 lstat 错误不当作不存在:抛错并按拒绝(fail-closed)处理', async () => {
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'eterna-within-errno-')))
+    try {
+      const root = join(dir, 'root')
+      mkdirSync(join(root, 'alice'), { recursive: true })
+      // 超长文件名在 lstat 时稳定返回 ENAMETOOLONG(非 ENOENT/ENOTDIR,跨平台且与 uid 无关)。
+      // 若该错误被误当作「缺失尾」(ENOENT),withinRoot 会放行且 resolvePhysical 会返回字面路径；
+      // 代码要求直接抛错 → withinRoot catch 返回 false、resolvePhysical 返回 undefined。
+      const longName = 'a'.repeat(300)
+      const target = join(root, 'alice', longName)
+      expect(() => lstatSync(target)).toThrow()
+      expect(withinRoot(target, root)).toBe(false)
+      expect(resolvePhysical(target)).toBeUndefined()
+      // 超长段之后即使跟普通名字(无 `..`)也不能被当作缺失尾放行
+      expect(withinRoot(join(target, 'child.txt'), root)).toBe(false)
+      expect(resolvePhysical(join(target, 'child.txt'))).toBeUndefined()
+      // 对照:真正的缺失尾(ENOENT,普通名字)仍放行/按字面返回
+      expect(withinRoot(join(root, 'alice', 'missing'), root)).toBe(true)
+      expect(resolvePhysical(join(root, 'alice', 'missing'))).toBe(join(root, 'alice', 'missing'))
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

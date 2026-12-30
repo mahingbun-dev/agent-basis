@@ -439,6 +439,15 @@ function wrapDesktopFiles(
         if (!direct.ok) deny(deps, caller, tool, direct.reason, { path })
         verifyTarget(deps, caller, tool, direct.raw, path)
       }
+      deps.audit({
+        account: caller.account,
+        ok: true,
+        decision: 'allow',
+        admin: caller.admin,
+        surface: 'host',
+        tool,
+        ...(path === undefined ? {} : { path }),
+      })
       return original.apply(this, args)
     }, deps.logger)
   }

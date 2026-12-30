@@ -7,6 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { Readable } from 'node:stream'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { defineAccessPlugin, provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
@@ -569,6 +570,71 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
       }
     } finally {
       chmodSync(eternaDir, 0o755)
+      cleanup()
+    }
+  })
+
+  it('m-4 装配级:同一次删除中技能清理失败与 companion 吊销失败并存——合并警示/审计且不写成功审计', async () => {
+    process.env.ETERNA_ACCESS_DIR = dir
+    process.env.ETERNA_ACCESS_ADMIN_USER = 'admin'
+    process.env.ETERNA_ACCESS_ADMIN_PASSWORD = 'password8'
+    process.env.ETERNA_TENANT_ROOT = join(dir, 'workspaces')
+    process.env[LOCKDOWN_SWITCH_ENV] = '0'
+    const host = fakeHost()
+    const cleanup = defineAccessPlugin({ dir }).apply(host.ctx as never)
+    try {
+      const db = new UserStore(join(dir, 'users.db'))
+      try {
+        const dave = db.createUserWithSuffix({ account: 'dave', password: 'password8' }).user
+        const device = createCompanionDevice(dir, dave.id, 'DaveMac')
+        expect(device).toBeDefined()
+        // 1) 技能清理失败(与运行 uid 无关):把账号值改为非法值(直写 sqlite,跳过创建期校验),
+        //    使 SkillStore.personalRoot 拒绝并进入 onUserDeleted 的「技能目录清理失败」汇总分支。
+        const raw = new DatabaseSync(join(dir, 'users.db'))
+        try {
+          raw.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', dave.id)
+        } finally {
+          raw.close()
+        }
+        // 2) companion 吊销失败:损坏令牌簿 → revokeCompanionTokensOfUser 抛 corrupt。
+        writeFileSync(join(dir, 'companion-tokens.json'), '{ broken json')
+
+        const handler = host.registrations.find(entry => entry.path === '/login')?.handler
+        if (handler === undefined) throw new Error('route handler not registered')
+        const login = await invokeRoute(handler, {
+          method: 'POST',
+          url: '/login',
+          headers: { host: 'localhost:3210', 'content-type': 'application/json' },
+          body: JSON.stringify({ account: 'admin', password: 'password8' }),
+        })
+        expect(login.status).toBe(200)
+        const sessionCookie = (login.headers.get('set-cookie') ?? [])
+          .map(line => line.split(';')[0]).find(part => part?.startsWith('eterna_session='))
+        if (sessionCookie === undefined) throw new Error('login did not set session cookie')
+        const del = await invokeRoute(handler, {
+          method: 'DELETE',
+          url: `/access/api/users/${dave.id}`,
+          headers: { host: 'localhost:3210', cookie: sessionCookie },
+        })
+        expect(del.status).toBe(200)
+        const body = JSON.parse(del.body) as Record<string, unknown>
+        expect(body).toMatchObject({ ok: true, cleanupFailed: true })
+        expect(String(body.warning)).toContain('用户已删除')
+        // 两项失败同时合并进 cleanupError(技能失败未阻断 companion 吊销尝试,反之亦然)
+        expect(String(body.cleanupError)).toContain('技能目录清理失败')
+        expect(String(body.cleanupError)).toContain('companion 令牌吊销失败')
+        // 只落一条 cleanup-failed 审计,detail.cleanup 同时包含两项失败;无成功审计
+        const deleteAudits = audits.filter(entry => entry.kind === 'access.user.delete')
+        expect(deleteAudits).toHaveLength(1)
+        expect(deleteAudits[0]).toMatchObject({ ok: false, detail: { reason: 'cleanup-failed' } })
+        const cleanupDetail = String((deleteAudits[0]?.detail as { cleanup?: unknown } | undefined)?.cleanup)
+        expect(cleanupDetail).toContain('技能目录清理失败')
+        expect(cleanupDetail).toContain('companion 令牌吊销失败')
+        expect(db.getUserById(dave.id)).toBeUndefined()
+      } finally {
+        db.close()
+      }
+    } finally {
       cleanup()
     }
   })

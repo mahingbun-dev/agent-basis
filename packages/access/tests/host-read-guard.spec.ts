@@ -372,10 +372,23 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     expectDenied(() => service.applications.call(alice, { path: join(aliceRoot, 'doc.txt') }, signal), 'admin-only')
     expect(open).not.toHaveBeenCalled()
     expect(applications).not.toHaveBeenCalled()
+    const auditBase = audits.length
 
     expect(service.canOpen.call(admin)).toBe(true)
     expect(service.open.call(admin, { path: join(adminRoot, 'admin.txt') }, signal)).toEqual({ opened: true })
     expect(service.applications.call(admin, { path: join(adminRoot, 'admin.txt') }, signal)).toEqual([])
+    // admin 允许直通同样写 allow 审计(canOpen 无路径,open/applications 带 path)
+    expect(audits.slice(auditBase)).toEqual([
+      { account: 'root', ok: true, decision: 'allow', admin: true, surface: 'host', tool: 'desktopFiles.canOpen' },
+      {
+        account: 'root', ok: true, decision: 'allow', admin: true, surface: 'host',
+        tool: 'desktopFiles.open', path: join(adminRoot, 'admin.txt'),
+      },
+      {
+        account: 'root', ok: true, decision: 'allow', admin: true, surface: 'host',
+        tool: 'desktopFiles.applications', path: join(adminRoot, 'admin.txt'),
+      },
+    ])
     expectDenied(() => service.open.call(admin, { path: '/etc/passwd' }, signal), 'outside-tenant')
     expectDenied(() => service.open.call(admin, { path: join(aliceRoot, 'doc.txt') }, signal), 'outside-tenant')
     expectDenied(() => service.applications.call(admin, { path: join(aliceRoot, 'doc.txt') }, signal), 'outside-tenant')

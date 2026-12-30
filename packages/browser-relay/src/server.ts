@@ -255,8 +255,6 @@ export class RelayServer {
       this.markTokensFileBroken('JSON 解析失败', error)
       return new Map()
     }
-    this.tokensFileBroken = false
-    this.tokensFileWarned = false
     const out = new Map<string, { token: string; createdAt?: string }>()
     const addToken = (token: unknown, createdAt: unknown): void => {
       if (typeof token !== 'string' || token === '') return
@@ -290,6 +288,10 @@ export class RelayServer {
       const e = entry as { token?: unknown; createdAt?: unknown }
       addToken(e.token, e.createdAt)
     }
+    // 完整结构校验成功后才重置损坏/告警标志：持续同类结构异常时只告警一次，
+    // 恢复合法簿后重置，下次再损坏重新告警。
+    this.tokensFileBroken = false
+    this.tokensFileWarned = false
     return out
   }
 

@@ -380,4 +380,39 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
     })
     expect(restored.status).toBe(200)
   })
+
+  it('m-4:持续结构异常只告警一次,恢复合法后重置,再次异常重新告警', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    const callUser = () => fetch(`${base()}/api/tools`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+      body: '{"name":"browser_snapshot","args":{}}',
+    })
+    try {
+      logs.length = 0
+      // v2 users 结构非法（非 null 非数组对象要求）：连续请求持续 fail-closed，告警只打一次
+      writeFileSync(tokensFile, JSON.stringify({ version: 2, users: 'oops' }))
+      for (let i = 0; i < 3; i += 1) {
+        expect((await callUser()).status).toBe(401)
+      }
+      let warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('顶层结构非法')
+
+      // 恢复合法簿（完整结构校验成功后重置告警标志）→ 用户令牌恢复可用
+      writeFileSync(tokensFile, validBook)
+      expect((await callUser()).status).toBe(200)
+
+      // 再次同类结构异常 → 重新告警一次（不是永久静默）
+      writeFileSync(tokensFile, JSON.stringify({ version: 2, users: ['broken'] }))
+      for (let i = 0; i < 2; i += 1) {
+        expect((await callUser()).status).toBe(401)
+      }
+      warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(2)
+      expect(warnings[1]).toContain('顶层结构非法')
+    } finally {
+      writeFileSync(tokensFile, validBook)
+    }
+  })
 })
