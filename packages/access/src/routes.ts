@@ -138,6 +138,15 @@ export interface AccessDeps {
    * access 为 Tier1,**不 import @eterna/board**——结构面声明在 board-routes.ts。
    */
   readonly board?: (() => BoardFaceShape | undefined) | undefined
+  /**
+   * 上传独立限流窗口(77 号 §4.6/§16 O4:每 IP 默认 60 次/分,绕开 globalWindow
+   * 30/min 在多文件逐条上传时误伤)。缺省由 upload handler 自建默认窗口。
+   */
+  readonly uploadWindow?: SlidingWindow | undefined
+  /** 单文件上传上限(字节;77 号 §16 O2 默认 50 MiB);测试可注入小上限。 */
+  readonly workspaceFilesUploadMaxBytes?: number | undefined
+  /** 目录递归 copy/move/delete 条目数上限(默认 10000,§16 O10);测试可注入小上限。 */
+  readonly workspaceFilesMaxEntries?: number | undefined
 }
 
 /** 会话协作服务面的结构面(定义在 presence-routes.ts,此处只引类型避免循环 import)。 */
@@ -1496,12 +1505,16 @@ function handlePluginRemove(deps: AccessDeps, req: AccessRequest, ip: string): A
   return jsonResponse(200, { ok: true, plugin: id, removed: true, effectiveAfterRestart: true })
 }
 
-function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {
-  const claims = deps.session.resolveUser(req.cookie)
+export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
+  const claims = deps.session.resolveUser(cookie)
   if (claims === undefined) return undefined
   const pwv = deps.store.getPasswordVersion(claims.userId)
   if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
   return deps.store.getUserById(claims.userId)
+}
+
+function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {
+  return userByCookie(deps, req.cookie)
 }
 
 function meView(deps: AccessDeps, user: UserRow): Record<string, unknown> {
