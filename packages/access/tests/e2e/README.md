@@ -8,6 +8,10 @@
 所有脚本只在系统临时目录（`mkdtemp`）内创建临时 tenantRoot 与临时账号（alice/bob），
 **不使用生产 `/data` 与真实用户账号**；结束时恢复目录、停止子进程并删除临时根。
 
+## 正常业务验收
+
+在已安装 Linux 依赖的隔离实例运行 `node packages/access/tests/e2e/attachment-workspace-e14-linux.mjs --normal`。检查每次 HTTP 返回时的副本与归属、句柄模式审计、其他账号目录和临时文件清理。归属表为内存替身，租户实际写权限需另用产品容器验收。
+
 ## 运行环境
 
 生产形态容器 `node:24-bookworm-slim`（同 `Dockerfile`，Node v24.24.0 自带 TypeScript 类型擦除，

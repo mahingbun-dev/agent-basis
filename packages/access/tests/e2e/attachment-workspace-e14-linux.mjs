@@ -7,8 +7,7 @@
  *   - host 插件提供 attachments / agents / sessions / workingDirectory / systemPrompt 与
  *     fileUploads 服务,并在真实 Node HTTP 服务器上注册 POST /api/session/uploadFileBinary
  *     (application/octet-stream 原始字节,同上游 dsh-client-file-upload 路由形态);
- *   - access 插件以 ctx.inject(['fileUploads']) 子 fiber 安装真实
- *     installAttachmentWorkspace(inner, deps)(同 packages/access/src/plugin.ts);
+ *   - access 插件通过统一包装管理器登记归属并等待工作区副本，独立注册系统提示。
  *   - 攻击者进程与上传同账号(alice):持续 rename attachments / <hash12> → *.real,
  *     ln -s <bobRoot> 占位,短暂窗口后恢复;镜像写入必须走 Linux /proc/self/fd 句柄路径。
  *
@@ -26,6 +25,8 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { createAttachmentWrapManager, DEFAULT_ATTACHMENT_ISOLATION_CONFIG } from '../../src/attachment-guard.ts'
+import { validatedUserRoot } from '../../src/account-root.ts'
 import { installAttachmentWorkspace } from '../../src/attachment-workspace.ts'
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')
@@ -215,20 +216,33 @@ const hostPlugin = {
   },
 }
 
+const owners = new Map()
 const accessAttachmentPlugin = {
   name: 'eterna-access-attachment-e14',
   apply(ctx) {
-    const disposers = []
-    ctx.inject(['fileUploads'], (inner) => {
-      const install = installAttachmentWorkspace(inner, {
-        tenantRoot,
-        sessionOwner: (id) => (id === 's1' ? 7 : undefined),
-        accountOf: (id) => (id === 7 ? 'alice' : undefined),
-        audit: (event) => { audits.push(event) },
-      })
-      disposers.push(() => install.dispose())
-    })
-    ctx.effect(() => () => { for (const dispose of disposers.splice(0)) dispose() })
+    const deps = {
+      tenantRoot,
+      sessionOwner: (id) => (id === 's1' ? 7 : undefined),
+      accountOf: (id) => (id === 7 ? 'alice' : undefined),
+      audit: (event) => { audits.push(event) },
+    }
+    const section = installAttachmentWorkspace(ctx, deps)
+    const manager = createAttachmentWrapManager()
+    const get = (name, strict = false) => ctx.reflect.get(name, strict)
+    manager.sync({
+      ...deps,
+      attachments: get('attachments'), fileUploads: get('fileUploads'),
+      store: {
+        recordAttachmentOwner(row) { owners.set(row.attachmentId, row.account); return true },
+        accountOwnsAttachment: (account, id) => owners.get(id) === account,
+      },
+      cwdOf: () => cwd, currentSessionId: () => session.id,
+      roots: { store: join(base, 'store'), cache: join(base, 'cache') },
+      config: DEFAULT_ATTACHMENT_ISOLATION_CONFIG, env: {}, logger: console,
+      accountRootOf: account => validatedUserRoot(tenantRoot, account),
+      workspaceMirror: { env: { reflect: { get } }, audit: deps.audit },
+    }, detail => audits.push({ kind: 'access.attachment-isolation', detail }), console)
+    ctx.effect(() => () => { manager.dispose(); section.dispose() })
   },
 }
 
@@ -311,6 +325,22 @@ try {
     const smokeAudit = audits.filter(e => e.detail?.action === 'mirror').at(-1)
     check('e14-smoke-mode-handle', smokeAudit?.detail?.mode === 'handle' && smokeAudit?.ok === true && smokeAudit?.detail?.outcome === 'written', JSON.stringify(smokeAudit?.detail))
 
+    check('e14-record-owner', owners.get('sha256:' + smokeHex) === 'alice')
+    if (process.argv.includes('--normal')) {
+      const start = audits.length
+      for (let n = 0; n < 64; n++) {
+        const name = 'file-' + n + '.txt'
+        const data = Buffer.from('normal upload ' + n)
+        const result = await uploadFile(name, data)
+        const hex = sha256(data)
+        check(name, result.status === 200 && result.json?.ok && owners.get('sha256:' + hex) === 'alice'
+          && existsSync(join(cwd, 'attachments', hex.slice(0, 12), name)))
+      }
+      const mirrors = audits.slice(start).filter(e => e.detail?.action === 'mirror')
+      check('normal-mirrors', mirrors.length === 64 && mirrors.every(e => e.ok && e.detail.mode === 'handle'))
+      check('normal-bob', JSON.stringify(snapshotEntries(bobRoot)) === JSON.stringify(bobBefore))
+      check('normal-clean', !readdirSync(cwd, { recursive: true }).some(p => p.includes('.tmp-')))
+    } else {
     // 对抗:同账号 agent 持续循环目录替换 + 并发 HTTP 上传
     const auditMark = audits.length
     attacker = spawn(process.execPath, ['--input-type=module', '-e', attackerCode, cwd, bobRoot], { stdio: 'ignore' })
@@ -352,6 +382,7 @@ try {
     check('e14-audit-has-race-detected', raceAudits.length > 0, `raceAudits=${raceAudits.length} counts=${JSON.stringify(counts)}`)
     check('e14-bob-unchanged', JSON.stringify(after) === JSON.stringify(bobBefore), `bobBefore=${JSON.stringify(bobBefore)} bobAfter=${JSON.stringify(after)}`)
     check('e14-no-tmp-residue', tmpResidue.length === 0, JSON.stringify(tmpResidue.slice(0, 10)))
+    }
     check('e14-platform-linux', process.platform === 'linux', `platform=${process.platform}`)
   }
 

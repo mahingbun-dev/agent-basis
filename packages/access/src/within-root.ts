@@ -1,55 +1,77 @@
 /**
- * 根内判定(T1 G4 修复,2026-11-11):符号链接实解析后比对。
- * tenant 守卫与 sandbox 钳制共用(T3)。
+ * 根内判定(T1 G4 修复,2026-11-11):物理路径语义(单一实现,#264 B-2)。
  *
- * 2026-12-30 改物理语义(设计文档 85 / PR #261 评审 A1):**不先做词法折叠**,逐段解析
- * 符号链接,`..` 作用于「已解析符号链接后的真实父目录」——与内核路径解析、上游
- * dsh-util-file-operations(保留原拼写做真实路径遍历)一致。此前的写法先 `resolve(p)`
- * 折叠 `..` 再 realpath:账号根内若有指向根外的 symlink `link`,`<根>/link/../x` 被折成
- * `<根>/x`(根内)放行,而内核实际打开的是根外的 `x`。
+ * 2026-12-30 起合并 #260/#261/#264 三套实现为同一模块:
+ * - 物理语义与 #261 `a0db11ab` 一致:**不先做词法折叠**,逐段解析符号链接,`..` 作用于
+ *   「已解析符号链接后的真实父目录」——与内核路径解析、上游 `dsh-util-file-operations`
+ *   的 `displayPath`/`resolveTarget` 一致。Node 的 `fs.realpathSync` JS 实现会先
+ *   `path.resolve` 词法折叠 `..`,故这里自写逐段解析器。
+ * - 缺失段之后再次出现 `..` 一律 fail-closed(返回 false / undefined / 抛
+ *   `FS_NOT_FOUND`):缺失祖先本身无法 lstat,校验后若被放入指向根外的 symlink,
+ *   `缺失段/..` 可落到根外。
+ * - 相对输入不先做词法折叠:以 `cwd`(默认 `process.cwd()`)锚定后按物理语义逐段解析。
+ * - ENOTDIR(父路径段是普通文件)按上游 `FS_NOT_FOUND` 处理。
  *
- * 为什么不能直接用 `fs.realpathSync`:Node 的 JS 实现会先 `path.resolve` 词法规范化再
- * 解析符号链接(2026-12-30 实测,v24.24.0):`<根>/link/../secret` 返回 `<根>/secret`。
- * 故这里自写逐段解析器。
+ * 导出面是 #261 与 #264 的并集:
+ * - `resolvePhysical(input, cwd?)`:兼容 #261 `旧宿主守卫` 等调用,失败返回 undefined;
+ * - `withinRoot(path, root, cwd?)`:根内判定,`root` 为文件系统根(`/`、`C:\`)时显式拒绝
+ *   (避免 `root==='/'` 使任意绝对路径返回 true);前缀用 `sep` 拼接,win32 比较忽略大小写;
+ * - `displayPathFor(cwd, path, platform?)` / `resolvePhysicalTarget(cwd, path, platform?)` /
+ *   `PhysicalTarget` / `PhysicalPathError`:#264 attachment 模块使用的兼容层,复用同一
+ *   `physical()` 实现,`display` 与上游 `displayPath` 同口径(含 win32 drive-relative
+ *   与相对 cwd 基于 `env.cwd` 的规则),win32 祖先为普通文件时抛 `FS_NOT_FOUND`。
+ * - `resolvePhysicalTarget` 的 `platform` 仅用于路径词法(drive-relative / resolve);
+ *   真实文件系统解析仍走本机 fs。
  */
-import { lstatSync, readlinkSync } from 'node:fs'
-import { dirname, isAbsolute, join, parse, sep } from 'node:path'
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join, parse, posix, sep, win32 } from 'node:path'
 
 /** 单次解析允许经过的符号链接数上限(同 Linux ELOOP 阈值;超过按越界处理)。 */
 const MAX_SYMLINKS = 40
 
-/**
- * 物理解析:返回 `input` 的真实路径。逐段处理——`.` 跳过、`..` 回退到**已解析**的
- * 真实父目录、符号链接读取目标后递归解析(相对目标相对于链接所在目录)、其余段原样接续。
- *
- * 相对输入不先做词法折叠(B-1'):直接以 `process.cwd() + sep + input` 锚定后按物理
- * 语义逐段解析。`path.resolve` 会在解析前折叠 `..`,令 `link/../x`(link 指根外)
- * 被误判成根内;锚定后与绝对路径同一套逐段解析。
- *
- * 缺失段(B-1' 一般级 TOCTOU):首次遇到 ENOENT/ENOTDIR 后进入「缺失尾」模式——其后只
- * 允许普通名字段按字面接续(创建新目录/文件需要),**一旦再出现 `..` 即抛错(fail-closed)**:
- * 缺失祖先本身无法 lstat,校验后若被放入指向根外的 symlink,`缺失段/..` 可落到根外;
- * 拒绝 `..` 关闭该逃逸。lstat 失败且非 ENOENT/ENOTDIR 同样抛错(fail-closed,不把权限
- * 错误当不存在)。缺失尾内的创建路径仍属典型 path-shape 检查:真正打开/写入方须复核
- * 目标句柄(如 workspace-files-fs 的 fd realpath 复核)。符号链接层数超限抛错(由
- * withinRoot 按越界处理)。
- */
-function physical(input: string, state: { links: number } = { links: 0 }): string {
-  const absolute = isAbsolute(input) ? input : `${process.cwd()}${sep}${input}`
+/** 路径解析失败(上游 FS_NOT_FOUND 对应;调用方按 unresolvable/拒绝处理)。 */
+export class PhysicalPathError extends Error {
+  readonly code: string
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'PhysicalPathError'
+    this.code = code
+  }
+}
+
+export interface PhysicalTarget {
+  /** 上游 displayPath:含 `..` 段的 POSIX 路径保留原拼写;其余为词法 resolve。 */
+  readonly display: string
+  /** 上游 targetKey/real:逐段物理解析结果(符号链接已展开、`..` 作用于真实父目录)。 */
+  readonly real: string
+}
+
+interface PhysicalState {
+  links: number
+}
+
+interface PhysicalResult {
+  path: string
+  /** 解析尾段曾遇到不存在的段(缺失尾模式)。 */
+  missing: boolean
+}
+
+function physical(input: string, cwd: string, state: PhysicalState = { links: 0 }): PhysicalResult {
+  const absolute = isAbsolute(input) ? input : `${cwd}${sep}${input}`
   let resolved = parse(absolute).root
   let missing = false
-  const parts = absolute.split(sep)
+  const parts = absolute.split(sep === '\\' ? /[\\/]/u : '/')
   for (const part of parts) {
     if (part === '' || part === '.') continue
     if (part === '..') {
       // 缺失祖先之后出现 `..`:无法确认该缺失段是否已被换成指向根外的 symlink,
       // fail-closed(physical 抛错 → withinRoot 返回 false / resolvePhysical 返回 undefined)。
-      if (missing) throw new Error(`parent traversal after missing segment: ${input}`)
+      if (missing) throw new PhysicalPathError('FS_NOT_FOUND', `parent traversal after missing segment: ${input}`)
       resolved = dirname(resolved)
       continue
     }
     if (missing) {
-      // 缺失尾只按字面接续普通名字段(不重做 lstat;创建路径的句柄复核见函数注)。
+      // 缺失尾只按字面接续普通名字段(不重做 lstat;创建路径的句柄复核由调用方负责)。
       resolved = join(resolved, part)
       continue
     }
@@ -59,7 +81,10 @@ function physical(input: string, state: { links: number } = { links: 0 }): strin
       stat = lstatSync(candidate)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      if (code === 'ENOTDIR') {
+        throw new PhysicalPathError('FS_NOT_FOUND', `a parent path segment is not a directory: ${input}`)
+      }
+      if (code !== 'ENOENT') throw error
       missing = true
       resolved = candidate
       continue
@@ -67,36 +92,136 @@ function physical(input: string, state: { links: number } = { links: 0 }): strin
     if (stat.isSymbolicLink()) {
       const target = readlinkSync(candidate)
       // 计数跨递归共享:符号链接环在总步数超限时抛错,而不会递归到栈溢出。
-      if (++state.links > MAX_SYMLINKS) throw new Error(`too many symbolic links: ${input}`)
+      if (++state.links > MAX_SYMLINKS) throw new PhysicalPathError('FS_NOT_FOUND', `too many symbolic links: ${input}`)
       // 目标不做词法规范化:`..` 同样要按物理语义逐段解析。
-      resolved = physical(isAbsolute(target) ? target : `${dirname(candidate)}${sep}${target}`, state)
+      const nested = physical(isAbsolute(target) ? target : `${dirname(candidate)}${sep}${target}`, cwd, state)
+      resolved = nested.path
+      missing = nested.missing
     } else {
       resolved = candidate
     }
   }
-  return resolved
+  return { path: resolved, missing }
 }
 
 /**
  * 物理解析结果(逐段解析符号链接、`..` 按已解析真实父目录,同 withinRoot 语义)。
- * 解析失败(符号链接成环等)返回 undefined;供宿主读面守卫额外检查物理目标文件名。
+ * 解析失败(符号链接成环、缺失段后 `..`、ENOTDIR 等)返回 undefined。
  */
-export function resolvePhysical(input: string): string | undefined {
+export function resolvePhysical(input: string, cwd: string = process.cwd()): string | undefined {
   try {
-    return physical(input)
+    return physical(input, cwd).path
   } catch {
     return undefined
   }
 }
 
-export function withinRoot(path: string, root: string): boolean {
+function isFilesystemRoot(path: string, platform: string = process.platform): boolean {
+  if (platform === 'win32') return win32.parse(path).root === path
+  return posix.parse(path).root === path
+}
+
+/**
+ * 已物理解析的路径/根的根内前缀判定(纯函数,供 `withinRoot` 与 win32 单测共用)。
+ * - 根为文件系统根(`/`、`C:\`)显式拒绝;
+ * - 前缀按平台分隔符 `sep` 拼接;win32 比较忽略大小写。
+ */
+export function withinRootResolved(
+  resolved: string,
+  boundary: string,
+  platform: string = process.platform,
+): boolean {
+  if (boundary === '' || isFilesystemRoot(boundary, platform)) return false
+  if (resolved === boundary) return true
+  const separator = platform === 'win32' ? win32.sep : posix.sep
+  const prefix = boundary.endsWith(separator) ? boundary : `${boundary}${separator}`
+  if (platform === 'win32') return resolved.toLowerCase().startsWith(prefix.toLowerCase())
+  return resolved.startsWith(prefix)
+}
+
+/** 上游 displayPath 同步复刻(dsh-util-file-operations/lib/index.js:332-340)。 */
+export function displayPathFor(cwd: string, path: string, platform: string = process.platform): string {
+  const P = platform === 'win32' ? win32 : posix
+  const driveRelative = platform === 'win32' && /^[A-Za-z]:(?![\\/])/u.test(cwd)
+  const absoluteCwd = P.isAbsolute(cwd) || driveRelative ? cwd : `${process.cwd()}${P.sep}${cwd}`
+  const raw = P.isAbsolute(path) ? path : `${absoluteCwd}${P.sep}${path}`
+  const physicalPath = /(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(raw) ? raw : P.resolve(absoluteCwd, path)
+  /* Windows resolves `..` lexically before filesystem lookup. */
+  return platform === 'win32' ? P.resolve(absoluteCwd, path) : physicalPath
+}
+
+/**
+ * 上游 resolveTarget 同步复刻(dsh-util-file-operations/lib/index.js:342-380),
+ * POSIX 侧复用本模块 `physical()` 逐段解析器(与 withinRoot/resolvePhysical 同一语义)。
+ * - 空路径 / 缺失父目录跨越 `..` / ENOTDIR / 符号链接环 → 抛 `FS_NOT_FOUND`;
+ * - 缺失尾(纯普通名字段)返回「最近存在祖先物理路径 + 缺失尾」;
+ * - 其它错误(ELOOP/EACCES 等)原样抛。
+ */
+export function resolvePhysicalTarget(
+  cwd: string,
+  path: string,
+  platform: string = process.platform,
+): PhysicalTarget {
+  if (typeof path !== 'string' || path.trim().length === 0) {
+    throw new PhysicalPathError('FS_NOT_FOUND', 'path is empty')
+  }
+  const display = displayPathFor(cwd, path, platform)
+  if (platform === 'win32') {
+    try {
+      return { display, real: realpathSync.native(display) }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOTDIR') throw new PhysicalPathError('FS_NOT_FOUND', `not a directory: ${display}`)
+      if (code !== 'ENOENT') throw error
+    }
+    const missing: string[] = [win32.basename(display)]
+    let ancestor = win32.dirname(display)
+    for (;;) {
+      try {
+        const real = realpathSync.native(ancestor)
+        if (missing.includes('..')) {
+          throw new PhysicalPathError('FS_NOT_FOUND', `parent traversal crosses missing directory: ${display}`)
+        }
+        if (!statSync(real).isDirectory()) {
+          throw new PhysicalPathError('FS_NOT_FOUND', `not a directory: ${display}`)
+        }
+        return { display, real: win32.join(real, ...missing) }
+      } catch (error) {
+        if (error instanceof PhysicalPathError) throw error
+        const code = (error as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'ENOENT') throw error
+        const parent = win32.dirname(ancestor)
+        if (parent === ancestor) return { display, real: display }
+        missing.unshift(win32.basename(ancestor))
+        ancestor = parent
+      }
+    }
+  }
   try {
-    const resolved = physical(path)
-    const boundary = physical(root)
-    const prefix = boundary.endsWith(sep) ? boundary : boundary + sep
-    return resolved === boundary || resolved.startsWith(prefix)
+    return { display, real: physical(display, process.cwd()).path }
+  } catch (error) {
+    if (error instanceof PhysicalPathError) throw error
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'ENOTDIR') throw new PhysicalPathError('FS_NOT_FOUND', `not a directory: ${display}`)
+    throw error
+  }
+}
+
+/**
+ * 路径是否位于 root 内(物理语义;符号链接越根/`link/..` 逃逸拒绝)。
+ * - 任一解析失败(缺失父目录跨越 `..`、ENOTDIR、循环链接等)一律 fail-closed 返回 false;
+ * - `root` 为文件系统根(`/`、`C:\`)时显式拒绝(避免任意绝对路径返回 true);
+ * - 相对路径以 `cwd`(默认 `process.cwd()`)为基准逐段解析,不先词法折叠 `..`;
+ * - 前缀用 `sep` 拼接;win32 下比较忽略大小写。
+ */
+export function withinRoot(path: string, root: string, cwd: string = process.cwd()): boolean {
+  if (typeof path !== 'string' || path.trim() === '' || typeof root !== 'string' || root.trim() === '') return false
+  try {
+    const resolved = physical(path, cwd).path
+    const boundary = physical(root, cwd).path
+    return withinRootResolved(resolved, boundary, process.platform)
   } catch {
-    // 解析失败(符号链接成环等):按越界处理——拒绝是安全方向。
+    // 解析失败(符号链接成环、缺失段后 `..`、ENOTDIR 等):按越界处理——拒绝是安全方向。
     return false
   }
 }

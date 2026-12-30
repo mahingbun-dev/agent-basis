@@ -210,7 +210,7 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 把旧 patch 的 `mcp-manager.config.servers` 合并进新渲染（H9），失败只告警不阻塞启动，留痕在
 `profiles/<name>/.upgrade-*-backup.json`（0600）。
 
-### 7.1 隔离基线、降级模式与升级前置（隔离 Phase 0）
+### 7.0 隔离基线、降级模式与升级前置（隔离 Phase 0）
 
 容器启动时 entrypoint 在 `flock $DSH_HOME/.profile-render.lock` 内依次执行：
 `prepare_runtime`（目录准备 → landlock launcher 校验 → 自检前 `migrate-isolation.mjs --prepare` 最小账号目录修复 → 启动自检 → 自检通过后全量迁移 → 收紧管理面权限）→
@@ -252,7 +252,7 @@ JSON `warnings` 会逐条打印；`/data` 或 `/data/workspaces` 不可穿越时
 显式设为 `1`；降级模式或自检失败时即使设为 `1` 也强制归零（模板剔除 `danger-full-access` 预设块、
 `sandboxPolicy.resolve` 钳回 `workspace-write`、完全访问目标返回 409）。
 
-**环境变量**：
+**容器环境变量**（下表隔离项未在两份 compose 中逐一透传，仅修改宿主 .env 不会生效。请核对最终渲染配置，生产不得跳过迁移或自检。）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -272,14 +272,14 @@ JSON `warnings` 会逐条打印；`/data` 或 `/data/workspaces` 不可穿越时
 `ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计 `access.isolation.selfcheck`。**单账号异常不降级**：
 账号根异常/`.tmp` 非目录可安全修复则修复，否则（或迁移/自检发现不健康账号）写入
 `$DSH_HOME/access/isolation-quarantine.json` 并拒绝该账号登录/会话/终端/子进程，其他账号继续非降级
-运行。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），且读文件工具路径钳制为
-Phase T 待做项、降级下未生效；仅允许发布降级模式允许项。`docker/profile/check-lockdown-config.mjs`
-由 #261 提供并由其 entrypoint 调用，本分支不含该文件；账号名校验本分支由
+运行。**已知风险**：降级模式下子进程/终端仍以 root 运行（隔离①不可用），读文件工具路径钳制仍生效，但不能替代子进程隔离；仅允许发布降级模式允许项。`docker/profile/check-lockdown-config.mjs`
+由 entrypoint 在非 ACP 模式调用。账号名校验由
 `packages/access/src/account-name.ts`（`^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$`，首字符必须为字母/数字）
 与 `deploy/check-accounts.mjs` 前置检查保证；旧规则合法但新规则非法的遗留账号（`_ops`/`-svc`/`.bot`/`..` 等）
 在 `check-accounts`、迁移与自检中均按单账号隔离并统一输出改名步骤（SQL + 目录重命名 + OS 用户
 `eterna-u<id>` 说明），不触发全局降级；登录路径与目录枚举/文件路由同样拒绝非规范账号。
-### 7.1.1 隔离②：任务 realm 路由（多账号默认 / 单租户回退）
+
+### 7.1 隔离②：任务 realm 路由（多账号默认 / 单租户回退）
 
 `packages/tasks` 的 `eterna-tasks.config.realm` 已从模板移除。默认（`.env` 中
 `ETERNA_TASKS_REALM=` 留空）为**多账号路由**：每个登录账号经 `eternaAccounts` 账号目录

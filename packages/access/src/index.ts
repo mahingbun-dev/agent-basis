@@ -15,7 +15,7 @@ export {
   SelfDeleteError, SuffixExhaustedError, UserNotFoundError,
 } from './store.ts'
 export { SlidingWindow } from './ratelimit.ts'
-export { registerTenantGuards, validatedUserRoot, WorkspaceRootError } from './tenant.ts'
+export { registerTenantGuards } from './tenant.ts'
 export type { TenantDeps, TenantFetchRegistry } from './tenant.ts'
 export { BADGE_SCRIPT, renderLoginPage } from './pages.ts'
 export { reportAccessAudit } from './audit.ts'

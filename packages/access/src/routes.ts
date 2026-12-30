@@ -15,7 +15,6 @@ import {
 } from './companion.ts'
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
-import { isValidAccountName } from './account-name.ts'
 import { PasswordPolicyError } from './password.ts'
 import type { ActiveLockdown } from './lockdown.ts'
 import { isValidAccountName } from './account-name.ts'
@@ -62,8 +61,6 @@ export interface AccessDeps {
   readonly lockdown?: ActiveLockdown | undefined
   /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
   readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
-  /** 账号级隔离名单（B-1/B-5）：被隔离账号拒绝登录、现有会话失效且不自动开通工作区。 */
-  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
   readonly approvalBridge?: {
     listFor(ownerId: number): ToolApprovalView[]
@@ -2020,7 +2017,7 @@ function cleanupErrorText(error: unknown): string {
  *  按账号清个人技能根、按 id 吊销 companion 设备令牌(清不到/不存在都算成功)。 */
 function handleUserCleanupRetry(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const body = parseJsonBody(req.body)
   const id = typeof body?.id === 'number' ? body.id : Number.NaN

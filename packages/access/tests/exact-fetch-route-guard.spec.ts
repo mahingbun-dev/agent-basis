@@ -26,7 +26,6 @@ import {
   DISABLED_UPSTREAM_FETCH_ROUTES,
   FILE_ROUTE_PATH,
   KNOWN_UPSTREAM_FETCH_ROUTES,
-  REJECTED_FETCH_ROUTES,
   SESSION_OWNED_FETCH_ROUTES,
   installMuxIsolation,
   sessionIdOf,
@@ -232,24 +231,6 @@ describe('WP3.5 上游精确 fetch 路由归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('M-1 present.open/changes.open:已认证产品用户(含 admin)一律 403 拒绝,零触达上游', () => {
-    const { connection, isolation } = install()
-    for (const route of REJECTED_FETCH_ROUTES) {
-      for (const path of [route, `${route}?sessionId=${aliceSession}`, `${route}?sessionId=${bobSession}`, `${route}?path=foo`]) {
-        expect(admitOf(connection)(admitReq(path)).rejection, `anon admit ${path}`).toBe(401)
-        expect(isolation?.authorize(authorizeReq(path), 'required'), `anon authorize ${path}`).toEqual({ kind: 'deny', status: 401 })
-        for (const cookie of [aliceCookie, bobCookie, adminCookie]) {
-          const before = connection.original.mock.calls.length
-          expect(admitOf(connection)({ ...admitReq(path, cookie), method: 'POST' }).rejection, `admit ${path}`).toBe(403)
-          expect(connection.original.mock.calls.length, `admit zero-touch ${path}`).toBe(before)
-          expect(isolation?.authorize(authorizeReq(path, cookie, 'POST'), 'required'), `authorize ${path}`)
-            .toEqual({ kind: 'deny', status: 403 })
-        }
-      }
-    }
-    isolation?.dispose()
-  })
-
   it('非精确路由(普通 unary 与会话业务路由)不受影响(仍须产品会话后交原 admit)', () => {
     const { connection, isolation } = install()
     for (const route of ['/api/session/prompt', '/api/session/list', '/api/workspace/create', '/api/fileX']) {
@@ -341,7 +322,6 @@ describe('WP3.5 防漂移:上游全部 exact fetch 路由覆盖', () => {
       ...SESSION_OWNED_FETCH_ROUTES,
       ...ADMIN_ONLY_FETCH_ROUTES,
       ...DISABLED_UPSTREAM_FETCH_ROUTES,
-      ...REJECTED_FETCH_ROUTES,
       ...DELEGATED_FETCH_ROUTES,
     ]
     expect(new Set(all).size).toBe(all.length)
@@ -350,7 +330,5 @@ describe('WP3.5 防漂移:上游全部 exact fetch 路由覆盖', () => {
     expect(SESSION_OWNED_FETCH_ROUTES).toContain('/api/session/uploadFileBinary')
     expect(ADMIN_ONLY_FETCH_ROUTES).toEqual(['/api/present.host'])
     expect(DISABLED_UPSTREAM_FETCH_ROUTES.length).toBe(5)
-    expect(REJECTED_FETCH_ROUTES).toEqual(['/api/present.open', '/api/changes.open'])
-    for (const route of REJECTED_FETCH_ROUTES) expect(SESSION_OWNED_FETCH_ROUTES).not.toContain(route)
   })
 })

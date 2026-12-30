@@ -22,10 +22,10 @@ import {
   type FileHandle,
 } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { symbols } from '@deepseek-ai/cordis'
+
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccessAuditEvent } from './audit.ts'
-import { userRootFor } from './tenant.ts'
+import { validatedUserRoot } from './account-root.ts'
 import { withinRoot } from './within-root.ts'
 
 // ───────────────────────── 常量 ─────────────────────────
@@ -975,7 +975,11 @@ export async function mirrorToWorkspace(
     if (ownerId === undefined) return warn('skipped', 'no-owner')
     account = deps.accountOf(ownerId)
     if (account === undefined) return warn('skipped', 'no-account')
-    const accountRoot = userRootFor(deps.tenantRoot, account)
+    let accountRoot: string
+    try {
+      accountRoot = validatedUserRoot(deps.tenantRoot, account)
+      if (!lstatSync(accountRoot).isDirectory()) return warn('skipped', 'invalid-account-root')
+    } catch { return warn('skipped', 'invalid-account-root') }
 
     // 3) 会话与当前工作目录
     const agents = env.reflect.get('agents', false) as
@@ -1400,257 +1404,21 @@ interface SystemPromptFace {
   section(section: unknown): unknown
 }
 
-interface FileUploadsFace {
-  upload(...args: unknown[]): unknown
-  uploadStream(...args: unknown[]): unknown
-  uploadImageStream(...args: unknown[]): unknown
-}
-
-interface WrappedMethodInfo {
-  readonly method: 'upload' | 'uploadStream' | 'uploadImageStream'
-  readonly kind: 'file' | 'image'
-}
-
-const WRAPPED_METHODS: readonly WrappedMethodInfo[] = [
-  { method: 'upload', kind: 'file' },
-  { method: 'uploadStream', kind: 'file' },
-  { method: 'uploadImageStream', kind: 'image' },
-]
-
-function sessionIdFromUploadCall(method: WrappedMethodInfo['method'], args: readonly unknown[]): string | undefined {
-  const first = args[0] as Record<string, unknown> | undefined
-  if (method === 'upload') {
-    const agent = first as { session?: { id?: unknown } } | undefined
-    const id = agent?.session?.id
-    return typeof id === 'string' ? id : undefined
-  }
-  const id = first?.sessionId
-  return typeof id === 'string' ? id : undefined
-}
-
-function refFromUploadResult(kind: 'file' | 'image', result: unknown): AttachmentRefLike | undefined {
-  if (result === null || typeof result !== 'object') return undefined
-  const holder = result as { file?: unknown; image?: unknown }
-  const ref = kind === 'file' ? holder.file : holder.image
-  if (ref === null || typeof ref !== 'object') return undefined
-  const record = ref as Record<string, unknown>
-  if (typeof record.attachmentId !== 'string') return undefined
-  return {
-    attachmentId: record.attachmentId,
-    ...(typeof record.name === 'string' ? { name: record.name } : {}),
-    ...(typeof record.mediaType === 'string' ? { mediaType: record.mediaType } : {}),
-    ...(typeof record.bytes === 'number' ? { bytes: record.bytes } : {}),
-    ...(typeof record.width === 'number' ? { width: record.width } : {}),
-    ...(typeof record.height === 'number' ? { height: record.height } : {}),
-  }
-}
-
-function loggerWarn(ctx: unknown, message: string): void {
-  try {
-    const logger = (ctx as { readonly logger?: unknown } | undefined)?.logger
-    if (logger === undefined || logger === null) return
-    if (typeof logger === 'function') {
-      const instance = (logger as (name?: string) => { warn?: unknown } | undefined)('eterna-access')
-      if (typeof instance?.warn === 'function') {
-        (instance.warn as (msg: string) => void).call(instance, message)
-        return
-      }
-    }
-    const warnFn = (logger as { warn?: unknown }).warn
-    if (typeof warnFn === 'function') (warnFn as (msg: string) => void).call(logger, message)
-  } catch { /* 日志故障不影响上传 */ }
-}
-
 export interface AttachmentWorkspaceInstall {
   dispose(): void
 }
-
-/**
- * 接线(80 号步骤 1.3):包装 FileUploads.upload/uploadStream/uploadImageStream(成功后镜像)、
- * 注册 systemPrompt section、卸载还原(仅当 target[name] === wrapped)。
- * 任何安装步骤失败只告警(审计 reason 'wrap-failed')不抛。
- */
 export function installAttachmentWorkspace(
   ctx: Context,
   deps: AttachmentWorkspaceDeps,
 ): AttachmentWorkspaceInstall {
-  const restores: (() => void)[] = []
+
   const sectionDisposers: (() => void)[] = []
   let disposed = false
-  let wrappedAny = false
+  void deps
   let sectionAttempted = false
-
-  const auditWrapFailure = (detail: Record<string, unknown>): void => {
-    try {
-      deps.audit({ kind: 'access.attachment-workspace', ok: false, detail: { action: 'wrap', outcome: 'failed', reason: 'wrap-failed', ...detail } })
-    } catch { /* ignore */ }
-  }
-
-  const wrapFileUploads = (source: { reflect: { get(name: string, strict?: boolean): unknown } }): void => {
-    if (disposed) return
-    let svc: unknown
-    try {
-      svc = source.reflect.get('fileUploads', false)
-    } catch {
-      svc = undefined
-    }
-    if (svc === undefined || svc === null) return
-    const originalHolder = Reflect.get(svc, symbols.original) as unknown
-    const target = (originalHolder ?? svc) as Record<string, unknown>
-    const slots = target
-    for (const info of WRAPPED_METHODS) {
-      const original = slots[info.method]
-      if (typeof original !== 'function') {
-        auditWrapFailure({ method: info.method })
-        continue
-      }
-      const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-        const receiver = this ?? target
-        const sessionIdHint = sessionIdFromUploadCall(info.method, args)
-        let outcome: unknown
-        try {
-          outcome = Reflect.apply(original as (...a: unknown[]) => unknown, receiver, args)
-        } catch (error) {
-          throw error
-        }
-        if (outcome === null || typeof outcome !== 'object' || typeof (outcome as { then?: unknown }).then !== 'function') {
-          return outcome
-        }
-        return (outcome as Promise<unknown>).then(async (value: unknown) => {
-          try {
-            const ref = refFromUploadResult(info.kind, value)
-            if (ref !== undefined && sessionIdHint !== undefined) {
-              const result = await mirrorToWorkspace(source, deps, sessionIdHint, info.kind, ref)
-              if (!result.ok) {
-                loggerWarn(ctx, `[attachment-workspace] skip session=${sessionIdHint} reason=${result.reason ?? 'unknown'}`)
-              }
-            } else if (ref !== undefined) {
-              auditWrapFailure({ method: info.method, stage: 'session-id' })
-            }
-          } catch (error) {
-            const errorCode = errorCodeOf(error)
-            try {
-              deps.audit({
-                kind: 'access.attachment-workspace',
-                ok: false,
-                detail: {
-                  action: 'mirror',
-                  outcome: 'failed',
-                  reason: 'exception',
-                  ...(sessionIdHint === undefined ? {} : { sessionId: sessionIdHint }),
-                  ...(errorCode === undefined ? {} : { errorCode }),
-                },
-              })
-            } catch { /* ignore */ }
-          }
-          return value
-        }, (error: unknown) => {
-          throw error
-        })
-      }
-      try {
-        slots[info.method] = wrapped
-      } catch {
-        auditWrapFailure({ method: info.method })
-        continue
-      }
-      if (slots[info.method] !== wrapped) {
-        auditWrapFailure({ method: info.method })
-        continue
-      }
-      wrappedAny = true
-      restores.push(() => {
-        if (slots[info.method] === wrapped) {
-          try { slots[info.method] = original } catch { /* ignore */ }
-        }
-      })
-    }
-  }
-
-  /**
-   * fileHostPath 包装(79 号 §7.4,步骤 8 已通过 E12 验证:DeepSeek + pi-ai 两适配器真实
-   * 请求句柄均为工作区副本路径;候选 A 经 agents.currentInitiator() ALS 取当前会话):
-   * - 只按单一确定路径 resolveCopyPath(cwd, ref) 查找;校验见 isRegularFileNonSymlinkWithinAccount;
-   * - 命中返回副本路径,否则/任何异常回退保存的 original(Reflect.apply 绑定 this 防递归);
-   * - 不包装 imageHostPath;卸载仅当 target.fileHostPath === wrapped 时还原。
-   */
-  const wrapFileHostPath = (source: { reflect: { get(name: string, strict?: boolean): unknown } }): void => {
-    if (disposed) return
-    let svc: unknown
-    try {
-      svc = source.reflect.get('attachments', false)
-    } catch {
-      svc = undefined
-    }
-    if (svc === undefined || svc === null) return
-    const originalHolder = Reflect.get(svc, symbols.original) as unknown
-    const target = (originalHolder ?? svc) as Record<string, unknown>
-    const slots = target
-    const original = slots.fileHostPath
-    if (typeof original !== 'function') {
-      auditWrapFailure({ method: 'fileHostPath' })
-      return
-    }
-    const wrappedHostPath = function (this: unknown, ref: AttachmentRefLike): unknown {
-      const receiver = this ?? target
-      const fallback = (): unknown => Reflect.apply(original as (...a: unknown[]) => unknown, receiver, [ref])
-      try {
-        const raw: unknown = ref
-        if (raw === null || typeof raw !== 'object') return fallback()
-        const rawRef = raw as { attachmentId?: unknown; name?: unknown }
-        if (typeof rawRef.attachmentId !== 'string') return fallback()
-        const agents = source.reflect.get('agents', false) as
-          | { currentInitiator?(): { session?: SessionLike | null } | undefined } | undefined
-        const agent = typeof agents?.currentInitiator === 'function' ? agents.currentInitiator() : undefined
-        const session = agent?.session
-        if (session === undefined || session === null) return fallback()
-        const sessionId = typeof session.id === 'string' && session.id !== '' ? session.id : undefined
-        if (sessionId === undefined) return fallback()
-        const ownerId = deps.sessionOwner(sessionId)
-        if (ownerId === undefined) return fallback()
-        const account = deps.accountOf(ownerId)
-        if (account === undefined) return fallback()
-        const accountRoot = userRootFor(deps.tenantRoot, account)
-        const workingDirectory = source.reflect.get('workingDirectory', false) as
-          | { get?(session: SessionLike): string | undefined } | undefined
-        let cwd: string | undefined
-        try {
-          const fromService = workingDirectory?.get?.(session)
-          if (typeof fromService === 'string' && fromService !== '') cwd = fromService
-        } catch { /* 回退 header.cwd */ }
-        if (cwd === undefined) cwd = session.header?.cwd
-        if (cwd === undefined || cwd === '' || !isAbsolute(cwd) || !withinRoot(cwd, accountRoot)) return fallback()
-        const candidate = resolveCopyPath(cwd, {
-          attachmentId: rawRef.attachmentId,
-          ...(typeof rawRef.name === 'string' ? { name: rawRef.name } : {}),
-        })
-        if (!isRegularFileNonSymlinkWithinAccount(candidate, cwd, accountRoot)) return fallback()
-        return candidate
-      } catch {
-        return fallback()
-      }
-    }
-    try {
-      slots.fileHostPath = wrappedHostPath
-    } catch {
-      auditWrapFailure({ method: 'fileHostPath' })
-      return
-    }
-    if (slots.fileHostPath !== wrappedHostPath) {
-      auditWrapFailure({ method: 'fileHostPath' })
-      return
-    }
-    wrappedAny = true
-    restores.push(() => {
-      if (slots.fileHostPath === wrappedHostPath) {
-        try { slots.fileHostPath = original } catch { /* ignore */ }
-      }
-    })
-  }
 
   const registerSection = (source: { reflect: { get(name: string, strict?: boolean): unknown } }): void => {
     if (disposed || sectionAttempted) return
-    sectionAttempted = true
     let systemPrompt: SystemPromptFace | undefined
     try {
       systemPrompt = source.reflect.get('systemPrompt', false) as SystemPromptFace | undefined
@@ -1659,6 +1427,7 @@ export function installAttachmentWorkspace(
     }
     if (systemPrompt === undefined || typeof systemPrompt.section !== 'function') return
     try {
+      sectionAttempted = true
       const rawDispose: unknown = systemPrompt.section(createAttachmentWorkspaceSection())
       if (typeof rawDispose === 'function') {
         sectionDisposers.push(() => {
@@ -1668,48 +1437,12 @@ export function installAttachmentWorkspace(
     } catch { /* 注册失败降级,其余功能照常 */ }
   }
 
-  const injectFn = (ctx as unknown as { inject?: (names: string[], cb: (inner: Context) => void) => unknown }).inject
-  const initialUploads = (() => {
-    try { return ctx.reflect.get('fileUploads', false) as unknown } catch { return undefined }
-  })()
-  if (initialUploads !== undefined && initialUploads !== null) {
-    wrapFileUploads(ctx)
-  } else if (typeof injectFn === 'function') {
-    ctx.inject(['fileUploads'], (inner: Context) => { wrapFileUploads(inner) })
-  }
-  const initialPrompt = (() => {
-    try { return ctx.reflect.get('systemPrompt', false) as unknown } catch { return undefined }
-  })()
-  if (initialPrompt !== undefined && initialPrompt !== null) {
-    registerSection(ctx)
-  } else if (typeof injectFn === 'function') {
-    ctx.inject(['systemPrompt'], (inner: Context) => { registerSection(inner) })
-  }
-  // fileHostPath 包装:E12 验证通过后按 80 号步骤 8 实现(attachments 可能晚于本插件就绪,走 inject)。
-  const initialAttachments = (() => {
-    try { return ctx.reflect.get('attachments', false) as unknown } catch { return undefined }
-  })()
-  if (initialAttachments !== undefined && initialAttachments !== null) {
-    wrapFileHostPath(ctx)
-  } else if (typeof injectFn === 'function') {
-    ctx.inject(['attachments'], (inner: Context) => { wrapFileHostPath(inner) })
-  }
 
-  return {
-    dispose: () => {
-      if (disposed) return
-      disposed = true
-      for (const restore of restores.reverse()) restore()
-      restores.length = 0
-      for (const disposeSection of sectionDisposers.reverse()) {
-        try { disposeSection() } catch { /* ignore */ }
-      }
-      sectionDisposers.length = 0
-      void wrappedAny
-    },
-  }
+  registerSection(ctx)
+  const inject = (ctx as { inject?: Context['inject'] }).inject
+  if (sectionDisposers.length === 0 && inject !== undefined) ctx.inject(['systemPrompt'], (inner) => { registerSection(inner) })
+  return { dispose() {
+    disposed = true
+    for (const dispose of sectionDisposers.splice(0)) dispose()
+  } }
 }
-
-/** 测试/诊断:FileUploads 包装的目标方法名(顺带导出避免魔法字符串漂移)。 */
-export const ATTACHMENT_WORKSPACE_WRAPPED_METHODS: readonly string[] = WRAPPED_METHODS.map(m => m.method)
-export type { FileUploadsFace }

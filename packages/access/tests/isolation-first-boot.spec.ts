@@ -550,7 +550,7 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
       const bobReply = postLogin(deps2, 'bob', PASSWORD)
       expect(bobReply.status).toBe(403)
       expect(JSON.parse(bobReply.body as string)).toEqual({ error: '账号已被隔离，请联系管理员处理' })
-      expect(cookieOf(bobReply)).toBeUndefined()
+      expect(cookieOf(bobReply)).toContain('Max-Age=0')
       expect(auditEvents2.some(e => e.kind === 'access.login' && e.account === 'bob' && e.ok === false
         && e.detail?.reason === 'quarantined')).toBe(true)
       await flush2()
@@ -663,7 +663,7 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
       const { deps: failDeps, flush: failFlush } = makeLoginDeps(store1, accessDir, tenantRoot, failAudit)
       const bobDenied = postLogin(failDeps, 'bob', PASSWORD)
       expect(bobDenied.status).toBe(403)
-      expect(cookieOf(bobDenied)).toBeUndefined()
+      expect(cookieOf(bobDenied)).toContain('Max-Age=0')
       await failFlush()
       expect(postLogin(failDeps, 'alice', PASSWORD).status).toBe(200)
       await failFlush()

@@ -212,7 +212,7 @@ emit_degraded_banner() {
   log "[entrypoint] ============================================================"
   log "[entrypoint] 降级模式已启用（reason=${DEGRADED_REASON}）；ETERNA_ALLOW_FULL_ACCESS 强制 0"
   log "[entrypoint] 降级行为：保留已完成的前置目录权限收紧（DSH_HOME/TENANT_ROOT 0711、access 0700）及迁移已写入结果；不再继续后续迁移/自检/管理面收紧；不安装子进程降权与 P0-1 归一包装；不渲染 danger-full-access 预设"
-  log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制属于 Phase T 待做项，降级下未生效"
+  log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制仍生效，不能替代子进程隔离"
   log "[entrypoint] ============================================================"
 }
 # m-6 两阶段迁移共用实现：phase=prepare（自检前最小修复）或 full（自检通过后全量迁移）。

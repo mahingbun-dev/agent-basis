@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  ACCOUNT_PATTERN, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword,
+  ACCOUNT_PATTERN, ACCOUNT_RULE_MESSAGE, PasswordPolicyError, hashPassword, validateAccount, validatePassword, verifyPassword,
 } from '../src/password.ts'
 
 describe('password 密码服务', () => {
@@ -24,6 +24,8 @@ describe('password 密码服务', () => {
   it('账号规则:兼容预置管理员 Mr.Ma 形态;首字符须为字母/数字(禁止前导点号与 `..`)', () => {
     expect(ACCOUNT_PATTERN.test('Mr.Ma')).toBe(true)
     expect(ACCOUNT_PATTERN.test('zhangsan01')).toBe(true)
+    expect(ACCOUNT_PATTERN.test('ab')).toBe(true)
+    expect(ACCOUNT_PATTERN.test('a'.repeat(32))).toBe(true)
     expect(ACCOUNT_PATTERN.test('a')).toBe(false)
     // n-2:收紧后的规则拒绝前导点/下划线/连字符(含 `..` 与 `..hidden`)
     for (const bad of ['..', '.hidden', '-dash', '_under', 'a'.repeat(33), '']) {
@@ -63,8 +65,8 @@ describe('password 密码服务', () => {
     expect(ACCOUNT_PATTERN.test('ab')).toBe(true)
     expect(ACCOUNT_PATTERN.test('a.b-c_1')).toBe(true)
     expect(ACCOUNT_PATTERN.test('0abc')).toBe(true)
-    expect(() => { validateAccount('..') }).toThrow(/首字符/)
-    expect(() => { validateAccount('_ops') }).toThrow(/首字符/)
+    expect(() => { validateAccount('..') }).toThrow(ACCOUNT_RULE_MESSAGE)
+    expect(() => { validateAccount('_ops') }).toThrow(ACCOUNT_RULE_MESSAGE)
   })
 
   it('账号规则收紧(A3):首字符必须字母/数字;拒绝 .. / _x / .x / -x;合法点号连字符下划线通过', () => {

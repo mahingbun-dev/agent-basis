@@ -1073,6 +1073,38 @@ describe('U33 降级路径每次系统调用前 re-check', () => {
   })
 })
 
+import { validatedUserRoot } from '../src/account-root.ts'
+import { createAttachmentWrapManager, DEFAULT_ATTACHMENT_ISOLATION_CONFIG, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
+
+interface TestContext {
+  reflect: { get(key: string): unknown }
+  inject?: (names: string[], cb: (inner: TestContext) => void) => void
+}
+function installCombined(ctx: TestContext, deps: AttachmentWorkspaceDeps) {
+  const section = installAttachmentWorkspace(ctx as never, deps)
+  const manager = createAttachmentWrapManager()
+  let source = ctx
+  if (!ctx.reflect.get('fileUploads') && !ctx.reflect.get('systemPrompt')) {
+    for (const name of ['attachments', 'fileUploads']) ctx.inject?.([name], (inner) => { source = inner })
+  }
+  const get = (name: string) => source.reflect.get(name)
+  const current = () => (get('agents') as { currentInitiator?(): { session?: { id?: string; header?: { cwd?: string } } } | undefined } | undefined)?.currentInitiator?.()?.session
+  const logger = { warn: vi.fn(), error: vi.fn() }
+  manager.sync({
+    accountRootOf: (account: string) => validatedUserRoot(deps.tenantRoot, account),
+    ...deps, attachments: get('attachments'), fileUploads: get('fileUploads'),
+    store: { recordAttachmentOwner: () => true, accountOwnsAttachment: () => true },
+    env: {}, roots: {}, config: DEFAULT_ATTACHMENT_ISOLATION_CONFIG, logger,
+    currentSessionId: () => current()?.id,
+    cwdOf: () => {
+      try { return (get('workingDirectory') as { get(): unknown }).get() ?? current()?.header?.cwd }
+      catch { return current()?.header?.cwd }
+    },
+    workspaceMirror: { env: source, audit: deps.audit },
+  } as unknown as AttachmentIsolationDeps, () => undefined, logger)
+  return { logger, dispose() { manager.dispose(); section.dispose() } }
+}
+
 describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级、section 注册', () => {
   function makeCtx(options: { failWrap?: boolean; failSystemPrompt?: boolean } = {}) {
     const w = makeWorld()
@@ -1141,7 +1173,7 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
 
   it('三入口成功后写入副本并返回原结果;保 this;section 注册;dispose 还原并调用 section disposer', async () => {
     const { ctx, target, w, calls, sections, disposedSections } = makeCtx()
-    const install = installAttachmentWorkspace(ctx as never, w.deps)
+    const install = installCombined(ctx as never, w.deps)
     const receiver = { marker: true }
     const r1 = await (target.upload as (a: unknown, r: unknown) => Promise<unknown>).call(receiver, { session: { id: 's1' } }, {})
     expect(r1).toMatchObject({ receiptId: 'r1', file: { name: 'u.txt' } })
@@ -1169,7 +1201,7 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
       const boom = Object.assign(new Error('upload rejected'), { code: 'BAD_REQUEST' })
       const original = target.uploadStream as (...a: unknown[]) => Promise<unknown>
       void original
-      const install = installAttachmentWorkspace(ctx as never, w.deps)
+      const install = installCombined(ctx as never, w.deps)
       // 覆盖为抛错实现前已包装;用新的抛错场景:mock 原始方法替身
       install.dispose()
       const w2 = makeWorld()
@@ -1187,7 +1219,7 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
         inject: (_n: string[], cb: (i: unknown) => void) => { cb(inner) },
         logger: () => ({ warn: () => undefined }),
       }
-      const inst2 = installAttachmentWorkspace(c2 as never, w2.deps)
+      const inst2 = installCombined(c2 as never, w2.deps)
       expect(() => (errTarget.uploadStream as () => unknown)()).toThrow('upload rejected')
       await expect(errTarget.upload as () => Promise<unknown>).rejects.toBe(boom)
       await expect(errTarget.uploadImageStream as () => Promise<unknown>).rejects.toBe(boom)
@@ -1197,8 +1229,8 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
     }
     {
       const { ctx, w, calls } = makeCtx({ failWrap: true })
-      const install = installAttachmentWorkspace(ctx as never, w.deps)
-      expect(w.audits.some(e => e.detail && (e.detail as { reason?: string }).reason === 'wrap-failed')).toBe(true)
+      const install = installCombined(ctx as never, w.deps)
+      expect(install.logger.warn).toHaveBeenCalled()
       // 未包装成功的 uploadStream 仍为原方法
       const t = (ctx as unknown as { reflect: { get: (n: string) => unknown } })
       void t
@@ -1209,7 +1241,7 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
 
   it('U27:section 注册抛错降级不影响包装/上传', async () => {
     const { ctx, target, w } = makeCtx({ failSystemPrompt: true })
-    const install = installAttachmentWorkspace(ctx as never, w.deps)
+    const install = installCombined(ctx as never, w.deps)
     const r = await (target.uploadStream as (req: unknown) => Promise<unknown>)({ sessionId: 's1' })
     expect(r).toMatchObject({ receiptId: 'r2' })
     expect(existsSync(join(w.cwd, 'attachments'))).toBe(true)
@@ -1228,7 +1260,7 @@ describe('U22/U23/U27 接线:包装三入口、卸载还原、包装失败降级
         } : undefined)),
       },
     }
-    const install = installAttachmentWorkspace(ctx as never, w.deps)
+    const install = installCombined(ctx, w.deps)
     expect(seen).toHaveLength(1)
     expect(seen[0]).toMatchObject({ name: ATTACHMENT_WORKSPACE_SECTION_NAME, order: 9090, interpolate: false })
     install.dispose()
@@ -1306,7 +1338,7 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
       },
       logger: () => ({ warn: vi.fn() }),
     }
-    const install = installAttachmentWorkspace(outerCtx as never, deps)
+    const install = installCombined(outerCtx as never, deps)
     return {
       tenantRoot, accountRoot, cwd, target, original, imageOriginal, audits, install,
       setInitiator: (agent) => { initiator = agent },
@@ -1331,7 +1363,7 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
     expect(resolveCopyPath('/w', { attachmentId: `sha256:${hex}` })).toBe('/w/attachments/0123456789ab/file')
   })
 
-  it('U24:命中返回副本路径;imageHostPath 未包装;无副本/非法 ref/无会话/无归属/异常 → 回退原方法且只调一次不递归;dispose 还原', () => {
+  it('U24:命中返回副本路径;imageHostPath 不叠加副本;无副本/非法 ref/无会话/无归属/异常 → 回退原方法且只调一次不递归;dispose 还原', () => {
     const w = makeHostWorld()
     const data = Buffer.from('report body')
     const ref = refOfData(data)
@@ -1341,8 +1373,8 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
     // 命中:返回副本路径,不调原方法
     expect(callHostPath(w, ref)).toBe(copy)
     expect(w.originalCalls()).toBe(0)
-    // imageHostPath 未包装
-    expect(w.target.imageHostPath).toBe(w.imageOriginal)
+    // imageHostPath 不叠加副本
+    expect(w.target.imageHostPath).not.toBe(w.imageOriginal)
     expect((w.target.imageHostPath as () => string)()).toBe('/global/attachments/image')
     // 无副本(不同内容) → 回退原路径,原方法只调一次
     const missing = refOfData(Buffer.from('other content'))
@@ -1492,8 +1524,8 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
       const realRoot = `${w.accountRoot}-real`
       renameSync(w.accountRoot, realRoot)
       symlinkSync(realRoot, w.accountRoot)
-      expect(callHostPath(w, ref)).toBe(`/global/attachments/${ref.attachmentId}/report.pdf`)
-      expect(w.originalCalls()).toBe(1)
+      expect(callHostPath(w, ref)).toBeUndefined()
+      expect(w.originalCalls()).toBe(0)
       w.install.dispose()
     }
     {
@@ -1565,7 +1597,7 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
     expect(callHostPath(w, a)).toBe(`/global/attachments/${a.attachmentId}/report.pdf`)
   })
 
-  it('U24:包装失败(属性不可写)→ 告警 wrap-failed 不抛,其余功能照常', () => {
+  it('U24:包装失败(属性不可写)→ 跳过并告警 不抛,其余功能照常', () => {
     const tenantRoot = makeTenant()
     const accountRoot = join(tenantRoot, 'alice')
     const cwd = join(accountRoot, 'p')
@@ -1599,8 +1631,8 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
       inject: (names: string[], cb: (i: unknown) => void) => { if (names.includes('attachments')) cb(inner) },
       logger: () => ({ warn: vi.fn() }),
     }
-    const install = installAttachmentWorkspace(ctx as never, deps)
-    expect(audits.some(e => e.detail && (e.detail as { reason?: string; method?: string }).reason === 'wrap-failed' && (e.detail as { method?: string }).method === 'fileHostPath')).toBe(true)
+    const install = installCombined(ctx as never, deps)
+    expect(install.logger.warn).toHaveBeenCalled()
     expect((target.fileHostPath as () => string)()).toBe('/global')
     install.dispose()
   })
@@ -1635,11 +1667,175 @@ describe('U24/U25 fileHostPath 包装(E12 验证通过后实现)', () => {
       accountOf: (id: number) => (id === 7 ? 'alice' : undefined),
       audit: () => undefined,
     }
-    const install = installAttachmentWorkspace(ctx as never, deps)
+    const install = installCombined(ctx, deps)
     expect(ctx.inject).not.toHaveBeenCalledWith(['attachments'], expect.any(Function))
     expect(target.fileHostPath).not.toBe(original)
     expect((target.fileHostPath as (r: unknown) => string)({ attachmentId: `sha256:${hexOf(data)}`, name: 'report.pdf' })).toBe(copy)
     install.dispose()
     expect(target.fileHostPath).toBe(original)
+  })
+})
+
+describe('归属登记与副本共用包装栈', () => {
+  function fixture() {
+    const w = makeWorld()
+    const file = { name: 'a.txt', attachmentId: 'sha256:' + sha256(Buffer.from('payload')), bytes: 7 }
+    const result = { file }
+    const record = vi.fn(() => true)
+    const owns = vi.fn(() => false)
+    const audit = vi.fn()
+    const mirror = vi.fn(w.deps.audit)
+    const manager = createAttachmentWrapManager()
+    const logger = { warn: vi.fn(), error: vi.fn() }
+    const fileHostPath = vi.fn((_ref: unknown) => '/global/store')
+    const attachments = { fileHostPath }
+    const upload = vi.fn((_agent: unknown, _request: unknown): unknown => Promise.resolve(result))
+    const fileUploads = { upload }
+    const config = { ...DEFAULT_ATTACHMENT_ISOLATION_CONFIG }
+    const deps = {
+      ...w.deps, config, logger, roots: { store: '/global', cache: '/cache' }, env: {},
+      accountRootOf: (account: string) => validatedUserRoot(w.tenantRoot, account),
+      cwdOf: () => w.cwd, currentSessionId: (): string | undefined => 's1',
+      store: { recordAttachmentOwner: record, accountOwnsAttachment: owns, getUserById: () => ({ role: 'user' }) },
+      attachments, fileUploads, workspaceMirror: { env: w.env, audit: mirror },
+    }
+    const sync = () => { manager.sync(deps as unknown as AttachmentIsolationDeps, audit, logger) }
+    return { w, deps, config, sync, audit, mirror, record, owns, logger, file, result, manager, upload, fileHostPath,
+      send: () => deps.fileUploads.upload({}, { sessionId: 's1' }), path: resolveCopyPath(w.cwd, file) }
+  }
+
+  for (const mode of ['成功', '失败', '异常']) {
+    it('登记' + mode + '后等待镜像，原值与审计通道不变', async () => {
+      const f = fixture()
+      if (mode === '失败') f.record.mockReturnValue(false)
+      if (mode === '异常') f.record.mockImplementation(() => { throw new Error('db') })
+      f.deps.currentSessionId = () => undefined
+      f.sync()
+      expect(await f.send()).toBe(f.result)
+      expect(lstatSync(f.path).isFile()).toBe(true)
+      expect(f.record).toHaveBeenCalledBefore(f.mirror)
+      if (mode !== '成功') expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ decision: 'record-owner', ok: false }))
+      expect(f.w.audits.at(-1)).toMatchObject({ kind: 'access.attachment-workspace', ok: true })
+      f.manager.dispose()
+    })
+  }
+
+  it('账号根无效或缺失时不创建，上传仍成功', async () => {
+    const f = fixture()
+    rmSync(f.w.accountRoot, { recursive: true })
+    f.sync()
+    for (const account of ['alice', '../x']) {
+      f.deps.accountOf = () => account
+      expect(await f.send()).toBe(f.result)
+      expect(f.w.audits.at(-1)).toMatchObject({ ok: false, detail: { reason: 'invalid-account-root' } })
+      expect(existsSync(f.w.accountRoot)).toBe(false)
+    }
+    f.manager.dispose()
+  })
+
+  for (const reason of ['no-session', 'no-owner', 'no-account', 'read-failed', 'invalid-account-root', 'subagent', 'cwd-outside-account']) {
+    it('上传不被镜像失败阻断 ' + reason, async () => {
+      const f = fixture()
+      if (reason === 'no-session') f.deps.currentSessionId = () => undefined
+      if (reason === 'no-owner') f.deps.sessionOwner = () => undefined
+      if (reason === 'no-account') f.deps.accountOf = () => undefined
+      if (reason === 'invalid-account-root') {
+        const other = join(f.w.tenantRoot, 'renamed')
+        renameSync(f.w.accountRoot, other)
+        symlinkSync(other, f.w.accountRoot)
+      }
+      const original = f.w.env.reflect.get.bind(f.w.env.reflect)
+      f.deps.workspaceMirror.env.reflect.get = (name: string) => {
+        if (reason === 'read-failed' && name === 'attachments') return undefined
+        if (reason === 'subagent' && name === 'agents') return { get: () => ({ session: { id: 's1', header: { origin: 'subagent' } } }) }
+        if (reason === 'cwd-outside-account' && name === 'workingDirectory') return { get: () => f.w.tenantRoot }
+        return original(name)
+      }
+      f.sync()
+      expect(await f.deps.fileUploads.upload({}, {})).toBe(f.result)
+      expect(f.record).toHaveBeenCalledTimes(reason.startsWith('no-') ? 0 : 1)
+      expect(f.w.audits.at(-1)).toMatchObject({ kind: 'access.attachment-workspace', ok: false, detail: { reason } })
+      f.manager.dispose()
+    })
+  }
+
+  it('禁用时不改服务，系统提示独立注册、先撤销也不影响服务', () => {
+    const f = fixture()
+    f.config.enabled = false
+    f.sync()
+    expect(f.deps.fileUploads.upload).toBe(f.upload)
+    const release = vi.fn()
+    const get = (name: string) => name === 'systemPrompt' ? { section: () => release } : f.deps.fileUploads
+    const section = installAttachmentWorkspace({ reflect: { get } } as never, f.w.deps)
+    expect(f.deps.fileUploads.upload).toBe(f.upload)
+    section.dispose()
+    section.dispose()
+    expect(release).toHaveBeenCalledTimes(1)
+    f.manager.dispose()
+    const source = readFileSync(new URL('../src/plugin.ts', import.meta.url), 'utf8')
+    expect(source).toMatch(/if \(attachmentConfig\.enabled\) \{\s*const install = installAttachmentWorkspace\(ctx, attachmentDeps\)/)
+  })
+
+  it('镜像和句柄查询不修改租户根与账号根属性', async () => {
+    const f = fixture()
+    const snapshot = () => [f.w.tenantRoot, f.w.accountRoot].map((dir) => {
+      const { uid, gid, mode, mtimeMs } = statSync(dir)
+      return { uid, gid, mode, mtimeMs }
+    })
+    const before = snapshot()
+    f.sync()
+    expect(await f.send()).toBe(f.result)
+    expect(f.deps.attachments.fileHostPath(f.file)).toBe(f.path)
+    expect(snapshot()).toEqual(before)
+    f.manager.dispose()
+  })
+
+  it('同步返回、无引用与原始异常不触发镜像', async () => {
+    const f = fixture()
+    const boom = new Error('upload')
+    f.upload.mockReturnValueOnce(f.result).mockResolvedValueOnce({}).mockResolvedValueOnce({ attachmentId: 'invalid' })
+      .mockRejectedValueOnce(boom)
+    f.sync()
+    expect(f.send()).toBe(f.result)
+    expect(f.logger.warn).toHaveBeenCalledWith(expect.stringContaining('sync-result'))
+    await f.send()
+    await f.send()
+    await expect(f.send()).rejects.toBe(boom)
+    expect(f.record).toHaveBeenCalledTimes(1)
+    expect(f.mirror).not.toHaveBeenCalled()
+    f.manager.dispose()
+  })
+
+  it('隐藏开关不影响管理员副本，二次同步不重复包装，换实例恢复旧方法', async () => {
+    const f = fixture()
+    f.config.hideForeignHandlePaths = false
+    f.deps.store.getUserById = () => ({ role: 'admin' })
+    f.sync()
+    const first = f.deps.fileUploads
+    const wrapped = first.upload
+    f.sync()
+    expect(first.upload).toBe(wrapped)
+    expect(f.deps.attachments.fileHostPath(f.file)).toBe('/global/store')
+    f.deps.fileUploads = { upload: f.upload }
+    f.sync()
+    expect(first.upload).toBe(f.upload)
+    await f.send()
+    expect(f.deps.attachments.fileHostPath(f.file)).toBe(f.path)
+    expect(f.fileHostPath).toHaveBeenCalledTimes(1)
+    expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ admin: true, decision: 'allow', reason: 'workspace-copy' }))
+    f.manager.dispose()
+    expect(f.deps.attachments.fileHostPath).toBe(f.fileHostPath)
+    expect(f.deps.fileUploads.upload).toBe(f.upload)
+  })
+
+  it('未命中副本时按归属判定，查询失败隐藏', () => {
+    const f = fixture()
+    f.owns.mockReturnValueOnce(true).mockReturnValueOnce(false).mockImplementationOnce(() => { throw new Error('db') })
+    f.sync()
+    expect(f.deps.attachments.fileHostPath(f.file)).toBe('/global/store')
+    expect(f.deps.attachments.fileHostPath(f.file)).toBeUndefined()
+    expect(f.deps.attachments.fileHostPath(f.file)).toBeUndefined()
+    expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ reason: 'lookup-failed' }))
+    f.manager.dispose()
   })
 })

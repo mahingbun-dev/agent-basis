@@ -8,9 +8,9 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { createAccountDirectory } from '../src/account-directory.ts'
 import { hashPassword } from '../src/password.ts'
 import { UserStore } from '../src/store.ts'
@@ -19,10 +19,14 @@ const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
 /** 真 UserStore(建在临时目录;不 mock 台账语义)。 */
-function storeWith(accounts: readonly string[], sessionOwners: Record<string, string> = {}): { store: UserStore; root: string } {
+function storeWith(
+  accounts: readonly string[],
+  sessionOwners: Record<string, string> = {},
+): { store: UserStore; root: string; dbPath: string } {
   const root = mkdtempSync(join(tmpdir(), 'acct-dir-'))
   roots.push(root)
-  const store = new UserStore(join(root, 'users.db'))
+  const dbPath = join(root, 'users.db')
+  const store = new UserStore(dbPath)
   for (const account of accounts) store.createUserWithSuffix({ account, password: 'Passw0rd-2026', role: 'user' })
   for (const [sessionId, account] of Object.entries(sessionOwners)) {
     const user = store.listUsers().find(item => item.account === account)
@@ -31,7 +35,7 @@ function storeWith(accounts: readonly string[], sessionOwners: Record<string, st
   }
   const tenantRoot = join(root, 'workspaces')
   mkdirSync(tenantRoot, { recursive: true })
-  return { store, root: tenantRoot }
+  return { store, root: tenantRoot, dbPath }
 }
 
 describe('createAccountDirectory.list', () => {
@@ -184,11 +188,59 @@ describe('createAccountDirectory 账号白名单与根钳制(A3)', () => {
       expect(directory.list().map(item => item.realm)).toEqual(['alice'])
       const logs = spy.mock.calls.map(args => args.map(String).join(' '))
       for (const account of ['..', '_x', '.x', '-x', 'evil']) {
-        const matched = logs.filter(line => line.includes('账号目录忽略非法账号') && line.includes(JSON.stringify(account)))
+        const matched = logs.filter(line => line.includes('账号目录跳过非法账号根') && line.includes(JSON.stringify(account)))
         expect(matched, `应记录一次 ${account} 的拒绝日志`).toHaveLength(1)
       }
     } finally {
       spy.mockRestore()
+    }
+  })
+})
+
+describe('M-3 存量非法账号根', () => {
+  it('`..` 等非法账号不裸 join:list/ofSession 跳过并只记一次日志', () => {
+    const { store, root, dbPath } = storeWith(['alice', 'legacy'], { 's-legacy': 'legacy' })
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE account = ?').run('..', 'legacy')
+    } finally {
+      db.close()
+    }
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const directory = createAccountDirectory({ store, tenantRoot: root })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-legacy')).toBeUndefined()
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-legacy')).toBeUndefined()
+      // `..` 的裸 join 会解析到租户根父目录(存在但不是账号工作区),不得返回
+      expect(directory.list().some(item => item.realm === '..')).toBe(false)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('account=".."'))
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('#262 隔离账号:list/ofSession 跳过隔离账号并只记一次日志', () => {
+    const { store, root } = storeWith(['alice', 'isolated'], { 's-isolated': 'isolated' })
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    mkdirSync(join(root, 'isolated'), { recursive: true })
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const directory = createAccountDirectory({
+        store, tenantRoot: root, isAccountQuarantined: account => account === 'isolated',
+      })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-isolated')).toBeUndefined()
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      expect(directory.ofSession('s-isolated')).toBeUndefined()
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('account="isolated"'))
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('reason=quarantined'))
+    } finally {
+      errorSpy.mockRestore()
     }
   })
 })

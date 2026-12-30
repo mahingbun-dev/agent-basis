@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
-import { defineAccessPlugin, provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
+import { defineAccessPlugin, mergeAccessPluginConfig, provisionTenantWorkspace, writeReplyHeaders } from '../src/plugin.ts'
 import { LOCKDOWN_SWITCH_ENV, LOCKDOWN_TRUSTED_ENV } from '../src/lockdown.ts'
 import { TERMINAL_PAUSED_REASON, rawServiceOf } from '../src/terminal.ts'
 import { UserStore } from '../src/store.ts'
@@ -711,5 +711,28 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
     expect(error).toHaveBeenCalledWith(expect.stringContaining('[eterna-access] FATAL 首启播种管理员失败,拒绝启动'))
     expect(audits.some(entry => entry.kind === 'access.user.seed')).toBe(false)
     expect(error.mock.calls.flat().join('\n')).not.toContain('short')
+  })
+})
+
+describe('插件行配置注入(cordis apply 第二参)', () => {
+  it('attachmentIsolation 子对象按键合并:行配置只覆盖 enabled:false,其余保持工厂值/默认', () => {
+    const merged = mergeAccessPluginConfig(
+      { dir: '/data/access', attachmentIsolation: { unknownOwner: 'allow', interceptTerminal: false } },
+      { attachmentIsolation: { enabled: false } },
+    )
+    expect(merged.dir).toBe('/data/access')
+    expect(merged.attachmentIsolation).toEqual({ unknownOwner: 'allow', interceptTerminal: false, enabled: false })
+  })
+
+  it('无行配置时原样返回;行配置其它字段浅合并', () => {
+    const base = { dir: '/base', attachmentIsolation: { enabled: true } }
+    expect(mergeAccessPluginConfig(base, undefined)).toBe(base)
+    expect(mergeAccessPluginConfig(base, { dir: '/row' })).toEqual({ dir: '/row', attachmentIsolation: { enabled: true } })
+    expect(mergeAccessPluginConfig(undefined, { attachmentIsolation: { enabled: false } }))
+      .toEqual({ attachmentIsolation: { enabled: false } })
+  })
+
+  it('defineAccessPlugin().apply 声明第二参 rowConfig(cordis 行配置入口)', () => {
+    expect(defineAccessPlugin().apply.length).toBeGreaterThanOrEqual(2)
   })
 })

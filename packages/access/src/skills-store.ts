@@ -599,7 +599,7 @@ export class SkillStore {
     let base: string
     try {
       this.personalRoot(account)
-      base = this.#eternaDir(account, false)
+      base = this.#eternaDir(account, true)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.#logger?.warn(`skills: 用户 ${account} 技能根校验失败,无法清理: ${message}`)

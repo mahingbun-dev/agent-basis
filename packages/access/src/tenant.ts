@@ -26,7 +26,8 @@ import type { Stats } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
-import { validatedUserRoot } from './account-root.ts'
+import { isValidAccountName } from './account-name.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
 import {
@@ -51,6 +52,7 @@ import type { UserStore } from './store.ts'
 import { runWithSessionSearchUser } from './session-search-scope.ts'
 import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { cookieAccountRejection } from './account-http.ts'
+import { isAttachmentId, RPC_DENY_REASON } from './attachment-isolation.ts'
 
 /** 守卫消费的 connection.fetch 注册面(结构子集,register 返回 async disposer)。 */
 export interface TenantFetchRegistry {
@@ -92,6 +94,14 @@ export interface TenantDeps {
   readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
   readonly accessDir?: string | undefined
   readonly dataDir?: string | undefined
+  /**
+   * 81/82 附件 RPC 归属校验(session/attachment)。缺省视为开启且 unknownOwner='deny'
+   * (与 §3.4 默认值一致);plugin 在 attachmentIsolation.enabled=false 时显式传 false。
+   */
+  readonly attachmentIsolation?: {
+    readonly guardAttachmentRpc: boolean
+    readonly unknownOwner: 'deny' | 'allow'
+  } | undefined
 }
 
 /**
@@ -207,7 +217,8 @@ export function userRootFor(tenantRoot: string, account: string, opts: UserRootO
   try {
     root = validatedUserRoot(tenantRoot, account)
   } catch (error) {
-    report(error instanceof Error ? error.message : String(error))
+    const label = isValidAccountName(account) ? '越界账号工作区根' : '非法账号工作区根'
+    report(`拒绝${label}: ${JSON.stringify(account)} ${error instanceof Error ? error.message : String(error)}`)
     throw error
   }
   const resolvedTenantRoot = resolve(tenantRoot)
@@ -368,7 +379,7 @@ export async function ensureTenantWorkspace(
   if (typeof id !== 'string') return undefined
   const recordedPath = value?.workspace?.path ?? root
   // m-9:登记入口校验控制器返回路径仍在本人账号根内,拒绝把他人/根外路径入账。
-  if (!withinRoot(recordedPath, root)) throw new Error(`工作区路径超出账号根: ${recordedPath}`)
+  if (!withinRoot(recordedPath, root)) throw new Error(`工作区路径越出账号根: ${recordedPath}`)
   deps.store.recordWorkspace(id, userId, recordedPath)
   return { workspaceId: id, path: recordedPath, created: true }
 }
@@ -398,6 +409,14 @@ export async function ensureFirstSession(
 
 // withinRoot 已抽至 ./within-root.ts(T1 G4 修复;T3 sandbox 钳制共用)。
 // 见该文件:双侧 realpath 实解析 + 不存在路径向上取最近存在祖先实解析拼尾段。
+
+/** m-E:args.request 运行时归一化(null/数组/非对象一律 undefined,避免 hasOwnProperty 抛 TypeError)。 */
+function requestObjectOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  const value = args.request
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
 
 /** 解包客户端信封:{type,rpcId,method,payload:{args:{...}}} → {rpcId, args}。 */
 function unpack(body: unknown): { rpcId: string; args: Record<string, unknown> } | undefined {
@@ -457,6 +476,8 @@ function currentUser(ctx: { deps: TenantDeps }, request: Request): GuardContext 
     ctx.deps.session, ctx.deps.store, request.headers.get('cookie') ?? undefined, quarantineCheckerOf(ctx.deps),
   )
   if (user === undefined) return undefined
+  if (!isValidAccountName(user.account)) return undefined
+  if (ctx.deps.isAccountQuarantined?.(user.account) === true) return undefined
   return { deps: ctx.deps, userId: user.id, account: user.account }
 }
 
@@ -480,6 +501,115 @@ function callService(service: ServiceHandle, method: string, ...params: unknown[
 /** 写路径归属审计(kind 统一 access.tenant)。 */
 function tenantAudit(deps: TenantDeps, action: string, account: string, detail: Record<string, unknown>): void {
   deps.audit({ kind: 'access.tenant', account, detail: { action, ...detail } })
+}
+
+function attachmentRpcAudit(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  ok: boolean,
+  detail: Record<string, unknown>,
+  sessionId?: string,
+): void {
+  deps.audit({
+    kind: 'access.attachment-isolation',
+    account: ctx.account,
+    ok,
+    detail: {
+      ...detail,
+      surface: 'rpc',
+      ...(sessionId === undefined ? {} : { sessionId }),
+    },
+  })
+}
+
+/**
+ * 81/82 O5 + B-3:单个附件引用归属校验(session/attachment 与 session/prompt、subagents/prompt 共用)。
+ * - attachment 对象存在但 attachmentId 非规范字符串(含数组/数字等)→ malformed 拒绝并审计
+ *   (fail-closed;上游 dsh-attachment-local 用 `String(ref.attachmentId)` 会吞掉 `['sha256:...']`,B-3);
+ * - 规范 id:admin 放行并写 allow+admin 审计;非 admin 按 accountOwnsAttachment/owners 判定,
+ *   lookup 异常按 lookup-failed 拒绝;返回拒绝帧或 undefined(放行)。
+ */
+function checkRpcAttachment(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  rpcId: string,
+  rawObjectId: unknown,
+  sessionId?: string,
+): Response | undefined {
+  if (!isAttachmentId(rawObjectId)) {
+    attachmentRpcAudit(deps, ctx, false, { decision: 'deny', reason: 'malformed' }, sessionId)
+    return deniedFrame(rpcId, RPC_DENY_REASON)
+  }
+  const objectId = rawObjectId
+  const role = deps.store.getUserById(ctx.userId)?.role
+  if (role === 'admin') {
+    attachmentRpcAudit(deps, ctx, true, { decision: 'allow', admin: true, objectId }, sessionId)
+    return undefined
+  }
+  let owns = false
+  let owners: string[] = []
+  let lookupFailed = false
+  // m-F:两次查询同一 try/catch;任一失败统一 lookupFailed(含仅首查询抛错),unknownOwner 不豁免。
+  try {
+    owns = deps.store.accountOwnsAttachment(ctx.account, objectId)
+    if (!owns) {
+      const list = deps.store.attachmentOwners(objectId)
+      if (Array.isArray(list)) owners = list
+      else lookupFailed = true
+    }
+  } catch {
+    lookupFailed = true
+  }
+  if (lookupFailed) {
+    attachmentRpcAudit(deps, ctx, false, { decision: 'deny', objectId, reason: 'lookup-failed' }, sessionId)
+    return deniedFrame(rpcId, RPC_DENY_REASON)
+  }
+  if (owns) return undefined
+  const unknownOwner = deps.attachmentIsolation?.unknownOwner === 'allow' ? 'allow' : 'deny'
+  if (owners.length === 0 && unknownOwner === 'allow') return undefined
+  attachmentRpcAudit(deps, ctx, false, {
+    decision: 'deny',
+    objectId,
+    reason: owners.length === 0 ? 'unknown-owner' : 'other-account',
+    ...(owners.length > 0 ? { ownerAccounts: owners } : {}),
+  }, sessionId)
+  return deniedFrame(rpcId, RPC_DENY_REASON)
+}
+
+/**
+ * B-4/B-4a:prompt content 中附件引用的归属校验(逐项,任一不通过整条拒绝)。
+ * 对齐上游 `admitPromptContent`:除 `type === 'text'` 外,任何 part 只要携带
+ * `attachment` 键(包括未知 type,如 `{type:'foo', attachment:{attachmentId:...}}`)
+ * 都会被上游当作图片/文件引用原样准入并在后续读取——必须按同一口径校验归属,
+ * 不能只认 `image`/`file`(否则未知 type 可绕过租户校验引用他人附件)。
+ * `attachment` 非对象(null/字符串等)上游会包装为无效引用,保持交上游拒绝;
+ * 对象但缺/错 attachmentId 由 checkRpcAttachment 判 malformed 拒绝。
+ */
+function checkPromptContentAttachments(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  rpcId: string,
+  content: unknown,
+  sessionId?: string,
+): Response | undefined {
+  if (!Array.isArray(content)) return undefined
+  for (const part of content) {
+    if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
+    const record = part as Record<string, unknown>
+    if (record.type === 'text') continue
+    if (!Object.prototype.hasOwnProperty.call(record, 'attachment')) continue
+    const attachment = record.attachment
+    if (attachment === null || typeof attachment !== 'object' || Array.isArray(attachment)) continue
+    const denied = checkRpcAttachment(
+      deps,
+      ctx,
+      rpcId,
+      (attachment as Record<string, unknown>).attachmentId,
+      sessionId,
+    )
+    if (denied !== undefined) return denied
+  }
+  return undefined
 }
 
 /**
@@ -562,15 +692,13 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (wc === undefined) return failureFrame(rpcId, new Error('workspaceController not ready'))
     const root = userRoot(ctx)
     const value = await callService(wc, 'create', { path: root }) as { workspace?: { workspaceId?: string; path?: string } } | undefined
-    const id = value?.workspace?.workspaceId
-    if (typeof id === 'string') {
-      const recordedPath = value?.workspace?.path ?? root
-      if (!withinRoot(recordedPath, root)) {
-        tenantAudit(deps, 'workspace.initializeDefault.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
-        return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
-      }
-      deps.store.recordWorkspace(id, ctx.userId, recordedPath)
+    const recordedPath = value?.workspace?.path ?? root
+    if (typeof recordedPath !== 'string' || !withinRoot(recordedPath, root)) {
+      tenantAudit(deps, 'workspace.initializeDefault.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
+      return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
     }
+    const id = value?.workspace?.workspaceId
+    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, recordedPath)
     return okFrame(rpcId, value)
   })
 
@@ -786,7 +914,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   ]
   for (const name of sessionValidated) {
     register(`/api/session/${name}`, async (rpcId, args, ctx, signal) => {
-      const request0 = args.request as Record<string, unknown> | undefined
+      const request0 = requestObjectOf(args)
       const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
       const workspaceId = firstString(request0, 'workspaceId') ?? firstString(args, 'workspaceId')
       const cwd = firstString(request0, 'cwd') ?? firstString(args, 'cwd')
@@ -800,6 +928,28 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       if (sessionId === undefined && workspaceId === undefined && cwd !== undefined
         && (!isAbsolute(cwd) || !withinRoot(cwd, root))) {
         return deniedFrame(rpcId, `路径必须是你目录 ${root} 之内的绝对路径`)
+      }
+      // 81/82 O5 + B-3/B-4:session/attachment 按账号校验归属(O7:管理员放行并写 allow+admin 审计;
+      // 附件对象存在但 attachmentId 非规范 → malformed 拒绝;attachment 缺失/null/非对象
+      // 保持交上游 session/attachment-invalid)。
+      if (name === 'attachment' && deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+        const payload0 = request0 ?? args
+        const attachmentRaw = payload0.attachment ?? (request0 === undefined ? undefined : args.attachment)
+        const attachmentObj = attachmentRaw !== null && typeof attachmentRaw === 'object' && !Array.isArray(attachmentRaw)
+          ? attachmentRaw as Record<string, unknown>
+          : undefined
+        if (attachmentObj !== undefined) {
+          const denied = checkRpcAttachment(deps, ctx, rpcId, attachmentObj.attachmentId, sessionId)
+          if (denied !== undefined) return denied
+        }
+      }
+      // B-4:session/prompt 携带 image/file 附件引用时按归属校验(防止引用他人已存储附件入库/入模型)。
+      if (name === 'prompt' && deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+        const content = request0 !== undefined && Object.prototype.hasOwnProperty.call(request0, 'content')
+          ? request0.content
+          : args.content
+        const denied = checkPromptContentAttachments(deps, ctx, rpcId, content, sessionId)
+        if (denied !== undefined) return denied
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
@@ -848,11 +998,33 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     })
   }
 
+  // ── B-4:subagents/prompt 子会话归属 + content 附件归属校验(上游仅按 childSessionId
+  //    资源查会话,不校验附件归属;这里按账本收口后进程内直调)。──
+  register('/api/subagents/prompt', async (rpcId, args, ctx, signal) => {
+    const request0 = requestObjectOf(args)
+    const childSessionId = firstString(request0, 'childSessionId') ?? firstString(args, 'childSessionId')
+    if (childSessionId === undefined || deps.store.sessionOwner(childSessionId) !== ctx.userId) {
+      tenantAudit(deps, 'subagents.prompt.denied', ctx.account, { reason: 'owner' })
+      return deniedFrame(rpcId, '会话不存在或不属于你')
+    }
+    if (deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+      const content = request0 !== undefined && Object.prototype.hasOwnProperty.call(request0, 'content')
+        ? request0.content
+        : args.content
+      const denied = checkPromptContentAttachments(deps, ctx, rpcId, content, childSessionId)
+      if (denied !== undefined) return denied
+    }
+    const subagents = serviceAs(deps, 'subagents', ctx.userId)
+    if (subagents === undefined) return failureFrame(rpcId, new Error('subagents not ready'))
+    const value = await callService(subagents, 'prompt', request0 ?? args, signal)
+    return okFrame(rpcId, value)
+  })
+
   // ── skills/list(冷会话斜杠菜单):上游 SessionSkillCatalog 只按 sessionId 读投影,
   //    不校验归属。这里按会话账本补同一把锁,他人会话一律拒;数据面仍委派上游
   //    服务(不复制 cwd/preset 解析)。热会话同一路径也经此,归属一致。
   register('/api/skills/list', async (rpcId, args, ctx, signal) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'skills.list.denied', ctx.account, { reason: 'owner' })
@@ -873,7 +1045,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   register('/api/session/modelCatalog', async (rpcId, args, ctx, signal) => {
     const sc = serviceOf(deps, 'sessionController')
     if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const reqSessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     const reqPreset = firstString(request0, 'agentPreset') ?? firstString(args, 'agentPreset')
     if (reqSessionId !== undefined && deps.store.sessionOwner(reqSessionId) !== ctx.userId) {
@@ -921,7 +1093,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 宿主侧 thinking-auto 路由器按此开关在消息入箱时自动调 agent.model.select 选档。
   // 默认开启(列默认 1,用户拍板);归属守卫同通用循环——会话必须存在且属于当前用户。
   register('/api/session/thinkingAuto', (rpcId, args, ctx) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'thinking.auto.denied', ctx.account, { reason: 'owner' })
@@ -961,7 +1133,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // 审计:写/清各一条 thinking.feedback;所有拒绝(归属/方向/锚点)记 .denied + reason。
   // 读支不记(菜单每次打开都读,避免审计流被读刷屏)。
   register('/api/session/thinkingFeedback', (rpcId, args, ctx) => {
-    const request0 = args.request as Record<string, unknown> | undefined
+    const request0 = requestObjectOf(args)
     const sessionId = firstString(request0, 'sessionId') ?? firstString(args, 'sessionId')
     if (sessionId === undefined || deps.store.sessionOwner(sessionId) !== ctx.userId) {
       tenantAudit(deps, 'thinking.feedback.denied', ctx.account, { reason: 'owner' })
@@ -1034,7 +1206,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   // {address:{kind:'subagent',parentSessionId,childSessionId}}(子代理历史按父归属判定)。
   register('/api/session/events', async (rpcId, args, ctx, signal) => {
     interface EventsRequest { address?: { kind?: string; sessionId?: string; parentSessionId?: string; childSessionId?: string } }
-    const request0 = args.request as EventsRequest | undefined
+    const request0 = requestObjectOf(args) as EventsRequest | undefined
     const address = request0?.address
     const primaryId = address?.kind === 'subagent' ? address.parentSessionId : address?.sessionId
     if (typeof primaryId !== 'string' || primaryId === '' || deps.store.sessionOwner(primaryId) !== ctx.userId) {
@@ -1077,7 +1249,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
 
   // ── T1 补全(G2):session/workspacePathApplications——载荷按 path 寻址,钳制用户根 ──
   register('/api/session/workspacePathApplications', async (rpcId, args, ctx, signal) => {
-    const request0 = args.request as { path?: string } | undefined
+    const request0 = requestObjectOf(args) as { path?: string } | undefined
     const path = typeof request0?.path === 'string' ? request0.path : firstString(args, 'path')
     if (path !== undefined && (!isAbsolute(path) || !withinRoot(path, userRoot(ctx)))) {
       return deniedFrame(rpcId, `路径必须是你目录 ${userRoot(ctx)} 之内的绝对路径`)
@@ -1727,7 +1899,7 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       // 「Config $ contains a non-plain root」,设置面所有 update/replace 写全灭
       // (Agent 预设分区「设为默认」= settings.update 即用户所报)。
       const payloadKey = method === 'update' ? 'patch' : method === 'replace' ? 'section' : 'ops'
-      const request0 = args.request as Record<string, unknown> | undefined
+      const request0 = requestObjectOf(args)
       const ns = firstString(request0, 'ns') ?? firstString(args, 'ns')
       const sc = serviceAs(deps, 'settingsController', ctx.userId)
       if (sc === undefined) return failureFrame(rpcId, new Error('settingsController not ready'))

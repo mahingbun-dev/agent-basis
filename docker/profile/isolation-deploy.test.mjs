@@ -248,7 +248,7 @@ test('entrypoint B-1/B-5/m-5/m-6：函数边界切片、preflight→launcher→p
   assert.match(body, /\[entrypoint\] isolation selfcheck WARNING/)
   // 降级横幅（m-6/m-13）不得再声称读文件工具钳制降级仍生效。
   const banner = extractFunction('emit_degraded_banner')
-  assert.match(banner, /Phase T 待做项，降级下未生效/)
+  assert.match(banner, /读文件工具路径限制仍生效，不能替代子进程隔离/)
   assert.match(banner, /保留已完成的前置目录权限收紧/)
   assert.doesNotMatch(banner, /读文件工具路径限制（独立项）仍生效/)
 })
@@ -330,7 +330,7 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     // 显式降级：横幅准确（m-6/m-13），不做后续目录动作。
     const degraded = runPrepare('degraded', { ETERNA_DEGRADED_MODE: '1' })
     assert.match(degraded.result.stdout, /STATE=1\|0\|1/)
-    assert.match(degraded.result.stdout, /Phase T 待做项，降级下未生效/)
+    assert.match(degraded.result.stdout, /读文件工具路径限制仍生效，不能替代子进程隔离/)
     assert.match(degraded.result.stdout, /保留已完成的前置目录权限收紧/)
     assert.deepEqual(degraded.order, [])
     assert.ok(!existsSync(join(degraded.data, 'workspaces')))
@@ -406,6 +406,7 @@ RENDER_SALT=""
 PREV_PATCH=""
 PREV_ARG="--"
 ETERNA_ALLOW_FULL_ACCESS=0
+LOCKDOWN_SWITCH=0
 ${functions}
 mkdir -p "$DSH_HOME/access"
 render_profile

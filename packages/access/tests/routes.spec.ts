@@ -417,7 +417,7 @@ describe('access 路由核心', () => {
     for (const bad of ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b']) {
       const reply = create(bad)
       expect(reply.status).toBe(400)
-      expect(bodyOf(reply)['error']).toContain('账号须为')
+      expect(bodyOf(reply)['error']).toContain('账号名不符合当前命名规则')
     }
     expect(store.listUsers().some(user => ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b'].includes(user.account))).toBe(false)
     const mrMa = create('Mr.Ma')
