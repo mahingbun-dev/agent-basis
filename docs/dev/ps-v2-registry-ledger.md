@@ -30,7 +30,7 @@
 > (maxBytes 数值参数,但该插件本体是提示词注入器)与 T3.1 meta 元提示词条目保留
 > ——它们拥有提示词语义。
 
-## 对账清单(23 条:preset 层 10 / 领域层 4 / 运行时层 7 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目;2026-12-23 增 preset.reader.persona(共读预设人格))
+## 对账清单(24 条:preset 层 10 / 领域层 4 / 运行时层 8 / 元提示词层 2;2026-11-11 裁定后,M-M1 T5 增 runtime.memory.search-prefix;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline(会话协作纪律);2026-11-30 增 runtime.board.discipline(任务看板纪律段)、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;2026-12-16 WP0.1 删除 7 个 legacy 包后移除 v1 线两条运行时条目;2026-12-23 增 preset.reader.persona(共读预设人格);2026-12-30 增 runtime.access.attachment-workspace(会话附件工作区说明段))
 
 | id | 层 | 型别 | 来源插件/包 | 定位(文件:行号) | 红线 | 生效半径(T2.2) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -57,6 +57,7 @@
 | runtime.adviser.discipline | 运行时层 | 运行时注入型 | @eterna/adviser | packages/adviser/src/section.ts:45,54,65 packages/adviser/src/index.ts:50 | exempt | runtime-rebuilt |
 | runtime.presence.discipline | 运行时层 | 运行时注入型 | @eterna/presence | packages/presence/src/section.ts:25,28,55 packages/presence/src/plugin.ts:235 | exempt | runtime-rebuilt |
 | runtime.board.discipline | 运行时层 | 运行时注入型 | @eterna/board | packages/board/src/section.ts:16,19,24 packages/board/src/plugin.ts:156 | exempt | runtime-rebuilt |
+| runtime.access.attachment-workspace | 运行时层 | 运行时注入型 | @eterna/access | packages/access/src/attachment-workspace.ts:44,45,47,1325 | exempt | runtime-rebuilt |
 | meta.studio.ai-polish | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/polish.md:1-24 | exempt | not-composed-anywhere |
 | meta.studio.ai-review | 元提示词层 | patch 值型 | @eterna/prompt-studio | packages/prompt-studio/ai/review.md:1-34 | exempt | not-composed-anywhere |
 
@@ -127,6 +128,14 @@
   `systemPrompt.section(multiAccountActiveTickets(hub))`(multi-plugin.ts:197):
   宿主只注册一次,文本按装配主体解析到该账号 runtime 的清单(不跨账号拼接),
   不是第二份提示词真值。
+- **runtime.access.attachment-workspace**(2026-12-30 新增,79/80 号会话附件落盘工作区):
+  @eterna/access 的 [attachment-workspace] 会话附件工作区说明段——元数据
+  `ATTACHMENT_WORKSPACE_SECTION_NAME='runtime.access.attachment-workspace'`
+  (attachment-workspace.ts:44)、`order 9090`(attachment-workspace.ts:45)、
+  静态文案 `ATTACHMENT_WORKSPACE_SECTION_TEXT`(attachment-workspace.ts:47,逐字
+  为设计文档 §8.3 定稿三行,不向模型解释哈希目录规则),`installAttachmentWorkspace`
+  经 `systemPrompt.section(createAttachmentWorkspaceSection())`
+  (attachment-workspace.ts:1325)挂载;`interpolate: false`。
 ### 元提示词层(T3.1 新增:工作室 AI 能力自管,计划书 §4「吃自己的狗粮」裁定)
 
 - **meta.studio.ai-polish / meta.studio.ai-review**:AI 润色/审核的元提示词
@@ -159,11 +168,12 @@
 
 - **required(6 条)**:全部 persona 类条目(两预设 persona、两包 personaPrefix
   与 persona.md)——写链路必检红线锚点,防「编辑把 safety rails 删掉」。
-- **exempt(17 条)**:preset 层非 persona 类 7 条(plan-mode.section×2、agent-instructions×2、
+- **exempt(18 条)**:preset 层非 persona 类 7 条(plan-mode.section×2、agent-instructions×2、
   preset.domain-expert-builder.persona、preset.image-gen.persona、preset.video-gen.persona)、
   共读预设人格 preset.reader.persona、
-  运行时层 7 条(memory index-section / memory.search-prefix / glue 装载点 /
-  tasks active-tickets / adviser.discipline / presence.discipline / board.discipline)、
+  运行时层 8 条(memory index-section / memory.search-prefix / glue 装载点 /
+  tasks active-tickets / adviser.discipline / presence.discipline / board.discipline /
+  access.attachment-workspace)、
   元提示词×2——非 persona
   条目不做红线检查,防止 T1.6 把 `RED_LINE_RULES` 错配到
   全部条目。(原 time-context×2 随 2026-11-11 不登记裁定移出本清单;原 v1 线两条

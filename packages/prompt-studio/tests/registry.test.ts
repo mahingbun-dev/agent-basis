@@ -212,19 +212,19 @@ describe('T1.3 ②条目模型完整性(每条 {id,层,来源,定位,当前值,�
     expect(result.ok).toBe(true)
   })
 
-  it('description:22 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
+  it('description:24 条全部非空中文说明(2026-11-12 用户要求;随线下面进 UI 条目详情)', () => {
     for (const e of PROMPT_REGISTRY_ENTRIES) {
       expect(e.description.trim().length, e.id).toBeGreaterThan(0)
       expect(/[\u4e00-\u9fff]/u.test(e.description), `${e.id}: description 应为中文说明`).toBe(true)
     }
   })
 
-  it('存量规模与分布:preset×9 / 领域×4 / 运行时×7 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;WP0.1 删除 legacy 包后移除 v1 线两条运行时条目);patch 值型×15 / 运行时注入型×7', () => {
-    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(23)
+  it('存量规模与分布:preset×10 / 领域×4 / 运行时×8 / 元提示词×2(T3.1+M-M1 T5;35 号 A24 增 runtime.tasks.active-tickets;54 号 P8 增 runtime.adviser.discipline;2026-11-27 增 runtime.presence.discipline;2026-11-30 增 runtime.board.discipline、preset.domain-expert-builder.persona 与多模态双预设 preset.image-gen.persona / preset.video-gen.persona;WP0.1 删除 legacy 包后移除 v1 线两条运行时条目;2026-12-23 增 preset.reader.persona;2026-12-30 增 runtime.access.attachment-workspace);patch 值型×16 / 运行时注入型×8', () => {
+    expect(PROMPT_REGISTRY_ENTRIES).toHaveLength(24)
     const byLayer = countBy(PROMPT_REGISTRY_ENTRIES, e => LAYER_LABELS[e.layer])
-    expect(byLayer).toEqual({ 'preset 层': 10, '领域层': 4, '运行时层': 7, '元提示词层': 2 })
+    expect(byLayer).toEqual({ 'preset 层': 10, '领域层': 4, '运行时层': 8, '元提示词层': 2 })
     const byKind = countBy(PROMPT_REGISTRY_ENTRIES, e => ENTRY_KIND_LABELS[e.kind])
-    expect(byKind).toEqual({ 'patch 值型': 16, '运行时注入型': 7 })
+    expect(byKind).toEqual({ 'patch 值型': 16, '运行时注入型': 8 })
   })
 
   it('每型至少 1 条被真文件钉住:全部条目锚点对真文件核对通过(分型不缺判据)', () => {
@@ -342,7 +342,7 @@ describe('T1.3 ④红线豁免语义(persona 类必检,非 persona 豁免)', () 
     'domain.industrial-analysis.persona-md',
   ]
 
-  it('required 集合 = persona 类 6 条;其余 16 条全部 exempt(防 T1.6 把红线错配到全部条目)', () => {
+  it('required 集合 = persona 类 6 条;其余 18 条全部 exempt(防 T1.6 把红线错配到全部条目)', () => {
     const required = PROMPT_REGISTRY_ENTRIES.filter(e => e.redLine === 'required').map(e => e.id).sort()
     expect(required).toEqual([...PERSONA_IDS].sort())
     const exempt = PROMPT_REGISTRY_ENTRIES.filter(e => e.redLine === 'exempt').map(e => e.id)

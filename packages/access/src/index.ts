@@ -19,6 +19,11 @@ export { registerTenantGuards } from './tenant.ts'
 export type { TenantDeps, TenantFetchRegistry } from './tenant.ts'
 export { BADGE_SCRIPT, renderLoginPage } from './pages.ts'
 export { reportAccessAudit } from './audit.ts'
+export {
+  ATTACHMENT_WORKSPACE_SECTION_NAME, ATTACHMENT_WORKSPACE_SECTION_ORDER, ATTACHMENT_WORKSPACE_SECTION_TEXT,
+  attachmentCopyDir, attachmentCopyPath, contentHash12Of, createAttachmentWorkspaceSection,
+  installAttachmentWorkspace, imageCopyName, sanitizeAttachmentFileName, workspaceAttachmentDir,
+} from './attachment-workspace.ts'
 export type { AccessAuditEvent } from './audit.ts'
 export { isSameOrigin, parseAvatarDataUrl, clientIp } from './http.ts'
 export {
