@@ -123,6 +123,180 @@ case "$DSH_AGENTS_HOME" in
   *) log "[entrypoint] WARNING DSH_AGENTS_HOME=$DSH_AGENTS_HOME 不在 $DSH_HOME 下——用户级 AGENTS/skills 可能落容器层" ;;
 esac
 
+# ── 0.3 隔离修复 Phase 0（开发 83/84）：prepare_runtime ──────────────────
+# 在 profile 渲染前调用（渲染结果需要按有效 ETERNA_ALLOW_FULL_ACCESS 处理）：
+#   - 显式 ETERNA_DEGRADED_MODE=1 / ETERNA_SKIP_ISOLATION_SELFCHECK=1 / setpriv
+#     或 useradd 缺失 / 启动自检失败 → 降级模式（export DEGRADED=1 +
+#     ALLOW_FULL_ACCESS=0，不做任何 chmod/chown/OS 用户/迁移动作）；
+#   - 非降级模式：/repo /app 0700、$DSH_HOME 与 workspaces 0711、管理面目录 0700、
+#     landlock-run 兜底安装、migrate-isolation.mjs 幂等迁移（可跳过）。
+prepare_runtime() {
+  TENANT_ROOT="${ETERNA_TENANT_ROOT:-$DSH_HOME/workspaces}"
+  DEGRADED=0
+  DEGRADED_REASON=""
+  REQUESTED_FULL_ACCESS="${ETERNA_ALLOW_FULL_ACCESS:-0}"
+  if [ "${ETERNA_DEGRADED_MODE:-0}" = "1" ]; then
+    DEGRADED=1
+    DEGRADED_REASON="env ETERNA_DEGRADED_MODE=1"
+  elif [ "${ETERNA_SKIP_ISOLATION_SELFCHECK:-0}" = "1" ]; then
+    DEGRADED=1
+    DEGRADED_REASON="ETERNA_SKIP_ISOLATION_SELFCHECK=1"
+    log "[entrypoint] WARNING ETERNA_SKIP_ISOLATION_SELFCHECK=1 仅限独立测试实例调试，生产禁止设置；已按降级模式运行"
+  else
+    if ! command -v setpriv >/dev/null 2>&1; then
+      DEGRADED=1
+      DEGRADED_REASON="missing setpriv"
+      log "[entrypoint] ERROR 缺少 setpriv（util-linux）——隔离基线不满足，进入降级模式"
+    elif ! command -v useradd >/dev/null 2>&1; then
+      DEGRADED=1
+      DEGRADED_REASON="missing useradd"
+      log "[entrypoint] ERROR 缺少 useradd（passwd）——隔离基线不满足，进入降级模式"
+    fi
+    if [ "$DEGRADED" = "0" ]; then
+      log "[entrypoint] isolation selfcheck: 开始（降权探针 / 降权真实性 / 跨账号）"
+      set +e
+      SELFCHECK_JSON="$(node /repo/scripts/isolation-selfcheck.mjs --json 2>/dev/null)"
+      SELFCHECK_RC=$?
+      set -e
+      SELFCHECK_SUMMARY="$(printf '%s' "$SELFCHECK_JSON" | node -e '
+        let s = "";
+        process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+          try {
+            const j = JSON.parse(s);
+            const parts = (j.checks || []).map((c) => c.name + ":" + (c.ok ? (c.skipped ? "skipped" : "ok") : "FAIL") + "(" + c.detail + ")");
+            process.stdout.write(" [" + parts.join("; ") + "]");
+          } catch { process.stdout.write(""); }
+        });
+      ' 2>/dev/null || true)"
+      if [ "$SELFCHECK_RC" = "0" ]; then
+        log "[entrypoint] isolation selfcheck: PASS${SELFCHECK_SUMMARY}"
+      else
+        DEGRADED=1
+        DEGRADED_REASON="selfcheck failed (exit=$SELFCHECK_RC)"
+        log "[entrypoint] ERROR 隔离基线自检未通过（exit=$SELFCHECK_RC）${SELFCHECK_SUMMARY}——进入降级模式"
+      fi
+    fi
+  fi
+
+  if [ "$DEGRADED" = "1" ]; then
+    ETERNA_DEGRADED_MODE=1
+    ETERNA_ALLOW_FULL_ACCESS=0
+    export ETERNA_DEGRADED_MODE ETERNA_ALLOW_FULL_ACCESS
+    log "[entrypoint] ============================================================"
+    log "[entrypoint] 降级模式已启用（reason=$DEGRADED_REASON）；ETERNA_ALLOW_FULL_ACCESS 强制 0"
+    log "[entrypoint] 降级清单：不建 OS 用户 / 不改权限属主 / 不迁移 / 不安装降权与 P0-1 归一包装 / 不渲染 danger-full-access 预设"
+    log "[entrypoint] 降级已知风险：子进程（以及若仍可达的 Web 终端）以 root 运行；完全访问档不可用；读文件工具路径限制（独立项）仍生效"
+    log "[entrypoint] ============================================================"
+    return 0
+  fi
+
+  ETERNA_DEGRADED_MODE=0
+  if [ "$REQUESTED_FULL_ACCESS" = "1" ]; then
+    ETERNA_ALLOW_FULL_ACCESS=1
+  else
+    ETERNA_ALLOW_FULL_ACCESS=0
+  fi
+  export ETERNA_DEGRADED_MODE ETERNA_ALLOW_FULL_ACCESS
+  log "[entrypoint] isolation runtime: 非降级模式（ETERNA_ALLOW_FULL_ACCESS=$ETERNA_ALLOW_FULL_ACCESS）"
+
+  # ① 权限收紧（仅非降级模式）
+  for d in /repo /app; do
+    if [ -e "$d" ]; then
+      chmod 700 "$d" 2>/dev/null || log "[entrypoint] WARNING chmod 700 $d 失败"
+    fi
+  done
+  mkdir -p "$TENANT_ROOT" 2>/dev/null || true
+  chmod 711 "$DSH_HOME" "$TENANT_ROOT" 2>/dev/null || log "[entrypoint] WARNING chmod 711 $DSH_HOME $TENANT_ROOT 失败"
+  for d in "$DSH_HOME/access" "$DSH_HOME/.eterna" "$DSH_HOME/agents" "$DSH_AGENTS_HOME" \
+           "$DSH_HOME/sessions" "$DSH_HOME/storages" "$DSH_HOME/attachments" "$DSH_HOME/plugins-promoted"; do
+    if [ -e "$d" ]; then
+      chmod 700 "$d" 2>/dev/null || log "[entrypoint] WARNING chmod 700 $d 失败"
+    fi
+  done
+
+  # ② landlock 启动器兜底安装（Dockerfile 期已复制；此处仅确认/补齐）
+  LAUNCHER_DST=/usr/local/libexec/eterna/landlock-run
+  if [ -x "$LAUNCHER_DST" ]; then
+    log "[entrypoint] landlock launcher OK：$LAUNCHER_DST"
+  else
+    LAUNCHER_SRC="$(find /repo/node_modules/.pnpm -path '*node-addon-system-*/bin/landlock-run' -type f 2>/dev/null | head -1)"
+    if [ -n "$LAUNCHER_SRC" ]; then
+      mkdir -p /usr/local/libexec/eterna 2>/dev/null || true
+      chmod 0755 /usr/local/libexec/eterna 2>/dev/null || true
+      if install -m 0755 -o root -g root "$LAUNCHER_SRC" "$LAUNCHER_DST" 2>/dev/null \
+        || { cp "$LAUNCHER_SRC" "$LAUNCHER_DST" && chown root:root "$LAUNCHER_DST" && chmod 0755 "$LAUNCHER_DST"; }; then
+        log "[entrypoint] landlock launcher 兜底安装完成：$LAUNCHER_DST"
+      else
+        log "[entrypoint] ERROR landlock launcher 兜底安装失败：$LAUNCHER_DST"
+      fi
+    else
+      log "[entrypoint] ERROR 未找到 landlock-run 源文件，无法补齐 $LAUNCHER_DST"
+    fi
+  fi
+
+  # ③ 幂等迁移（OS 身份 / os_uid / .tmp / chown -R / P0-1 权限归一）
+  if [ "${ETERNA_SKIP_ISOLATION_MIGRATE:-0}" = "1" ]; then
+    log "[entrypoint] migrate-isolation: 跳过（ETERNA_SKIP_ISOLATION_MIGRATE=1）"
+  else
+    mkdir -p "$DSH_HOME/access" 2>/dev/null || true
+    MIGRATE_LOG="$DSH_HOME/access/isolation-migrate.log"
+    set +e
+    MIGRATE_JSON="$(node /repo/scripts/migrate-isolation.mjs 2>>"$MIGRATE_LOG")"
+    MIGRATE_RC=$?
+    set -e
+    MIGRATE_SUMMARY="$(printf '%s' "$MIGRATE_JSON" | node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+        try {
+          const j = JSON.parse(s);
+          process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " permNormalize=" + (j.permNormalize ? "1" : "0"));
+        } catch { process.stdout.write(""); }
+      });
+    ' 2>/dev/null || true)"
+    if [ "$MIGRATE_RC" = "0" ]; then
+      log "[entrypoint] migrate-isolation: OK${MIGRATE_SUMMARY}（日志：$MIGRATE_LOG）"
+    else
+      log "[entrypoint] ERROR migrate-isolation 失败（exit=$MIGRATE_RC）${MIGRATE_SUMMARY}——详见 $MIGRATE_LOG"
+    fi
+  fi
+}
+
+# danger-full-access 预设块后处理（每次启动按有效 env 修正，不受模板哈希门控限制）
+apply_full_access_preset() {
+  target="$PROFILE_DIR/cordis.patch.yml"
+  [ -f "$target" ] || return 0
+  allow="${ETERNA_ALLOW_FULL_ACCESS:-0}"
+  reason="default"
+  if [ "${ETERNA_DEGRADED_MODE:-0}" = "1" ]; then
+    allow="0"
+    reason="degraded"
+  elif [ "$allow" = "1" ]; then
+    reason="env ETERNA_ALLOW_FULL_ACCESS=1"
+  fi
+  flag="--disable-full-access"
+  [ "$allow" = "1" ] && flag="--allow-full-access"
+  set +e
+  out="$(node /repo/scripts/full-access-preset.mjs "$target" "$flag" 2>/dev/null)"
+  rc=$?
+  set -e
+  if [ "$rc" != "0" ]; then
+    log "[entrypoint] WARNING full-access preset 后处理失败（exit=$rc）"
+    if [ "$allow" != "1" ]; then
+      sed -i '/__ETERNA_FULL_ACCESS_PRESET_BEGIN__/,/__ETERNA_FULL_ACCESS_PRESET_END__/d' "$target" 2>/dev/null || true
+    fi
+    log "[entrypoint] full-access preset: disabled (reason=$reason; post-process failed)"
+    return 0
+  fi
+  mode="$(printf '%s' "$out" | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).mode||""))}catch{}})' 2>/dev/null || true)"
+  if [ "$allow" = "1" ] && [ "$mode" = "no-preset" ]; then
+    log "[entrypoint] full-access preset: disabled (reason=no-preset in template)"
+  elif [ "$allow" = "1" ]; then
+    log "[entrypoint] full-access preset: enabled (reason=$reason)"
+  else
+    log "[entrypoint] full-access preset: disabled (reason=$reason)"
+  fi
+}
+
 # ── 1. profile 渲染公共件(在 render_profile 内使用)─────────────────────
 # 插件启停清单(T2.3,2026-11-19 修正):停用/删除清单必须参与渲染哈希——否则
 # 「停用 → 2.5 步裁掉 patch 行 → 重启启用」时模板哈希未变走 keep 路径,
@@ -489,6 +663,8 @@ KBADMIN_LEGACY_PATCH
       log "[entrypoint] WARNING dsh 包内缺少/无法解析 @deepseek-ai/dsh-tool-session-query（DSH_PKG=$DSH_PKG）——eterna-session-query 挂载将失效(镜像应自带,见 Dockerfile 构建期探针)"
     fi
   fi
+
+  apply_full_access_preset
 }
 
 # flock 互斥(T42):web 与 ACP 共享同一 /data,同时首启会并发写 profile
@@ -501,6 +677,8 @@ run_render() {
     render_profile
   fi
 }
+prepare_runtime
+
 PROFILE_RENDER_LOCK="$DSH_HOME/.profile-render.lock"
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$PROFILE_RENDER_LOCK"
@@ -539,7 +717,11 @@ fi
 # 沙箱 runner 预检(P1-T3):直调 landlock-run --probe(等价 probe() 语义:exit 0 且无
 # partial 标记=full)。包不入顶层 node_modules(可选依赖),按 .pnpm 实际路径定位。
 probe_sandbox() {
-  LAUNCHER="$(find /repo/node_modules/.pnpm -path '*node-addon-system-*/bin/landlock-run' -type f 2>/dev/null | head -1)"
+  if [ -x /usr/local/libexec/eterna/landlock-run ]; then
+    LAUNCHER=/usr/local/libexec/eterna/landlock-run
+  else
+    LAUNCHER="$(find /repo/node_modules/.pnpm -path '*node-addon-system-*/bin/landlock-run' -type f 2>/dev/null | head -1)"
+  fi
   SANDBOX_PROBE="unusable"
   if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then
     if OUT="$("$LAUNCHER" --probe 2>/dev/null)"; then
