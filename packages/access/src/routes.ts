@@ -323,11 +323,14 @@ export type TasksSettingsSaveResult =
   }
   | { readonly ok: false; readonly code: 'conflict' | 'invalid'; readonly message: string }
 
-/** tasks 设置面(tasks World.settingsFace 的结构子集;三键齐备才算就绪)。 */
+/** tasks 设置面(tasks World.settingsFace 的结构子集;三键齐备才算就绪)。
+ * realm 为单 realm 固定部署的账号名或多账号路由的 '*'；read/roles/save 的 realm
+ * 参数是登录账号(由路由层传入),单 realm 面若与账号不符自身也会 fail-closed。 */
 export interface TasksSettingsFace {
-  read(): TasksSettingsView
-  roles(): TasksSessionRolesView
-  save(block: string, value: unknown, revision: number): TasksSettingsSaveResult
+  readonly realm?: string
+  read(realm?: string): TasksSettingsView
+  roles(realm?: string): TasksSessionRolesView
+  save(block: string, value: unknown, revision: number, realm?: string): TasksSettingsSaveResult
 }
 
 /** T2.3 插件启停清单:红线(治理/审计/出网/门禁本体)不可停,其余 L1 可由 admin 停用。 */
@@ -1223,13 +1226,39 @@ function handleQuestionAnswer(deps: AccessDeps, req: AccessRequest): AccessReply
 /** tasks 设置块白名单(pause + 固定六块 + 来源实例块;与 tasks SettingsSave 同域)。 */
 const TASKS_SETTINGS_BLOCK = /^(?:pause|policy|eval|executor|budget|gates|source:[a-z][a-z0-9-]*)$/u
 
+/** 查询串里的 realm(缺省不算越权;带了就必须等于登录账号)。 */
+function queryRealmMismatch(req: AccessRequest, account: string): boolean {
+  const params = new URLSearchParams(req.query ?? '')
+  return params.has('realm') && params.get('realm') !== account
+}
+
+/** 设置面自身声明的固定 realm 与登录账号不符 → 拒绝(多账号面声明 '*' 由参数放行)。 */
+function faceRealmMismatch(face: TasksSettingsFace, account: string): boolean {
+  const realm = face.realm
+  return typeof realm === 'string' && realm !== '' && realm !== '*' && realm !== account
+}
+
+/** 任务内核 realm 上下文 fail-closed 拒绝 → 503(不向调用方泄漏内部细节)。 */
+function isTasksRealmFailure(error: unknown): boolean {
+  return error instanceof Error && /realm|跨账号|未装载|未登记/.test(error.message)
+}
+
 /** 角色面(登录即可):会话头徽标判定主控/执行;只回 id 与标题,不含设置内容。 */
 function handleTasksSessionRoles(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
+  if (queryRealmMismatch(req, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  return jsonResponse(200, { ok: true, ...face.roles() }, [['cache-control', 'no-store']])
+  if (faceRealmMismatch(face, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
+  let roles: TasksSessionRolesView
+  try {
+    roles = face.roles(user.account)
+  } catch (error) {
+    if (isTasksRealmFailure(error)) return errorReply(503, '任务内核未就绪')
+    throw error
+  }
+  return jsonResponse(200, { ok: true, ...roles }, [['cache-control', 'no-store']])
 }
 
 /** 设置视图(admin;设置分区「任务与超级智能体」读面)。 */
@@ -1237,9 +1266,18 @@ function handleTasksSettingsView(deps: AccessDeps, req: AccessRequest): AccessRe
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
   if (user.role !== 'admin') return errorReply(403, '需要管理员权限')
+  if (queryRealmMismatch(req, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  return jsonResponse(200, { ok: true, ...face.read() }, [['cache-control', 'no-store']])
+  if (faceRealmMismatch(face, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
+  let view: TasksSettingsView
+  try {
+    view = face.read(user.account)
+  } catch (error) {
+    if (isTasksRealmFailure(error)) return errorReply(503, '任务内核未就绪')
+    throw error
+  }
+  return jsonResponse(200, { ok: true, ...view }, [['cache-control', 'no-store']])
 }
 
 /** 分块保存(admin):参数 → face.save → 409/400 映射;审计只记块与结果(不记设置值)。 */
@@ -1247,8 +1285,12 @@ function handleTasksSettingsSave(deps: AccessDeps, req: AccessRequest, ip: strin
   const user = requireUser(deps, req)
   if (user === undefined) return errorReply(401, '未登录')
   if (user.role !== 'admin') return errorReply(403, '需要管理员权限')
+  if (queryRealmMismatch(req, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
   const body = parseJsonBody(req.body)
   if (body === undefined) return errorReply(400, '参数不合法：block/revision/value 缺一不可')
+  if (Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== user.account) {
+    return errorReply(403, '无权访问其他账号的任务设置')
+  }
   const block = typeof body.block === 'string' ? body.block : ''
   const revisionValue = body.revision
   const revision = typeof revisionValue === 'number' && Number.isInteger(revisionValue) ? revisionValue : -1
@@ -1257,7 +1299,14 @@ function handleTasksSettingsSave(deps: AccessDeps, req: AccessRequest, ip: strin
   }
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  const result = face.save(block, body.value, revision)
+  if (faceRealmMismatch(face, user.account)) return errorReply(403, '无权访问其他账号的任务设置')
+  let result: TasksSettingsSaveResult
+  try {
+    result = face.save(block, body.value, revision, user.account)
+  } catch (error) {
+    if (isTasksRealmFailure(error)) return errorReply(503, '任务内核未就绪')
+    throw error
+  }
   if (!result.ok) {
     deps.audit({ kind: 'access.tasks.settings', account: user.account, ip, ok: false, detail: { block, code: result.code } })
     return errorReply(result.code === 'conflict' ? 409 : 400, result.message)

@@ -235,6 +235,13 @@ function bodyObject(body: Record<string, unknown> | undefined, key: string): Rec
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
+/** 请求声明的 realm(体或查询串)必须等于登录账号;未声明按登录账号路由。 */
+function realmParamMismatch(req: AccessRequest, body: Record<string, unknown> | undefined, account: string): boolean {
+  if (body !== undefined && Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== account) return true
+  const params = new URLSearchParams(req.query ?? '')
+  return params.has('realm') && params.get('realm') !== account
+}
+
 /**
  * 模型策略端点入口。
  *
@@ -250,13 +257,14 @@ export async function handleModelPolicyRequest(deps: AccessDeps, req: AccessRequ
   if (!deps.globalWindow.hit(ip)) return reject(429, '请求过于频繁，请稍后再试')
   const user = requireUserSafe(deps, req)
   if (user === undefined) return reject(401, '未登录')
+  const body = bodyOf(req)
+  if (realmParamMismatch(req, body, user.account)) return reject(403, '无权访问其他账号的模型策略')
   const face = deps.modelPolicy?.()
   if (face === undefined) return reject(503, '任务内核未就绪')
   const workspaceRoot = workspaceOf(deps, user.account)
   if (workspaceRoot === undefined) return reject(503, '账号工作区未开通')
 
   const action = req.pathname.slice(MODEL_POLICY_ROUTE_PREFIX.length)
-  const body = bodyOf(req)
 
   if (action === 'read') {
     const result = face.read(workspaceRoot)

@@ -42,20 +42,33 @@ describe('任务设置路由(access)', () => {
   let face: TasksSettingsFace | undefined
   let saveResult: ReturnType<TasksSettingsFace['save']>
   let savedBlocks: Array<{ block: string; revision: number; value: unknown }>
+  let roleRealms: Array<string | undefined>
+  let readRealms: Array<string | undefined>
+  let saveRealms: Array<string | undefined>
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-access-tasks-'))
     store = new UserStore(join(dir, 'users.db'))
     auditEvents = []
     savedBlocks = []
+    roleRealms = []
+    readRealms = []
+    saveRealms = []
     const session = new SessionService(Buffer.from('test-secret-test-secret-test-s'))
     store.createUserWithSuffix({ account: 'Mr.Ma', password: 'Test-only-pass-9', role: 'admin' })
     store.createUserWithSuffix({ account: 'worker1', password: 'Test-only-pass-10', role: 'user' })
     saveResult = { ok: true, saved: true, changed: false, revision: 3, policyVersion: 'pv-2', settings: { paused: false } }
     face = {
-      read: () => VIEW,
-      roles: () => ROLES,
-      save: (block, value, revision) => {
+      read: (realm) => {
+        readRealms.push(realm)
+        return VIEW
+      },
+      roles: (realm) => {
+        roleRealms.push(realm)
+        return ROLES
+      },
+      save: (block, value, revision, realm) => {
+        saveRealms.push(realm)
         savedBlocks.push({ block, revision, value })
         return saveResult
       },
@@ -173,6 +186,76 @@ describe('任务设置路由(access)', () => {
     const taskAudits = auditEvents.filter(event => event.kind === 'access.tasks.settings')
     expect(taskAudits.map(event => event.ok)).toEqual([false, false])
     expect(taskAudits.map(event => event.detail?.['code'])).toEqual(['conflict', 'invalid'])
+  })
+
+  it('登录账号作为 realm 传入数据面;请求带 realm 参数必须等于登录账号(否则 403)', () => {
+    const roles = handleAccessRequest(deps, req({
+      pathname: '/access/api/tasks/session-roles', cookie: userCookie, query: 'realm=worker1',
+    }))
+    expect(roles.status).toBe(200)
+    expect(roleRealms).toEqual(['worker1'])
+    const crossRoles = handleAccessRequest(deps, req({
+      pathname: '/access/api/tasks/session-roles', cookie: userCookie, query: 'realm=Mr.Ma',
+    }))
+    expect(crossRoles.status).toBe(403)
+    expect(roleRealms).toEqual(['worker1'])
+
+    const view = handleAccessRequest(deps, req({
+      pathname: '/access/api/tasks/settings', cookie: adminCookie, query: 'realm=Mr.Ma',
+    }))
+    expect(view.status).toBe(200)
+    expect(readRealms).toEqual(['Mr.Ma'])
+    const crossView = handleAccessRequest(deps, req({
+      pathname: '/access/api/tasks/settings', cookie: adminCookie, query: 'realm=worker1',
+    }))
+    expect(crossView.status).toBe(403)
+    expect(readRealms).toEqual(['Mr.Ma'])
+
+    const saved = post({ block: 'pause', revision: 0, value: {}, realm: 'Mr.Ma' })
+    expect(saved.status).toBe(200)
+    expect(saveRealms).toEqual(['Mr.Ma'])
+    savedBlocks.length = 0
+    const crossSave = post({ block: 'pause', revision: 0, value: {}, realm: 'worker1' })
+    expect(crossSave.status).toBe(403)
+    expect(savedBlocks).toEqual([])
+    expect(saveRealms).toEqual(['Mr.Ma'])
+  })
+
+  it('设置面固定 realm 与登录账号不符 → 403;多账号面 realm="*" 透传账号;内核 realm 拒绝 → 503', () => {
+    face = {
+      realm: 'Mr.Ma',
+      read: () => VIEW,
+      roles: () => ROLES,
+      save: () => saveResult,
+    }
+    const roles = handleAccessRequest(deps, req({ pathname: '/access/api/tasks/session-roles', cookie: userCookie }))
+    expect(roles.status).toBe(403)
+    const adminRoles = handleAccessRequest(deps, req({ pathname: '/access/api/tasks/session-roles', cookie: adminCookie }))
+    expect(adminRoles.status).toBe(200)
+
+    const roleArgs: Array<string | undefined> = []
+    face = {
+      realm: '*',
+      read: (realm) => { roleArgs.push(realm); return { ...VIEW, realm: realm ?? '' } },
+      roles: (realm) => { roleArgs.push(realm); return ROLES },
+      save: (_block, _value, _revision, realm) => { roleArgs.push(realm); return saveResult },
+    }
+    const multiRoles = handleAccessRequest(deps, req({ pathname: '/access/api/tasks/session-roles', cookie: userCookie }))
+    expect(multiRoles.status).toBe(200)
+    expect(roleArgs).toEqual(['worker1'])
+    const multiView = handleAccessRequest(deps, req({ pathname: '/access/api/tasks/settings', cookie: adminCookie }))
+    expect(multiView.status).toBe(200)
+    expect(bodyOf(multiView)['realm']).toBe('Mr.Ma')
+    expect(roleArgs).toEqual(['worker1', 'Mr.Ma'])
+
+    face = {
+      realm: '*',
+      read: () => { throw new Error('任务设置面 realm「worker1」未装载或不存在(fail-closed,拒绝跨账号回落)') },
+      roles: () => { throw new Error('多账号任务设置面必须显式提供账号 realm(fail-closed,拒绝跨账号回落)') },
+      save: () => saveResult,
+    }
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/tasks/session-roles', cookie: userCookie })).status).toBe(503)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/tasks/settings', cookie: adminCookie })).status).toBe(503)
   })
 
   it('POST 跨源拒绝(全局闸先于数据面)', () => {

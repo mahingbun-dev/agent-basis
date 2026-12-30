@@ -130,6 +130,30 @@ describe('模型策略端点(access)', () => {
     expect(saved.at(-1)?.workspaceRoot).toBe(join(dir, 'worker1'))
   })
 
+  it('请求带 realm 参数必须等于登录账号(否则 403,不触达数据面)', async () => {
+    const okRead = await post('read', { realm: 'worker1' }, userCookie)
+    expect(okRead.status).toBe(200)
+    expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+    const crossRead = await post('read', { realm: 'Mr.Ma' }, userCookie)
+    expect(crossRead.status).toBe(403)
+    expect(bodyOf(crossRead)['ok']).toBe(false)
+    const before = saved.length
+    const crossSave = await post('save', { realm: 'Mr.Ma', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+    expect(crossSave.status).toBe(403)
+    expect(saved.length).toBe(before)
+    const okSave = await post('save', { realm: 'worker1', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+    expect(okSave.status).toBe(200)
+    const queryCross = await handleModelPolicyRequest(deps, req({
+      method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, query: 'realm=Mr.Ma',
+      body: Buffer.from('{}'),
+    }))
+    expect(queryCross.status).toBe(403)
+    const adminCross = await post('read', { realm: 'worker1' }, adminCookie)
+    expect(adminCross.status).toBe(403)
+    const adminOk = await post('read', { realm: 'Mr.Ma' }, adminCookie)
+    expect(adminOk.status).toBe(200)
+  })
+
   it('A/B 各自工作区(互不可见)', async () => {
     await post('read', {}, adminCookie)
     await post('read', {}, userCookie)

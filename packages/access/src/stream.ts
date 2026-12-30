@@ -112,12 +112,18 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       // 增量覆盖整个部署 realm(工单/冲突/日志/评测等无按用户字段),不能对其它登录
       // 账号开放。admin 全量(与 tasks/settings 管理门同口径),或账号名等于 tasks.realm
       // 的域主;其余 403 fail-closed(逐账号任务分栈/事件过滤交 WP3.1/WP3.4)。
+      const realm = tasksRealmOf(deps)
       if (user.role !== 'admin') {
-        const realm = tasksRealmOf(deps)
         if (realm === undefined || realm !== user.account) {
           errorJson(res, 403, '无权访问工作台实时流')
           return
         }
+      }
+      // 多账号路由形态(realm='*')下工作台 SSE 尚无按账号事件投影/隔离,admin 也
+      // fail-closed 503,避免把全员工单/日志流推给单个连接(隔离③/后续 WP)。
+      if (realm === '*') {
+        errorJson(res, 503, '多账号任务内核的工作台实时流尚未就绪')
+        return
       }
       // 反射服务收敛(fail-closed):缺席/形态不符/未就绪一律 503,不给假流
       const raw = deps.reflect.get(WORKBENCH_STREAM_SERVICE_KEY, false)
