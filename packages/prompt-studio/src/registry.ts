@@ -194,8 +194,8 @@ const UPGRADE_OVERWRITE_RISK = 'profile/pack 升级合并可能覆盖本地编�
  * persona×2 = :534-535(standard 块标量 >-)/:341-342(cordis 块标量 >-);
  * agent-instructions = :362/:553(maxBytes: 65536);
  * plan-mode section = :397-408/:598-609(| 多段字面块);
- * domain-expert-builder persona = :997,
- * image-gen persona = :1075,video-gen persona = :1092。
+ * domain-expert-builder persona = :1002,
+ * image-gen persona = :1080,video-gen persona = :1097,reader persona = :1133。
  * time-context 两行仍在 live patch 里,但按 2026-11-11
  * 用户裁定不登记(见文件头「注册表不变量」),不再是注册表条目。
  */
@@ -333,7 +333,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // 真值文件(readEntryText 以 anchors[0].file 全文为值)。
     anchors: [
       { file: 'packages/domain-expert/persona.md', line: 1, contains: '# 领域专家开发助手' },
-      { file: WEB_PATCH, line: 997, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 1002, contains: 'prefix: !!js' },
     ],
     note: '创建器人格整文件值(模板行 prefix 用 !!js 从 @eterna/domain-expert/persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「领域专家开发助手」预设的人格前缀:访谈优先、安装前必须用户明确同意、需要界面时如实说明个人层不支持 dsh.client、停用/删除会注销预设并让已有会话不可恢复。只影响选择了该预设的会话。',
@@ -357,7 +357,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // yaml.file=WEB_PATCH 的 StructuredLocator 条目)。
     anchors: [
       { file: 'packages/imagegen/persona-image.md', line: 1, contains: '# 文生图专家（eterna-image-gen）' },
-      { file: WEB_PATCH, line: 1075, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 1080, contains: 'prefix: !!js' },
     ],
     note: '文生图预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-image.md 读取):persona-image.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「文生图」预设的人格前缀:定位为专注图像生成的多模态助手,按文字描述出图、产物保存到工作区 .eterna/images/;只影响选择了该预设的会话。',
@@ -376,7 +376,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     source: '@deepseek-ai/dsh-persona',
     anchors: [
       { file: 'packages/imagegen/persona-video.md', line: 1, contains: '# 视频生成专家（eterna-video-gen）' },
-      { file: WEB_PATCH, line: 1092, contains: 'prefix: !!js' },
+      { file: WEB_PATCH, line: 1097, contains: 'prefix: !!js' },
     ],
     note: '视频生成预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/imagegen/persona-video.md 读取):persona-video.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「视频生成」预设的人格前缀:定位为专注视频生成的多模态助手,按分镜/主体/动作/镜头描述出片、产物保存到工作区 .eterna/videos/;只影响选择了该预设的会话。',
@@ -398,7 +398,7 @@ export const PROMPT_REGISTRY_ENTRIES: readonly PromptRegistryEntry[] = [
     // packages/reader/persona.md 维护,四个 profile patch 用 !!js 读取;不带 yaml 定位。
     anchors: [
       { file: 'packages/reader/persona.md', line: 1, contains: '你是 EternaAgent 的「共读」助手' },
-      { file: WEB_PATCH, line: 1128, contains: "resolve('@eterna/reader/package.json')" },
+      { file: WEB_PATCH, line: 1133, contains: "resolve('@eterna/reader/package.json')" },
     ],
     note: '共读预设人格整文件值(模板行 prefix 用 !!js 从 @eterna/reader/package.json 同目录 persona.md 读取):persona.md 是唯一事实源,四个 profile patch 与包内 bundle patch 均不重复文本。',
     description: '「Eterna 共读」预设的人格前缀:陪用户阅读当前文件、解释讨论;修改开关默认关闭时只读、明确要求且开关开启才改动、Office 文件用 Python 脚本改写、只操作工作区内相关文件。只影响共读子会话。',
