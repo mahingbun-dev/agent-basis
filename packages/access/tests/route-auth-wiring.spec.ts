@@ -45,6 +45,7 @@ describe('路由 auth 接线静态钉住(rc.2 默认 required)', () => {
     expect(plugin).toContain("path: '/account', auth: 'anonymous'")
     expect(plugin).toContain("path: '/access/api', auth: 'required'")
     expect(plugin).toContain("path: WORKBENCH_STREAM_ENDPOINT, auth: 'required'")
+    expect(plugin).toContain("path: '/access/api/workspace-files/upload', auth: 'required'")
   })
 
   it('channels-webhook.ts:公共 webhook 显式 anonymous', () => {

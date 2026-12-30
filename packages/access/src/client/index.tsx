@@ -8,6 +8,7 @@
  *   (dsh-client-ui-settings contract/slots.d.ts);AGENTS.md 前端与产品形态铁律
  * - 数据走同源 /access/api/*(Host 半边提供,eterna_session cookie 自动携带)
  */
+import { FileActions, type FileMenus } from './file-actions.tsx'
 import { AccountSection, UsersSection } from './sections.tsx'
 import { MyPluginsTab, NotificationsSection, ApprovalQueueSection } from './my-plugins-section.tsx'
 import { ManageTab } from './plugins-manager.tsx'
@@ -404,6 +405,7 @@ const LOCALES: Record<string, Record<string, string>> = {
 
 
 interface AccessClientContext {
+  inject?(services: string[], callback: (child: { contextMenus?: FileMenus; slots: AccessClientContext['slots'] }) => void): unknown
   readonly slots: {
     inject(slot: string, contribute: () => (() => void) | Generator<() => void>): () => void
     register(options: Record<string, unknown>, component: unknown): () => void
@@ -484,6 +486,17 @@ export function apply(ctx: AccessClientContext): () => void {
     }, AccountLauncher))
   }
   registerAccountLauncher()
+
+  ctx.inject?.(['contextMenus', 'slots'], child => {
+    const menus = child.contextMenus
+    if (!menus) return
+    child.slots.inject('sidebar.right.tab.files.actions', () => child.slots.register({
+      name: 'sidebar.right.tab.files.actions',
+      id: 'eterna-workspace-files',
+      order: 10,
+      inject: (sessionId: string) => ({ menus, sessionId }),
+    }, FileActions))
+  })
 
   // 思考强度显式反馈(2026-11-18 V2):assistant 消息动作条追加「想浅点/想深点」。
   // 原生 list slot(ui-chat 声明,scope=session,props=messageId);产品内不新开入口。
