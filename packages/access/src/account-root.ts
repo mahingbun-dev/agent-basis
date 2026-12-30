@@ -1,17 +1,11 @@
-/**
- * 账号工作区根校验（#260 契约唯一来源）。
- *
- * `validatedUserRoot` 只校验、不建目录、不 chmod/chown；任何失败抛
- * `WorkspaceRootError(account, reason)`（fail-closed），调用方不得继续使用该路径。
- */
-import { lstatSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { ACCOUNT_PATTERN } from './password.ts'
 import { withinRoot } from './within-root.ts'
 
+/** 账号工作区根被拒(账号不合规范或解析路径越出 tenantRoot)。调用方按 fail-closed 处理。 */
 export class WorkspaceRootError extends Error {
   readonly account: string
-
   constructor(account: string, reason: string) {
     super(`账号工作区根不可用(${reason})`)
     this.name = 'WorkspaceRootError'
@@ -19,37 +13,51 @@ export class WorkspaceRootError extends Error {
   }
 }
 
+/**
+ * 校验并解析账号工作区根(纯校验,不建目录,不写日志):
+ * `<tenantRoot>/<account>`,账号必须匹配 ACCOUNT_PATTERN,且 resolve 结果既不能等于
+ * tenantRoot 也必须经 withinRoot 钳制在 tenantRoot 内。若账号根已存在,还必须是真实
+ * 目录(非符号链接)且物理解析与 `<tenantRoot 真实路径>/<account>` 一致(拒绝
+ * `bob -> alice` 这类兄弟账号根符号链接);不存在(ENOENT)时维持词法安全路径放行,
+ * 由调用方负责创建。失败一律抛 WorkspaceRootError,调用方按 fail-closed 处理
+ * (不得裸 join tenantRoot + account)。
+ *
+ * 跨包稳定契约源(access / glue memory-plugin / #262/#263/#264 共用):签名、错误文案
+ * 与导出保持稳定,#262/#263 删除各自本地副本并由此 re-export;只依赖 node:fs/path +
+ * password 常量 + withinRoot,轻量 subpath `@eterna/access/account-root` 避免拉起完整
+ * access 插件入口。
+ */
 export function validatedUserRoot(tenantRoot: string, account: string): string {
   const base = resolve(tenantRoot)
-  if (!ACCOUNT_PATTERN.test(account)) throw new WorkspaceRootError(account, '账号不符合规范白名单')
-  const root = resolve(base, account)
-  if (root === base || !withinRoot(root, base)) throw new WorkspaceRootError(account, '解析路径越出账号根')
-  let stats
-  try {
-    stats = lstatSync(root)
-  } catch (error) {
-    const code = error instanceof Error && 'code' in error ? (error as NodeJS.ErrnoException).code : undefined
-    // 未开通账号：纯路径合成，不在校验阶段创建目录。
-    if (code === 'ENOENT') return root
-    throw new WorkspaceRootError(account, `账号根不可访问（${error instanceof Error ? error.message : String(error)}）`)
+  if (!ACCOUNT_PATTERN.test(account)) {
+    throw new WorkspaceRootError(account, '账号不符合规范白名单')
   }
-  // 账号根必须是非符号链接的真实目录，且实解析后仍指向本账号（拒绝 `<tenantRoot>/bob -> alice`
-  // 这类兄弟账号符号链接/任何指向他处的链接）。
-  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+  const root = resolve(base, account)
+  if (root === base || !withinRoot(root, base)) {
+    throw new WorkspaceRootError(account, '解析路径越出账号根')
+  }
+  let stat: ReturnType<typeof lstatSync>
+  try {
+    stat = lstatSync(root)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return root
+    throw new WorkspaceRootError(account, '账号根无法检查')
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new WorkspaceRootError(account, '账号根不是真实目录')
   }
+  // 以 tenantRoot 的物理解析结果为基准比较,兼容 macOS tmpdir `/var -> /private/var`
+  // 这类宿主前缀别名;账号根自身已由 lstat 保证非符号链接,故此处不一致只可能是
+  // 祖先链把账号根重定向到了别处。生产 canonical tenantRoot 下等价于 realpath(root)===root。
+  const realBase = existsSync(base) ? realpathSync(base) : base
   let realRoot: string
-  let realBase: string
   try {
     realRoot = realpathSync(root)
-    realBase = realpathSync(base)
-  } catch (error) {
-    throw new WorkspaceRootError(account, `账号根实解析失败（${error instanceof Error ? error.message : String(error)}）`)
+  } catch {
+    throw new WorkspaceRootError(account, '账号根真实路径不可解析')
   }
-  // 既要求 root 本身未被链接（与 #260 契约一致），也兼容 macOS `/var -> /private/var`
-  // 等平台祖先链接：此时 root 的实解析必须精确等于 realpath(base)/account。
-  if (realRoot !== root && realRoot !== join(realBase, account)) {
-    throw new WorkspaceRootError(account, '账号根实解析非本账号目录')
+  if (realRoot !== join(realBase, account)) {
+    throw new WorkspaceRootError(account, '账号根真实路径不一致')
   }
   return root
 }
