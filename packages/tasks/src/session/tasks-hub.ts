@@ -25,8 +25,8 @@ import { AccountRuntimeManager, type AccountRuntimeHandle, type AccountRuntimeSt
 export interface AccountRuntimePort extends AccountRuntimeHandle {
   /** 本账号的 orchestrator 主会话 id(未引导时 undefined;分面谓词与 webchat 分派用)。 */
   readonly masterId: string | undefined
-  /** 关停(账号显式回收或进程关闭时由管理器和 hub 调用)。 */
-  dispose(): void
+  /** 关停(账号显式回收或进程关闭时由管理器和 hub 调用;可异步,管理器和 hub 串行 await)。 */
+  dispose(): void | Promise<void>
 }
 
 /**
@@ -39,12 +39,21 @@ export interface TasksHubOptions<Runtime extends AccountRuntimePort> {
   readonly create: (account: AccountContext) => Runtime | Promise<Runtime>
   /** 会话归属解析(glue 按 access 会话归属注入;fail-closed,查不到返回 undefined)。 */
   readonly directory: AccountSessionDirectory
-  /** 该账号是否仍有活动工作(open Assignment/未结算 Effects/活跃 SSE);disposeAll 只跳过它。 */
+  /** 该账号是否仍有活动工作(open Assignment/未结算 Effects/活跃 SSE);闲置/容量回收跳过它。 */
   readonly pinned?: (account: AccountContext, runtime: Runtime) => boolean
-  /** 实例建好并登记后回调(装配面在此挂每账号的事件订阅/健康项;异常不外溢装配)。 */
-  readonly onCreate?: (account: AccountContext, runtime: Runtime) => void
+  /**
+   * 实例建好并登记后回调(装配面在此挂每账号的事件订阅/健康项;异常不外溢装配)。
+   * 返回 disposer 时在实例被回收时调用(退订监听器)。
+   */
+  readonly onCreate?: (account: AccountContext, runtime: Runtime) => void | (() => void)
   /** 实例被回收时的观测回调(健康/审计;不外溢异常)。 */
   readonly onDispose?: (realm: string) => void
+  /** runtime 池上限(缺省 8;正整数;超出按 LRU 回收非 pinned 实例)。 */
+  readonly maxRealms?: number
+  /** 闲置回收时长 ms(缺省 600_000;惰性回收触发在 forAccount/forSession)。 */
+  readonly idleMs?: number
+  /** 时钟注入(闲置/LRU 判定;缺省 Date.now)。 */
+  readonly now?: () => number
 }
 
 /** hub 的聚合观测面(健康项/日志/审计必须带 realm,§5.2 约束 3)。 */
@@ -63,35 +72,28 @@ export interface TasksHubView {
  * ## 生命周期
  * - 懒建:首个工具调用/首条 webchat 消息时按账号建;
  * - 并发共享 in-flight(`AccountRuntimeManager` 语义,绝不双建);
- * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置),之后可重建;
- * - 进程关闭 `dispose()`:按创建逆序回收,跳过 pinned(活动账号)。
+ * - 账号显式回收 `disposeAccount(realm)`(注销/运维重置,串行 await dispose 完成),之后可重建;
+ * - 闲置/容量回收(`idleMs`/`maxRealms`,LRU)跳过 pinned(活动账号,§5.2 约束 3),
+ *   逐个串行 await dispose(先停新活,再等写入排空,最后关库);
+ * - 进程关闭 `dispose()`:按创建逆序**全量**回收(含活动账号——串行 await 每个
+ *   runtime 的 dispose,关停必须关库,与单账号形态一致;「活动期间禁止逐出」约束的是
+ *   闲置/容量回收)。
  */
 export class TasksHub<Runtime extends AccountRuntimePort> {
   readonly #manager: AccountRuntimeManager<Runtime>
   readonly #router: AccountRouter<Runtime>
 
   constructor(options: TasksHubOptions<Runtime>) {
-    const onCreate = options.onCreate
     this.#manager = new AccountRuntimeManager<Runtime>({
-      // create 外层包一层 onCreate:实例**登记后**才回调(订阅方能直接用 hub.get 反查),
-      // 回调异常不外溢(同 onDispose 纪律:观测面故障不得连带装配失败)。
-      create: async (account) => {
-        const runtime = await options.create(account)
-        return runtime
-      },
+      create: options.create,
       ...(options.pinned === undefined ? {} : { pinned: options.pinned }),
+      ...(options.onCreate === undefined ? {} : { onCreate: options.onCreate }),
       ...(options.onDispose === undefined ? {} : { onDispose: options.onDispose }),
+      ...(options.maxRealms === undefined ? {} : { maxRealms: options.maxRealms }),
+      ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
+      ...(options.now === undefined ? {} : { now: options.now }),
     })
     this.#router = new AccountRouter<Runtime>({ manager: this.#manager, directory: options.directory })
-    this.#onCreate = onCreate
-  }
-
-  readonly #onCreate: ((account: AccountContext, runtime: Runtime) => void) | undefined
-
-  /** 实例登记后运行 onCreate(供 forAccount 各路径统一调用)。 */
-  #announce(account: AccountContext, runtime: Runtime): Runtime {
-    try { this.#onCreate?.(account, runtime) } catch { /* 观测面异常不外溢装配 */ }
-    return runtime
   }
 
   /** 该会话所属账号(不装配 runtime;分面谓词用,同步)。 */
@@ -100,12 +102,12 @@ export class TasksHub<Runtime extends AccountRuntimePort> {
   /** 取/建该会话所属账号的 runtime(fail-closed:解析失败不回落默认账号)。 */
   async forSession(sessionId: string): Promise<AccountRoute<Runtime>> {
     const route = await this.#router.route(sessionId)
-    return route.ok ? { ok: true, account: route.account, runtime: this.#announce(route.account, route.runtime) } : route
+    return route
   }
 
   /** 按账号取 runtime(启动恢复/运维面;仍走同一惰性与 in-flight 语义)。 */
   async forAccount(account: AccountContext): Promise<Runtime> {
-    return this.#announce(account, await this.#manager.forAccount(account))
+    return this.#manager.forAccount(account)
   }
 
   /** 已建实例(路由面按 realm 反查)。 */
@@ -151,12 +153,15 @@ export class TasksHub<Runtime extends AccountRuntimePort> {
     return { warmed, failed }
   }
 
-  /** 显式回收一个账号(注销/运维重置;之后再进入可重建)。 */
-  disposeAccount(realm: string): Promise<void> { return this.#manager.disposeAccount(realm) }
+  /** 显式回收一个账号(注销/运维重置;之后再进入可重建);返回是否回收了在册/装配中实例。 */
+  disposeAccount(realm: string): Promise<boolean> { return this.#manager.disposeAccount(realm) }
 
-  /** 进程关闭:逆序回收非活动账号(返回被回收与被跳过/realm)。 */
+  /**
+   * 进程关闭:逆序**全量**回收(含活动账号)。返回被回收的 realm;`pinned` 恒为空
+   * (保留字段只为兼容旧调用方形状)。
+   */
   dispose(): Promise<{ readonly disposed: readonly string[]; readonly pinned: readonly string[] }> {
-    return this.#manager.disposeAll()
+    return this.#manager.disposeAll({ includePinned: true })
   }
 
   /** 聚合观测面(健康/日志键必须带 realm:每账号一项,不认领同名全局健康项)。 */

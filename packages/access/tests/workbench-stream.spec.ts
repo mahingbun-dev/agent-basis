@@ -231,6 +231,26 @@ describe('工作台实时流桥(access 登记面)', () => {
     }
   })
 
+  it('多账号路由形态(realm="*"):非 admin 403,admin 也 fail-closed 503(不推全员工单流)', async () => {
+    const hub = fakeHub()
+    const denied = await serve(hub, { cookie }, 'GET', '*')
+    try {
+      expect(denied.status).toBe(403)
+      expect(hub.subscribed.length).toBe(0)
+    } finally {
+      await denied.close()
+    }
+    const admin = await serve(hub, { cookie: adminCookie }, 'GET', '*')
+    try {
+      expect(admin.status).toBe(503)
+      expect(admin.headers['cache-control']).toContain('no-store')
+      expect(admin.body).toContain('未就绪')
+      expect(hub.subscribed.length).toBe(0)
+    } finally {
+      await admin.close()
+    }
+  })
+
   it('端点路径单一事实源:桥常量与守卫清单登记行一致(G2-C4)', () => {
     expect(WORKBENCH_STREAM_ENDPOINT).toBe('/workbench/api/stream')
     expect(WORKBENCH_STREAM_SERVICE_KEY).toBe('eternaWorkbenchStream')

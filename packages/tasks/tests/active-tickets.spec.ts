@@ -150,7 +150,7 @@ describe('section 形态与会话过滤(28 §6「给主 Session 增加」;master
 })
 
 describe('prompt section seam 注入与 pass 周期刷新(28 §6;C6 拍板)', () => {
-  it('defineTasksPlugin:宿主 system-prompt 在场时经 systemPrompt.section 注入,disposer 配逆', () => {
+  it('defineTasksPlugin:宿主 system-prompt 在场时经 systemPrompt.section 注入,disposer 配逆', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tasks-active-tickets-'))
     try {
       const registered: unknown[] = []
@@ -166,7 +166,7 @@ describe('prompt section seam 注入与 pass 周期刷新(28 §6;C6 拍板)', ()
       // ctx.tasks 服务暴露同一 section(宿主装配自取面;刷新=pass)。
       const tasks: TasksWorld = (ctx as unknown as { tasks: TasksWorld }).tasks
       expect(tasks.activeTickets.name).toBe(ACTIVE_TICKETS_SECTION_NAME)
-      dispose()
+      await dispose()
       expect(disposed).toEqual(['section']) // 关停配逆:section 注入面先撤
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
@@ -181,7 +181,7 @@ describe('prompt section seam 注入与 pass 周期刷新(28 §6;C6 拍板)', ()
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
-  it('pass 周期刷新:写入后不过 pass 缓存不更新,一轮 pass 后重算(C6「秒级延迟无害」)', () => {
+  it('pass 周期刷新:写入后不过 pass 缓存不更新,一轮 pass 后重算(C6「秒级延迟无害」)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tasks-active-tickets-'))
     const runtime = createTasks({ tenantRoot: dir, realm: 'alice', passIntervalMs: 3_600_000 })
     try {
@@ -199,7 +199,7 @@ describe('prompt section seam 注入与 pass 周期刷新(28 §6;C6 拍板)', ()
       expect(runtime.activeTickets.currentText()).toBe('')
       // text provider 与缓存一致。
       expect(textOf(runtime.activeTickets)).toBe(runtime.activeTickets.currentText())
-    } finally { runtime.dispose(); rmSync(dir, { recursive: true, force: true }) }
+    } finally { await runtime.dispose(); rmSync(dir, { recursive: true, force: true }) }
   })
 })
 

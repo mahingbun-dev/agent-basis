@@ -3,6 +3,7 @@
  * D11 后缀/删除护栏/审计事件。真实 store+session+可注入时钟,无网络无内核依赖。
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -11,6 +12,7 @@ import { clientIp, parseAvatarDataUrl, type AccessReply, type AccessRequest } fr
 import { handleAccessRequest, handleTenantPluginHttpRequest, RED_LINE_PLUGINS, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
 import { PLUGIN_DETAILS } from '../src/client/plugin-details.ts'
 import { PLUGIN_META } from '../src/client/plugin-meta.tsx'
+import { hashPassword } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
@@ -85,6 +87,120 @@ describe('access 路由核心', () => {
     expect(typeof reply.body).toBe('string')
     return JSON.parse(reply.body as string) as Record<string, unknown>
   }
+
+  it('M-2 存量不合规账号名(_ops/-svc/.bot/..)登录明确拒绝;规范账号正常登录', () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      const insert = raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+      for (const account of ['_ops', '-svc', '.bot', '..']) {
+        insert.run(account, 'legacy', hashPassword('password8'), 'user')
+      }
+    } finally {
+      raw.close()
+    }
+    for (const account of ['_ops', '-svc', '.bot', '..']) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({
+        method: 'POST', pathname: '/login', contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+      }))
+      expect(reply.status, account).toBe(403)
+      expect(cookieOf(reply), account).toContain('Max-Age=0')
+      expect(bodyOf(reply)['error'], account).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
+      expect(auditEvents.find(e => e.kind === 'access.login')?.detail).toMatchObject({ reason: 'invalid-account-name' })
+    }
+    expect(login('Mr.Ma', 'Test-only-pass-9')).not.toBe('')
+  })
+
+  it('M-2 旧 cookie 遗留非法账号:管理面/个人面统一 403 + 清 cookie + 审计,不触达数据面', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('_ops', 'legacy-admin', hashPassword('password8'), 'admin')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '_ops'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    const legacy = store.getUserById(legacyId)!
+    const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
+    const surfaces: Array<{ pathname: string; method?: string; body?: string }> = [
+      { pathname: '/access/api/me' },
+      { pathname: '/access/api/nickname', method: 'POST', body: '{"nickname":"x"}' },
+      { pathname: '/access/api/password', method: 'POST', body: JSON.stringify({ oldPassword: 'password8', newPassword: 'password9' }) },
+      { pathname: '/access/api/users' },
+      { pathname: '/access/api/users', method: 'POST', body: JSON.stringify({ account: 'newuser', password: 'password8', role: 'admin' }) },
+      { pathname: '/access/api/plugins' },
+      { pathname: '/access/api/plugins/eterna-memory/enable', method: 'POST' },
+      { pathname: '/access/api/my-plugins/ui' },
+    ]
+    const usersBefore = store.listUsers().length
+    for (const surface of surfaces) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({
+        pathname: surface.pathname, method: surface.method ?? 'GET', cookie: legacyCookie,
+        body: surface.body === undefined ? undefined : Buffer.from(surface.body),
+      }))
+      expect(reply.status, surface.pathname).toBe(403)
+      expect(cookieOf(reply), surface.pathname).toContain('Max-Age=0')
+      expect(auditEvents.find(e => e.kind === 'access.session.rejected')).toMatchObject({
+        account: '_ops', ok: false, detail: { reason: 'invalid-account-name' },
+      })
+    }
+    const tenantReply = await handleTenantPluginHttpRequest(deps, req({
+      pathname: '/access/api/my-plugins/http', method: 'POST', cookie: legacyCookie,
+      origin: 'http://localhost:3210', contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({})),
+    }))
+    expect(tenantReply.status).toBe(403)
+    expect(cookieOf(tenantReply)).toContain('Max-Age=0')
+    expect(store.listUsers()).toHaveLength(usersBefore)
+    expect(store.getUserById(legacyId)?.nickname).toBe('legacy-admin')
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
+  })
+
+  it('M-2 隔离账号:旧有效 cookie 在管理面/个人面 403 + 清 cookie + 审计(quarantined)', () => {
+    const target = store.createUserWithSuffix({ account: 'quarantined1', password: 'Test-only-pass-12', role: 'admin' }).user
+    const cookie = login('quarantined1', 'Test-only-pass-12')
+    deps = { ...deps, isAccountQuarantined: (account: string) => account === 'quarantined1' }
+    for (const surface of [
+      { pathname: '/access/api/me' },
+      { pathname: '/access/api/users' },
+      { pathname: '/access/api/plugins' },
+    ]) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({ pathname: surface.pathname, cookie }))
+      expect(reply.status, surface.pathname).toBe(403)
+      expect(cookieOf(reply)).toContain('Max-Age=0')
+      expect(bodyOf(reply)['error']).toBe('账号已被隔离，请联系管理员处理')
+      expect(auditEvents.find(e => e.kind === 'access.session.rejected')).toMatchObject({
+        account: 'quarantined1', ok: false, detail: { reason: 'quarantined' },
+      })
+    }
+    expect(target.id).toBeGreaterThan(0)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
+  })
+
+  it('M-2 升级吊销:revokeLegacyInvalidAccountSessions 递增遗留非法账号 pwv,旧 cookie 生效失效、合规账号不变', () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('-svc', 'legacy', hashPassword('password8'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '-svc'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    const before = store.getUserById(legacyId)!
+    const oldCookie = `eterna_session=${deps.session.issue({ userId: before.id, passwordVersion: before.passwordVersion })}`
+    const adminBefore = store.getUserById(adminId)!.passwordVersion
+    const revoked = store.revokeLegacyInvalidAccountSessions()
+    expect(revoked).toEqual(['-svc'])
+    expect(store.getUserById(legacyId)!.passwordVersion).toBe(before.passwordVersion + 1)
+    expect(store.getUserById(adminId)!.passwordVersion).toBe(adminBefore)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie })).status).toBe(401)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
+  })
 
   it('GET /login:匿名渲染登录页;已登录跳桥接', () => {
     const anonymous = handleAccessRequest(deps, req({ pathname: '/login' }))
@@ -291,6 +407,24 @@ describe('access 路由核心', () => {
       body: Buffer.from(JSON.stringify({ account: 'weakpw', password: 'short' })),
     })).status).toBe(400)
     expect(JSON.stringify(listed)).not.toContain('password_hash')
+  })
+
+  it('A3 账号白名单:建号拒绝 .. / _x / .x / -x(400);Mr.Ma、a.b-c_1 形态通过', () => {
+    const create = (account: string): AccessReply => handleAccessRequest(deps, req({
+      method: 'POST', pathname: '/access/api/users', cookie: adminCookie,
+      body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+    }))
+    for (const bad of ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b']) {
+      const reply = create(bad)
+      expect(reply.status).toBe(400)
+      expect(bodyOf(reply)['error']).toContain('账号须为')
+    }
+    expect(store.listUsers().some(user => ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b'].includes(user.account))).toBe(false)
+    const mrMa = create('Mr.Ma')
+    expect(mrMa.status).toBe(201)
+    expect(bodyOf(mrMa)['finalAccount']).toBe('Mr.Ma01')
+    expect(create('a.b-c_1').status).toBe(201)
+    expect(store.listUsers().some(user => user.account === 'a.b-c_1')).toBe(true)
   })
 
   it('删除用户护栏:删自己 400、末位 admin 400、普通用户可删、未知 404+审计', () => {

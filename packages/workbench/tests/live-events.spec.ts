@@ -165,7 +165,7 @@ it('真实事件驱动视图更新(引擎→hub→SSE→live 控制器→看板�
 
   controller.stop()
   hub.dispose()
-  runtime.dispose()
+  await runtime.dispose()
   await new Promise<void>((resolve) => { server.close(() => { resolve() }) })
 })
 
@@ -194,7 +194,7 @@ it('断线续传:Last-Event-ID 无缺口补增量、有缺口重推快照(30 号
   }
   unsubscribe()
   hub.dispose()
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 it('200ms 服务端合批:同窗事件一次冲刷(30 号 §3 频控;服务端频控非客户端节流)', async () => {
@@ -217,14 +217,14 @@ it('200ms 服务端合批:同窗事件一次冲刷(30 号 §3 频控;服务端�
   expect(boardFrames[0]!.at - driveAt).toBeGreaterThanOrEqual(150) // 窗尾冲刷,不逐事件直发
   expect(boardFrames.at(-1)!.at - boardFrames[0]!.at).toBeLessThan(50) // 同批到达(同一次 flush)
   hub.dispose()
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 it('真源端点常量 = access 守卫清单登记路径(G2-C4;O-5 落位)', () => {
   expect(DEFAULT_LIVE_STREAM_PATH).toBe('/workbench/api/stream')
 })
 
-it('DomainEvents 事件枚举以 WS-A ports.ts 为准(O-1):事件面契约逐类型可投影', () => {
+it('DomainEvents 事件枚举以 WS-A ports.ts 为准(O-1):事件面契约逐类型可投影', async () => {
   // hub 经 live-source 消费 ports.ts 全部 13 类事件(ringItemOf 逐支穷尽,TS 层钉住);
   // 此处以编译期枚举核对 + 一次真实 policy.changed 投影留痕收口。
   const runtime = bootTasks()
@@ -234,7 +234,7 @@ it('DomainEvents 事件枚举以 WS-A ports.ts 为准(O-1):事件面契约逐类
   runtime.engine.policyChanged('v1', 'v2')
   expect(events.map(event => event.type)).toContain('policy.changed')
   hub.dispose()
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 it('C6 pass 周期自刷新:报告驱动的阶段迁移(无 DomainEvent)经刷新周期进看板', async () => {
@@ -255,7 +255,7 @@ it('C6 pass 周期自刷新:报告驱动的阶段迁移(无 DomainEvent)经刷�
     expect(latest?.kind === 'tickets-updated' && latest.tickets.find(card => card.id === ticketId)?.column).toBe('person')
   })
   hub.dispose()
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 it('单工单回放真源(store 前链 + audit NDJSON R4 归账;F-10/O-4)', async () => {
@@ -302,7 +302,7 @@ it('单工单回放真源(store 前链 + audit NDJSON R4 归账;F-10/O-4)', asyn
   // 全局时间轴回放不做(F-11):只有按工单一条路径;无轨迹工单 = 空步播报
   expect(replayTrackFromEntries(ticketId, [])).toEqual({ ticketId, steps: [], nodeKeys: [], points: [] })
   expect(replayNarration(replayTrackFromEntries(ticketId, []))).toContain('暂无回放事件')
-  runtime.dispose()
+  await runtime.dispose()
 })
 
 /**
@@ -338,7 +338,7 @@ it('waiting 报告的工单在侧栏分支投影为 idle(非 working),只有真�
     expect(branchesNow()[0]!.note).toBe('本轮结束,等后续消息')
   } finally {
     hub.dispose()
-    runtime.dispose()
+    await runtime.dispose()
   }
 })
 
@@ -347,7 +347,7 @@ it('waiting 报告的工单在侧栏分支投影为 idle(非 working),只有真�
  * `assignment.state === 'running'` 说「worker 执行中」,于是 worker 报 waiting(回合已结束)
  * 的停泊工单在 audit 链上仍显示执行中。本用例钉死:只有真的在跑的最新分支才说执行中。
  */
-it('waiting 停泊工单的前链 trace 不再标「worker 执行中」', () => {
+it('waiting 停泊工单的前链 trace 不再标「worker 执行中」', async () => {
   const runtime = bootTasks()
   try {
     const ticketId = openTicket(runtime, '1')
@@ -372,7 +372,7 @@ it('waiting 停泊工单的前链 trace 不再标「worker 执行中」', () => 
     expect(assignmentLine()).toContain('回合已结束')
     expect(assignmentLine()).not.toContain('worker 执行中')
   } finally {
-    runtime.dispose()
+    await runtime.dispose()
   }
 })
 
@@ -405,6 +405,6 @@ it('flow thread 节点读 stats().threads.subscribed(不就地过滤 view.thread
     await waitFor(() => { expect(threadNodeSub()).toBe(`${baseline + 1} 订阅`) })
   } finally {
     hub.dispose()
-    runtime.dispose()
+    await runtime.dispose()
   }
 })

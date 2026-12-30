@@ -13,11 +13,11 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 /**
- * 账号名白名单(目录名即账号名;拒绝 `..`/绝对路径/隐藏目录,防路径穿越)。
- * 首字符必须是字母或数字:挡住 `.hidden` 这类隐藏目录与 `.`/`..`,同时允许
- * `alice.bob`、`a-b`、`zhang_san` 这些既有的账号写法。
+ * 账号名白名单(与 access `ACCOUNT_PATTERN` 同口径,m-5):2-32 位 ASCII,首字符字母/数字,
+ * 余下仅字母/数字/`_`/`.`/`-`——挡住 `.hidden`/`_ops`/`-svc`/`..`/绝对路径与 Unicode
+ * 宽口径,同时允许 `alice.bob`、`a-b`、`zhang_san`、`Mr.Ma` 这些既有账号写法。
  */
-const ACCOUNT_NAME = /^[\p{Letter}\p{Number}][\p{Letter}\p{Number}_.-]*$/u
+const ACCOUNT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 
 /** 全局库账号哨兵(管理员视角;与分库账号名不冲突,账号名白名单不含 `*`)。 */
 export const GLOBAL_ACCOUNT = '*'

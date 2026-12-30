@@ -9,7 +9,8 @@
  *
  * ## 设计:自派生而非改模板
  * 沿用本仓既有的 `sessionHostFromContext` / `compactionFromContext` 反射惯例——宿主服务
- * 在位才派生,缺席即返回 undefined 走单账号老路。这样:
+ * 在位于 `eternaAccounts` 时自动切多账号;缺席且无固定 realm 时 tasks 保持未装配
+ * (fail-closed,health 暴露,等待该服务);仅显式配置固定 realm/sessionHost 才走单账号。这样:
  * - 同一份模板/service 行在 base(无 access 账号目录)与 super 双形态通用;
  * - 部署面零改动,不存在「模板改了但清单没同步」的双清单陷阱;
  * - 单账号部署的行为逐字不变(§5.2 约束 1 的「宿主只 apply 一次」由 defineTasksPlugin
@@ -48,7 +49,8 @@ export const ACCOUNTS_SERVICE_ID = 'eternaAccounts'
  * 从宿主 ctx 读取账号目录服务(双路反射惯例:直读 try/catch + reflect.get 兜底)。
  *
  * @param ctx - 宿主插件上下文。
- * @returns 结构面完整的账号目录;缺席或方法不全返回 undefined(调用方走单账号老路)。
+ * @returns 结构面完整的账号目录;缺席或方法不全返回 undefined(调用方无固定 realm 时保持
+ *   未装配 fail-closed,仅显式固定 realm/sessionHost 才走单账号)。
  */
 export function accountDirectoryFromContext(ctx: Context): AccountDirectoryService | undefined {
   const reflect = (ctx as unknown as { readonly reflect?: { get(name: string, strict?: boolean): unknown } }).reflect

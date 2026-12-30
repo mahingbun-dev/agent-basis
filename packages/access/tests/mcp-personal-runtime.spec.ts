@@ -256,6 +256,69 @@ describe('B14 个人 MCP:运行时', () => {
     expect(call?.config.failOnStartupError).toBe(false)
   })
 
+  it('stdio 工作区根不可用:拒绝挂载且不建 scope/不 spawn,HTTP 条目照常,留审计与告警', async () => {
+    const badHost = new FakeHost()
+    const badScopes: Array<{ disposed: number }> = []
+    const badCalls: Array<{ serverName: string; config: Record<string, unknown> }> = []
+    const badWarns: string[] = []
+    const badAudits: Array<{ kind?: string; ok?: boolean; detail?: Record<string, unknown> }> = []
+    addRows(aliceId, 1)
+    store.upsertMcpServer(aliceId, {
+      name: 'stdio', serverName: `p${aliceId}_stdio`, transport: 'stdio', catalogId: 'fs', command: 'mcp-fs', args: ['--x'],
+    })
+    const badRuntime = mountPersonalMcp(badHost as never, {
+      store,
+      sessionOwnerOf: id => store.sessionOwner(id),
+      logger: { warn: message => badWarns.push(message) },
+      config,
+      masterKey,
+      cwdOf: () => undefined,
+      audit: event => badAudits.push(event),
+      connectionsLimit: MCP_PERSONAL_MAX_CONNECTIONS,
+      startupTimeoutMs: MCP_PERSONAL_STARTUP_TIMEOUT_MS,
+      createScope: () => {
+        const scope = {
+          disposed: 0,
+          ctx: {
+            plugin: (_plugin: unknown, clientConfig: unknown) => {
+              const record = clientConfig as Record<string, unknown>
+              badCalls.push({ serverName: String(record.serverName), config: record })
+            },
+          },
+          dispose: async () => { scope.disposed += 1 },
+        }
+        badScopes.push(scope)
+        return scope
+      },
+      mcpClientConfigOf: input => input,
+      mcpClientPlugin: { name: 'fake-mcp-client' },
+      agentsOf: sessionId => registeredAgents.get(sessionId),
+    })
+    await badHost.emit('agent/created', { agent: agentOf('s-alice') })
+    expect(badCalls).toHaveLength(1)
+    expect(badCalls[0]?.config.transport).toBe('streamable-http')
+    expect(badScopes).toHaveLength(1)
+    expect(badWarns.some(message => message.includes(`工作区根不可用,拒绝挂载 stdio 条目 p${aliceId}_stdio`))).toBe(true)
+    const deniedAudit = badAudits.find(event => event.detail?.['action'] === 'mcp.personal.mount.denied')
+    expect(deniedAudit).toMatchObject({
+      kind: 'access.tenant',
+      ok: false,
+      detail: {
+        action: 'mcp.personal.mount.denied',
+        reason: 'cwd',
+        userId: aliceId,
+        serverName: `p${aliceId}_stdio`,
+      },
+    })
+    await badRuntime.disposeAll()
+    expect(badScopes[0]?.disposed).toBe(1)
+    // 客户端配置面同样拒绝无 cwd 的 stdio(绝不回落 process.cwd())
+    expect(() => personalMcpClientInput(
+      { transport: 'stdio', serverName: 'p1_x', command: 'mcp-fs', args: [], env: {} },
+      {},
+    )).toThrow('缺少已校验的工作目录')
+  })
+
   it('双守卫监听必须 {global:true}', () => {
     for (const event of ['agent/created', 'agent/disposed', 'tools/pre-execute', 'tools/execute']) {
       const entries = host.entriesOf(event)

@@ -92,12 +92,12 @@ describe('worker 派 subagent 受约束(constrainForWorker;借权不越 Mandate,
 })
 
 describe('装配面:声明段经 TasksOptions 注入,缺省默认,违规拒收(35 号 A18)', () => {
-  it('缺省 = DEFAULT_SUBAGENT_POLICIES(只读 reviewer 类)暴露在服务面', () => {
+  it('缺省 = DEFAULT_SUBAGENT_POLICIES(只读 reviewer 类)暴露在服务面', async () => {
     const root = mkdtempSync(join(tmpdir(), 'tasks-d1-'))
     try {
-      const runtime = createTasks({ tenantRoot: root })
+      const runtime = createTasks({ tenantRoot: root, realm: 'alice' })
       try { expect(runtime.subagentPolicies).toEqual(DEFAULT_SUBAGENT_POLICIES) }
-      finally { runtime.dispose() }
+      finally { await runtime.dispose() }
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 

@@ -14,8 +14,9 @@
 # 不重述，此段为唯一正文差）；
 # base 清单对同步（模板独有 10 行）仍按 40 号 §9 Q1 走独立 PR，不在本文件先行。
 # 2026-11-19 super 收尾（A5 契约）：super 专属块注释刷新为四行已落地事实；eterna-tasks
-# 行补 config.realm=admin 与容器模板同款对齐（单租户验收，realm=部署账号；行内 config
-# 的机器比对口径见 tools/packctl/src/form.ts 头注演进项）。
+# 行原补 config.realm=admin（3b6c6b96，2026-11-19 01:49），同日 0ec58ff7（02:09）改为历史部署账号 Mr.Ma，与容器模板同款对齐；隔离②（2026-12-30）起移除写死 realm，
+# 改由 access 账号目录按登录账号 realm 路由（行内 config 的机器比对口径见
+# tools/packctl/src/form.ts 头注演进项）。
 # Eterna enterprise Web 档（eterna-web）：dsh-base + dsh-web-app 之上的企业裁切层。
 #
 # 装载形态：DSH profile `$DSH_HOME/profiles/eterna-web`，其 package.json 声明
@@ -822,10 +823,8 @@
     # tier1)。verify-eterna-super「挂一行、验一行」口径维持(行集派生自 super 模板)。
     - id: eterna-tasks
       name: '@eterna/tasks'
-      # realm 对齐登录账号名(单租户验收;多租户经 glue 注入账号 realm 后移除本行):
-      # A2 归属桥按 userIdByAccount(realm) 查 id,不对齐即 fail-closed 不登记。
-      config:
-        realm: Mr.Ma
+      # 隔离②(2026-12-30):不再写死 realm,由 access 账号目录(eternaAccounts)按登录
+      # 账号 realm 路由多账号任务内核;单租户回退可设 ETERNA_TASKS_REALM=<主账号>。
     # ── tasks 双角色 preset(R22 接线,2026-11-21;40 号 S-3 纪律 2 的 restatement)──
     # 下面两行 = packages/tasks/cordis.patch.yml 两组 @deepseek-ai/dsh-agent-preset 的
     # 逐字复述:tasks 未进 bundles 清单(docker/profile/package.json 为 base/super 共享
@@ -1112,8 +1111,9 @@
     - id: eterna-tasks-access-bridge
       name: '@eterna/glue/tasks-access-bridge-plugin'
       # A2 归属桥(2026-11-19):orchestrator 主会话归属自动登记进 access 账本
-      # (删行 reboot 幂等回登)。realm 必须与登录账号名对齐(桥按 userIdByAccount(realm)
-      # 查 id),不对齐时 fail-closed 不登记、log 显式可见。44 号 §二 #4 收口。
+      # (删行 reboot 幂等回登)。隔离②(2026-12-30):按 access 账号目录逐账号登记
+      # (realm=account → orchestrator-<realm>),不再依赖写死的单 realm;账号不在
+      # 用户表时跳过并告警。44 号 §二 #4 收口。
 
     # ── 参谋面板挂载（2026-11-24，54 号 P9）──────────────────────────────────
     # @eterna/adviser 双面插件（Host 半边 idle 载具 + 浏览器半边右栏「参谋」tab）。

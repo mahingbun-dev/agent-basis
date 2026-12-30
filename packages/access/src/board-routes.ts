@@ -22,6 +22,8 @@
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
+import { accountRejectionReply } from './account-http.ts'
+import { sessionAccountUser, quarantineCheckerOf } from './account-auth.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
 export const BOARD_ROUTE_PREFIX = '/access/api/board/'
@@ -135,7 +137,7 @@ export function handleBoardRequest(deps: AccessDeps, req: AccessRequest): Access
 
   const action = req.pathname.slice(BOARD_ROUTE_PREFIX.length)
   const user = requireUserSafe(deps, req)
-  if (user === undefined) return reject(401, '未登录')
+  if (user === undefined) return accountRejectionReply(deps, req) ?? reject(401, '未登录')
 
   const face = deps.board?.()
   if (face === undefined) return reject(503, '任务看板未就绪')
@@ -363,11 +365,7 @@ interface BoardUser {
  * `name=token; name2=token2`——直接传会让 verify 恒 undefined(表现为"登录了但 401")。
  */
 function requireUserSafe(deps: AccessDeps, req: AccessRequest): BoardUser | undefined {
-  const claims = deps.session.resolveUser(req.cookie)
-  if (claims === undefined) return undefined
-  const passwordVersion = deps.store.getPasswordVersion(claims.userId)
-  if (passwordVersion === undefined || passwordVersion !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(deps.session, deps.store, req.cookie, quarantineCheckerOf(deps))
   return user === undefined ? undefined : { id: user.id, account: user.account }
 }
 

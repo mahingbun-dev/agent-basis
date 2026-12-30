@@ -11,10 +11,12 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
-import { FILE_ROUTE_PATH, installMuxIsolation } from '../src/mux.ts'
+import { FILE_ROUTE_PATH, fileRouteRejection, installMuxIsolation } from '../src/mux.ts'
+import { hashPassword } from '../src/password.ts'
 
 type Admission = { peer?: unknown; rejection?: number }
 
@@ -39,6 +41,8 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
   let legacyBobFile: string
   let symlinkEscape: string
   let outsideFile: string
+  let linkDirEscape: string
+  let sslLink: string
 
   const cookieOf = (userId: number): string =>
     `eterna_session=${session.issue({ userId, passwordVersion: store.getUserById(userId)?.passwordVersion ?? 1 })}`
@@ -65,6 +69,15 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     writeFileSync(outsideFile, 'outside\n')
     symlinkEscape = join(aliceRoot, 'escape-link.txt')
     symlinkSync('/etc/hosts', symlinkEscape)
+    // B-1:物理路径守卫必须按段解析 symlink 后再处理 `..`,不能先词法折叠。
+    const outsideTree = join(dir, 'outside-tree')
+    mkdirSync(join(outsideTree, 'sub'), { recursive: true })
+    writeFileSync(join(outsideTree, 'x'), 'outside-x\n')
+    writeFileSync(join(outsideTree, 'sub', 'y'), 'outside-y\n')
+    linkDirEscape = join(aliceRoot, 'link')
+    symlinkSync(join(outsideTree, 'sub'), linkDirEscape)
+    sslLink = join(aliceRoot, 's')
+    symlinkSync('/etc/ssl', sslLink)
 
     store = new UserStore(join(dir, 'users.db'))
     session = new SessionService(Buffer.from('file-guard-secret-file-guard-000'))
@@ -174,30 +187,36 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('存量遗留非法账号（_ops/-svc/.bot/..）：/api/file 一律 403，不退化为裸 join/tenantRoot', () => {
-    const legacyUsers = [
-      { id: 91, account: '_ops' },
-      { id: 92, account: '-svc' },
-      { id: 93, account: '.bot' },
-      { id: 94, account: '..' },
-    ]
+  it('存量 .. 账号(fileRouteRejection):/data/access/users.db 与 /data/workspaces/other/x 均 403 且不读', () => {
+    const dataRoot = join(dir, 'data')
+    const dataTenantRoot = join(dataRoot, 'workspaces')
+    mkdirSync(join(dataRoot, 'access'), { recursive: true })
+    mkdirSync(join(dataRoot, 'workspaces', 'other'), { recursive: true })
+    const usersDb = join(dataRoot, 'access', 'users.db')
+    const otherFile = join(dataRoot, 'workspaces', 'other', 'x')
+    writeFileSync(usersDb, 'db')
+    writeFileSync(otherFile, 'secret')
     const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId: number
     try {
-      for (const user of legacyUsers) {
-        raw.prepare('INSERT INTO users (id, account, nickname, password_hash, password_version, role) VALUES (?, ?, ?, ?, 1, ?)')
-          .run(user.id, user.account, user.account, 'hash', 'user')
-      }
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('password8'), 'user')
+      const row = raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }
+      legacyId = row.id
     } finally {
       raw.close()
     }
-    const connection = fakeConnection()
-    const isolation = installMuxIsolation({ store, session, tenantRoot }, connection, { registerPolicy: vi.fn() })
-    for (const user of legacyUsers) {
-      const cookie = `eterna_session=${session.issue({ userId: user.id, passwordVersion: 1 })}`
-      expect(admitOf(connection)(fileReq(fileUrl(aliceFile), cookie)).rejection, user.account).toBe(403)
-      expect(admitOf(connection)(fileReq(fileUrl(join(tenantRoot, '..', 'etc', 'hosts')), cookie)).rejection, user.account).toBe(403)
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const deps = { store, tenantRoot: dataTenantRoot }
+      expect(fileRouteRejection(deps, legacyId, fileUrl(usersDb))).toBe(403)
+      expect(fileRouteRejection(deps, legacyId, fileUrl(otherFile))).toBe(403)
+      // 合规账号仍可按本人租户根放行
+      expect(fileRouteRejection({ store, tenantRoot: join(dir, 'tenant-root') }, aliceId, fileUrl(aliceFile))).toBeUndefined()
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('拒绝非法账号工作区根') && String(args[0]).includes('".."'))).toBe(true)
+    } finally {
+      errorSpy.mockRestore()
     }
-    isolation?.dispose()
   })
 
   it('宿主绝对路径(/etc/hosts)/无关目录/路径穿越/symlink 逃逸 → 403(admin 也不豁免)', () => {
@@ -238,12 +257,52 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('缺 tenantRoot 时 fail-closed:仅已登记工作区路径放行,租户根文件 403', () => {
+  it('缺 tenantRoot 时 fail-closed:租户根与登记工作区路径一律 403(m-9 必须归属本人账号根)', () => {
     const connection = fakeConnection()
     const isolation = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
     expect(admitOf(connection)(fileReq(fileUrl(aliceFile), aliceCookie)).rejection).toBe(403)
-    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).rejection).toBe(403)
     expect(admitOf(connection)(fileReq(fileUrl(legacyBobFile), aliceCookie)).rejection).toBe(403)
+    expect(isolation?.authorize(authorizeReq(fileUrl(legacyAliceFile), aliceCookie), 'required'))
+      .toEqual({ kind: 'deny', status: 403 })
+    isolation?.dispose()
+  })
+
+  it('m-9:登记在他人账号根/租户其他位置的工作区路径不得放行(仅本人账号根内)', () => {
+    const { connection, isolation } = install()
+    // 即使被登记为 alice 的工作区,路径落在 bob 账号根内也必须 403
+    store.recordWorkspace('w-alice-sibling', aliceId, bobRoot)
+    store.recordWorkspace('w-alice-sibling-file', aliceId, join(bobRoot, 'secret.txt'))
+    expect(admitOf(connection)(fileReq(fileUrl(bobFile), aliceCookie)).rejection).toBe(403)
+    expect(isolation?.authorize(authorizeReq(fileUrl(bobFile), aliceCookie), 'required'))
+      .toEqual({ kind: 'deny', status: 403 })
+    isolation?.dispose()
+  })
+
+  it('B-1:/api/file 物理语义(link/../x、link/sub/../../x、s -> /etc/ssl)均 403', () => {
+    const { connection, isolation } = install()
+    // 原始字符串必须保留 `..`,不能先 join/resolve 词法折叠(折叠后会落回本人根假放行)。
+    const targets = [
+      ['link/../x', `${linkDirEscape}/../x`],
+      ['link/sub/../../x', `${linkDirEscape}/sub/../../x`],
+      ['s/../passwd', `${sslLink}/../passwd`],
+      ['s/../hosts', `${sslLink}/../hosts`],
+    ] as const
+    for (const [label, target] of targets) {
+      for (const cookie of [aliceCookie, adminCookie]) {
+        const before = connection.original.mock.calls.length
+        expect(admitOf(connection)(fileReq(fileUrl(target), cookie)).rejection, `${label}:${target}`).toBe(403)
+        expect(connection.original.mock.calls.length, `${label}:${target}`).toBe(before)
+        expect(isolation?.authorize(authorizeReq(fileUrl(target), cookie), 'required'), `${label}:${target}`)
+          .toEqual({ kind: 'deny', status: 403 })
+      }
+    }
+    // 链接目标存在但仍在本人根内时正常放行
+    const insideTarget = join(aliceRoot, 'inside-target')
+    mkdirSync(insideTarget)
+    writeFileSync(join(insideTarget, 'ok.md'), 'ok')
+    symlinkSync(insideTarget, join(aliceRoot, 'inside-link'))
+    expect(admitOf(connection)(fileReq(fileUrl(join(aliceRoot, 'inside-link', 'ok.md')), aliceCookie)).peer).toBe('owner-peer')
     isolation?.dispose()
   })
 

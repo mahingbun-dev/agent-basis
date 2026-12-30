@@ -31,7 +31,8 @@ import type { Context } from '@deepseek-ai/cordis'
 // 下方 companion 身份注入钩子的监听签名依赖该声明文件进入本包 tsc 程序。
 import type {} from '@deepseek-ai/dsh-tools'
 import {
-  ADVISER_ROUTE_PREFIX, READER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, handleAccessRequest, handleAdviserRequest,
+  ADVISER_ROUTE_PREFIX, READER_ROUTE_PREFIX, SESSION_EVAL_ROUTE_PREFIX, TASKS_SETTINGS_ROUTE_PREFIX,
+  handleAccessRequest, handleAdviserRequest, handleTasksSettingsRequest,
   handleReaderRequest, handleSessionEvalRequest, handleTenantPluginHttpRequest, TENANT_PLUGIN_HTTP_ROUTE,
   type AccessDeps, type AdviserFace, type ReaderFace, type SessionEvalFace, type TasksSettingsFace,
 } from './routes.ts'
@@ -50,6 +51,8 @@ import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, validatedUserRoot, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
+import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
+import { withinRoot } from './within-root.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -68,6 +71,8 @@ import { installAttachmentWorkspace } from './attachment-workspace.ts'
 import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQueryService } from './session-search-scope.ts'
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
+import { isAccountQuarantined } from './isolation-quarantine.ts'
+import { sessionAccountUser } from './account-auth.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, type ToolExecLike } from './sandbox.ts'
 import { installTerminalTenant, installTerminalToolPause, rawServiceOf } from './terminal.ts'
@@ -259,7 +264,9 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
                     ? await handleModelPolicyRequest(deps, request)
                     : pathname.startsWith(WORKSPACE_FILES_ROUTE_PREFIX)
                       ? await handleWorkspaceFilesRequest(deps, request)
-                      : handleAccessRequest(deps, request)
+                      : pathname.startsWith(TASKS_SETTINGS_ROUTE_PREFIX)
+                        ? await handleTasksSettingsRequest(deps, request)
+                        : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
@@ -475,6 +482,23 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           console.warn(`[eterna-access] 隔离自检告警：${warning}`)
         }
       }
+      // 个人 MCP stdio cwd 统一安全解析(B-1):invalid 账号(`..`/`_x` 等)→ undefined +
+      // 一次日志;runtime/probe 入口对 undefined 显式拒绝,绝不回退 process.cwd()。
+      const rejectedMcpAccounts = new Set<string>()
+      const personalMcpCwdOf = (userId: number): string | undefined => {
+        const account = store.getUserById(userId)?.account
+        if (account === undefined) return undefined
+        try {
+          return validatedUserRoot(tenantRoot, account)
+        } catch (error) {
+          if (!(error instanceof WorkspaceRootError)) throw error
+          if (!rejectedMcpAccounts.has(account)) {
+            rejectedMcpAccounts.add(account)
+            console.error(`[eterna-access] 个人 MCP 拒绝非法账号工作区根: account=${JSON.stringify(account)} reason=${error.message}`)
+          }
+          return undefined
+        }
+      }
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
       // runtime 不挂且守卫 deny),绝不生成临时密钥或降级明文。
@@ -513,18 +537,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         store,
         sessionOwnerOf: (id: string) => store.sessionOwner(id),
         logger: { warn: (message: string) => { console.warn(message) } },
+        audit,
         config: mcpPersonalConfig,
         masterKey: mcpMasterKey,
-        // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径)。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          if (account === undefined) return undefined
-          try {
-            return validatedUserRoot(tenantRoot, account)
-          } catch {
-            return undefined
-          }
-        },
+        // stdio 子进程工作目录=该用户根(越权面与 terminal/sandbox 同口径,经白名单校验)。
+        cwdOf: personalMcpCwdOf,
         // 生命周期缺口(2026-11-20):agent/created 早于 access 账本写入,首次挂载
         // 解析不出归属;create 记账后用 sessionId 回查 live Agent 补挂。
         agentsOf: (sessionId: string) => {
@@ -603,6 +620,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const deps: AccessDeps = {
         store,
         session,
+        isAccountQuarantined: isQuarantined,
         loginWindow: new SlidingWindow(5, 60_000),
         globalWindow: new SlidingWindow(30, 60_000),
         uploadWindow: new SlidingWindow(
@@ -685,13 +703,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         },
         // tasks 设置面(2026-11-19 任务设置分区):反射键 'tasks' 现读(ctx.provide('tasks', runtime)
         // 的服务;ephemeral/装配竞态下缺席 → 端点 503)。三键齐备才算就绪(结构校验 fail-closed,
-        // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。
+        // 同 stream.ts/tenant.ts serviceOf 纪律;access 不 import @eterna/tasks)。可选 ensure
+        // 若存在必须是函数(冷账号异步装配入口;单账号面可缺席)。
         tasksSettings: (): TasksSettingsFace | undefined => {
           const raw = ctx.reflect.get('tasks', false) as { settingsFace?: unknown } | undefined
           const face = raw?.settingsFace
           if (typeof face !== 'object' || face === null) return undefined
           const candidate = face as Record<string, unknown>
-          return typeof candidate.read === 'function' && typeof candidate.roles === 'function' && typeof candidate.save === 'function'
+          const ensureOk = candidate.ensure === undefined || typeof candidate.ensure === 'function'
+          return typeof candidate.read === 'function' && typeof candidate.roles === 'function'
+            && typeof candidate.save === 'function' && ensureOk
             ? face as unknown as TasksSettingsFace
             : undefined
         },
@@ -906,7 +927,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // WORKBENCH_STREAM_ENDPOINT 守卫清单登记行):GET + 登录会话守卫,数据面 =
         // eterna-workbench live hub(tasks DomainEvents,反射键 eternaWorkbenchStream)。
         // 铁律 T2 路由面独占——workbench/tasks 不得自注册,登记面只在 access。
-        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit }) }),
+        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit, isAccountQuarantined: isQuarantined, accessDir: dir }) }),
         // 工作区文件上传(77 号 §4.6):精确路由绕开 createNodeHandler 的 2 MiB collectBody 上限;
         // 独立流式 multipart 解析 + 独立限流窗口,鉴权/归属/targetDir/文件名校验后锁内原子落盘。
         ctx.webServer.register({ kind: 'exact', path: '/access/api/workspace-files/upload', auth: 'required', handler: createWorkspaceFileUploadHandler(deps) }),
@@ -944,7 +965,10 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // (glue knowledge/memory 先例;inject ['tools'] 使 ctx.tools 就绪),失败只降级
       // (审计+日志,不炸装配);装载器 disposer 随插件卸载(全部 mount 子树回收)。
       try {
-        const toolDeps = { tenantDeps: { store, session, reflect: ctx.reflect, tenantRoot, audit }, loader: pluginLoader }
+        const toolDeps = {
+          tenantDeps: { store, session, reflect: ctx.reflect, tenantRoot, audit, isAccountQuarantined: isQuarantined, accessDir: dir },
+          loader: pluginLoader,
+        }
         disposers.push(ctx.tools.register(defineInstallPersonalPluginTool(toolDeps)))
         // 一键发布(2026-11-19):submit_plugin_to_market——个人插件 → eterna-plugins
         // 分支 commit + PR(main 分支保护,永不直推);凭据走 ETERNA_MARKET_GITHUB_TOKEN
@@ -967,14 +991,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             if (current === undefined) throw new Error('connection.admit unavailable')
             return current.call(ctx.connection, request)
           },
-          // WP3.1:索引页还要求有效产品会话(eterna_session 签名 + pwv + 用户存在);
+          // WP3.1:索引页还要求有效产品会话(eterna_session 签名 + pwv + 用户存在 + 账号策略);
           // 官方 dsh-auth 单独有效(登出残留/直接入口)时回 /login 登录产品账号。
-          hasProductSession: (request) => {
-            const claims = session.resolveUser(request.headers.cookie)
-            if (claims === undefined) return false
-            if (store.getPasswordVersion(claims.userId) !== claims.passwordVersion) return false
-            return store.getUserById(claims.userId) !== undefined
-          },
+          hasProductSession: request => (
+            sessionAccountUser(session, store, request.headers.cookie, isQuarantined) !== undefined
+          ),
         })
       }
       if (loginGateDispose !== undefined) disposers.push(loginGateDispose)
@@ -985,7 +1006,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // (逐请求 reflect 机会读,卸载即 503)。语义与失败兜底见 channels-webhook.ts 头注。
       disposers.push(registerChannelsWebhook(ctx.webServer, ctx.reflect))
       // Phase 2 租户面(T2.2/T2.5):存量 workspace 划归首个 admin
-      adoptLegacyWorkspaces(store)
+      adoptLegacyWorkspaces(store, tenantRoot)
       // P1-T2(2026-11-11):mux 流租户隔离——principal 换血 + registerPolicy。
       // 连接服务经 ctx.connection 属性直取(inject 面,apply 时即得);remoteAccess 只经
       // reflect 可得且可能晚挂载。T6.1(2026-11-19)后 admit 包装(含市场面 admin 门)
@@ -1007,7 +1028,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         const connService = ctx.connection as unknown
         const accessService = ctx.reflect.get('remoteAccess', false)
         muxInstall = installMuxIsolation(
-          { store, session, tenantRoot },
+          { store, session, tenantRoot, isAccountQuarantined: isQuarantined, accessDir: dir },
           connService as never,
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
@@ -1095,6 +1116,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const chatImportDispose = installChatImportGate({
         store,
         session,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         workspaceSessionIds: (workspaceId: string) => workspaceSessionIdsOf(ctx.reflect, workspaceId),
         audit,
       }, ctx as unknown as ChatImportEventHost)
@@ -1418,6 +1441,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         reflect: ctx.reflect,
         tenantRoot,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         ensureMux: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
         pluginLoader,
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
@@ -1436,6 +1461,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             reflect: ctx.reflect,
             tenantRoot,
             audit,
+            isAccountQuarantined: isQuarantined,
+            accessDir: dir,
             pluginLoader,
             ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
           },
@@ -1450,9 +1477,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         })
       }
       // ── 账号目录服务(60 号 WP8,2026-12-01):tasks 多账号形态的账号真值来源。
-      // tasks 侧经反射键 `eternaAccounts` 读取(session/account-directory.ts),在位即
-      // 自动从单账号切多账号——同一 super 模板行在两形态通用,部署面无需改装配。
-      // 不在位时 tasks 走单账号老路(逐字不变):「单账号部署没有该服务」就是判据。
+      // tasks 侧经反射键 `eternaAccounts` 读取(session/account-directory.ts):在位时
+      // 自动切多账号;缺席且无固定 realm 时 tasks 保持未装配(fail-closed,health 暴露,
+      // 等待该服务);仅显式配置固定 realm/sessionHost 才走单账号。
       try {
         const disposeAccounts = ctx.provide('eternaAccounts', createAccountDirectory({ store, tenantRoot }))
         if (typeof disposeAccounts === 'function') disposers.push(disposeAccounts)
@@ -1503,21 +1530,15 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         store,
         session,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         config: mcpPersonalConfig,
         masterKey: mcpMasterKey,
         runtime: mcpRuntime,
         reservedServerNames,
         probe: createMcpClientProbe(ctx, { timeoutMs: MCP_PERSONAL_PROBE_TIMEOUT_MS }),
-        // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd。
-        cwdOf: (userId: number): string | undefined => {
-          const account = store.getUserById(userId)?.account
-          if (account === undefined) return undefined
-          try {
-            return validatedUserRoot(tenantRoot, account)
-          } catch {
-            return undefined
-          }
-        },
+        // 与 runtime 同口径:stdio probe 也落在该用户根,不跑宿主 cwd(经白名单校验)。
+        cwdOf: personalMcpCwdOf,
       }, {
         fetch: ctx.connection.fetch,
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
@@ -1528,6 +1549,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         skills: skillStore,
         session,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         runtime: skillsRuntime,
         userOf: (userId: number) => {
           const user = store.getUserById(userId)
@@ -1604,15 +1627,30 @@ export async function provisionTenantWorkspace(
 }
 
 /** T2.5:存量 workspace(dsh storages/workspace.json)一次性划归首个 admin。 */
-function adoptLegacyWorkspaces(store: UserStore): void {
+function adoptLegacyWorkspaces(store: UserStore, tenantRoot: string): void {
   try {
-    const admin = store.listUsers().find(user => user.role === 'admin')
-    if (admin === undefined) return
+    // m-F:逐个扫描管理员,选中首个账号根合法的管理员;非法者仅记日志跳过,
+    // 不再因首个 admin 非法而整体放弃存量划归。
+    let admin: { id: number; account: string } | undefined
+    let adminRoot: string | undefined
+    for (const candidate of store.listUsers().filter(user => user.role === 'admin')) {
+      try {
+        adminRoot = validatedUserRoot(tenantRoot, candidate.account)
+        admin = { id: candidate.id, account: candidate.account }
+        break
+      } catch (error) {
+        if (!(error instanceof WorkspaceRootError)) throw error
+        console.error(`[eterna-access] 存量工作区划归跳过非法管理员账号: account=${JSON.stringify(candidate.account)} reason=${error.message}`)
+      }
+    }
+    if (admin === undefined || adminRoot === undefined) return
     const file = join(process.env.DSH_HOME ?? process.cwd(), 'storages', 'workspace.json')
     const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
     const tables = (parsed as { tables?: { workspaces?: Record<string, { path?: string }> } }).tables
+    // m-9:只有落在 admin 本人账号根内的存量路径才登记,避免把他人账号目录原样
+    // 入账后经 /api/file 读取。
     const rows = Object.entries(tables?.workspaces ?? {})
-      .filter(([, row]) => typeof row.path === 'string')
+      .filter(([, row]) => typeof row.path === 'string' && withinRoot(row.path, adminRoot))
       .map(([workspaceId, row]) => ({ workspaceId, path: row.path as string }))
     if (rows.length > 0) store.adoptOrphanWorkspaces(admin.id, rows)
   } catch {

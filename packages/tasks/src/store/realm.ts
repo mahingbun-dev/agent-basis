@@ -22,8 +22,10 @@ export interface TasksRealmRouterOptions {
   readonly dirOf: (realm: string) => string | undefined
   /** 实例工厂(缺省按 `dirname(dir)` 为 tenantRoot 建 Store;glue 可注入 report 等选项)。 */
   readonly create?: (dir: string, realm: string) => Store
-  /** 池上限(默认 8,23 号 §4-Q1 决议;超出逐出最久未用实例并 close)。 */
+  /** 池上限(默认 8,23 号 §4-Q1 决议;超出逐出最久未用实例并 close)。`maxRealms` 为等价别名。 */
   readonly maxInstances?: number
+  /** 池上限别名(84 号 §2.2 约定命名;与 `maxInstances` 同义,同时给出时本项优先)。 */
+  readonly maxRealms?: number
   /** 闲置关库时长 ms(默认 600_000;时钟注入驱动惰性回收)。 */
   readonly idleMs?: number
   readonly now?: () => number
@@ -35,7 +37,8 @@ export interface TasksRealmRouterOptions {
  *   (不隐式建——目录由 access 登录开通创建);
  * - `create(dir, realm)`:实例工厂(缺省 `new Store(realm, { tenantRoot: dirname(dir) })`,
  *   库落 `<dir>/.eterna/tasks.sqlite3`);
- * - 池满按最久未用关库(close 后下次调用重建);显式 dispose 全关(插件配逆)。
+ * - 池满按最久未用关库(close 后下次调用重建);`evict(realm)` 显式逐出单个 realm 并关库
+ *   (隔离③ 删账号时解除会话归属前调用;幂等,未在池内返回 false);显式 dispose 全关(插件配逆)。
  * 实例身份键 = realm 字符串(账号与 workspaces/<账号> 一一对应,由登录开通保证;
  * Store 构造内另有 realm 名安全断言 assertRealmName)。
  */
@@ -51,7 +54,7 @@ export class TasksRealmRouter {
   constructor(options: TasksRealmRouterOptions) {
     this.#dirOf = options.dirOf
     this.#create = options.create ?? ((dir, realm) => new Store(realm, { tenantRoot: dirname(dir) }))
-    this.#maxInstances = options.maxInstances ?? 8
+    this.#maxInstances = options.maxRealms ?? options.maxInstances ?? 8
     this.#idleMs = options.idleMs ?? 600_000
     this.#now = options.now ?? ((): number => Date.now())
   }
@@ -78,6 +81,24 @@ export class TasksRealmRouter {
     this.#pool.set(realm, { store, lastUsedAt: this.#now() })
     this.#evictOverCap()
     return store
+  }
+
+  /**
+   * 显式逐出单个 realm:关 sqlite 并从池中移除(隔离③ 删账号/回收用)。
+   * 未在池内或已 dispose 返回 false(幂等,不抛);已逐出的 realm 再次 forRealm
+   * 会重新按 dirOf 解析(目录仍在才会重建库——删号后目录不在即 fail-closed)。
+   */
+  evict(realm: string): boolean {
+    const entry = this.#pool.get(realm)
+    if (entry === undefined) return false
+    this.#pool.delete(realm)
+    entry.store.close()
+    return true
+  }
+
+  /** `evict` 的语义化别名(84 号 §2.2 两种命名任选)。 */
+  closeRealm(realm: string): boolean {
+    return this.evict(realm)
   }
 
   /** 池内当前实例数(测试/巡检面)。 */

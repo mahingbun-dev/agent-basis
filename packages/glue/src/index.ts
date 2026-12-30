@@ -45,7 +45,7 @@ export {
   ETERNA_TASKS_ACCESS_BRIDGE_PLUGIN_NAME,
   defineTasksAccessBridgePlugin,
 } from './plugins/tasks-access-bridge-plugin.ts'
-export type { AccessStoreBridgeFace, TasksBridgeFace } from './plugins/tasks-access-bridge-plugin.ts'
+export type { AccessStoreBridgeFace, TasksAccessBridgeOptions, TasksBridgeFace } from './plugins/tasks-access-bridge-plugin.ts'
 export { ETERNA_GLUE_PLUGIN_NAME } from './types.ts'
 export type {
   ChannelsPluginConfig, EgressPluginConfig, GovernancePluginConfig, InteractPluginConfig,

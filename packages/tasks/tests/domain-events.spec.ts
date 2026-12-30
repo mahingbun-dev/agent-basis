@@ -64,7 +64,7 @@ const openTicket = (runtime: TasksRuntime, triggerId: string): string => {
   return decision.ticketId!
 }
 
-it('subscribe 多播:每事件逐订阅方一次;退订闭包生效;onEvent 装配位先达', () => {
+it('subscribe 多播:每事件逐订阅方一次;退订闭包生效;onEvent 装配位先达', async () => {
   const onEventSeen: DomainEvent[] = []
   const runtime = boot({ scope: testScope, onEvent: (event) => { onEventSeen.push(event) } })
   const first: DomainEvent[] = []
@@ -83,10 +83,10 @@ it('subscribe 多播:每事件逐订阅方一次;退订闭包生效;onEvent 装�
   runtime.engine.receive(humanTrigger('2', '@bot 再来'))
   expect(first).toHaveLength(onEventSeen.length - 1) // 退订后不再到达
   expect(second.at(-1)?.type).toBe('trigger.received')
-  runtime.dispose()
+  await runtime.dispose()
 })
 
-it('订阅方异常不外溢:Engine 事务内回调炸不破内核;后续订阅方照常到达', () => {
+it('订阅方异常不外溢:Engine 事务内回调炸不破内核;后续订阅方照常到达', async () => {
   const runtime = boot({ scope: testScope })
   const seen: DomainEvent[] = []
   runtime.subscribe(() => { throw new Error('订阅方炸') })
@@ -95,14 +95,14 @@ it('订阅方异常不外溢:Engine 事务内回调炸不破内核;后续订阅�
   // 触发器照常落库(事务未破):幂等重复投递返回 duplicate
   expect(runtime.engine.receive(humanTrigger('1', '@bot 你好'))).toBe('duplicate')
   expect(seen.map(event => event.type)).toContain('trigger.received')
-  runtime.dispose()
+  await runtime.dispose()
 })
 
-it('dispose 退订全部;关停后 subscribe/snapshot/query 面停用', () => {
+it('dispose 退订全部;关停后 subscribe/snapshot/query 面停用', async () => {
   const runtime = boot()
   const seen: DomainEvent[] = []
   runtime.subscribe((event) => { seen.push(event) })
-  runtime.dispose()
+  await runtime.dispose()
   expect(() => runtime.subscribe(() => {})).toThrow('已关停')
   expect(() => runtime.snapshot()).toThrow('已关停')
   expect(() => runtime.query('SELECT 1')).toThrow('已关停')
@@ -110,7 +110,7 @@ it('dispose 退订全部;关停后 subscribe/snapshot/query 面停用', () => {
   expect(seen).toHaveLength(0)
 })
 
-it('snapshot 只读快照面:realm/工单/线程领域态随引擎实况', () => {
+it('snapshot 只读快照面:realm/工单/线程领域态随引擎实况', async () => {
   const runtime = boot({ scope: testScope })
   expect(runtime.snapshot().realm).toBe('alice')
   expect(runtime.snapshot().tickets).toHaveLength(0)
@@ -120,15 +120,15 @@ it('snapshot 只读快照面:realm/工单/线程领域态随引擎实况', () =>
   expect(view.tickets.find(ticket => ticket.id === ticketId)?.realm).toBe('alice')
   // 线程面:建票即订阅 origin 线程(thread.subscribed)
   expect(view.threads.some(thread => (thread.subscriptions ?? []).includes(ticketId))).toBe(true)
-  runtime.dispose()
+  await runtime.dispose()
 })
 
-it('query 只读查询面:SELECT 可用;非 SELECT 拒绝(fail-closed)', () => {
+it('query 只读查询面:SELECT 可用;非 SELECT 拒绝(fail-closed)', async () => {
   const runtime = boot()
   const rows = runtime.query('SELECT COUNT(*) AS n FROM ticket') as { n: unknown }[]
   expect(Number(rows[0]?.n ?? 0)).toBe(0)
   expect(() => runtime.query('INSERT INTO ticket (id) VALUES (1)')).toThrow('只读')
   expect(() => runtime.query('  delete from ticket')).toThrow('只读')
   expect(() => runtime.query('UPDATE ticket SET id = 1')).toThrow('只读')
-  runtime.dispose()
+  await runtime.dispose()
 })

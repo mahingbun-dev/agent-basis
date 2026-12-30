@@ -19,6 +19,7 @@
  * 生产缺省用 @deepseek-ai/dsh-scope 与 @deepseek-ai/dsh-mcp-client 真件。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { AccessAuditEvent } from './audit.ts'
 import { createScope as createRealScope } from '@deepseek-ai/dsh-scope'
 import * as mcpClientModule from '@deepseek-ai/dsh-mcp-client'
 import {
@@ -70,8 +71,10 @@ export interface PersonalMcpRuntimeDeps {
   readonly config: McpPersonalConfig
   /** 主密钥;缺席=kill switch(不挂 + 守卫 deny)。 */
   readonly masterKey?: Buffer | undefined
-  /** stdio 子进程工作目录(建议用户根;缺省 process.cwd())。 */
+  /** stdio 子进程工作目录(账号工作区根;缺失/非法=拒绝挂载,绝不回退 process.cwd())。 */
   readonly cwdOf?: ((userId: number) => string | undefined) | undefined
+  /** 拒绝事件审计(可选;生产由 access audit 注入)。 */
+  readonly audit?: ((event: AccessAuditEvent) => void) | undefined
   /** 单条工具调用超时(测试可缩短;默认 60s)。 */
   readonly toolCallTimeoutMs?: number | undefined
   /** 每 Agent 同时挂载连接上限(默认 4)。 */
@@ -146,13 +149,16 @@ export function personalMcpClientInput(
     reconnect: { enabled: true, maxAttempts: 3 },
   }
   if (resolved.transport === 'stdio') {
+    const cwd = options.cwd ?? resolved.cwd
+    // B-1:绝不回退 process.cwd()(生产宿主 cwd=/data 会越出租户根)。
+    if (cwd === undefined || cwd === '') throw new Error('stdio MCP 缺少已校验的工作目录')
     return {
       transport: 'stdio',
       serverName: resolved.serverName,
       command: resolved.command,
       args: [...resolved.args],
       env: { ...resolved.env },
-      cwd: options.cwd ?? process.cwd(),
+      cwd,
       ...common,
     }
   }
@@ -226,10 +232,14 @@ export function mountPersonalMcp(ctx: Context, deps: PersonalMcpRuntimeDeps): Pe
   const connectOne = async (mounted: MountedAgent, resolved: McpResolvedTransport): Promise<void> => {
     try {
       const cwd = resolved.transport === 'stdio' ? (resolved.cwd ?? deps.cwdOf?.(mounted.userId)) : undefined
+      if (resolved.transport === 'stdio' && (cwd === undefined || cwd === '')) {
+        deps.logger.warn(`[mcp-personal] ${resolved.serverName} 缺少已校验工作目录,拒绝连接`)
+        return
+      }
       const config = configOf(personalMcpClientInput(resolved, {
         toolCallTimeoutMs: deps.toolCallTimeoutMs,
         startupTimeoutMs: startupBudget,
-        cwd,
+        ...(cwd === undefined ? {} : { cwd }),
       }))
       await withBudget(Promise.resolve(mounted.scope.ctx.plugin(clientPlugin, config)), startupBudget)
       mounted.connections += 1
@@ -275,7 +285,28 @@ export function mountPersonalMcp(ctx: Context, deps: PersonalMcpRuntimeDeps): Pe
     const secret = secretOf(userId)
     const resolvedList: McpResolvedTransport[] = []
     for (const row of rows) {
-      const resolved = resolveMcpTransport(row, deps.config, secret, { cwd: deps.cwdOf?.(userId) })
+      let cwd: string | undefined
+      if (row.transport === 'stdio') {
+        cwd = deps.cwdOf?.(userId)
+        // B-1:挂载入口对工作区根解析失败的用户显式拒绝(不建 scope、不 spawn、留审计/告警)。
+        if (cwd === undefined || cwd === '') {
+          deps.logger.warn(`[mcp-personal] 用户 ${userId} 工作区根不可用,拒绝挂载 stdio 条目 ${row.serverName}`)
+          deps.audit?.({
+            kind: 'access.tenant',
+            ok: false,
+            detail: {
+              action: 'mcp.personal.mount.denied',
+              reason: 'cwd',
+              userId,
+              name: row.name,
+              serverName: row.serverName,
+              transport: row.transport,
+            },
+          })
+          continue
+        }
+      }
+      const resolved = resolveMcpTransport(row, deps.config, secret, cwd === undefined ? {} : { cwd })
       if (resolved === undefined) {
         // 条目配置不完整(目录/密钥被删):跳过并告警,不中断其它条目。
         deps.logger.warn(`[mcp-personal] ${row.serverName} 配置不完整,跳过挂载`)

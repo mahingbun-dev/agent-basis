@@ -13,6 +13,7 @@
  * 响应带 `cache-control: no-store`(管理面数据不缓存)。
  */
 import type { AccessAuditEvent } from './audit.ts'
+import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf } from './account-auth.ts'
 import type { SessionService } from './session.ts'
 import type { SkillMarket } from './skill-market.ts'
 import { registerSkillMarketRoutes } from './skill-market-routes.ts'
@@ -52,6 +53,9 @@ export interface SkillsDeps {
   readonly passwordVersionOf: (userId: number) => number | undefined
   /** 技能市场(缺席=不注册 market/* 端点)。 */
   readonly market?: SkillMarket | undefined
+  /** 账号隔离名单查询（M-2；缺省按 accessDir 下 isolation-quarantine.json）。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 export interface SkillsFetchRegistry {
@@ -258,6 +262,17 @@ export function installSkillsFetchRoutes(deps: SkillsDeps, host: SkillsFetchHost
         }
         const unpacked = unpackEnvelope(body)
         if (unpacked === undefined) return new Response('invalid client-request message', { status: 400 })
+        const cookie = request.headers.get('cookie') ?? undefined
+        const rejection = accountRejectionOf(deps, cookie)
+        if (rejection !== undefined) {
+          deps.audit({
+            kind: 'access.session.rejected',
+            account: rejection.account,
+            ok: false,
+            detail: { reason: rejection.reason, surface: 'skills' },
+          })
+          return unauthenticatedFrame(unpacked.rpcId, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader())
+        }
         const caller = callerOf(deps, request)
         if (caller === undefined) return unauthenticatedFrame(unpacked.rpcId)
         try {
@@ -288,12 +303,22 @@ function unpackEnvelope(body: unknown): { rpcId: string; args: Record<string, un
   return { rpcId: envelope.rpcId, args: args as Record<string, unknown> }
 }
 
+function accountRejectionOf(deps: SkillsDeps, cookie: string | undefined) {
+  const claims = deps.session.resolveUser(cookie)
+  if (claims === undefined) return undefined
+  if (deps.passwordVersionOf(claims.userId) !== claims.passwordVersion) return undefined
+  const user = deps.userOf(claims.userId)
+  if (user === undefined) return undefined
+  return accountPolicyRejection(user.account, quarantineCheckerOf(deps))
+}
+
 function callerOf(deps: SkillsDeps, request: Request): SkillsCaller | undefined {
   const claims = deps.session.resolveUser(request.headers.get('cookie') ?? undefined)
   if (claims === undefined) return undefined
   if (deps.passwordVersionOf(claims.userId) !== claims.passwordVersion) return undefined
   const user = deps.userOf(claims.userId)
   if (user === undefined) return undefined
+  if (accountPolicyRejection(user.account, quarantineCheckerOf(deps)) !== undefined) return undefined
   return { userId: claims.userId, account: user.account, role: user.role }
 }
 
@@ -312,8 +337,14 @@ export function deniedFrame(rpcId: string, message: string): Response {
   return frame(rpcId, { ok: false, error: { code: 'skills/denied', message, details: {} } })
 }
 
-function unauthenticatedFrame(rpcId: string): Response {
-  return frame(rpcId, { ok: false, error: { code: 'tenant/unauthenticated', message: '未登录', details: {} } })
+function unauthenticatedFrame(rpcId: string, message = '未登录', setCookie?: string): Response {
+  const headers: Record<string, string> = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+  if (setCookie !== undefined) headers['set-cookie'] = setCookie
+  return new Response(JSON.stringify({
+    type: 'server-response',
+    rpcId,
+    result: { ok: false, error: { code: 'tenant/unauthenticated', message, details: {} } },
+  }), { status: 200, headers })
 }
 
 function unavailableFrame(rpcId: string): Response {

@@ -21,6 +21,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/dsh-tools": "catalog:",
+    "@eterna/access": "workspace:*",
     "@eterna/audit": "workspace:*",
     "@eterna/channels": "workspace:*",
     "@eterna/extra": "workspace:*",

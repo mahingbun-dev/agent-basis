@@ -163,7 +163,7 @@ function bootWebchat(overrides: {
 } = {}): {
   ctx: Context
   runtime: TasksRuntime
-  dispose: () => void
+  dispose: () => void | Promise<void>
   agents: Map<string, FakeAgent>
   claimNextTurn: (sessionId: string) => void
 } {
@@ -270,10 +270,10 @@ it('入口链路:主会话用户消息 → Trigger stored → Eval 候选 → ac
       correlated: [], pending: [], meta: {},
     })
     expect(runtime.stats().threads.subscribed).toBe(1)
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
-it('幂等收敛与后续消息:同一消息重放得 duplicate;accept 后同线程的新话题仍开候选(派发渠道纪律)', () => {
+it('幂等收敛与后续消息:同一消息重放得 duplicate;accept 后同线程的新话题仍开候选(派发渠道纪律)', async () => {
   const { ctx, runtime, dispose } = bootWebchat()
   try {
     emitUserMessage(ctx, MASTER, 'm-1', '请把深色模式补上')
@@ -302,10 +302,10 @@ it('幂等收敛与后续消息:同一消息重放得 duplicate;accept 后同线
     // 没被旧单吞掉:旧单没收到这条 Input,候选卡还能看到本窗口已有的工单(related_tickets 兜底)。
     expect(runtime.store.tickets.get(firstTicket)?.undelivered).toEqual([])
     expect(second!.tickets.map(ticket => ticket.id)).toEqual([firstTicket])
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
-it('分面过滤:非主会话消息、本包自投消息(eterna-tasks)、无文本消息都不产 Trigger', () => {
+it('分面过滤:非主会话消息、本包自投消息(eterna-tasks)、无文本消息都不产 Trigger', async () => {
   const { ctx, runtime, dispose } = bootWebchat()
   try {
     // 非主会话的 web 聊天会话:不在白名单,不产委派 Trigger。
@@ -320,10 +320,10 @@ it('分面过滤:非主会话消息、本包自投消息(eterna-tasks)、无文�
     // 主会话的正常消息仍接线(过滤不误伤)。
     emitUserMessage(ctx, MASTER, 'm-ok', '在吗')
     expect(runtime.stats().triggers.total).toBe(1)
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
-it('主会话 id 缺席不接线(fail-safe 不猜主会话)', () => {
+it('主会话 id 缺席不接线(fail-safe 不猜主会话)', async () => {
   // 裸插件(无 sessionHost、无 masterId、KV 空):不接线,emit 不产 Trigger,健康项无 webchat 条目。
   const bareCtx = new Context()
   const barePlugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000, scope: webchatScope })
@@ -334,15 +334,15 @@ it('主会话 id 缺席不接线(fail-safe 不猜主会话)', () => {
     expect(tasks.masterId).toBeUndefined()
     expect(tasks.stats().triggers.total).toBe(0)
     expect(tasks.health().components.webchat).toBeUndefined()
-  } finally { bareDispose() }
+  } finally { await bareDispose() }
 })
 
-it('masterId 自 KV 复得即安装监听(三断点①②:profile 裸挂载行的二次启动也接线)', () => {
+it('masterId 自 KV 复得即安装监听(三断点①②:profile 裸挂载行的二次启动也接线)', async () => {
   // 第一次装配以 config 显式注入落 KV(master 会话引导的持久半边);第二次装配不再带任何
   // masterId 配置、也无 sessionHost —— 引导解析自 KV 复得,webchat 入口按 runtime.masterId
   // 安装,emit 主会话用户消息即入引擎(出票链路的第一环打通)。
   const seed = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000, masterId: MASTER })
-  seed.apply(new Context())()
+  await seed.apply(new Context())()
   const ctx = new Context()
   const plugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000 })
   const dispose = plugin.apply(ctx)
@@ -361,10 +361,10 @@ it('masterId 自 KV 复得即安装监听(三断点①②:profile 裸挂载行�
     // 非主会话的用户消息仍不产 Trigger(入口白名单)。
     emitUserMessage(ctx, 'someone-else', 'm-2', '这不归任务内核管')
     expect(runtime.stats().triggers.total).toBe(1)
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
-it('sessionOwner 端口缺席:主人 = 本栈绑定的 realm(单 realm 一账号栈,名单内 direct 仍 explicit)', () => {
+it('sessionOwner 端口缺席:主人 = 本栈绑定的 realm(单 realm 一账号栈,名单内 direct 仍 explicit)', async () => {
   // ownerPort=false:端口不注入,缺省主人=部署账号(realm id);名单里放 realm id 仍可准入。
   const { ctx, runtime, dispose } = bootWebchat({ ownerPort: false, roster: [{ id: 'alice', name: '部署账号' }] })
   try {
@@ -373,7 +373,7 @@ it('sessionOwner 端口缺席:主人 = 本栈绑定的 realm(单 realm 一账号
     expect(stored?.actor).toEqual({ source: WEBSCHAT_SOURCE, id: 'alice' })
     // 候选照常排队(名单内 direct → explicit)。
     expect(runtime.engine.candidate(key('tasks/webchat-trigger', MASTER, 'm-1'))).toBeDefined()
-  } finally { dispose() }
+  } finally { await dispose() }
 })
 
 it('入口类可独立装配(无插件宿主):install 订阅/退订、actorOf 缺席 fail-closed、异常经 onError 上报不外溢', () => {
@@ -451,5 +451,5 @@ it('忙碌主会话:候选卡只排一张,排队期间不消耗评估超时(重�
     // 投递定稿时刻=claim 之后(引擎时钟为真实时钟:断言关系而非注入值)。
     expect(evaluating?.delivered).toBeTruthy()
     expect(evaluating?.deadline).toBe(new Date(Date.parse(evaluating!.delivered!) + 120_000).toISOString())
-  } finally { dispose() }
+  } finally { await dispose() }
 })

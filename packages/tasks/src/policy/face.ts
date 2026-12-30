@@ -56,19 +56,56 @@ export type TasksSettingsSaveResult =
   }
   | { readonly ok: false; readonly code: 'conflict' | 'invalid'; readonly message: string }
 
+/**
+ * 设置面 realm 拒绝的类别(调用方按 `code` 做 HTTP 映射——不靠正则匹配消息文本)。
+ * - `invalid-realm`:realm 缺席或不符合账号名白名单(请求本身不合法,fail-closed);
+ * - `unknown-account`:账号不在账号目录(未开通/已移除/存量不合规账号,fail-closed);
+ * - `not-loaded`:runtime 当前未装载且本次调用不走按需装配(如 ensure 之后又被回收);
+ * - `directory-unavailable`:账号目录读取失败(瞬时/IO 异常),不能判定账号是否开通(503 内核未就绪)。
+ */
+export type TasksRealmFailureCode = 'invalid-realm' | 'unknown-account' | 'not-loaded' | 'directory-unavailable'
+
+/** 设置面的 realm 拒绝(多账号聚合面抛出;单账号面沿用普通 Error「realm 不匹配」)。 */
+export class TasksRealmFailure extends Error {
+  readonly code: TasksRealmFailureCode
+  readonly realm: string | undefined
+  constructor(code: TasksRealmFailureCode, realm: string | undefined, message: string) {
+    super(message)
+    this.name = 'TasksRealmFailure'
+    this.code = code
+    this.realm = realm
+  }
+}
+
 /** 设置面(挂在 ctx.tasks 服务上;access 经反射键 'tasks' 结构解析)。 */
 export interface TasksSettingsFace {
-  /** 当前设置视图 + 修订 + 健康/统计(内核关停后抛出)。 */
-  read(): TasksSettingsSnapshot
-  /** 会话角色判定面(主会话 id + 开放工单的 worker session id)。 */
-  roles(): TasksSessionRoles
+  /**
+   * 本设置面绑定的具体 realm(单账号栈为账号名;多账号聚合面为 `'*'` 哨兵)。
+   * 缺席(第三方/测试假件)视为不提供 realm 约束。
+   */
+  readonly realm?: string
+  /** 当前设置视图 + 修订 + 健康/统计(内核关停后抛出;传 realm 时必须等于本面 realm)。 */
+  read(realm?: string): TasksSettingsSnapshot
+  /** 会话角色判定面(主会话 id + 开放工单的 worker session id;传 realm 时必须等于本面 realm)。 */
+  roles(realm?: string): TasksSessionRoles
   /**
    * 分块保存一份完整 settings。
    * @param block - 保存目标块(分块 CAS 的修订域;`source:<name>` 为来源实例块)。
    * @param value - 完整 Settings(结构校验在 saveSettingsBlock 内统一做)。
    * @param revision - 调用方读到的块修订(过期即 conflict,什么也不存)。
+   * @param realm - 调用方登录账号 realm(必须等于本面 realm,否则 fail-closed 抛错)。
    */
-  save(block: SettingsSave, value: unknown, revision: number): TasksSettingsSaveResult
+  save(block: SettingsSave, value: unknown, revision: number, realm?: string): TasksSettingsSaveResult
+  /**
+   * 确保该 realm 的 runtime 已就绪后再读写(多账号聚合面实现):冷账号(启动预热未覆盖、
+   * 新开通或被闲置回收)在此按需装配并**等到装配完成**——调用方 await 之后 read/roles/save
+   * 必然落在已装载的 runtime 上;账号在装配中则共享同一次装配,不被其它账号的预热阻塞。
+   * realm 缺席/非法抛 `TasksRealmFailure('invalid-realm')`,账号不在目录抛
+   * `('unknown-account')`,目录读取失败抛 `('directory-unavailable')`,装配失败抛
+   * `AccountRuntimeError`(均 fail-closed,不回落别的账号)。
+   * 单账号面不实现(调用方视为无需按需装配)。
+   */
+  ensure?(realm?: string): Promise<void>
 }
 
 /** 设置面装配依赖(createTasks 组参;全部端口注入,便于单测用假件直测)。 */
@@ -108,13 +145,23 @@ export function settingsBlockList(settings: Settings): readonly SettingsSave[] {
  */
 export function createTasksSettingsFace(deps: TasksSettingsFaceDeps): TasksSettingsFace {
   const workerSessionIds = (): readonly string[] => [...deps.workerSessionIds()]
-  const roles = (): TasksSessionRoles => ({
-    masterId: deps.masterId(),
-    masterTitle: deps.masterTitle,
-    workerSessionIds: workerSessionIds(),
-  })
+  const assertRealm = (realm?: string): void => {
+    if (realm !== undefined && realm !== deps.realm) {
+      throw new Error(`任务设置面 realm 不匹配(fail-closed):设置面属于「${deps.realm}」,拒绝「${realm}」的访问`)
+    }
+  }
+  const roles = (realm?: string): TasksSessionRoles => {
+    assertRealm(realm)
+    return {
+      masterId: deps.masterId(),
+      masterTitle: deps.masterTitle,
+      workerSessionIds: workerSessionIds(),
+    }
+  }
   return {
-    read: (): TasksSettingsSnapshot => {
+    realm: deps.realm,
+    read: (realm?: string): TasksSettingsSnapshot => {
+      assertRealm(realm)
       const settings = deps.host.store.settings()
       const revisions: Record<string, number> = {}
       for (const block of settingsBlockList(settings)) revisions[block] = deps.host.store.blockRevision(block)
@@ -132,7 +179,8 @@ export function createTasksSettingsFace(deps: TasksSettingsFaceDeps): TasksSetti
       }
     },
     roles,
-    save: (block, value, revision): TasksSettingsSaveResult => {
+    save: (block, value, revision, realm): TasksSettingsSaveResult => {
+      assertRealm(realm)
       try {
         const sides = deps.jointSides?.()
         const outcome = saveSettingsBlock(deps.host, block, value, revision, 'panel', sides)

@@ -39,7 +39,7 @@ describe('businessMetricsPath', () => {
   })
 
   it('拒绝穿越/分隔符/非法账号(不把原始输入拼进路径)', () => {
-    for (const bad of ['..', '.', '../alice', 'a/b', 'a\\b', 'a', 'b'.repeat(33), 'alice!']) {
+    for (const bad of ['..', '.', '../alice', 'a/b', 'a\\b', 'a', 'b'.repeat(33), 'alice!', '_ops', '-svc', '.bot']) {
       expect(() => businessMetricsPath('/srv/home', bad)).toThrow('账号不合法')
     }
   })

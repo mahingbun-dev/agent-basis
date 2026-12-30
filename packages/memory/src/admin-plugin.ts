@@ -103,6 +103,13 @@ export interface MemoryAccountsFaceLike {
   readonly accountOfSession?: (sessionId: string) => string | undefined
   /** 缺席可选(开通面;setDistillParticipate 用它懒开通无库账号)。 */
   readonly memoryForAccount?: (account: string) => unknown
+  /**
+   * 可选:账号路由当前是否生效(动态判定,与写入路径同口径)。auto 模式身份库缺席
+   * 时返回 false(单库回落),此时 domains 回落部署根库才能与写入一致。
+   */
+  readonly routingActive?: () => boolean
+  /** 可选:身份源(access users.db)当前是否可用(诊断/测试观测面)。 */
+  readonly identityDbAvailable?: () => boolean
 }
 
 /** 域清单条目(domains 端点与面板域浏览共用)。 */
@@ -552,22 +559,45 @@ export class EternaMemoryGateway extends TypertRemoteService {
   /**
    * 域清单(域 chip 菜单数据面)。2026-12-15 修复:分库后域注册表/记忆都在账号库,
    * 不再只读部署根库——payload.sessionId 经账号面解析该会话所属账号库;缺席时
-   * 用当前登录者账号库兜底;本地单库形态回落根库。
+   * 用当前登录者账号库兜底;本地单库形态(账号路由面缺席)才回落部署根库。
+   *
+   * M-3(2026-12-30):账号面存在即账号路由生效;解析不到账号库时 fail-closed
+   * 返回 unavailable,绝不回落 deps.dbPath(否则非法/未知会话可读全局域元数据)。
+   *
+   * m-B(2026-12-30):账号面显式声明路由未生效(routingActive()===false:auto
+   * 模式身份库缺席)时回落部署根库——与写入路径 sessionResolver.forSession 的
+   * 单库回退同口径,不在 face 在场但路由未启用时误报 unavailable。
    */
   domains(payload?: unknown): MemoryDomainsView | MemoryStateError {
     const sessionId = optionalSessionArgOf(payload)
     const face = this.accountsFace()
+    if (face === undefined) {
+      return { ok: true, domains: listDomainViews(this.deps.dbPath) }
+    }
+    let active = true
+    try {
+      active = face.routingActive?.() ?? true
+    } catch {
+      // 路由状态判定异常时保守按路由生效处理(fail-closed,不回落根库)。
+      active = true
+    }
+    if (!active) {
+      return { ok: true, domains: listDomainViews(this.deps.dbPath) }
+    }
     let dbPath: string | undefined
-    if (sessionId !== null && face?.accountOfSession !== undefined) {
+    if (sessionId !== null && face.accountOfSession !== undefined) {
       try {
         const account = face.accountOfSession(sessionId)
         if (account !== undefined) dbPath = face.dbPathForAccount(account)
       } catch {
-        // 账号面异常:回落登录者账号库/根库
+        // 账号面异常:继续尝试登录者账号库;仍不可解析则下方 fail-closed
       }
     }
-    const fallback = dbPath ?? this.viewerAccountDbPath() ?? this.deps.dbPath
-    return { ok: true, domains: listDomainViews(fallback) }
+    if (dbPath === undefined) dbPath = this.viewerAccountDbPath()
+    if (dbPath === undefined) {
+      return { ok: false, code: 'unavailable', message: '账号记忆库不可解析(已启用账号路由,不回落部署根库)' }
+    }
+    return { ok: true, domains: listDomainViews(dbPath) }
   }
 
   sessionDomain(payload: unknown): MemorySessionDomainView | MemoryStateError {

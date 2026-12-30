@@ -19,6 +19,8 @@
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
+import { accountRejectionReply } from './account-http.ts'
+import { sessionAccountUser, quarantineCheckerOf } from './account-auth.ts'
 import { classifyModelCapability, readHostModelCatalog } from './model-catalog.ts'
 import { WorkspaceRootError, validatedUserRoot } from './account-root.ts'
 
@@ -81,11 +83,7 @@ interface ModelPolicyUser {
  * `name=token; name2=token2`——直接传会让 verify 恒 undefined。
  */
 function requireUserSafe(deps: AccessDeps, req: AccessRequest): ModelPolicyUser | undefined {
-  const claims = deps.session.resolveUser(req.cookie)
-  if (claims === undefined) return undefined
-  const passwordVersion = deps.store.getPasswordVersion(claims.userId)
-  if (passwordVersion === undefined || passwordVersion !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(deps.session, deps.store, req.cookie, quarantineCheckerOf(deps))
   return user === undefined ? undefined : { id: user.id, account: user.account }
 }
 
@@ -216,7 +214,12 @@ function catalogGroupsOf(groups: readonly unknown[]): CatalogGroupView[] {
   return [...byProvider].map(([provider, models]) => ({ provider, models }))
 }
 
-/** 账号工作区根(与 #260 account-root.ts 同源:<tenantRoot>/<account>)。 */
+/**
+ * 账号工作区根(与 tenant.ts 登录开通同一布局:<tenantRoot>/<account>)。
+ * 只校验不建目录;不合规/越界账号 fail-closed:落结构化日志与审计,返回 undefined
+ * (路由回 503),不回显内部路径或其它账号信息。validatedUserRoot 已做白名单与
+ * withinRoot 钳制。
+ */
 function workspaceOf(deps: AccessDeps, account: string, ip: string): string | undefined {
   const tenantRoot = deps.tenantRoot
   if (tenantRoot === undefined) return undefined
@@ -255,6 +258,42 @@ function bodyObject(body: Record<string, unknown> | undefined, key: string): Rec
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
+function displayRealm(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string') return value.length > 64 ? `${value.slice(0, 64)}…` : value
+  return `(${typeof value})`
+}
+
+/** 请求声明的 realm(体或查询串)必须等于登录账号;未声明按登录账号路由。 */
+function realmParamMismatch(req: AccessRequest, body: Record<string, unknown> | undefined, account: string):
+  { readonly source: 'body' | 'query'; readonly requested: unknown } | undefined {
+  if (body !== undefined && Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== account) {
+    return { source: 'body', requested: body.realm }
+  }
+  const params = new URLSearchParams(req.query ?? '')
+  if (params.has('realm')) {
+    const value = params.get('realm')
+    if (value !== account) return { source: 'query', requested: value }
+  }
+  return undefined
+}
+
+/** 跨账号/跨 realm 参数访问 → 403 + 日志 + 审计(响应不透露目标账号状态)。 */
+function denyModelPolicyCrossAccount(
+  deps: AccessDeps, user: { readonly account: string }, ip: string,
+  mismatch: { readonly source: 'body' | 'query'; readonly requested: unknown },
+): AccessReply {
+  const requested = displayRealm(mismatch.requested)
+  console.error('[eterna-access] model-policy cross-account denied', JSON.stringify({
+    account: user.account, realm: requested, reason: 'cross-account', source: mismatch.source,
+  }))
+  deps.audit({
+    kind: 'access.model-policy.denied', account: user.account, ip, ok: false,
+    detail: { action: 'realm', reason: 'cross-account', source: mismatch.source, requestedRealm: requested },
+  })
+  return reject(403, '无权访问其他账号的模型策略')
+}
+
 /**
  * 模型策略端点入口。
  *
@@ -269,14 +308,16 @@ export async function handleModelPolicyRequest(deps: AccessDeps, req: AccessRequ
   if (!isSameOriginSafe(deps, req)) return reject(403, '跨源请求被拒绝')
   if (!deps.globalWindow.hit(ip)) return reject(429, '请求过于频繁，请稍后再试')
   const user = requireUserSafe(deps, req)
-  if (user === undefined) return reject(401, '未登录')
+  if (user === undefined) return accountRejectionReply(deps, req) ?? reject(401, '未登录')
+  const body = bodyOf(req)
+  const mismatch = realmParamMismatch(req, body, user.account)
+  if (mismatch !== undefined) return denyModelPolicyCrossAccount(deps, user, ip, mismatch)
   const face = deps.modelPolicy?.()
   if (face === undefined) return reject(503, '任务内核未就绪')
   const workspaceRoot = workspaceOf(deps, user.account, ip)
   if (workspaceRoot === undefined) return reject(503, '账号工作区未开通')
 
   const action = req.pathname.slice(MODEL_POLICY_ROUTE_PREFIX.length)
-  const body = bodyOf(req)
 
   if (action === 'read') {
     const result = face.read(workspaceRoot)

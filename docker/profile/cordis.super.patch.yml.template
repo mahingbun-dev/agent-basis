@@ -862,10 +862,8 @@
     # 两处并双跑 G1-1+G1-2(FORM001 看护;清单先行会致 verify-eterna-super 红)。
     - id: eterna-tasks
       name: '@eterna/tasks'
-      # realm 对齐登录账号名(单租户验收;多租户经 glue 注入账号 realm 后移除本行):
-      # A2 归属桥按 userIdByAccount(realm) 查 id,不对齐即 fail-closed 不登记。
-      config:
-        realm: Mr.Ma
+      # 隔离②(2026-12-30):不再写死 realm,由 access 账号目录(eternaAccounts)按登录
+      # 账号 realm 路由多账号任务内核;单租户回退可设 ETERNA_TASKS_REALM=<主账号>。
     # ── tasks 双角色 preset(R22 接线,2026-11-21;40 号 S-3 纪律 2 的 restatement)──
     # 下面两行 = packages/tasks/cordis.patch.yml 两组 @deepseek-ai/dsh-agent-preset 的
     # 逐字复述:tasks 未进 bundles 清单(docker/profile/package.json 为 base/super 共享
@@ -1150,8 +1148,9 @@
     - id: eterna-tasks-access-bridge
       name: '@eterna/glue/tasks-access-bridge-plugin'
       # A2 归属桥(2026-11-19):orchestrator 主会话归属自动登记进 access 账本
-      # (删行 reboot 幂等回登)。realm 必须与登录账号名对齐(桥按 userIdByAccount(realm)
-      # 查 id),不对齐时 fail-closed 不登记、log 显式可见。44 号 §二 #4 收口。
+      # (删行 reboot 幂等回登)。隔离②(2026-12-30):按 access 账号目录逐账号登记
+      # (realm=account → orchestrator-<realm>),不再依赖写死的单 realm;账号不在
+      # 用户表时跳过并告警。44 号 §二 #4 收口。
 
     # ── 参谋面板挂载（2026-11-24，54 号 P9）──────────────────────────────────
     # @eterna/adviser 双面插件（Host 半边 idle 载具 + 浏览器半边右栏「参谋」tab）。

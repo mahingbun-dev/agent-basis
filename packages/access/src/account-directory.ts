@@ -10,13 +10,16 @@
  *
  * ## fail-closed 口径(§5.1)
  * 未登记的会话返回 `undefined`(不猜、不退默认账号);目录不存在的账号不进 `list()`
- * (未开通账号不该被预热出一个空 runtime)。消费方(tasks)拿不到时走单账号老路,
- * 因此「退化」表现为「多账号没启用」而不是「跨账号串数据」。
+ * (未开通账号不该被预热出一个空 runtime)。消费方(tasks)在 `eternaAccounts` 缺席
+ * 且无显式固定 realm/sessionHost 时不会走单账号老路,而是保持未装配 fail-closed
+ * (health 暴露);仅显式固定 realm/sessionHost 才走 `bootSingle` 单账号形态。
+ * 因此缺本服务时表现为「多账号未装配/健康降级」而不是跨账号串数据。
  */
 import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import type { UserStore } from './store.ts'
+import { validatedUserRoot, WorkspaceRootError } from './tenant.ts'
 
 /** 账号上下文(tasks `AccountContext` 的结构同形;access 不 import tasks)。 */
 export interface AccountContextShape {
