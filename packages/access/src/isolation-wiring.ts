@@ -347,9 +347,58 @@ export interface SandboxWiringDeps {
   launcherDeps?: Omit<LandlockLauncherWrapDeps, 'log'>
 }
 
+interface SandboxComponentState {
+  /** 当前已成功包装（并持有 disposer）的服务实例；实例替换/释放时清空。 */
+  wrappedInstance: object | undefined
+  dispose: (() => void) | undefined
+  /** 插件级清理闭包是否已登记（每个组件至多一次）。 */
+  registered: boolean
+  /** 服务缺席的 ok:false 审计是否已写（避免每个请求重复刷）。 */
+  missingAudited: boolean
+  /** 最近一次失败（异常/安装器未包装）针对的实例与 key，用于失败审计/日志去重。 */
+  failureInstance: object | undefined
+  failureKey: string | undefined
+  /** 安装器日志去重（同一实例重复返回 undefined 时不每次请求都刷屏）。 */
+  lastLog: string | undefined
+}
+
+function createComponentState(): SandboxComponentState {
+  return {
+    wrappedInstance: undefined,
+    dispose: undefined,
+    registered: false,
+    missingAudited: false,
+    failureInstance: undefined,
+    failureKey: undefined,
+    lastLog: undefined,
+  }
+}
+
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
 /**
- * `ensureSandbox` 接线（可重复调用，只有首次生效）。
+ * 取服务的稳定实例标识：Cordis `ctx.reflect.get` 对可追踪服务每次返回新的 traceable Proxy，
+ * 不能直接用代理身份比较；沿 `cordis.original` 解包到真实实例后再比对（M-1/M-4）。
+ */
+export function serviceInstanceOf(value: unknown): object | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  let current = value as Record<PropertyKey, unknown>
+  for (let depth = 0; depth < 8; depth += 1) {
+    const original = current[CORDIS_ORIGINAL]
+    if (original === undefined || original === current || original === null || typeof original !== 'object') break
+    current = original as Record<PropertyKey, unknown>
+  }
+  return current
+}
+
+/**
+ * `ensureSandbox` 接线（可重复调用；按组件独立追踪，不设单一 done 闩锁）。
+ *
  * 顺序：sandboxPolicy 边界 wrap → 安装降权包装 → 非降级安装 landlock launcher wrap。
+ * - 依赖服务缺席时写 ok:false 审计（service-missing），后续请求/`ctx.inject` 就绪回调重试；
+ * - 每个组件记录被包装的服务实例：同一实例幂等不重复安装；实例被替换（热重载/重新 provide）
+ *   时先释放旧包装，再对新实例重装；安装失败不标记完成，后续可重试。
+ * - 降级模式明确跳过 subprocess/launcher（不写 installed 审计、不登记 disposer）。
  */
 export function createEnsureSandbox(deps: SandboxWiringDeps): () => void {
   const env = deps.env ?? process.env
@@ -362,14 +411,143 @@ export function createEnsureSandbox(deps: SandboxWiringDeps): () => void {
   // 上游插件 ctx 以 `ctx.reflect.get(...)` 暴露服务；这里显式包成 { reflect } 供
   // installSubprocessDrop / installLandlockLauncherWrap 解析服务（m-8）。
   const ctx = { reflect: deps.reflect } as SubprocessDropContext & LandlockLauncherWrapContext
-  let done = false
-  return () => {
-    if (done) return
-    done = true
-    const policy = deps.policy() as never
-    const boundaryDispose = installBoundary(deps.sandboxDeps, policy)
-    if (boundaryDispose !== undefined) deps.addDisposer(boundaryDispose)
-    deps.audit({ kind: 'access.sandbox.install', detail: { boundaryWrap: boundaryDispose !== undefined } })
+  const boundary = createComponentState()
+  const subprocess = createComponentState()
+  const launcher = createComponentState()
+
+  const release = (state: SandboxComponentState, label: string): void => {
+    const dispose = state.dispose
+    state.dispose = undefined
+    state.wrappedInstance = undefined
+    state.failureInstance = undefined
+    state.failureKey = undefined
+    state.lastLog = undefined
+    if (dispose !== undefined) {
+      try {
+        dispose()
+      } catch (error) {
+        errorLog(`[eterna-access] ${label} 释放旧包装失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  const registerCleanup = (state: SandboxComponentState, label: string): void => {
+    if (state.registered) return
+    state.registered = true
+    deps.addDisposer(() => { release(state, label) })
+  }
+
+  const componentLog = (state: SandboxComponentState) => (message: string): void => {
+    if (state.lastLog === message) return
+    state.lastLog = message
+    warn(`[eterna-access] ${message}`)
+  }
+
+  const auditMissing = (
+    state: SandboxComponentState,
+    label: string,
+    kind: string,
+    flag: Record<string, unknown>,
+    service: string,
+  ): void => {
+    if (state.wrappedInstance !== undefined || state.dispose !== undefined) release(state, label)
+    state.failureInstance = undefined
+    state.failureKey = undefined
+    state.lastLog = undefined
+    if (state.missingAudited) return
+    state.missingAudited = true
+    deps.audit({
+      kind,
+      ok: false,
+      detail: { action: 'install', ...flag, reason: 'service-missing', service },
+    })
+  }
+
+  const auditUnavailable = (
+    state: SandboxComponentState,
+    current: object,
+    kind: string,
+    flag: Record<string, unknown>,
+    service: string,
+  ): void => {
+    if (state.failureInstance === current && state.failureKey === 'service-unavailable') return
+    state.failureInstance = current
+    state.failureKey = 'service-unavailable'
+    deps.audit({
+      kind,
+      ok: false,
+      detail: { action: 'install', ...flag, reason: 'service-unavailable', service },
+    })
+  }
+
+  const auditError = (
+    state: SandboxComponentState,
+    current: object,
+    kind: string,
+    label: string,
+    error: unknown,
+  ): void => {
+    const message = error instanceof Error ? error.message : String(error)
+    if (state.failureInstance === current && state.failureKey === message) return
+    state.failureInstance = current
+    state.failureKey = message
+    state.lastLog = undefined
+    errorLog(`[eterna-access] ${label} 安装失败：${message}`)
+    deps.audit({ kind, ok: false, detail: { action: 'install', error: message } })
+  }
+
+  const ensureBoundary = (): void => {
+    let raw: unknown
+    try {
+      raw = deps.policy()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      errorLog(`[eterna-access] sandboxPolicy 读取失败：${message}`)
+      deps.audit({ kind: 'access.sandbox.install', ok: false, detail: { action: 'install', error: message } })
+      return
+    }
+    const current = serviceInstanceOf(raw)
+    if (current === undefined) {
+      auditMissing(boundary, 'sandbox-boundary', 'access.sandbox.install', { boundaryWrap: false }, 'sandboxPolicy')
+      return
+    }
+    boundary.missingAudited = false
+    if (boundary.wrappedInstance === current) return
+    if (boundary.wrappedInstance !== undefined) release(boundary, 'sandbox-boundary')
+    try {
+      const dispose = installBoundary(deps.sandboxDeps, raw as never)
+      if (typeof dispose === 'function') {
+        boundary.wrappedInstance = current
+        boundary.dispose = dispose
+        boundary.failureInstance = undefined
+        boundary.failureKey = undefined
+        boundary.lastLog = undefined
+        registerCleanup(boundary, 'sandbox-boundary')
+        deps.audit({ kind: 'access.sandbox.install', detail: { boundaryWrap: true } })
+      } else {
+        auditUnavailable(boundary, current, 'access.sandbox.install', { boundaryWrap: false }, 'sandboxPolicy')
+      }
+    } catch (error) {
+      auditError(boundary, current, 'access.sandbox.install', 'sandbox-boundary', error)
+    }
+  }
+
+  const ensureSubprocess = (): void => {
+    if (isDegraded(env)) {
+      // 降级模式明确跳过：不调用安装器、不写降级审计、不登记 disposer。
+      if (subprocess.wrappedInstance !== undefined) release(subprocess, 'subprocess-drop')
+      subprocess.missingAudited = false
+      return
+    }
+    const raw = deps.reflect?.get('subprocess', false)
+    const current = serviceInstanceOf(raw)
+    if (current === undefined) {
+      auditMissing(subprocess, 'subprocess-drop', 'access.isolation.subprocessDrop', { installed: false }, 'subprocess')
+      return
+    }
+    subprocess.missingAudited = false
+    if (subprocess.wrappedInstance === current) return
+    if (subprocess.wrappedInstance !== undefined) release(subprocess, 'subprocess-drop')
     try {
       const subprocessDispose = installSubprocess(ctx, {
         tenantRoot: deps.tenantRoot,
@@ -378,34 +556,67 @@ export function createEnsureSandbox(deps: SandboxWiringDeps): () => void {
         identityOf: deps.identityOf,
         resolveAccountForPath: deps.resolveAccountForPath,
         env,
-        log: (message: string) => { warn(`[eterna-access] ${message}`) },
+        log: componentLog(subprocess),
         fchown: deps.subprocessFchown,
         landlockLauncher: deps.subprocessLandlockLauncher,
         allowlist: deps.subprocessAllowlist,
       })
-      if (subprocessDispose !== undefined) deps.addDisposer(subprocessDispose)
-      if (!isDegraded(env)) {
-        deps.audit({ kind: 'access.isolation.subprocessDrop', detail: { installed: subprocessDispose !== undefined } })
+      if (typeof subprocessDispose === 'function') {
+        subprocess.wrappedInstance = current
+        subprocess.dispose = subprocessDispose
+        subprocess.failureInstance = undefined
+        subprocess.failureKey = undefined
+        subprocess.lastLog = undefined
+        registerCleanup(subprocess, 'subprocess-drop')
+        deps.audit({ kind: 'access.isolation.subprocessDrop', detail: { installed: true } })
+      } else {
+        auditUnavailable(subprocess, current, 'access.isolation.subprocessDrop', { installed: false }, 'subprocess')
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      errorLog(`[eterna-access] subprocess-drop 安装失败：${message}`)
-      deps.audit({ kind: 'access.isolation.subprocessDrop', ok: false, detail: { action: 'install', error: message } })
+      auditError(subprocess, current, 'access.isolation.subprocessDrop', 'subprocess-drop', error)
     }
+  }
+
+  const ensureLauncher = (): void => {
+    if (isDegraded(env)) {
+      if (launcher.wrappedInstance !== undefined) release(launcher, 'landlock-launcher-wrap')
+      launcher.missingAudited = false
+      return
+    }
+    const raw = deps.reflect?.get('sandbox', false)
+    const current = serviceInstanceOf(raw)
+    if (current === undefined) {
+      auditMissing(launcher, 'landlock-launcher-wrap', 'access.isolation.landlockLauncher', { wrapped: false }, 'sandbox')
+      return
+    }
+    launcher.missingAudited = false
+    if (launcher.wrappedInstance === current) return
+    if (launcher.wrappedInstance !== undefined) release(launcher, 'landlock-launcher-wrap')
     try {
-      if (!isDegraded(env)) {
-        const launcherDispose = installLauncher(ctx, {
-          ...deps.launcherDeps,
-          env,
-          log: (message: string) => { warn(`[eterna-access] ${message}`) },
-        })
-        if (launcherDispose !== undefined) deps.addDisposer(launcherDispose)
-        deps.audit({ kind: 'access.isolation.landlockLauncher', detail: { wrapped: launcherDispose !== undefined } })
+      const launcherDispose = installLauncher(ctx, {
+        ...deps.launcherDeps,
+        env,
+        log: componentLog(launcher),
+      })
+      if (typeof launcherDispose === 'function') {
+        launcher.wrappedInstance = current
+        launcher.dispose = launcherDispose
+        launcher.failureInstance = undefined
+        launcher.failureKey = undefined
+        launcher.lastLog = undefined
+        registerCleanup(launcher, 'landlock-launcher-wrap')
+        deps.audit({ kind: 'access.isolation.landlockLauncher', detail: { wrapped: true } })
+      } else {
+        auditUnavailable(launcher, current, 'access.isolation.landlockLauncher', { wrapped: false }, 'sandbox')
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      errorLog(`[eterna-access] landlock-launcher-wrap 安装失败：${message}`)
-      deps.audit({ kind: 'access.isolation.landlockLauncher', ok: false, detail: { action: 'install', error: message } })
+      auditError(launcher, current, 'access.isolation.landlockLauncher', 'landlock-launcher-wrap', error)
     }
+  }
+
+  return () => {
+    ensureBoundary()
+    ensureSubprocess()
+    ensureLauncher()
   }
 }

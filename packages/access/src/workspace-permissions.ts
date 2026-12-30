@@ -47,6 +47,10 @@ export interface NormalizeWorkspaceOptions {
   reportChown?: boolean
   /** `.tmp` 子树只 chown 不改模式（迁移脚本保持历史 chownRecursive 语义）。 */
   chownTmpSubtree?: boolean
+  /** 仅做属主归一，不应用任何 0644/0755/0700 模式（opt-out 仅 chown 选项）。 */
+  chownOnly?: boolean
+  /** 仅对账号根与 `.tmp` 应用 0700（其余条目不改模式；迁移脚本 opt-out 保持历史语义）。 */
+  rootAndTmpModesOnly?: boolean
   /** 归一目标时同时归一沿途已打开的祖先目录（账号根~父目录）。 */
   includeAncestors?: boolean
   /** 只统计将发生的变更，不实际 fchmod/fchown（迁移脚本 --dry-run）。 */
@@ -72,11 +76,22 @@ export interface TreeChownStats {
   errors: string[]
 }
 
+export interface TreeModeOutcome {
+  /** 期望模式（账号根/.tmp 为 0700）。 */
+  mode: number
+  changed: boolean
+  error?: string
+}
+
 export interface NormalizeWorkspaceTreeResult {
   scanned: number
   changed: number
   skipped: number
   chown?: TreeChownStats
+  /** `rootAndTmpModesOnly=true` 时账号根的模式处理结果（迁移脚本 rootMode）。 */
+  rootMode?: TreeModeOutcome
+  /** `rootAndTmpModesOnly=true` 时 `.tmp` 的模式处理结果（迁移脚本 tmpMode）。 */
+  tmpMode?: TreeModeOutcome
 }
 
 export interface ResolvedTenantPath {
@@ -454,6 +469,9 @@ function readDirHandle(parent: FsHandle): Array<{ name: string; isSymbolicLink: 
 interface EntryOutcome {
   readonly changed: boolean
   readonly chownChanged: boolean
+  readonly modeChanged: boolean
+  readonly modeError?: string
+  readonly chownError?: string
 }
 
 function validId(value: number | undefined): value is number {
@@ -474,10 +492,12 @@ function normalizeHandle(
   accountTmp: string,
 ): EntryOutcome {
   const stats = handle.stats
-  if (stats.isSymbolicLink()) return { changed: false, chownChanged: false }
-  if (!stats.isDirectory() && !stats.isFile()) return { changed: false, chownChanged: false }
+  if (stats.isSymbolicLink()) return { changed: false, chownChanged: false, modeChanged: false }
+  if (!stats.isDirectory() && !stats.isFile()) return { changed: false, chownChanged: false, modeChanged: false }
 
   let changed = false
+  let modeChanged = false
+  let modeError: string | undefined
   if (applyMode) {
     const isAccountRoot = relativeSegments.length === 1
     const isAccountTmp = logicalPath === accountTmp
@@ -491,19 +511,23 @@ function normalizeHandle(
     if (currentMode !== desiredMode) {
       if (opts.dryRun === true) {
         changed = true
+        modeChanged = true
       } else {
         try {
           if (opts.fchmod) opts.fchmod(handle.fd, desiredMode, logicalPath)
           else fchmodSync(handle.fd, desiredMode)
           changed = true
+          modeChanged = true
         } catch (error) {
-          log(`workspace-permissions: chmod 失败 ${logicalPath}: ${errorMessage(error)}`)
+          modeError = `workspace-permissions: chmod 失败 ${logicalPath}: ${errorMessage(error)}`
+          log(modeError)
         }
       }
     }
   }
 
   let chownChanged = false
+  let chownError: string | undefined
   if (validId(opts.uid)) {
     const gid = opts.gid !== undefined ? opts.gid : opts.uid
     if (validId(gid) && (stats.uid !== opts.uid || stats.gid !== gid)) {
@@ -517,12 +541,19 @@ function normalizeHandle(
           changed = true
           chownChanged = true
         } catch (error) {
-          log(`workspace-permissions: chown 失败 ${logicalPath}: ${errorMessage(error)}`)
+          chownError = `workspace-permissions: chown 失败 ${logicalPath}: ${errorMessage(error)}`
+          log(chownError)
         }
       }
     }
   }
-  return { changed, chownChanged }
+  return {
+    changed,
+    chownChanged,
+    modeChanged,
+    ...(modeError !== undefined ? { modeError } : {}),
+    ...(chownError !== undefined ? { chownError } : {}),
+  }
 }
 
 function logWalkFailure(error: unknown, failedPath: string, log: (message: string) => void): void {
@@ -596,13 +627,17 @@ export function normalizeWorkspaceEntry(
       const isDirectory = child.stats.isDirectory()
       const shouldNormalize = isLast || (opts.includeAncestors === true && isDirectory)
       if (shouldNormalize) {
+        let applyMode = opts.chownOnly !== true
+        if (applyMode && opts.rootAndTmpModesOnly === true) {
+          applyMode = isDirectory && (index === 0 || child.path === accountTmp)
+        }
         const outcome = normalizeHandle(
           child,
           child.path,
           segments.slice(0, index + 1),
           opts,
           log,
-          true,
+          applyMode,
           accountTmp,
         )
         if (outcome.changed) changed = true
@@ -714,15 +749,36 @@ export function normalizeWorkspaceTree(
         return
       }
       if (!handle.stats.isDirectory() && !handle.stats.isFile()) return
-      // `.tmp` 子树内只做属主归一（保持 chownRecursive 语义，不改用户临时文件模式）
-      const applyMode = !(insideTmp && inTmpSubtree)
+      const isAccountRootDir = resolvedTarget === info.accountRoot
+      const isAccountTmpDir = resolvedTarget === accountTmp
+      // `.tmp` 子树内只做属主归一（保持 chownRecursive 语义，不改用户临时文件模式）；
+      // `rootAndTmpModesOnly` 仅对账号根/.tmp 应用 0700；`chownOnly` 不改任何模式。
+      let applyMode: boolean
+      if (opts.chownOnly === true) {
+        applyMode = false
+      } else if (opts.rootAndTmpModesOnly === true) {
+        applyMode = handle.stats.isDirectory() && (isAccountRootDir || isAccountTmpDir)
+      } else {
+        applyMode = !(insideTmp && inTmpSubtree)
+      }
       const outcome = normalizeHandle(handle, resolvedTarget, relativeSegments, opts, log, applyMode, accountTmp)
       if (outcome.changed) result.changed += 1
-      if (chownStats !== undefined && chownEnabled && outcome.chownChanged) chownStats.changed += 1
+      if (opts.rootAndTmpModesOnly === true) {
+        const modeOutcome: TreeModeOutcome = {
+          mode: 0o700,
+          changed: outcome.modeChanged,
+          ...(outcome.modeError !== undefined ? { error: outcome.modeError } : {}),
+        }
+        if (resolvedTarget === info.accountRoot) result.rootMode = modeOutcome
+        else if (resolvedTarget === accountTmp) result.tmpMode = modeOutcome
+      }
+      if (chownStats !== undefined) {
+        if (chownEnabled && outcome.chownChanged) chownStats.changed += 1
+        if (outcome.chownError !== undefined) chownStats.errors.push(outcome.chownError)
+      }
 
       if (!handle.stats.isDirectory()) return
       // 账号 `.tmp` 默认不向下递归；chownTmpSubtree=true 时只为 chown 下钻
-      const isAccountTmpDir = resolvedTarget === accountTmp
       const insideTmpForChildren = insideTmp || isAccountTmpDir
       if (isAccountTmpDir && opts.chownTmpSubtree !== true) return
 

@@ -477,4 +477,111 @@ describe('P0-1 workspace-permissions', () => {
     const result = normalizeWorkspaceTree(tenantRoot, { tenantRoot, env: { ETERNA_DEGRADED_MODE: '0' } })
     expect(result).toEqual({ scanned: 0, changed: 0, skipped: 0 })
   })
+
+  it('dryRun：统计将发生的模式/属主变更，不调用 fchmod/fchown、不改实际文件', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const tmpDir = join(accountRoot, '.tmp')
+    mkdirSync(tmpDir, { recursive: true })
+    const file = join(accountRoot, 'dry.txt')
+    writeFileSync(file, 'x')
+    chmodSync(accountRoot, 0o755)
+    chmodSync(tmpDir, 0o755)
+    chmodSync(file, 0o600)
+    const fakeUid = (process.getuid?.() ?? 0) + 20001
+    const fakeGid = (process.getgid?.() ?? 0) + 20002
+    const calls: string[] = []
+    const opts = {
+      tenantRoot,
+      env,
+      uid: fakeUid,
+      gid: fakeGid,
+      dryRun: true,
+      includeAncestors: true,
+      reportChown: true,
+      chownTmpSubtree: true,
+      fchmod: (_fd: number, _mode: number, path: string): void => { calls.push(`chmod:${path}`) },
+      fchown: (_fd: number, _uid: number, _gid: number, path: string): void => { calls.push(`chown:${path}`) },
+    }
+    expect(normalizeWorkspaceEntry(file, opts)).toEqual({ changed: true })
+    expect(modeOf(accountRoot)).toBe(0o755)
+    expect(modeOf(file)).toBe(0o600)
+
+    const tree = normalizeWorkspaceTree(accountRoot, opts)
+    expect(tree.changed).toBeGreaterThan(0)
+    expect(tree.chown?.changed).toBeGreaterThan(0)
+    expect(tree.chown?.errors).toEqual([])
+    expect(calls).toEqual([])
+    expect(modeOf(accountRoot)).toBe(0o755)
+    expect(modeOf(tmpDir)).toBe(0o755)
+    expect(modeOf(file)).toBe(0o600)
+  })
+
+  it('chownOnly：仅遍历 chown，不应用任何模式变更', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const tmpDir = join(accountRoot, '.tmp')
+    const sub = join(accountRoot, 'sub')
+    mkdirSync(tmpDir, { recursive: true })
+    mkdirSync(sub, { recursive: true })
+    const file = join(accountRoot, 'only.txt')
+    writeFileSync(file, 'x')
+    chmodSync(accountRoot, 0o755)
+    chmodSync(tmpDir, 0o755)
+    chmodSync(sub, 0o700)
+    chmodSync(file, 0o600)
+    const fakeUid = (process.getuid?.() ?? 0) + 20001
+    const fakeGid = (process.getgid?.() ?? 0) + 20002
+    const chowns: string[] = []
+    const chmods: string[] = []
+    const result = normalizeWorkspaceTree(accountRoot, {
+      tenantRoot,
+      env,
+      uid: fakeUid,
+      gid: fakeGid,
+      chownOnly: true,
+      chownTmpSubtree: true,
+      reportChown: true,
+      fchown: (_fd: number, _uid: number, _gid: number, path: string): void => { chowns.push(path) },
+      fchmod: (_fd: number, _mode: number, path: string): void => { chmods.push(path) },
+    })
+    expect(chmods).toEqual([])
+    expect(result.chown?.errors).toEqual([])
+    expect(chowns).toEqual(expect.arrayContaining([accountRoot, tmpDir, sub, file]))
+    expect(chowns.every(path => !path.includes(join(accountRoot, 'outside')))).toBe(true)
+    expect(modeOf(accountRoot)).toBe(0o755)
+    expect(modeOf(tmpDir)).toBe(0o755)
+    expect(modeOf(sub)).toBe(0o700)
+    expect(modeOf(file)).toBe(0o600)
+    expect(result.changed).toBeGreaterThan(0)
+  })
+
+  it('rootAndTmpModesOnly：仅账号根与 .tmp 应用 0700，其余模式不动并输出 rootMode/tmpMode', () => {
+    const env = { ETERNA_DEGRADED_MODE: '0' }
+    const tmpDir = join(accountRoot, '.tmp')
+    const sub = join(accountRoot, 'sub')
+    mkdirSync(tmpDir, { recursive: true })
+    mkdirSync(sub, { recursive: true })
+    const file = join(accountRoot, 'keep.txt')
+    writeFileSync(file, 'x')
+    chmodSync(accountRoot, 0o755)
+    chmodSync(tmpDir, 0o755)
+    chmodSync(sub, 0o700)
+    chmodSync(file, 0o600)
+    const chmods: string[] = []
+    const result = normalizeWorkspaceTree(accountRoot, {
+      tenantRoot,
+      env,
+      rootAndTmpModesOnly: true,
+      reportChown: true,
+      fchmod: (_fd: number, _mode: number, path: string): void => { chmods.push(path) },
+    })
+    expect(chmods.sort()).toEqual([accountRoot, tmpDir].sort())
+    expect(result.rootMode).toEqual({ mode: 0o700, changed: true })
+    expect(result.tmpMode).toEqual({ mode: 0o700, changed: true })
+    // 注入 fchmod 记录路径（未实际落盘）：其余模式保持不动。
+    expect(modeOf(accountRoot)).toBe(0o755)
+    expect(modeOf(tmpDir)).toBe(0o755)
+    expect(modeOf(sub)).toBe(0o700)
+    expect(modeOf(file)).toBe(0o600)
+  })
+
 })

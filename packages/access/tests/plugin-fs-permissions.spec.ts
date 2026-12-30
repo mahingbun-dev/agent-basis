@@ -10,7 +10,7 @@
  * - identityForPath 经规范 tenantRoot → 账号白名单 → store → identityForSubprocess
  *   返回完整 {uid,gid}（含 uid≠gid），并委托真实 fs-permissions-wrap 包装真实 LocalFileSystem。
  */
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -92,28 +92,46 @@ interface FakeEvent {
 interface FakeInject {
   deps: readonly string[]
   callback: (inner: unknown) => void
+  lastUidKey?: string | undefined
 }
+
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+const TRACEABLE_SERVICES = new Set(['fs', 'sandboxPolicy', 'subprocess', 'sandbox'])
 
 class FakePluginCtx {
   readonly auditEvents: AccessAuditEvent[] = []
   readonly services = new Map<string, unknown>()
+  readonly serviceUids = new Map<string, number>()
   readonly events: FakeEvent[] = []
   readonly injects: FakeInject[] = []
   readonly provided = new Map<string, unknown>()
   readonly routes: unknown[] = []
   readonly fetchRoutes: unknown[] = []
   readonly toolsRegistered: unknown[] = []
+  private uidSeq = 0
   private readonly auditService = {
     report: (event: Record<string, unknown>): unknown[] => {
       this.auditEvents.push(event as unknown as AccessAuditEvent)
       return []
     },
   }
+  private readonly traceableProxy = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value
+    // 模拟真实 Cordis reflect.get：带 tracker 的服务每次读取返回新的 traceable Proxy，
+    // 底层实例经 Symbol.for('cordis.original') 取得（M-1/M-3/M-4 实例身份回归）。
+    return new Proxy(value, {
+      get: (target, prop, receiver) => {
+        if (prop === CORDIS_ORIGINAL) return target
+        return Reflect.get(target, prop, receiver) as unknown
+      },
+    })
+  }
   readonly reflect = {
     get: (name: string, _strict?: boolean): unknown => {
       if (name === 'audit') return this.auditService
-      if (name === 'fs') return this.services.get('fs')
-      return this.services.get(name)
+      const value = this.services.get(name)
+      if (TRACEABLE_SERVICES.has(name)) return this.traceableProxy(value)
+      return value
     },
   }
   readonly webServer = {
@@ -158,10 +176,34 @@ class FakePluginCtx {
     }
   }
   readonly emit = (): void => {}
-  readonly triggerInject = (name: string): void => {
-    for (const entry of [...this.injects].filter(item => item.deps.includes(name))) {
+  private refreshInjects(changed?: string): void {
+    for (const entry of [...this.injects]) {
+      if (changed !== undefined && !entry.deps.includes(changed)) continue
+      if (!entry.deps.every(dep => this.services.has(dep))) {
+        entry.lastUidKey = undefined
+        continue
+      }
+      const key = entry.deps.map(dep => `${dep}@${String(this.serviceUids.get(dep) ?? 0)}`).join('|')
+      if (key === entry.lastUidKey) continue
+      entry.lastUidKey = key
       entry.callback(this)
     }
+  }
+  /** 模拟 Cordis 服务 provide/替换：新 impl.uid 会卸载并重跑依赖该服务的 inject 回调。 */
+  readonly provideService = (name: string, value: unknown): void => {
+    this.services.set(name, value)
+    this.serviceUids.set(name, ++this.uidSeq)
+    this.refreshInjects(name)
+  }
+  readonly removeService = (name: string): void => {
+    this.services.delete(name)
+    this.serviceUids.set(name, ++this.uidSeq)
+    this.refreshInjects(name)
+  }
+  /** 模拟 impl.uid 变化（热重载/重新 provide）并重跑依赖回调。 */
+  readonly triggerInject = (name: string): void => {
+    this.serviceUids.set(name, ++this.uidSeq)
+    this.refreshInjects(name)
   }
 }
 
@@ -483,4 +525,198 @@ describe('defineAccessPlugin fs-permissions 接线（M-1/m-1）', () => {
       dispose()
     }
   })
+
+  function installSandboxFixtures(tenantRoot: string): {
+    policy: { resolve: (request?: unknown) => unknown }
+    policyResolve: (request?: unknown) => unknown
+    subprocess: { spawn: (...args: unknown[]) => unknown; spawnTerminal: (...args: unknown[]) => unknown }
+    spawn: (...args: unknown[]) => unknown
+    spawnTerminal: (...args: unknown[]) => unknown
+    sandbox: { confine: (...args: unknown[]) => unknown }
+    confine: (...args: unknown[]) => unknown
+  } {
+    const policyResolve = (): unknown => ({ mode: 'danger-full-access', workspaceRoot: tenantRoot })
+    const policy = { resolve: policyResolve }
+    const spawn = (..._args: unknown[]): unknown => ({ pid: 1 })
+    const spawnTerminal = (..._args: unknown[]): unknown => ({ pid: 2 })
+    const subprocess = { spawn, spawnTerminal }
+    const confine = (..._args: unknown[]): unknown => ({ argv: ['/repo/x/landlock-run', '--'] })
+    const sandbox = { confine }
+    return { policy, policyResolve, subprocess, spawn, spawnTerminal, sandbox, confine }
+  }
+
+  it('M-1/M-4：注入 sandboxPolicy/subprocess/sandbox 服务后三件套安装审计，disposer 恢复原方法', () => {
+    const { base, accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    const launcher = join(base, 'landlock-run')
+    writeFileSync(launcher, '')
+    setEnv('ETERNA_LANDLOCK_LAUNCHER', launcher)
+    const ctx = new FakePluginCtx()
+    const fx = installSandboxFixtures(tenantRoot)
+    ctx.provideService('sandboxPolicy', fx.policy)
+    ctx.provideService('subprocess', fx.subprocess)
+    ctx.provideService('sandbox', fx.sandbox)
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.sandbox.install',
+        detail: { boundaryWrap: true },
+      }))
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.subprocessDrop',
+        detail: { installed: true },
+      }))
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.landlockLauncher',
+        detail: { wrapped: true },
+      }))
+      expect(fx.policy.resolve).not.toBe(fx.policyResolve)
+      expect((fx.policy.resolve({}) as { mode?: string }).mode).toBe('workspace-write')
+      expect(fx.subprocess.spawn).not.toBe(fx.spawn)
+      expect(fx.subprocess.spawnTerminal).not.toBe(fx.spawnTerminal)
+      expect(fx.sandbox.confine).not.toBe(fx.confine)
+      expect((fx.sandbox.confine() as { argv: string[] }).argv[0]).toBe(launcher)
+    } finally {
+      dispose()
+    }
+    // disposer 恢复服务原方法。
+    expect((fx.policy.resolve({}) as { mode?: string }).mode).toBe('danger-full-access')
+    expect(fx.subprocess.spawn).toBe(fx.spawn)
+    expect(fx.subprocess.spawnTerminal).toBe(fx.spawnTerminal)
+    expect(fx.sandbox.confine).toBe(fx.confine)
+  })
+
+  it('M-1：sandbox 服务晚到时 apply 写 ok:false service-missing 审计，provide 后经 inject 回调补齐三件套', () => {
+    const { base, accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    const launcher = join(base, 'landlock-run')
+    writeFileSync(launcher, '')
+    setEnv('ETERNA_LANDLOCK_LAUNCHER', launcher)
+    const ctx = new FakePluginCtx()
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      const missing = (): AccessAuditEvent[] => ctx.auditEvents.filter(event =>
+        event.ok === false && event.detail?.['reason'] === 'service-missing')
+      expect(missing()).toHaveLength(3)
+      expect(missing()).toContainEqual(expect.objectContaining({
+        kind: 'access.sandbox.install',
+        detail: { action: 'install', boundaryWrap: false, reason: 'service-missing', service: 'sandboxPolicy' },
+      }))
+      expect(missing()).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.subprocessDrop',
+        detail: { action: 'install', installed: false, reason: 'service-missing', service: 'subprocess' },
+      }))
+      expect(missing()).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.landlockLauncher',
+        detail: { action: 'install', wrapped: false, reason: 'service-missing', service: 'sandbox' },
+      }))
+
+      const fx = installSandboxFixtures(tenantRoot)
+      ctx.provideService('sandboxPolicy', fx.policy)
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.sandbox.install',
+        detail: { boundaryWrap: true },
+      }))
+      // 其余两项仍缺席：不重复写缺失审计。
+      expect(missing()).toHaveLength(3)
+
+      ctx.provideService('subprocess', fx.subprocess)
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.subprocessDrop',
+        detail: { installed: true },
+      }))
+      expect(missing()).toHaveLength(3)
+
+      ctx.provideService('sandbox', fx.sandbox)
+      expect(ctx.auditEvents).toContainEqual(expect.objectContaining({
+        kind: 'access.isolation.landlockLauncher',
+        detail: { wrapped: true },
+      }))
+      expect(missing()).toHaveLength(3)
+      expect(fx.subprocess.spawn).not.toBe(fx.spawn)
+      expect(fx.sandbox.confine).not.toBe(fx.confine)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('M-4/M-1：sandbox 服务实例替换时释放旧包装并重装新实例，disposer 恢复最新实例', () => {
+    const { base, accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    const launcher = join(base, 'landlock-run')
+    writeFileSync(launcher, '')
+    setEnv('ETERNA_LANDLOCK_LAUNCHER', launcher)
+    const ctx = new FakePluginCtx()
+    const first = installSandboxFixtures(tenantRoot)
+    ctx.provideService('sandboxPolicy', first.policy)
+    ctx.provideService('subprocess', first.subprocess)
+    ctx.provideService('sandbox', first.sandbox)
+    const second = installSandboxFixtures(tenantRoot)
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      ctx.provideService('sandboxPolicy', second.policy)
+      ctx.provideService('subprocess', second.subprocess)
+      ctx.provideService('sandbox', second.sandbox)
+      // 旧实例包装已释放。
+      expect((first.policy.resolve({}) as { mode?: string }).mode).toBe('danger-full-access')
+      expect(first.subprocess.spawn).toBe(first.spawn)
+      expect(first.subprocess.spawnTerminal).toBe(first.spawnTerminal)
+      expect(first.sandbox.confine).toBe(first.confine)
+      // 新实例已包装。
+      expect((second.policy.resolve({}) as { mode?: string }).mode).toBe('workspace-write')
+      expect(second.subprocess.spawn).not.toBe(second.spawn)
+      expect(second.sandbox.confine).not.toBe(second.confine)
+      // 两个实例各一条成功审计（无重复安装膨胀）。
+      expect(ctx.auditEvents.filter(e => e.kind === 'access.sandbox.install' && e.detail?.['boundaryWrap'] === true)).toHaveLength(2)
+      expect(ctx.auditEvents.filter(e => e.kind === 'access.isolation.subprocessDrop' && e.detail?.['installed'] === true)).toHaveLength(2)
+      expect(ctx.auditEvents.filter(e => e.kind === 'access.isolation.landlockLauncher' && e.detail?.['wrapped'] === true)).toHaveLength(2)
+    } finally {
+      dispose()
+    }
+    // plugin disposer 恢复最新实例。
+    expect((second.policy.resolve({}) as { mode?: string }).mode).toBe('danger-full-access')
+    expect(second.subprocess.spawn).toBe(second.spawn)
+    expect(second.sandbox.confine).toBe(second.confine)
+  })
+
+  it('M-3：两个 fs 实例先后 provide 并重跑回调，旧包装释放、新实例被包装、仅一条 installed 审计', () => {
+    const { accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    const ctx = new FakePluginCtx()
+    const writeText1 = async (): Promise<string> => 'one'
+    const writeText2 = async (): Promise<string> => 'two'
+    const fs1 = { writeText: writeText1, processPath: (target: { targetKey: string }): string => target.targetKey }
+    const fs2 = { writeText: writeText2, processPath: (target: { targetKey: string }): string => target.targetKey }
+    ctx.provideService('fs', fs1)
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      expect(mocks.wrapCalls).toHaveLength(1)
+      expect(fs1.writeText).not.toBe(writeText1)
+      expect(fs2.writeText).toBe(writeText2)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['installed'] === true)).toHaveLength(1)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['action'] === 'reinstall')).toHaveLength(0)
+
+      // 新 fs 实例 provide：释放旧包装、仅包装新实例。
+      ctx.provideService('fs', fs2)
+      expect(mocks.wrapCalls).toHaveLength(2)
+      expect(fs1.writeText).toBe(writeText1)
+      expect(fs2.writeText).not.toBe(writeText2)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['installed'] === true)).toHaveLength(1)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['action'] === 'reinstall')).toEqual([
+        expect.objectContaining({ kind: 'access.isolation.fsPermissions', detail: { action: 'reinstall', mode: 'fs' } }),
+      ])
+
+      // 同一实例再次触发（每次 reflect.get 返回新 traceable Proxy）：不重装、不追加审计。
+      ctx.triggerInject('fs')
+      ctx.triggerInject('fs')
+      expect(mocks.wrapCalls).toHaveLength(2)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['installed'] === true)).toHaveLength(1)
+      expect(fsPermissionsAudits(ctx).filter(event => event.detail?.['action'] === 'reinstall')).toHaveLength(1)
+    } finally {
+      dispose()
+    }
+    expect(fs1.writeText).toBe(writeText1)
+    expect(fs2.writeText).toBe(writeText2)
+  })
+
 })

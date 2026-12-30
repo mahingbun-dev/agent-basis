@@ -77,6 +77,7 @@ import {
   createAccountPathResolver,
   createEnsureSandbox,
   createIdentityResolver,
+  serviceInstanceOf,
 } from './isolation-wiring.ts'
 import { installFsPermissions, type FsPermissionsDisposer } from './fs-permissions-wrap.ts'
 import { resolveTenantPath } from './workspace-permissions.ts'
@@ -989,11 +990,21 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // M-1：apply 即幂等安装（不再等首个 HTTP 请求）；安装失败可重试（不在 try 前置 done），
       // ctx.fs 晚注册时经 inject 重新安装把 tools/execute 退路升级为主路径。
       // M-2/m-7：identityForPath 用规范 tenantRoot 映射账号并回传完整 {uid,gid}。
+      // M-3：记录被包装的 fs 实例；实例被替换/热重载时先释放旧包装，再对新实例重装。
       let fsPermissionsDispose: FsPermissionsDisposer | undefined
       let fsPermissionsMode: 'fs' | 'tools' | undefined
+      let fsPermissionsInstance: object | undefined
       let fsPermissionsDegradedLogged = false
+      const releaseFsPermissions = (): void => {
+        const dispose = fsPermissionsDispose
+        fsPermissionsDispose = undefined
+        fsPermissionsMode = undefined
+        fsPermissionsInstance = undefined
+        if (dispose !== undefined) {
+          try { dispose() } catch { /* 幂等清理 */ }
+        }
+      }
       const ensureFsPermissions = (): void => {
-        if (fsPermissionsMode === 'fs') return
         if (isDegradedMode(process.env)) {
           // m-1：降级模式未安装包装，不写 installed 审计（避免误导为已生效）。
           if (!fsPermissionsDegradedLogged) {
@@ -1002,10 +1013,17 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           }
           return
         }
-        if (fsPermissionsMode === 'tools') {
+        const rawFs = ctx.reflect.get('fs', false)
+        const fsCandidate = serviceInstanceOf(rawFs)
+        const previousMode = fsPermissionsMode
+        const previousInstance = fsPermissionsInstance
+        if (fsPermissionsMode === 'fs') {
+          // 同一 fs 实例仍有效：幂等返回；实例替换/服务消失时释放旧包装后重装。
+          if (fsCandidate !== undefined && fsCandidate === fsPermissionsInstance) return
+          releaseFsPermissions()
+        } else if (fsPermissionsMode === 'tools') {
           // 已有 tools/execute 退路；仅当 fs 服务已出现才重试升级，避免重复注册监听。
-          const fsCandidate = ctx.reflect.get('fs', false)
-          if (!fsCandidate || typeof fsCandidate !== 'object') return
+          if (fsCandidate === undefined) return
         }
         try {
           const fsDispose = installFsPermissions(ctx, {
@@ -1030,23 +1048,29 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             log: (message: string) => { console.warn(`[eterna-access] ${message}`) },
           })
           if (fsDispose === undefined) return
-          if (fsDispose.mode === 'tools' && fsPermissionsMode === 'tools' && fsPermissionsDispose !== undefined) {
+          const mode = fsDispose.mode ?? 'fs'
+          if (mode === 'tools' && fsPermissionsMode === 'tools' && fsPermissionsDispose !== undefined) {
             // 重复的退路安装（fs 服务存在但无可包装写入方法）：保留旧监听，丢弃新监听。
             try { fsDispose() } catch { /* 幂等清理 */ }
             return
           }
-          const mode = fsDispose.mode ?? 'fs'
           if (fsPermissionsMode !== undefined && fsPermissionsDispose !== undefined) {
-            // 升级（tools → fs）：先恢复旧包装再登记新包装。
-            try { fsPermissionsDispose() } catch { /* 幂等清理 */ }
+            // 升级（tools → fs）或替换（fs 实例变更）：先恢复旧包装再登记新包装。
+            releaseFsPermissions()
           }
           fsPermissionsDispose = fsDispose
           fsPermissionsMode = mode
+          fsPermissionsInstance = mode === 'fs' ? fsCandidate : undefined
           disposers.push(fsDispose)
-          audit({
-            kind: 'access.isolation.fsPermissions',
-            detail: { installed: true, mode },
-          })
+          if (previousMode === 'fs' && mode === 'fs' && previousInstance !== undefined && previousInstance !== fsCandidate) {
+            // M-3：fs 实例替换后的重装单独记录（不计入 installed 审计，保持每个生效模式仅一条 installed 审计）。
+            audit({ kind: 'access.isolation.fsPermissions', detail: { action: 'reinstall', mode } })
+          } else {
+            audit({
+              kind: 'access.isolation.fsPermissions',
+              detail: { installed: true, mode },
+            })
+          }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           console.error('[eterna-access] fs-permissions-wrap 安装失败：', message)
@@ -1078,7 +1102,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // M-1：无 HTTP 请求的启动路径（tasks pending assignment 恢复、channels webhook、
       // presence 冷恢复等）也必须已装沙箱与写后归一，不能等首个守卫请求惰性触发。
       ensureSandbox()
-      // ctx.fs 可能晚于 access 注册：就绪回调触发重试/把 tools/execute 退路升级为主路径。
+      // 上游服务可能晚于 access 注册，或热重载/配置更新产生新实例（impl.uid 变化会重跑回调）：
+      // 逐服务独立 inject，就绪/替换时经 ensureSandbox 重试并按实例重装（M-1/M-3/M-4）。
+      ctx.inject(['sandboxPolicy'], () => { ensureSandbox() })
+      ctx.inject(['subprocess'], () => { ensureSandbox() })
+      ctx.inject(['sandbox'], () => { ensureSandbox() })
       ctx.inject(['fs'], () => { ensureSandbox() })
       if (typeof storeProvide === 'function') {
         disposers.push(storeProvide.call(ctx, 'eternaAccessStore', {
