@@ -20,7 +20,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import type { AccessReply, AccessRequest } from '../src/http.ts'
 import { isAccountQuarantined, loadQuarantine, quarantineFilePath } from '../src/isolation-quarantine.ts'
@@ -334,7 +334,7 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
   let markerPath: string
   let protectedDir: string
   let savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>>
-  let consoleErrorSpy: ReturnType<typeof vi.spyOn>
+  let consoleErrorSpy: MockInstance<typeof console.error>
 
   beforeEach(async () => {
     mod = await loadMigrateModule()
@@ -471,8 +471,8 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
   it('C-1：完成标记后账号根漂移 0755 → 重启仅隔离该账号（403），其他账号 200；修复后可恢复', async () => {
     const env = migrateEnv(dir, tenantRoot, accessDir)
     const store = new UserStore(dbPath)
-    const alice = store.createUserWithSuffix({ account: 'alice', password: PASSWORD }).user
-    const bob = store.createUserWithSuffix({ account: 'bob', password: PASSWORD }).user
+    store.createUserWithSuffix({ account: 'alice', password: PASSWORD })
+    store.createUserWithSuffix({ account: 'bob', password: PASSWORD })
     store.close()
 
     const aliceRoot = join(tenantRoot, 'alice')
@@ -585,7 +585,6 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
     } finally {
       store1.close()
     }
-    void alice
   })
 
   it('C-2：半迁移（有 os_uid/身份但无标记/根 0755）可恢复；标记存在但 OS 身份缺失 fail-closed 后可恢复', async () => {

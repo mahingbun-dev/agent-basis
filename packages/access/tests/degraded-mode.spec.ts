@@ -299,7 +299,7 @@ describe('bootstrapIsolation（降级门禁）', () => {
         return { uid: 1000 + userId, gid: 1000 + userId, osUser: `eterna-u${String(userId)}` }
       },
       runSelfcheck: (deps) => {
-        selfcheckAccounts = (deps.accounts ?? []).map(a => a.account)
+        selfcheckAccounts = (deps.accounts ?? []).flatMap(a => a.account === undefined ? [] : [a.account])
         return OK_RESULT
       },
       quarantineAccount: (account) => { quarantined.push(account) },
