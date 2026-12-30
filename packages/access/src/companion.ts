@@ -14,7 +14,7 @@
 // 保留——升级不会把已在运行的扩展踢下线；首次写入时落成 v2。2026-12-02 之前的单令牌
 // 设计使同账号第二台电脑永远抢不到座（先连上的那台占住命名空间），故有此改造。
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 /** 一台浏览器设备的接入令牌。 */
@@ -162,6 +162,21 @@ function mutate(
   book.users = next === undefined ? rest : { ...rest, [key]: next }
   writeBook(path, book)
   return next
+}
+
+/**
+ * 吊销某用户的全部浏览器设备令牌（C1：删除用户时调用；relay 每次校验重读本文件，
+ * 令牌即刻失效）。用户无令牌或簿文件不存在时不写盘、返回 false。
+ */
+export function revokeCompanionTokensOfUser(dataDir: string, userId: number): boolean {
+  const path = companionTokenPath(dataDir)
+  if (!existsSync(path)) return false
+  const book = readBook(path)
+  const key = String(userId)
+  if (book.users[key] === undefined) return false
+  const { [key]: _removed, ...rest } = book.users
+  writeBook(path, { version: 2, users: rest })
+  return true
 }
 
 /** 某用户的全部设备（v1 兼容呈现为单台设备）。 */

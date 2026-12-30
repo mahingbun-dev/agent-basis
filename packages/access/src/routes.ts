@@ -1765,21 +1765,18 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
   const target = deps.store.getUserById(id)
   if (target === undefined) return errorReply(404, '用户不存在')
-  // 临时止血(设计文档 85):不能删除最后一位可信账号(否则名单全失效把所有人锁在外面)
+  // 临时止血(设计文档 85 / PR #261 评审 B1):开启期间删除任何可信名单内账号都会
+  // 让启动预检与 users.db 脱节(删掉非最后一位后,下次重启预检按名单校验会 FATAL 锁死:
+  //「名单账号不存在于 users.db」)。故一律拒绝,须先从名单移除并重启再删。
   if (deps.lockdown !== undefined && deps.lockdown.isTrustedAccount(target.account)) {
-    const remaining = deps.store.listUsers().filter(user =>
-      user.id !== target.id && deps.lockdown !== undefined && deps.lockdown.isTrustedAccount(user.account),
-    ).length
-    if (remaining === 0) {
-      deps.audit({
-        kind: 'access.user.delete',
-        account: target.account,
-        ip,
-        ok: false,
-        detail: { reason: 'lockdown-last-trusted' },
-      })
-      return errorReply(400, '不能删除最后一位可信账号')
-    }
+    deps.audit({
+      kind: 'access.user.delete',
+      account: target.account,
+      ip,
+      ok: false,
+      detail: { reason: 'lockdown-trusted-account' },
+    })
+    return errorReply(400, '该账号在可信名单中，请先从 ETERNA_TRUSTED_ACCOUNTS 移除并重启后再删除')
   }
   try {
     deps.store.deleteUser(id, admin.id)

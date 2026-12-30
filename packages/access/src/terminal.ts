@@ -19,6 +19,12 @@
  *   Peer 才能让本守卫拿到身份;
  * - spawnTerminal 不经沙箱(subprocess-local lib/index.js:1618 直调 node-pty)→
  *   终端内 cd / 写 /tmp 本可成功,经 confine 后 landlock 写边界=账号根。
+ *
+ * 不变式(设计文档 85 §10 / PR #261 评审 C4):非 @Remote 方法(openForAgent /
+ * readScreen / inspectActivity)不在 RPC 描述符表内、无调用方 principal,无法被
+ * Remote 面直接调用;它们只能经被暂停的终端工具(installTerminalToolPause)到达。
+ * 若未来上游把它们挂上 Remote 面或新增终端工具,必须同步扩展
+ * TERMINAL_METHODS / TERMINAL_TOOL_NAMES 与对应测试。
  */
 export interface TerminalDeps {
   readonly sessionOwner: (sessionId: string) => number | undefined
@@ -52,8 +58,16 @@ interface TerminalServiceLike {
    */
 }
 
-interface TerminalRemoteErrorLike extends Error {
-  readonly code?: string
+/**
+ * 结构化远程错误形态(同 preset-guard.ts 的 guardRemoteError):上游 api-gateway 的
+ * rpcFailure 只在错误带 `isDSHRemoteError === true` + 字符串 code 时才透传业务错误码,
+ * 否则一律折成 `gateway/internal`(客户端看不到 terminal/paused / terminal/tenant-denied)。
+ * 这里按 typert-protocol RemoteError 的跨 realm 结构标记构造,不新增运行时依赖。
+ */
+type TerminalRemoteErrorLike = Error & {
+  readonly code: string
+  readonly details: Record<string, unknown>
+  readonly isDSHRemoteError: true
 }
 
 /** 临时止血(设计文档 85):网页终端暂停时所有终端方法统一抛出的中文说明。 */
@@ -66,16 +80,25 @@ export const TERMINAL_TOOL_NAMES: readonly string[] = [
   'user_terminal_list', 'user_terminal_read',
 ] as const
 
-function tenantDenied(): TerminalRemoteErrorLike {
-  const error = new Error('终端不存在或不属于你的会话') as TerminalRemoteErrorLike & { code: string }
-  error.code = 'terminal/tenant-denied'
+function terminalRemoteError(code: string, message: string, details: Record<string, unknown> = {}): TerminalRemoteErrorLike {
+  const error = new Error(message) as Error & {
+    code: string
+    details: Record<string, unknown>
+    isDSHRemoteError: true
+  }
+  error.name = 'RemoteError'
+  error.code = code
+  error.details = details
+  error.isDSHRemoteError = true
   return error
 }
 
+function tenantDenied(): TerminalRemoteErrorLike {
+  return terminalRemoteError('terminal/tenant-denied', '终端不存在或不属于你的会话')
+}
+
 function terminalPaused(): TerminalRemoteErrorLike {
-  const error = new Error(TERMINAL_PAUSED_REASON) as TerminalRemoteErrorLike & { code: string }
-  error.code = 'terminal/paused'
-  return error
+  return terminalRemoteError('terminal/paused', TERMINAL_PAUSED_REASON)
 }
 
 export type TerminalPauseDecision = { kind: 'deny'; reason: string } | { kind: 'allow' }

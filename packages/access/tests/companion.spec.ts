@@ -321,3 +321,30 @@ describe('companion 端点', () => {
     expect(serialized).toContain(created.id)
   })
 })
+
+describe('C1:删除用户吊销 companion 设备令牌', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'eterna-access-companion-revoke-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('revokeCompanionTokensOfUser 移除该用户全部设备,其他用户令牌与设备不受影响;重复调用返回 false', async () => {
+    const { revokeCompanionTokensOfUser } = await import('../src/companion.ts')
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(false)
+    const a1 = createCompanionDevice(dir, 1, 'A1')
+    const a2 = createCompanionDevice(dir, 1, 'A2')
+    const b1 = createCompanionDevice(dir, 2, 'B1')
+    expect(a1).toBeDefined()
+    expect(a2).toBeDefined()
+    expect(b1).toBeDefined()
+
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(true)
+    expect(companionDevicesOf(dir, 1)).toEqual([])
+    expect(companionTokenOf(dir, 1)).toBeUndefined()
+    expect(companionDevicesOf(dir, 2).map(d => d.token)).toEqual([b1!.token])
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(false)
+    // 用户可随后重新添加设备(新令牌)
+    const again = createCompanionDevice(dir, 1, 'A3')
+    expect(again).toBeDefined()
+    expect(again!.token).not.toBe(a1!.token)
+  })
+})

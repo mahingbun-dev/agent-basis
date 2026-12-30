@@ -85,3 +85,46 @@ describe('T1(G4):symlink 越根矩阵', () => {
     expect(JSON.stringify(r)).not.toContain('tenant/denied')
   })
 })
+
+describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
+  it('根内 symlink 指向根外 + /.. → 拒绝(旧词法 resolve 会折回根内误放行)', async () => {
+    // 复刻守卫路由实测:root/alice/escape-link -> dir/outside;
+    // 路径 root/alice/escape-link/../secret.txt 物理上是 dir/secret.txt(根外),
+    // 词法 resolve 却折成 root/alice/secret.txt(根内)。
+    const { withinRoot } = await import('../src/within-root.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-within-root-'))
+    try {
+      const root = join(dir, 'workspaces')
+      mkdirSync(join(root, 'alice'), { recursive: true })
+      mkdirSync(join(dir, 'outside'), { recursive: true })
+      writeFileSync(join(dir, 'secret.txt'), 'secret')
+      symlinkSync(join(dir, 'outside'), join(root, 'alice', 'escape-link'))
+      // 物理语义:escape-link(-> dir/outside)/.. -> dir/secret.txt → 越界
+      expect(withinRoot(`${root}/alice/escape-link/../secret.txt`, root)).toBe(false)
+      // escape-link/../outside/secret.txt → dir/outside/secret.txt 同样越界
+      expect(withinRoot(`${root}/alice/escape-link/../outside/secret.txt`, root)).toBe(false)
+      // 纯词法 ../.. 越界仍拒
+      expect(withinRoot(`${root}/alice/../../outside`, root)).toBe(false)
+      // 根内普通路径与指向根内的 symlink 放行
+      expect(withinRoot(join(root, 'alice', 'inside.txt'), root)).toBe(true)
+      writeFileSync(join(root, 'alice', 'real.txt'), 'x')
+      symlinkSync(join(root, 'alice', 'real.txt'), join(root, 'alice', 'link-inside.txt'))
+      expect(withinRoot(join(root, 'alice', 'link-inside.txt'), root)).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('符号链接环 → 拒绝(计数跨递归共享,不栈溢出)', async () => {
+    const { withinRoot } = await import('../src/within-root.ts')
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-within-loop-'))
+    try {
+      const root = join(dir, 'root')
+      mkdirSync(join(root, 'a'), { recursive: true })
+      symlinkSync(join(root, 'a', 'b'), join(root, 'a', 'b'))
+      expect(withinRoot(join(root, 'a', 'b', 'x'), root)).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

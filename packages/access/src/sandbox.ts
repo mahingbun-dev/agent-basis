@@ -24,7 +24,7 @@
  * 3. pre-execute 钳制:bash/pwsh(workdir)/write/edit(file_path)/terminal_open(cwd) 的
  *    绝对路径参数必须 withinRoot(会话归属账号根),realpath 后比对(沿 T1 withinRoot)。
  */
-import { resolve as resolvePath } from 'node:path'
+import { sep } from 'node:path'
 import { userRootFor } from './tenant.ts'
 import { withinRoot } from './within-root.ts'
 
@@ -71,11 +71,26 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'grep',
   // 模板 tool-document 行挂载的 Office 文档工具(load office skill 后对 Agent 开放),
   // 入参 input 经 fs.readFile 读取任意路径的 doc/docx/pdf/表格文件;与 read 同类,
-  // 只读放行「账号目录 + 只读资源目录」,覆盖跨账号读面(设计文档 85 §2.4 工具清点)。
+  // 只读放行「账号目录 + 只读资源目录」,覆盖跨账号读面(设计文档 85 §4.1 工具清点)。
   'document_render',
   'document_convert',
   'document_recalculate',
 ])
+
+/** `~` 前缀拒绝文案中的说明(设计文档 85 §4.2 / PR #261 评审 A1)。 */
+export const HOME_PREFIX_DENIED_REASON = '路径不支持 ~（家目录）写法，请改用你的目录内的绝对路径或相对路径'
+
+/**
+ * 家目录前缀判定:以 `~` 开头的路径一律拒绝。
+ *
+ * 上游 dsh-fs-local `expandHomePrefix`(src/fsio.ts)在**执行层**才把 `~`/`~/`(Windows 另含
+ * `~\`)替换为 homedir——`~/..` 会跳到 homedir 的上级,可读写账号根外任意路径。
+ * 钳制若把它当普通相对路径按会话 cwd 解析,会判成账号根内而放行原参数(评审 A1 阻塞项)。
+ * 这里比上游更严:`~user` 等以 `~` 开头的写法上游暂按字面处理,一并拒绝,防未来上游扩展。
+ */
+export function hasHomePrefix(path: string): boolean {
+  return path.startsWith('~')
+}
 
 /**
  * 允许只读类工具读取的账号目录外只读资源目录(设计文档 83 §10.11.4 核实结果、85 号
@@ -155,6 +170,11 @@ export function installToolClamp(
     const root = userRootFor(deps.tenantRoot, account)
     const readOnlyTool = READ_ONLY_TOOLS.has(exec.name)
     for (const raw of paths) {
+      // `~` 前缀先于相对/绝对判定拒绝(见 hasHomePrefix 注)。
+      if (hasHomePrefix(raw)) {
+        audit({ tool: exec.name, path: raw, decision: 'deny' })
+        return { kind: 'deny', reason: `${HOME_PREFIX_DENIED_REASON}（${exec.name}）` }
+      }
       let resolved = raw
       if (!raw.startsWith('/')) {
         const cwd = cwdOf(exec)
@@ -166,7 +186,9 @@ export function installToolClamp(
           audit({ tool: exec.name, path: raw, decision: 'deny' })
           return { kind: 'deny', reason: `路径必须在你的目录 ${root} 之内（${exec.name}）` }
         }
-        resolved = resolvePath(cwd, raw)
+        // 只拼接、不做词法折叠:相对路径里的 `link/../x` 必须按物理语义判定(withinRoot
+        // 逐段解析符号链接),`path.resolve(cwd, raw)` 会把它折成 cwd/x 而漏判。
+        resolved = `${cwd}${sep}${raw}`
       }
       const inRoot = withinRoot(resolved, root)
       const inReadOnly = readOnlyTool && readOnlyDirs.some(dir => withinRoot(resolved, dir))

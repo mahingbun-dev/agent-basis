@@ -241,32 +241,32 @@ describe('临时止血:登录/注册/删除账号路由', () => {
     expect(store.userIdByAccount('newbie2')).toBeUndefined()
   })
 
-  it('不能删除最后一位可信账号;还有可信账号可删;非可信账号可删', () => {
+  it('开启期间可信名单内账号一律不可删(不论是否最后一位);非可信账号可删', () => {
     auditEvents.length = 0
     const deps = makeDeps()
-    // 还有 rootadmin 可信 → 删除 alice 允许
+    const message = '该账号在可信名单中，请先从 ETERNA_TRUSTED_ACCOUNTS 移除并重启后再删除'
+    // 非最后一位可信账号 alice 同样被拒(否则重启预检会因名单账号缺失 FATAL 锁死)
     const delAlice = handleAccessRequest(deps, req({
       method: 'DELETE',
       pathname: `/access/api/users/${alice.user.id}`,
       cookie: cookieFor(admin.user),
     }))
-    expect(delAlice.status).toBe(200)
-    // 只剩 rootadmin 一位可信:再删 rootadmin 被拒(直接走路由守卫,先于自删守卫)
-    const unfiltered = new SessionService(Buffer.from('test-secret-test-secret-test-s'))
-    const depsUnfiltered = makeDeps({
-      session: unfiltered,
-      lockdown: activeLockdown,
+    expect(delAlice.status).toBe(400)
+    expect(jsonBody(delAlice).error).toBe(message)
+    expect(store.getUserById(alice.user.id)).toBeDefined()
+    expect(auditEvents.find(e => e.kind === 'access.user.delete' && e.ok === false)).toMatchObject({
+      account: 'alice',
+      detail: { reason: 'lockdown-trusted-account' },
     })
-    const adminCookie = `eterna_session=${unfiltered.issue({ userId: admin.user.id, passwordVersion: admin.user.passwordVersion })}`
-    const delLast = handleAccessRequest(depsUnfiltered, req({
+    // 最后一位可信账号 rootadmin 同样被拒(先于自删守卫)
+    const delAdmin = handleAccessRequest(deps, req({
       method: 'DELETE',
       pathname: `/access/api/users/${admin.user.id}`,
-      cookie: adminCookie,
+      cookie: cookieFor(admin.user),
     }))
-    expect(delLast.status).toBe(400)
-    expect(jsonBody(delLast).error).toBe('不能删除最后一位可信账号')
-    expect(auditEvents.some(e => e.kind === 'access.user.delete' && e.ok === false
-      && (e.detail as { reason?: string } | undefined)?.reason === 'lockdown-last-trusted')).toBe(true)
+    expect(delAdmin.status).toBe(400)
+    expect(jsonBody(delAdmin).error).toBe(message)
+    expect(store.getUserById(admin.user.id)).toBeDefined()
     // 非可信账号可删
     const delBob = handleAccessRequest(deps, req({
       method: 'DELETE',
@@ -274,6 +274,7 @@ describe('临时止血:登录/注册/删除账号路由', () => {
       cookie: cookieFor(admin.user),
     }))
     expect(delBob.status).toBe(200)
+    expect(store.getUserById(bob.user.id)).toBeUndefined()
   })
 
   it('措施关闭(lockdown 缺席):登录/创建/删除行为与历史一致', () => {

@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
-import { companionTokenOf } from './companion.ts'
+import { companionTokenOf, revokeCompanionTokensOfUser } from './companion.ts'
 import { installCompanionHostWrap, readToolsService, routeCompanion } from './companion-inject.ts'
 import { ApprovalBridge, toolApprovalTimeoutMs } from './approval-bridge.ts'
 import { QuestionBridge, userQuestionTimeoutMs } from './question-bridge.ts'
@@ -279,6 +279,57 @@ export function writeReplyHeaders(
   if (setCookies.length > 0) res.setHeader('set-cookie', setCookies)
 }
 
+export interface TerminalGuardRegistryOptions {
+  /** 实际包装器(生产为 installTerminalTenant;测试可替身)。 */
+  readonly installTenant: (
+    terminalSvc: unknown,
+    options: { readonly paused: boolean },
+  ) => (() => void) | undefined
+  readonly audit: (event: AccessAuditEvent) => void
+  /** 插件级 disposers:安装时登记,清理时移除(避免卸载循环二次/跳项)。 */
+  readonly disposers: Array<() => void>
+  readonly paused: boolean
+}
+
+/**
+ * 终端守卫生命周期(B5):按服务实例幂等包装(WeakMap<instance, cleanup>),同一实例
+ * 重复 installOn 跳过,服务重载/替换为新实例后重新包装,旧实例由调用方(注入 fiber
+ * 的清理函数)dispose。cleanup 幂等:恢复原方法、从 WeakMap/disposers 移除、审计
+ * `access.terminal.uninstall`。ensureTerminal 与 ctx.inject 共用本实现。
+ */
+export function createTerminalGuardRegistry(options: TerminalGuardRegistryOptions): {
+  installOn(terminalSvc: unknown): (() => void) | undefined
+} {
+  const { installTenant, audit, disposers, paused } = options
+  const guards = new WeakMap<object, () => void>()
+  const installOn = (terminalSvc: unknown): (() => void) | undefined => {
+    if (terminalSvc === undefined || terminalSvc === null || typeof terminalSvc !== 'object') return undefined
+    const instance: object = terminalSvc
+    const existing = guards.get(instance)
+    if (existing !== undefined) return existing
+    const disposeTenant = installTenant(terminalSvc, { paused })
+    if (disposeTenant === undefined) return undefined
+    let disposed = false
+    const cleanup = (): void => {
+      if (disposed) return
+      disposed = true
+      if (guards.get(instance) === cleanup) guards.delete(instance)
+      const index = disposers.indexOf(cleanup)
+      if (index >= 0) disposers.splice(index, 1)
+      disposeTenant()
+      audit({ kind: 'access.terminal.uninstall', detail: { tenant: true, paused } })
+    }
+    guards.set(instance, cleanup)
+    disposers.push(cleanup)
+    audit({
+      kind: 'access.terminal.install',
+      detail: { tenant: true, ptySandbox: 'upstream', paused },
+    })
+    return cleanup
+  }
+  return { installOn }
+}
+
 export function defineAccessPlugin(config: AccessPluginConfig = {}) {
   return {
     name: ACCESS_PLUGIN_NAME,
@@ -304,8 +355,15 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
       const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
       const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
-      if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
-        audit({ kind: 'access.user.seed', account: seededAccount })
+      try {
+        if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
+          audit({ kind: 'access.user.seed', account: seededAccount })
+        }
+      } catch (error) {
+        // B2:seedAdmin 抛 PasswordPolicyError 等异常会被 cordis 吞掉导致 access 静默缺席,
+        // 这里显式 FATAL 退出(预检 check-lockdown-config.mjs 已提前同规则拦截,双保险)。
+        console.error(`[eterna-access] FATAL 首启播种管理员失败,拒绝启动: ${error instanceof Error ? error.message : String(error)}`)
+        process.exit(1)
       }
       // 名单账号须在 users.db 存在(首启空库时上面刚播种的管理员算存在),否则拒启
       // ——防「名单没配好把所有人锁在外面」;措施关闭时 activeLockdown=undefined。
@@ -606,7 +664,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // routes 侧 try/catch 吃掉,不影响登出)。
         onLogout: (user): void => { void mcpRuntime.disposeUser(user.id) },
         // Skill:删除用户时清掉其个人技能与共享资源缓存(避免同账号重建继承旧技能)。
-        onUserDeleted: (user): void => { skillStore.removeUserRoots(user.account) },
+        // C1:同时吊销该用户全部 companion 设备令牌(relay 每次重读令牌簿,即刻失效)。
+        onUserDeleted: (user): void => {
+          skillStore.removeUserRoots(user.account)
+          revokeCompanionTokensOfUser(dir, user.id)
+        },
       }
       // 答者随插件卸载解除;disposers 数组在下方 createNodeHandler 后才初始化(TDZ),
       // 故先留柄、落数组时统一收编。on 注册面走结构面 cast(cordis on 具体重载不进桥)。
@@ -972,35 +1034,24 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
       // 已用真实 session 解析策略并在 spawnArgv 内 confine(见 terminal.ts 末注)。
-      // 2026-12-30(设计文档 85):临时止血措施开启时 paused=true 让 10 个终端方法
-      // 统一抛「终端暂时停用」。修复 terminalDone 在服务缺席时被置位的漏装问题:
-      // 只有成功安装才置位,并补 ctx.inject(['terminalController']) 随服务就绪即装,
-      // 不依赖「先有受守卫请求」的时机。措施关闭时 paused=false,行为与历史一致。
-      let terminalDone = false
-      const installTerminalOn = (terminalSvc: unknown): void => {
-        if (terminalDone) return
-        const tenantDispose = installTerminalTenant(sandboxDeps, terminalSvc as never, {
-          paused: activeLockdown !== undefined,
-        })
-        if (tenantDispose === undefined) return
-        terminalDone = true
-        disposers.push(tenantDispose)
-        audit({
-          kind: 'access.terminal.install',
-          detail: {
-            tenant: true,
-            ptySandbox: 'upstream',
-            paused: activeLockdown !== undefined,
-          },
-        })
-      }
+      // 2026-12-30(设计文档 85 / PR #261 评审 B5):临时止血措施开启时 paused=true 让
+      // 10 个终端方法统一抛「终端暂时停用」。守卫按服务实例幂等(WeakMap:同一实例
+      // 跳过,新实例重新包装),inject 回调返回清理函数(恢复原方法、从 disposers 移除、
+      // 复位记录、审计 uninstall);ensureTerminal 与 inject 共用同一实现。
+      const terminalGuards = createTerminalGuardRegistry({
+        installTenant: (terminalSvc, options) =>
+          installTerminalTenant(sandboxDeps, terminalSvc as never, options),
+        audit,
+        disposers,
+        paused: activeLockdown !== undefined,
+      })
       const ensureTerminal = (): void => {
-        if (terminalDone) return
-        installTerminalOn(ctx.reflect.get('terminalController', false))
+        terminalGuards.installOn(ctx.reflect.get('terminalController', false))
       }
       ensureTerminal()
       ctx.inject(['terminalController'], (inner: Context) => {
-        installTerminalOn(inner.reflect.get('terminalController', false))
+        const cleanup = terminalGuards.installOn(inner.reflect.get('terminalController', false))
+        return cleanup === undefined ? undefined : () => { cleanup() }
       })
       if (typeof storeProvide === 'function') {
         disposers.push(storeProvide.call(ctx, 'eternaAccessStore', {
@@ -1194,7 +1245,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
       }))
       return () => {
-        for (const dispose of disposers) dispose()
+        // 拷贝后迭代:terminal 守卫 cleanup 会把自己的条目从 disposers 移除(B5),
+        // 直接迭代原数组会跳项。
+        for (const dispose of [...disposers]) dispose()
         store.close()
       }
     },

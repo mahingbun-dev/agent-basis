@@ -3,11 +3,12 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import {
   LOCKDOWN_TERMINAL_BEGIN,
   LOCKDOWN_TERMINAL_END,
@@ -117,4 +118,183 @@ test('CLI:strip 文件缺失 no-op;enable 文件缺失非 0;CLI 写入后可 str
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+
+function loadYaml() {
+  const req = createRequire(import.meta.url)
+  try { return req('yaml') } catch { return createRequire(req.resolve('@deepseek-ai/dsh/package.json'))('yaml') }
+}
+function parsePatch(text) {
+  const yaml = loadYaml()
+  return yaml.parse(text, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }] })
+}
+function effectiveDisabled(value) {
+  let disabled
+  for (const entry of value ?? []) {
+    if (entry !== null && typeof entry === 'object' && entry.id === 'ui-sidebar-terminal') disabled = entry.disabled
+  }
+  return disabled
+}
+
+test('B3.1:marker 之间追加的其它行(含同形 disabled: true)strip 时保留;再次 enable 后 YAML 合法且两条都在', () => {
+  const enabled = enableLockdownBlock(BASE).text
+  const injectedEnd = `${LOCKDOWN_TERMINAL_END}\n`
+  const lastIdx = enabled.lastIndexOf(injectedEnd)
+  assert.ok(lastIdx > 0)
+  // 模拟插件管理器/用户向 marker 块内追加另一条覆盖项(after - id: ui-sidebar-terminal, before END)
+  const withOther = `${enabled.slice(0, lastIdx)}- id: zzz\n  disabled: true\n${enabled.slice(lastIdx)}`
+  assert.equal(parsePatch(withOther).filter(x => x.id === 'zzz').length, 1)
+  const stripped = stripLockdownBlock(withOther)
+  assert.equal(stripped.changed, true)
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_END))
+  assert.equal(stripped.text, `${BASE}- id: zzz\n  disabled: true\n`)
+  const parsed = parsePatch(stripped.text)
+  assert.deepEqual(parsed.map(x => x.id), ['eterna-access', 'zzz'])
+  // 再次 enable:两条都在,YAML 合法,终端行 disabled true
+  const reEnabled = enableLockdownBlock(stripped.text)
+  assert.equal(reEnabled.changed, true)
+  const reParsed = parsePatch(reEnabled.text)
+  assert.deepEqual(reParsed.map(x => x.id).sort(), ['eterna-access', 'ui-sidebar-terminal', 'zzz'])
+  assert.equal(effectiveDisabled(reParsed), true)
+  // 再次 strip 仍保留 zzz
+  const reStripped = stripLockdownBlock(reEnabled.text)
+  assert.equal(reStripped.text, `${BASE}- id: zzz\n  disabled: true\n`)
+
+  // 相反顺序:其它行位于注入行之前(仍位于 marker 内)
+  const beginLine = `${LOCKDOWN_TERMINAL_BEGIN}\n`
+  const beginIdx = enabled.indexOf(beginLine)
+  const withOtherBefore = `${enabled.slice(0, beginIdx + beginLine.length)}- id: aaa\n  disabled: true\n${enabled.slice(beginIdx + beginLine.length)}`
+  const stripped2 = stripLockdownBlock(withOtherBefore)
+  assert.equal(stripped2.text, `${BASE}- id: aaa\n  disabled: true\n`)
+  assert.equal(parsePatch(stripped2.text).length, 2)
+})
+
+test('B3.2:只有 END 无 BEGIN(或只有 BEGIN)的残缺 marker 在 strip/enable 双向报错', () => {
+  const onlyEnd = `${BASE}${LOCKDOWN_TERMINAL_END}\n`
+  const onlyBegin = `${BASE}${LOCKDOWN_TERMINAL_BEGIN}\n- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: true\n`
+  for (const broken of [onlyEnd, onlyBegin]) {
+    assert.throws(() => stripLockdownBlock(broken), /marker/)
+    assert.throws(() => enableLockdownBlock(broken), /marker/)
+  }
+  // 重复 marker / 顺序颠倒同样拒绝
+  const dupBegin = `${BASE}${LOCKDOWN_TERMINAL_BEGIN}\n${LOCKDOWN_TERMINAL_BEGIN}\n- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: true\n${LOCKDOWN_TERMINAL_END}\n`
+  assert.throws(() => stripLockdownBlock(dupBegin), /不成对/)
+  assert.throws(() => enableLockdownBlock(dupBegin), /不成对/)
+  const reversed = `${BASE}${LOCKDOWN_TERMINAL_END}\n- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: true\n${LOCKDOWN_TERMINAL_BEGIN}\n`
+  assert.throws(() => stripLockdownBlock(reversed), /顺序/)
+  assert.throws(() => enableLockdownBlock(reversed), /顺序/)
+})
+
+test('B3.4:顶层为 [] / flow 序列 / 映射 / 标量时 enable 拒绝(不产生非法 YAML);空文档可追加', () => {
+  for (const bad of ['[]\n', '[ ]\n', '[ { id: foo } ]\n', 'foo: bar\n', 'hello\n', '- \n']) {
+    // '- \n' 是 block 序列但解析为 [null],仍属合法 block 序列
+    if (bad === '- \n') continue
+    assert.throws(() => enableLockdownBlock(bad), /block (序列|array)/, bad)
+  }
+  // 空文档/仅注释:可安全追加 block 序列
+  const emptyEnabled = enableLockdownBlock('')
+  assert.equal(emptyEnabled.changed, true)
+  assert.equal(effectiveDisabled(parsePatch(emptyEnabled.text)), true)
+  const commentOnly = enableLockdownBlock('# just a comment\n')
+  assert.equal(commentOnly.changed, true)
+  assert.equal(effectiveDisabled(parsePatch(commentOnly.text)), true)
+  assert.equal(stripLockdownBlock(commentOnly.text).text, '# just a comment\n')
+})
+
+test('B3.5:显式 disabled:false → 覆盖为 true 并记录原值,strip 精确恢复;无显式行 → 插入并恢复', () => {
+  const falseBlock = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  config:\n    foo: bar\n  disabled: false\n`
+  const enabled = enableLockdownBlock(falseBlock)
+  assert.equal(enabled.changed, true)
+  assert.ok(enabled.text.includes('restore=disabled:false'))
+  const parsed = parsePatch(enabled.text)
+  assert.equal(effectiveDisabled(parsed), true)
+  assert.equal(parsed[1].config.foo, 'bar')
+  // 幂等
+  const again = enableLockdownBlock(enabled.text)
+  assert.equal(again.changed, false)
+  assert.equal(again.text, enabled.text)
+  // strip 精确恢复原值与原顺序
+  const stripped = stripLockdownBlock(enabled.text)
+  assert.equal(stripped.changed, true)
+  assert.equal(stripped.text, falseBlock)
+  assert.equal(parsePatch(stripped.text)[1].disabled, false)
+
+  const noDisabled = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  config:\n    foo: bar\n`
+  const enabled2 = enableLockdownBlock(noDisabled)
+  assert.equal(enabled2.changed, true)
+  assert.ok(enabled2.text.includes('restore=absent'))
+  assert.equal(effectiveDisabled(parsePatch(enabled2.text)), true)
+  assert.equal(stripLockdownBlock(enabled2.text).text, noDisabled)
+  // 再 enable → strip 仍稳定
+  assert.equal(stripLockdownBlock(enableLockdownBlock(noDisabled).text).text, noDisabled)
+})
+
+test('B3.5:嵌套缩进(非直接子行 indent 2)的 disabled 不参与判定:必须真正停用终端', () => {
+  // 旧 hasExplicitDisabledRow 会误匹配嵌套的 disabled: true 而跳过注入(假安全)
+  const nestedTrue = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  config:\n    disabled: true\n`
+  const enabled = enableLockdownBlock(nestedTrue)
+  assert.equal(enabled.changed, true)
+  const parsed = parsePatch(enabled.text)
+  assert.equal(effectiveDisabled(parsed), true)
+  assert.equal(parsed[1].config.disabled, true)
+  assert.equal(stripLockdownBlock(enabled.text).text, nestedTrue)
+
+  const nestedFalse = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  config:\n    disabled: false\n`
+  const enabled2 = enableLockdownBlock(nestedFalse)
+  assert.equal(enabled2.changed, true)
+  assert.ok(enabled2.text.includes('restore=absent'))
+  assert.equal(effectiveDisabled(parsePatch(enabled2.text)), true)
+  assert.equal(parsePatch(enabled2.text)[1].config.disabled, false)
+  assert.equal(stripLockdownBlock(enabled2.text).text, nestedFalse)
+})
+
+test('B3.5:重复条目块 / 重复 disabled 行 → 抛错(不静默选一个)', () => {
+  const dupBlocks = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: true\n- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: false\n`
+  assert.throws(() => enableLockdownBlock(dupBlocks), /多个|重复/)
+  const dupDisabled = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: true\n  disabled: false\n`
+  assert.throws(() => enableLockdownBlock(dupDisabled), /YAML|重复|disabled/)
+  const weirdDisabled = `${BASE}- id: ${LOCKDOWN_TERMINAL_ROW_ID}\n  disabled: 'yes'\n`
+  assert.throws(() => enableLockdownBlock(weirdDisabled), /disabled/)
+})
+
+test('B3.3:原子写保留原文件权限且不残留临时文件;CLI 残缺 END 拒绝启动', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lockdown-patch-atomic-'))
+  try {
+    const file = join(dir, 'cordis.patch.yml')
+    writeFileSync(file, BASE)
+    chmodSync(file, 0o640)
+    const before = statSync(file).mode & 0o777
+    assert.equal(main(['enable', file]).changed, true)
+    assert.equal(statSync(file).mode & 0o777, before)
+    assert.deepEqual(readdirSync(dir), ['cordis.patch.yml'])
+    assert.equal(main(['strip', file]).changed, true)
+    assert.equal(readFileSync(file, 'utf8'), BASE)
+    assert.equal(statSync(file).mode & 0o777, before)
+    assert.deepEqual(readdirSync(dir), ['cordis.patch.yml'])
+
+    // CLI:只有 END 的半截 marker → enable/strip 均非 0 且不修改文件
+    writeFileSync(file, `${BASE}${LOCKDOWN_TERMINAL_END}\n`)
+    for (const command of ['enable', 'strip']) {
+      const run = spawnSync(process.execPath, [SCRIPT, command, file], { encoding: 'utf8' })
+      assert.notEqual(run.status, 0, command)
+      assert.match(run.stderr, /FATAL/)
+      assert.equal(readFileSync(file, 'utf8'), `${BASE}${LOCKDOWN_TERMINAL_END}\n`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('B3:真实模板(cordis.patch.yml.template)enable → 解析合法且终端停用 → strip 精确还原', () => {
+  const template = readFileSync(TEMPLATE, 'utf8')
+  const enabled = enableLockdownBlock(template)
+  assert.equal(enabled.changed, true)
+  const parsed = parsePatch(enabled.text)
+  assert.ok(Array.isArray(parsed))
+  assert.equal(parsed.length, parsePatch(template).length + 1)
+  assert.equal(effectiveDisabled(parsed), true)
+  const stripped = stripLockdownBlock(enabled.text)
+  assert.equal(stripped.text, template)
 })

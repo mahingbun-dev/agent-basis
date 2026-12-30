@@ -3,17 +3,21 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import {
+  ACCOUNT_RE,
+  PASSWORD_MAX,
+  PASSWORD_MIN,
   checkLockdownConfig,
   evaluateLockdownConfig,
   parseLockdownEnv,
   readExistingAccounts,
+  validateAdminSeed,
 } from './check-lockdown-config.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -175,5 +179,110 @@ test('CLI 退出码:合法 0;非法开关/空名单/账号缺失 1 且 stderr �
     const missing = run({ ETERNA_LOCKDOWN_TRUSTED_ONLY: '1', ETERNA_TRUSTED_ACCOUNTS: 'ghost' })
     assert.equal(missing.status, 1)
     assert.match(missing.stderr, /ghost/)
+  })
+})
+
+
+test('B2:首启播种管理员账号/密码策略校验(短密码/超长/非法账号 FATAL,合规通过,不回显密码)', () => {
+  const base = {
+    ETERNA_LOCKDOWN_TRUSTED_ONLY: '1',
+    ETERNA_TRUSTED_ACCOUNTS: 'admin',
+    ETERNA_ACCESS_ADMIN_USER: 'admin',
+    ETERNA_ACCESS_ADMIN_PASSWORD: 'password8',
+  }
+  const badPassShort = '1234567'
+  const badPassLong = 'x'.repeat(129)
+  const cases = [
+    [{ ...base, ETERNA_ACCESS_ADMIN_PASSWORD: badPassShort }, /ETERNA_ACCESS_ADMIN_PASSWORD/, badPassShort],
+    [{ ...base, ETERNA_ACCESS_ADMIN_PASSWORD: badPassLong }, /ETERNA_ACCESS_ADMIN_PASSWORD/, badPassLong],
+    [{ ...base, ETERNA_ACCESS_ADMIN_USER: 'a' }, /ETERNA_ACCESS_ADMIN_USER/, undefined],
+    [{ ...base, ETERNA_ACCESS_ADMIN_USER: 'bad account' }, /ETERNA_ACCESS_ADMIN_USER/, undefined],
+    [{ ...base, ETERNA_ACCESS_ADMIN_USER: 'x'.repeat(33) }, /ETERNA_ACCESS_ADMIN_USER/, undefined],
+  ]
+  for (const [env, pattern, secret] of cases) {
+    const result = evaluateLockdownConfig(env, [])
+    assert.equal(result.ok, false, JSON.stringify(env))
+    assert.match(result.error, pattern)
+    if (secret !== undefined) assert.ok(!result.error.includes(secret), '错误信息不得回显密码')
+    assert.ok(validateAdminSeed(env) !== undefined)
+  }
+  // 合规:8 位与 128 位边界均通过;非空库不播种故不校验管理员策略
+  assert.equal(evaluateLockdownConfig(base, []).ok, true)
+  assert.equal(validateAdminSeed(base), undefined)
+  assert.equal(evaluateLockdownConfig({ ...base, ETERNA_ACCESS_ADMIN_PASSWORD: 'x'.repeat(128) }, []).ok, true)
+  assert.equal(evaluateLockdownConfig({ ...base, ETERNA_ACCESS_ADMIN_PASSWORD: '1234567' }, ['admin']).ok, true)
+  // 账号规则允许点号(兼容预置管理员)
+  assert.equal(validateAdminSeed({ ...base, ETERNA_ACCESS_ADMIN_USER: 'Mr.Ma' }), undefined)
+})
+
+test('B2 parity:预检常量与 packages/access/src/password.ts 同口径(防跨文件漂移)', async () => {
+  const passwordModule = await import(pathToFileURL(join(HERE, '..', '..', 'packages', 'access', 'src', 'password.ts')).href)
+  assert.equal(ACCOUNT_RE.source, passwordModule.ACCOUNT_PATTERN.source)
+  assert.equal(ACCOUNT_RE.flags, passwordModule.ACCOUNT_PATTERN.flags)
+  assert.equal(PASSWORD_MIN, passwordModule.PASSWORD_MIN)
+  assert.equal(PASSWORD_MAX, passwordModule.PASSWORD_MAX)
+})
+
+test('C2:关闭态不读 users.db(坏库/不存在/只读目录均不 FATAL、不生成 -wal/-shm)', () => {
+  withTemp(dir => {
+    // 不存在的 db:关闭态通过且不创建 users.db
+    const missing = checkLockdownConfig({ ETERNA_LOCKDOWN_TRUSTED_ONLY: '0', ETERNA_TRUSTED_ACCOUNTS: 'alice' }, dir)
+    assert.equal(missing.ok, true)
+    assert.equal(missing.enabled, false)
+    assert.match(missing.warning, /忽略/)
+    assert.equal(existsSync(join(dir, 'users.db')), false)
+  })
+  withTemp(dir => {
+    // 损坏的 db:关闭态不打开(sqlite 打开会抛 file is not a database),也不产生 sidecar
+    writeFileSync(join(dir, 'users.db'), 'not a sqlite database')
+    const off = checkLockdownConfig({ ETERNA_LOCKDOWN_TRUSTED_ONLY: '0', ETERNA_TRUSTED_ACCOUNTS: 'alice' }, dir)
+    assert.equal(off.ok, true)
+    assert.equal(off.enabled, false)
+    assert.deepEqual(readdirSync(dir), ['users.db'])
+    // 开关非法值:同样不读库
+    const badSwitch = checkLockdownConfig({ ETERNA_LOCKDOWN_TRUSTED_ONLY: 'yes' }, dir)
+    assert.equal(badSwitch.ok, false)
+    assert.deepEqual(readdirSync(dir), ['users.db'])
+    // 开启态坏库 → FATAL 明确指向 users.db
+    const on = checkLockdownConfig({ ETERNA_LOCKDOWN_TRUSTED_ONLY: '1', ETERNA_TRUSTED_ACCOUNTS: 'alice' }, dir)
+    assert.equal(on.ok, false)
+    assert.match(on.error, /无法读取 users\.db/)
+  })
+  withTemp(dir => {
+    // 只读数据目录(非 root 下真正不可写):关闭态零访问仍通过
+    chmodSync(dir, 0o555)
+    try {
+      const off = checkLockdownConfig({ ETERNA_LOCKDOWN_TRUSTED_ONLY: '0' }, dir)
+      assert.equal(off.ok, true)
+      assert.equal(off.enabled, false)
+    } finally {
+      chmodSync(dir, 0o755)
+    }
+  })
+})
+
+test('B2 CLI:首启空库 + 不合规管理员 → 退出码 1 且 stderr 指明原因', () => {
+  withTemp(dir => {
+    const run = env => spawnSync(process.execPath, [SCRIPT, '--access-dir', dir], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ETERNA_LOCKDOWN_TRUSTED_ONLY: '1',
+        ETERNA_TRUSTED_ACCOUNTS: 'admin',
+        ETERNA_ACCESS_ADMIN_USER: 'admin',
+        ETERNA_ACCESS_ADMIN_PASSWORD: 'password8',
+        ...env,
+      },
+    })
+    const short = run({ ETERNA_ACCESS_ADMIN_PASSWORD: '1234567' })
+    assert.equal(short.status, 1)
+    assert.match(short.stderr, /FATAL/)
+    assert.match(short.stderr, /ETERNA_ACCESS_ADMIN_PASSWORD/)
+    const badAccount = run({ ETERNA_ACCESS_ADMIN_USER: 'bad account' })
+    assert.equal(badAccount.status, 1)
+    assert.match(badAccount.stderr, /ETERNA_ACCESS_ADMIN_USER/)
+    const ok = run({})
+    assert.equal(ok.status, 0, ok.stderr)
+    assert.match(ok.stdout, /临时限制已开启/)
   })
 })

@@ -18,11 +18,35 @@ import { pathToFileURL } from 'node:url'
 
 export const LOCKDOWN_SWITCH_ENV = 'ETERNA_LOCKDOWN_TRUSTED_ONLY'
 export const LOCKDOWN_TRUSTED_ENV = 'ETERNA_TRUSTED_ACCOUNTS'
+// 与 packages/access/src/password.ts 的 ACCOUNT_PATTERN / PASSWORD_MIN / PASSWORD_MAX
+// 必须一致(测试 parity 断言;跨 PR 调整正则时两边同步改)。
 export const ACCOUNT_RE = /^[A-Za-z0-9_.-]{2,32}$/
+export const PASSWORD_MIN = 8
+export const PASSWORD_MAX = 128
 
 function validateAccount(account, password) {
   if (!ACCOUNT_RE.test(account)) throw new Error('bad account')
-  if (password.length < 8 || password.length > 128) throw new Error('bad password')
+  if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) throw new Error('bad password')
+}
+
+/**
+ * 首启空库播种管理员策略校验(同 store.seedAdmin → validateAccount/validatePassword):
+ * seedAdmin 抛 PasswordPolicyError 会被 Cordis 吞掉导致 access 静默缺席,故预检提前
+ * FATAL 指出原因。仅在管理员账号与密码均已配置(会被播种)时校验;错误文案不回显密码。
+ */
+export function validateAdminSeed(env) {
+  const user = env.ETERNA_ACCESS_ADMIN_USER
+  const password = env.ETERNA_ACCESS_ADMIN_PASSWORD
+  if (typeof user !== 'string' || user === '' || typeof password !== 'string' || password === '') {
+    return undefined
+  }
+  if (!ACCOUNT_RE.test(user)) {
+    return `ETERNA_ACCESS_ADMIN_USER 账号名不合法: ${user}(须为 2-32 位字母/数字/点/下划线/连字符)`
+  }
+  if (password.length < PASSWORD_MIN || password.length > PASSWORD_MAX) {
+    return `ETERNA_ACCESS_ADMIN_PASSWORD 长度不合法(当前 ${password.length} 位,须在 ${PASSWORD_MIN}-${PASSWORD_MAX} 位之间)`
+  }
+  return undefined
 }
 
 /** 同 lockdown.ts parseLockdownEnv 的规则。 */
@@ -117,6 +141,11 @@ export function evaluateLockdownConfig(env, accounts) {
   const willSeed = accounts.length === 0
     && typeof env.ETERNA_ACCESS_ADMIN_USER === 'string' && env.ETERNA_ACCESS_ADMIN_USER !== ''
     && typeof env.ETERNA_ACCESS_ADMIN_PASSWORD === 'string' && env.ETERNA_ACCESS_ADMIN_PASSWORD !== ''
+  if (willSeed) {
+    // 首启会播种管理员 → 提前按 password.ts 策略校验,不合规 FATAL 并指明原因。
+    const adminError = validateAdminSeed(env)
+    if (adminError !== undefined) return { ok: false, error: adminError }
+  }
   const missing = []
   for (const account of parsed.trustedAccounts) {
     if (existing.has(account)) continue
@@ -136,13 +165,25 @@ export function evaluateLockdownConfig(env, accounts) {
 }
 
 export function checkLockdownConfig(env, accessDir) {
+  // C2:先解析开关;措施关闭时短路,不读 users.db(避免只读挂载/坏库在关闭态 FATAL,
+  // 也不因 sqlite WAL 打开而在数据目录生成 -shm/-wal 文件)。
+  const parsed = parseLockdownEnv(env)
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      error: `${parsed.error}(拒绝启动,避免误以为措施已开启或把所有人锁在外面)`,
+    }
+  }
+  if (!parsed.enabled) {
+    return { ok: true, enabled: false, ...(parsed.warning === undefined ? {} : { warning: parsed.warning }) }
+  }
   let accounts
   try {
     accounts = readExistingAccounts(join(accessDir, 'users.db')).accounts
   } catch (error) {
     return {
       ok: false,
-      error: `无法读取 users.db: ${error instanceof Error ? error.message : String(error)}`,
+      error: `无法读取 users.db: ${error instanceof Error ? error.message : String(error)}(拒绝启动,避免误以为措施已开启或把所有人锁在外面)`,
     }
   }
   if (accounts === undefined) accounts = []

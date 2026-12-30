@@ -4,6 +4,7 @@
 import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   TERMINAL_METHODS,
@@ -29,6 +30,39 @@ function upstreamTerminalBashSource(): string {
     dir = join(dir, '..')
   }
   throw new Error('找不到 dsh-terminal-bash lib/index.js')
+}
+
+type RemoteErrorShape = { code?: unknown; message?: unknown; details?: unknown }
+type RemoteErrorOf = (value: unknown) => RemoteErrorShape | undefined
+
+/** 上游 typert-protocol 的 remoteErrorOf(网关 rpcFailure 透传判定唯一真值,读实库)。 */
+async function loadUpstreamRemoteErrorOf(): Promise<RemoteErrorOf> {
+  let dir = new URL('..', import.meta.url).pathname
+  for (let i = 0; i < 6; i++) {
+    const candidate = join(dir, 'node_modules', '.pnpm')
+    if (existsSync(candidate)) {
+      for (const entry of readdirSync(candidate, { withFileTypes: true })) {
+        if (!/^@deepseek-ai\+dsh-typert-protocol@/.test(entry.name)) continue
+        const file = join(candidate, entry.name, 'node_modules', '@deepseek-ai', 'dsh-typert-protocol', 'lib', 'index.js')
+        if (existsSync(file)) {
+          const mod = await import(pathToFileURL(file).href) as { remoteErrorOf?: RemoteErrorOf }
+          if (typeof mod.remoteErrorOf === 'function') return mod.remoteErrorOf
+        }
+      }
+    }
+    dir = join(dir, '..')
+  }
+  throw new Error('找不到 dsh-typert-protocol remoteErrorOf')
+}
+
+/** 上游 api-gateway lib/index.js 的 rpcFailure 判定逻辑(同源断言线上 error.code)。 */
+function gatewayRpcFailure(
+  error: unknown,
+  remoteErrorOf: RemoteErrorOf,
+): { code: unknown; message: unknown; details: unknown } {
+  const remote = remoteErrorOf(error)
+  if (remote !== undefined) return { code: remote.code, message: remote.message, details: remote.details }
+  return { code: 'gateway/internal', message: error instanceof Error ? error.message : String(error), details: {} }
 }
 
 /** 上游 typert.host.js 的 terminalController 方法表(读实库,防漂移)。 */
@@ -91,7 +125,8 @@ describe('T4:终端租户校验', () => {
     return { svc, calls }
   }
 
-  it('eterna-user 访问归属会话 → 放行;他人会话 → terminal/tenant-denied(10 方法)', () => {
+  it('eterna-user 访问归属会话 → 放行;他人会话 → terminal/tenant-denied(10 方法)', async () => {
+    const remoteErrorOf = await loadUpstreamRemoteErrorOf()
     const { svc, calls } = fakeService({ kind: 'eterna-user', userId: aliceId })
     const dispose = installTerminalTenant(deps, svc)
     expect(dispose).toBeDefined()
@@ -109,6 +144,14 @@ describe('T4:终端租户校验', () => {
       const fn = (other.svc as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>)[m]
       if (fn === undefined) throw new Error(`${m} missing`)
       expect(() => fn({ session: { id: aliceSession } }, {})).toThrow('终端不存在或不属于你的会话')
+      let caught: unknown
+      try { fn({ session: { id: aliceSession } }, {}) } catch (error) { caught = error }
+      expect(remoteErrorOf(caught), m).toBe(caught)
+      expect(gatewayRpcFailure(caught, remoteErrorOf)).toEqual({
+        code: 'terminal/tenant-denied',
+        message: '终端不存在或不属于你的会话',
+        details: {},
+      })
       expect(other.calls).toHaveLength(0)
     }
     dispose?.()
@@ -183,7 +226,8 @@ describe('T4:终端租户校验', () => {
     expect([...TERMINAL_METHODS].sort()).toEqual(upstream)
   })
 
-  it('临时止血(设计文档 85):paused=true 时 10 个方法全部拒绝并抛出「终端暂时停用」', () => {
+  it('临时止血(设计文档 85):paused=true 时 10 个方法全部拒绝并抛出「终端暂时停用」', async () => {
+    const remoteErrorOf = await loadUpstreamRemoteErrorOf()
     const principals = [
       { kind: 'eterna-user', userId: aliceId }, // 可信/普通 eterna 用户均拒
       { kind: 'owner' }, // 本地 owner Peer 同样拒
@@ -206,6 +250,16 @@ describe('T4:终端租户校验', () => {
         expect(caught, `${m} (${principal?.kind ?? 'none'})`).toBeInstanceOf(Error)
         expect((caught as Error).message).toBe(TERMINAL_PAUSED_REASON)
         expect((caught as { code?: string }).code).toBe('terminal/paused')
+        expect((caught as { name?: string }).name).toBe('RemoteError')
+        expect((caught as { isDSHRemoteError?: boolean }).isDSHRemoteError).toBe(true)
+        expect((caught as { details?: unknown }).details).toEqual({})
+        // B4:必须被上游 remoteErrorOf 识别并经网关 rpcFailure 透传,否则线上折成 gateway/internal
+        expect(remoteErrorOf(caught), m).toBe(caught)
+        expect(gatewayRpcFailure(caught, remoteErrorOf)).toEqual({
+          code: 'terminal/paused',
+          message: TERMINAL_PAUSED_REASON,
+          details: {},
+        })
       }
       expect(calls).toHaveLength(0)
       dispose?.()

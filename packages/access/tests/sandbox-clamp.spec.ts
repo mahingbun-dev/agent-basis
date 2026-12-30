@@ -7,9 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  HOME_PREFIX_DENIED_REASON,
   READ_ONLY_ALLOWED_DIRS,
   READ_ONLY_TOOLS,
   extractClampPaths,
+  hasHomePrefix,
   installSandboxBoundary,
   installToolClamp,
   type SandboxDeps,
@@ -377,6 +379,59 @@ describe('T3:installToolClamp', () => {
     expect(baseline).toEqual(['allow', 'deny', 'allow', 'deny', 'deny', 'deny'])
     for (const mode of ['read-only', 'danger-full-access', 'degraded']) {
       expect(await runAll(mode), mode).toEqual(baseline)
+    }
+  })
+
+  it('A1:`~` 家目录前缀路径一律拒绝(read/read_image/document_*/write/edit),普通相对路径不回归', async () => {
+    expect(hasHomePrefix('~')).toBe(true)
+    expect(hasHomePrefix('~/x')).toBe(true)
+    expect(hasHomePrefix('~\\..')).toBe(true)
+    expect(hasHomePrefix('/tmp/a')).toBe(false)
+    expect(HOME_PREFIX_DENIED_REASON).toContain('~')
+    const { call } = setup()
+    const inputs: Array<[string, Record<string, unknown>, string]> = [
+      ['read', { file_path: '~' }, '~'],
+      ['read', { file_path: '~/../data/access/users.db' }, '~/../data/access/users.db'],
+      ['read', { file_path: '~/x' }, '~/x'],
+      ['read', { file_path: '~\\..' }, '~\\..'],
+      ['read_image', { file_path: '~/../data/a.png' }, '~/../data/a.png'],
+      ['document_render', { input: '~/../data/a.pdf' }, '~/../data/a.pdf'],
+      ['document_convert', { input: '~/a.docx', format: 'pdf' }, '~/a.docx'],
+      ['document_recalculate', { input: '~\\..\\b.xlsx', format: 'xlsx' }, '~\\..\\b.xlsx'],
+      ['write', { file_path: '~/../data/x', content: 'x' }, '~/../data/x'],
+      ['edit', { file_path: '~/x', old_string: 'a', new_string: 'b' }, '~/x'],
+    ]
+    audit.mockClear()
+    for (const [tool, args, raw] of inputs) {
+      const result = await call(tool, args, { sessionId: aliceSessionId, cwd: aliceRoot })
+      expect(denyReason(result), `${tool} ${raw}`).toContain(HOME_PREFIX_DENIED_REASON)
+      expect(denyReason(result)).toContain(tool)
+      expect(denyReason(result)).not.toContain('必须在你的目录')
+      expect(audit).toHaveBeenCalledWith({ tool, path: raw, decision: 'deny' })
+    }
+    expect(audit).toHaveBeenCalledTimes(inputs.length)
+    // 回归:普通相对路径(含 `..` 未越界)照常放行;越界仍由 withinRoot 拒绝
+    audit.mockClear()
+    expect(await call('read', { file_path: 'sub/file.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(await call('write', { file_path: 'sub/a.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(await call('edit', { file_path: 'sub/a.txt' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(await call('document_render', { input: 'sub/a.pdf' }, { sessionId: aliceSessionId, cwd: aliceRoot })).toEqual({ kind: 'allow' })
+    expect(audit).not.toHaveBeenCalled()
+  })
+
+  it('A1:根内 symlink 指根外 + `/..` → deny(物理语义,旧词法折叠会误放行)', async () => {
+    const { call } = setup()
+    const outside = join(dir, 'outside')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(dir, 'outside-secret.txt'), 'secret')
+    symlinkSync(outside, join(aliceRoot, 'escape'))
+    for (const [tool, args] of [
+      ['read', { file_path: `${aliceRoot}/escape/../outside-secret.txt` }],
+      ['write', { file_path: `${aliceRoot}/escape/../outside-secret.txt`, content: 'x' }],
+      ['document_render', { input: `${aliceRoot}/escape/../outside-secret.txt` }],
+    ] as const) {
+      const r = await call(tool, args, { sessionId: aliceSessionId })
+      expect(r, tool).toMatchObject({ kind: 'deny' })
     }
   })
 
