@@ -582,7 +582,7 @@ describe('81/82 附件库租户隔离', () => {
     const reset = `echo "unclosed\ncat ${imagePath}`
     expect(extractTerminalPaths(reset, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
     // 续行 \$ + 换行
-    expect(extractTerminalPaths(`cat ${imagePath.slice(0, 20)}\\\n${imagePath.slice(20)}`, ctx.bobRoot, env)).toEqual([])
+    expect(extractTerminalPaths(`cat ${imagePath.slice(0, 20)}\\\n${imagePath.slice(20)}`, ctx.bobRoot, env)).toEqual([{ path: imagePath, arg: 'command' }])
     // 库外 python -c 不误报
     expect(extractTerminalPaths('python3 -c "print(open(\'/etc/passwd\').read())"', ctx.bobRoot, env)).toEqual([])
   })
@@ -1772,20 +1772,27 @@ describe('81/82 附件库租户隔离', () => {
       })
       expect(workspaceFiles.read?.call(adminCtx, scope, outside)).toBe('ok')
 
-      // officeKit.render:非 admin 拒绝并审计 admin-only;admin 放行并审计
-      expect(denyOf(() => officeKit.render?.call(bobCtx, {}, bobWsFile))).toMatchObject({
-        surface: 'host', tool: 'officeKit.render', decision: 'deny', reason: 'admin-only', path: bobWsFile,
+      // M-5:officeKit.render 普通用户预览本人工作区文件放行(不审计);库内/跨租户仍拒绝
+      expect(officeKit.render?.call(bobCtx, {}, bobWsFile)).toEqual(Buffer.from('pdf'))
+      expect(denyOf(() => officeKit.render?.call(bobCtx, {}, aliceImage))).toMatchObject({
+        surface: 'host', tool: 'officeKit.render', decision: 'deny', reason: 'attachment-store', path: aliceImage,
+      })
+      expect(denyOf(() => officeKit.render?.call(bobCtx, {}, join(ctx.aliceRoot, 'x.txt')))).toMatchObject({
+        surface: 'host', tool: 'officeKit.render', decision: 'deny', reason: 'outside-tenant',
       })
       expect(officeKit.render?.call(adminCtx, {}, bobWsFile)).toEqual(Buffer.from('pdf'))
       expect(audits.at(-1)).toMatchObject({
-        surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true, account: 'admin',
+        surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true, account: 'admin', path: bobWsFile,
       })
-      // desktopFiles 三方法非 admin 拒绝;admin 放行
+      // desktopFiles 三方法非 admin 拒绝;admin 放行并写 allow+admin 审计(M-3)
       for (const method of ['canOpen', 'open', 'applications'] as const) {
         expect(denyOf(() => desktopFiles[method]?.call(bobCtx, bobWsFile))).toMatchObject({
           surface: 'host', tool: `desktopFiles.${method}`, decision: 'deny', reason: 'admin-only',
         })
         expect(desktopFiles[method]?.call(adminCtx, bobWsFile)).toBeDefined()
+        expect(audits.at(-1)).toMatchObject({
+          surface: 'host', tool: `desktopFiles.${method}`, decision: 'allow', admin: true, account: 'admin', path: bobWsFile,
+        })
       }
       expect(calls.length).toBeGreaterThan(0)
     } finally {
@@ -1796,15 +1803,16 @@ describe('81/82 附件库租户隔离', () => {
   })
 
   it('B-2:读工具 ~/、$HOME/、${HOME}/ 先展开再分类,阻止绕过且审计 homeExpanded', async () => {
-    writeObject(ctx, SHA_A, 'image')
+    const aliceImage = writeObject(ctx, SHA_A, 'image')
     own(ctx, SHA_A, 'alice', 'image')
     const relHome = `~/data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`
     const relHomeDollar = `$HOME/data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`
     const relHomeBraced = `\${HOME}/data/attachments/v1/objects/${SHA_A.slice(0, 2)}/${SHA_A}`
     expect(expandHomePrefix('~/x', '/h')).toEqual({ path: '/h/x', expanded: true })
     expect(expandHomePrefix('~', '/h')).toEqual({ path: '/h', expanded: true })
-    expect(expandHomePrefix('$HOME/x', '/h')).toEqual({ path: '/h/x', expanded: true })
-    expect(expandHomePrefix('\${HOME}/x', '/h')).toEqual({ path: '/h/x', expanded: true })
+    // B-2a:上游只展开 ~/ 与 ~,不展开 $HOME/${HOME}(保留字面交调用方)
+    expect(expandHomePrefix('$HOME/x', '/h')).toEqual({ path: '$HOME/x', expanded: false })
+    expect(expandHomePrefix('\${HOME}/x', '/h')).toEqual({ path: '\${HOME}/x', expanded: false })
     expect(expandHomePrefix('/abs', '/h')).toEqual({ path: '/abs', expanded: false })
     expect(expandHomePrefix('~\\x', '/h', 'win32')).toEqual({ path: '/h\\x', expanded: true })
 
@@ -1815,18 +1823,21 @@ describe('81/82 附件库租户隔离', () => {
       expect(h.audits.at(-1)).toMatchObject({
         reason: 'other-account', objectId: idOf(SHA_A), ownerAccounts: ['alice'], homeExpanded: true,
       })
+      // B-2a:$HOME/${HOME} 不展开,按字面相对 cwd 解析(此处不存在,放行不误拒)
       for (const path of [relHomeDollar, relHomeBraced]) {
         const result = await h.call(execOf('read_image', { file_path: path }, 's-bob'))
-        expect(result.result).toMatchObject({ kind: 'deny' })
-        expect(h.audits.at(-1)).toMatchObject({ homeExpanded: true, reason: 'other-account' })
+        expect(result).toEqual({ result: { kind: 'allow' }, nextCalled: true })
       }
       // 本人:放行并写 allow 审计(homeExpanded:true)
       expect(await h.call(execOf('read', { file_path: relHome }, 's-alice'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
       expect(h.audits.at(-1)).toMatchObject({
         account: 'alice', decision: 'allow', ok: true, homeExpanded: true, objectId: idOf(SHA_A),
       })
-      // 普通路径无 homeExpanded 标记
-      expect(h.audits.some(record => record.homeExpanded !== undefined && record.account === 'alice')).toBe(true)
+      // m-4:普通路径实际调用后的 allow 审计不含 homeExpanded 字段(而不是仅检查存在性)
+      const plainDenied = await h.call(execOf('read', { file_path: aliceImage }, 's-bob'))
+      expect(plainDenied).toEqual({ result: { kind: 'deny', reason: READ_DENY_REASON('read') }, nextCalled: false })
+      expect(h.audits.at(-1)).toMatchObject({ account: 'bob', decision: 'deny', reason: 'other-account', objectId: idOf(SHA_A) })
+      expect(h.audits.at(-1)).not.toHaveProperty('homeExpanded')
     } finally {
       h.dispose()
     }
@@ -1854,21 +1865,32 @@ describe('81/82 附件库租户隔离', () => {
     }
   })
 
-  it('m-3:lookup 异常/非数组 fail-closed,读与终端均拒绝并审计 lookup-failed(unknownOwner allow 也不放)', async () => {
+  it('m-3:真实 UserStore 故障注入(破坏 attachment_owners 表)后 read/终端 fail-closed 审计 lookup-failed(unknownOwner allow/deny 均不放)', async () => {
     const aliceImage = writeObject(ctx, SHA_A, 'image')
     own(ctx, SHA_A, 'alice', 'image')
-    const h = guardHarness(ctx, { config: { unknownOwner: 'allow' } })
-    const spy = vi.spyOn(ctx.store, 'attachmentOwners').mockImplementation(() => { throw new Error('db boom') })
+    // 真实故障注入:直接 drop 归属表,不用 spy;store 其余查询(用户/会话)仍正常
+    const db = new DatabaseSync(ctx.dbPath)
     try {
-      const denied = await h.call(execOf('read', { file_path: aliceImage }, 's-bob'))
-      expect(denied).toEqual({ result: { kind: 'deny', reason: READ_DENY_REASON('read') }, nextCalled: false })
-      expect(h.audits.at(-1)).toMatchObject({ reason: 'lookup-failed', decision: 'deny', objectId: idOf(SHA_A) })
-      const termDenied = await h.call(execOf('bash', { command: `cat ${aliceImage}` }, 's-bob'))
-      expect(termDenied).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
-      expect(h.audits.at(-1)).toMatchObject({ reason: 'lookup-failed', decision: 'deny', tool: 'bash' })
+      db.exec('DROP TABLE attachment_owners')
     } finally {
-      spy.mockRestore()
-      h.dispose()
+      db.close()
+    }
+    expect(() => ctx.store.attachmentOwners(idOf(SHA_A))).toThrow()
+    expect(() => ctx.store.accountOwnsAttachment('bob', idOf(SHA_A))).toThrow()
+    expect(ctx.store.getUserById(ctx.bobId)?.account).toBe('bob')
+    for (const unknownOwner of ['allow', 'deny'] as const) {
+      const h = guardHarness(ctx, { config: { unknownOwner } })
+      try {
+        const denied = await h.call(execOf('read', { file_path: aliceImage }, 's-bob'))
+        expect(denied, unknownOwner).toEqual({ result: { kind: 'deny', reason: READ_DENY_REASON('read') }, nextCalled: false })
+        expect(h.audits.at(-1), unknownOwner).toMatchObject({ reason: 'lookup-failed', decision: 'deny', objectId: idOf(SHA_A) })
+        expect(h.audits.at(-1), unknownOwner).not.toMatchObject({ reason: 'unknown-owner' })
+        const termDenied = await h.call(execOf('bash', { command: `cat ${aliceImage}` }, 's-bob'))
+        expect(termDenied, unknownOwner).toEqual({ result: { kind: 'deny', reason: TERMINAL_DENY_REASON('bash') }, nextCalled: false })
+        expect(h.audits.at(-1), unknownOwner).toMatchObject({ reason: 'lookup-failed', decision: 'deny', tool: 'bash' })
+      } finally {
+        h.dispose()
+      }
     }
   })
 
@@ -1884,7 +1906,6 @@ describe('81/82 附件库租户隔离', () => {
         ['bash', { command: 'ls', workdir: join(ctx.storeRoot, 'objects', SHA_A.slice(0, 2), SHA_A) }],
         ['terminal_open', { cwd: storeDir }],
         ['terminal_open', { cwd: ctx.storeRoot }],
-        ['bash', { command: 'ls', workdir: '~/data/attachments/v1' }],
       ] as const) {
         for (const account of ['s-bob', 's-alice']) {
           const denied = await h.call(execOf(tool, args, account))
@@ -1892,6 +1913,8 @@ describe('81/82 附件库租户隔离', () => {
           expect(h.audits.at(-1)).toMatchObject({ cwdTarget: true, decision: 'deny', tool })
         }
       }
+      // B-2a:workdir 不展开 ~,字面相对解析到非库路径放行(非上游语义的旧断言已修正)
+      expect(await h.call(execOf('bash', { command: 'ls', workdir: '~/data/attachments/v1' }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
       // 正常 workdir 放行;相对命令按 workdir 解析
       expect(await h.call(execOf('bash', { command: 'ls', workdir: ctx.bobRoot }, 's-bob'))).toEqual({ result: { kind: 'allow' }, nextCalled: true })
       const rel = relative(ctx.bobRoot, aliceImage)
@@ -1929,6 +1952,84 @@ describe('81/82 附件库租户隔离', () => {
       expect(h.audits.at(-1)).toMatchObject({ reason: 'unresolvable', objectId: idOf(SHA_A), tool: 'bash' })
     } finally {
       h.dispose()
+    }
+  })
+
+  it('m-10:非 admin 访问库内本人对象一律拒绝 attachment-store(workspaceFiles 五方法 + officeKit.render);admin 放行并审计', () => {
+    const bobOwn = writeObject(ctx, SHA_B, 'image')
+    own(ctx, SHA_B, 'bob', 'image')
+    const bobWs = join(ctx.tenantRoot, 'bob-ws')
+    mkdirSync(bobWs, { recursive: true })
+    const calls: unknown[][] = []
+    const workspaceFiles: WorkspaceFilesFace = {
+      read(...args: unknown[]) { calls.push(['read', ...args]); return 'ok' },
+      readBytes(...args: unknown[]) { calls.push(['readBytes', ...args]); return Buffer.from('ok') },
+      stat(...args: unknown[]) { calls.push(['stat', ...args]); return { size: 1 } },
+      list(...args: unknown[]) { calls.push(['list', ...args]); return [] },
+      changes(...args: unknown[]) { calls.push(['changes', ...args]); return [] },
+    }
+    const officeKit: OfficeKitFace = {
+      render(...args: unknown[]) { calls.push(['render', ...args]); return Buffer.from('pdf') },
+    }
+    const audits: AuditRecord[] = []
+    const deps = makeDeps(ctx, {
+      tenantRoot: ctx.tenantRoot,
+      workspaceRootsOfOwner: userId => (userId === ctx.bobId ? [bobWs] : []),
+      workspaceFiles,
+      officeKit,
+    })
+    const wraps = installAttachmentServiceWraps(deps, (record) => { audits.push(record) })
+    const bobCtx = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: ctx.bobId } } } } }
+    const adminCtx = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: ctx.adminId } } } } }
+    const denyOf = (run: () => unknown): AuditRecord => {
+      try {
+        run()
+      } catch (error) {
+        expect(error).toMatchObject({ name: 'RemoteError', code: 'tenant/denied' })
+        return audits.at(-1) as AuditRecord
+      }
+      throw new Error('expected throw')
+    }
+    try {
+      const scope = { workspaceRoot: bobWs }
+      for (const method of ['read', 'readBytes', 'stat', 'list', 'changes'] as const) {
+        expect(denyOf(() => workspaceFiles[method]?.call(bobCtx, scope, bobOwn))).toMatchObject({
+          surface: 'host',
+          tool: `workspaceFiles.${method}`,
+          decision: 'deny',
+          account: 'bob',
+          reason: 'attachment-store',
+          objectId: idOf(SHA_B),
+          ownerAccounts: ['bob'],
+          path: bobOwn,
+        })
+        expect(workspaceFiles[method]?.call(adminCtx, scope, bobOwn)).toBeDefined()
+        expect(audits.at(-1)).toMatchObject({
+          surface: 'host',
+          tool: `workspaceFiles.${method}`,
+          decision: 'allow',
+          admin: true,
+          account: 'admin',
+          objectId: idOf(SHA_B),
+        })
+      }
+      expect(denyOf(() => officeKit.render?.call(bobCtx, scope, bobOwn))).toMatchObject({
+        surface: 'host',
+        tool: 'officeKit.render',
+        decision: 'deny',
+        account: 'bob',
+        reason: 'attachment-store',
+        objectId: idOf(SHA_B),
+        ownerAccounts: ['bob'],
+        path: bobOwn,
+      })
+      expect(officeKit.render?.call(adminCtx, scope, bobOwn)).toEqual(Buffer.from('pdf'))
+      expect(audits.at(-1)).toMatchObject({
+        surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true, account: 'admin', objectId: idOf(SHA_B),
+      })
+      expect(calls.length).toBeGreaterThan(0)
+    } finally {
+      wraps.dispose()
     }
   })
 
@@ -1978,7 +2079,7 @@ describe('81/82 附件库租户隔离', () => {
     expect(manager.instances().size).toBe(0)
   })
 
-  it('S5(c):真实 Cordis 插件 reload/重新 apply 两次后 dispose 再 sync,服务代理下包装与还原均正确', async () => {
+  it('S5(c):Cordis Service provider dispose/重挂两次 + 手动 manager.sync,服务代理下包装与还原正确(插件级 reload 见 plugin-inject.spec.ts)', async () => {
     class ReloadAttachments extends Service {
       constructor(ctx: Context) { super(ctx, 'attachments') }
       fileHostPath(refRaw: unknown): string {

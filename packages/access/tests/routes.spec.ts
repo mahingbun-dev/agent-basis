@@ -3,6 +3,7 @@
  * D11 后缀/删除护栏/审计事件。真实 store+session+可注入时钟,无网络无内核依赖。
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -111,6 +112,29 @@ describe('access 路由核心', () => {
     expect(JSON.parse(good.body as string)).toHaveProperty('redirect')
     expect(cookieOf(good)).toContain('HttpOnly')
     expect(auditEvents.some(e => e.kind === 'access.login' && e.ok === true && e.account === 'Mr.Ma')).toBe(true)
+  })
+
+  it('登录路径拒绝非法账号:旧规则存量 .. / _ops 即使密码正确返回明确 400 错误且不发会话', () => {
+    const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', legacy.id)
+    } finally {
+      db.close()
+    }
+    auditEvents.length = 0
+    provisioned.length = 0
+    for (const account of ['..', '_ops', '.', '-bot']) {
+      const reply = handleAccessRequest(deps, req({
+        method: 'POST', pathname: '/login', contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+      }))
+      expect(reply.status, account).toBe(400)
+      expect(bodyOf(reply).error).toBe('账号须为 2-32 位字母/数字/点/下划线/连字符，且首字符须为字母或数字')
+      expect(cookieOf(reply)).toBeUndefined()
+      expect(auditEvents.some(e => e.kind === 'access.login' && e.ok === false && e.account === account)).toBe(true)
+    }
+    expect(provisioned).toEqual([])
   })
 
   it('登录即开通:成功登录触发 provisionWorkspace(带用户 id+账号);失败登录不触发', async () => {

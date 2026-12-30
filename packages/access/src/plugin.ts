@@ -49,7 +49,7 @@ import { SlidingWindow } from './ratelimit.ts'
 import { createStreamBridgeHandler } from './stream.ts'
 import { UserStore } from './store.ts'
 import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
-import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, validatedUserRoot, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
@@ -429,7 +429,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         },
         config: attachmentConfig,
         logger: attachmentLogger,
-        accountRootOf: (account: string): string => resolve(tenantRoot, account),
+        accountRootOf: (account: string): string => validatedUserRoot(tenantRoot, account),
         tenantRoot,
         workspaceRootsOfOwner: (ownerId: number): readonly string[] => store.workspacesOfOwner(ownerId)
           .map(workspaceId => store.workspacePath(workspaceId))

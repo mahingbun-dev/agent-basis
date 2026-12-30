@@ -5,9 +5,11 @@
  * 第二轮复核:B-1 宿主服务包装、B-3 malformed/B-4 prompt 与 subagents 附件校验。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { AttachmentStore, type AttachmentAdmissionPart } from '@deepseek-ai/dsh-attachment'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { RPC_DENY_REASON } from '../src/attachment-isolation.ts'
 import { DEFAULT_ATTACHMENT_ISOLATION_CONFIG, installAttachmentServiceWraps, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
@@ -445,7 +447,7 @@ describe('tenant session/attachment 归属校验', () => {
     expect(noSvc?.result).toMatchObject({ ok: false })
   })
 
-  it('B-1:宿主 workspaceFiles.readBytes 库路径必拒+审计,officeKit.render 非 admin 拒绝+审计', () => {
+  it('B-1:宿主 workspaceFiles.readBytes 库路径必拒+审计,officeKit.render 普通用户仅本人工作区放行、库内必拒+审计', () => {
     const storeRoot = join(dir, 'data', 'attachments', 'v1')
     const cacheRoot = join(dir, 'data', 'cache', 'attachments')
     const tenantRoot = join(dir, 'workspaces')
@@ -503,10 +505,12 @@ describe('tenant session/attachment 归属校验', () => {
       const before = hostAudits.length
       expect(workspaceFiles.readBytes.call(bobCtx, { workspaceRoot: bobWs }, wsPath)).toEqual(Buffer.from('data'))
       expect(hostAudits).toHaveLength(before)
-      // /api/officeKit/render 对应的服务入口:非 admin 拒绝 + admin-only 审计;admin 放行 + admin 审计
-      expect(() => officeKit.render.call(bobCtx, {}, wsPath)).toThrow(/该路径不可访问/)
+      // /api/officeKit/render 对应的服务入口(M-5):普通用户本人工作区文件放行;库内拒绝+审计
+      expect(officeKit.render.call(bobCtx, {}, wsPath)).toEqual(Buffer.from('pdf'))
+      expect(() => officeKit.render.call(bobCtx, { workspaceRoot: bobWs }, objectPath)).toThrow(/该路径不可访问/)
       expect(hostAudits.at(-1)).toMatchObject({
-        account: 'bob', ok: false, detail: { surface: 'host', tool: 'officeKit.render', reason: 'admin-only' },
+        account: 'bob', ok: false,
+        detail: { surface: 'host', tool: 'officeKit.render', decision: 'deny', reason: 'attachment-store', objectId: ID_A },
       })
       expect(officeKit.render.call(adminCtx, {}, objectPath)).toEqual(Buffer.from('pdf'))
       expect(hostAudits.at(-1)).toMatchObject({
@@ -518,4 +522,156 @@ describe('tenant session/attachment 归属校验', () => {
       wraps.dispose()
     }
   })
+  it('B-4a/m-7:真实上游 admitPromptContent 证实除 text/file 外任何带 attachment 的未知 type 都被当图片准入', async () => {
+    const image = { attachmentId: ID_A, name: 'a.png', mediaType: 'image/png' as const, width: 1, height: 1, encodedBytes: 1 }
+    const content = [
+      { type: 'text', text: 'hi' },
+      { type: 'file', attachment: image },
+      { type: 'foo', attachment: image },
+      { type: 'audio', attachment: image },
+    ] as unknown as AttachmentAdmissionPart[]
+    const admitted = await AttachmentStore.prototype.admitPromptContent.call({}, content)
+    expect(admitted).toEqual([
+      { type: 'text', text: 'hi' },
+      { type: 'file', attachment: image },
+      { type: 'image', attachment: image },
+      { type: 'image', attachment: image },
+    ])
+  })
+
+  it('B-4a/m-7:未知 type 附件在 session/prompt 与 subagents/prompt(nested+平铺)均校验归属;本人引用正/负向', async () => {
+    store.recordAttachmentOwner({ attachmentId: ID_A, kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a.png' })
+    store.recordAttachmentOwner({ attachmentId: ID_B, kind: 'file', account: 'bob', sessionId: 's-bob', name: 'b.txt' })
+    store.recordSession('s-child-bob', bobId, null)
+    const subagents = {
+      prompt: (request: unknown) => {
+        calls.push({ service: 'subagents', method: 'prompt', params: [request] })
+        return { accepted: true }
+      },
+    }
+    const { call } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' }, { subagents })
+    for (const type of ['foo', 'audio', 'document_custom']) {
+      const denied = await call('bob', { request: { sessionId: 's-bob', content: [
+        { type: 'text', text: 'hi' },
+        { type, attachment: { attachmentId: ID_A } },
+      ] } }, '/api/session/prompt')
+      expect(denied?.result, type).toEqual({
+        ok: false,
+        error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+      })
+      expect(calls, type).toHaveLength(0)
+      expect(audits.at(-1), type).toMatchObject({
+        account: 'bob', ok: false,
+        detail: { decision: 'deny', surface: 'rpc', reason: 'other-account', objectId: ID_A, ownerAccounts: ['alice'] },
+      })
+      audits = []
+    }
+    // 平铺 session/prompt + 畸形 unknown id 也拒绝
+    const flatMalformed = await call('bob', { sessionId: 's-bob', content: [
+      { type: 'foo', attachment: { attachmentId: [ID_A] } },
+    ] }, '/api/session/prompt')
+    expect(flatMalformed?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(audits.at(-1)).toMatchObject({ detail: { reason: 'malformed' } })
+    expect(calls).toHaveLength(0)
+    audits = []
+    // 本人未知 type 引用正向放行并调上游
+    const ownUnknown = await call('bob', { request: { sessionId: 's-bob', content: [
+      { type: 'foo', attachment: { attachmentId: ID_B } },
+    ] } }, '/api/session/prompt')
+    expect(ownUnknown?.result).toMatchObject({ ok: true })
+    expect(calls).toHaveLength(1)
+    expect(audits).toHaveLength(0)
+    calls = []
+    // subagents/prompt nested 未知 type 他人附件拒绝(nested content)
+    audits = []
+    const nestedDenied = await call('bob', { request: { childSessionId: 's-child-bob', content: [
+      { type: 'weird', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/subagents/prompt')
+    expect(nestedDenied?.result).toEqual({
+      ok: false,
+      error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+    })
+    expect(calls).toHaveLength(0)
+    expect(audits.at(-1)).toMatchObject({
+      account: 'bob', ok: false, detail: { reason: 'other-account', objectId: ID_A, sessionId: 's-child-bob' },
+    })
+    // subagents/prompt 平铺(无 request 包装)未知 type 他人附件拒绝
+    audits = []
+    const flatDenied = await call('bob', { childSessionId: 's-child-bob', content: [
+      { type: 'weird', attachment: { attachmentId: ID_A } },
+    ] }, '/api/subagents/prompt')
+    expect(flatDenied?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(calls).toHaveLength(0)
+    expect(audits.at(-1)).toMatchObject({ detail: { reason: 'other-account', objectId: ID_A } })
+    // subagents/prompt nested + 平铺本人引用正向放行
+    audits = []
+    const nestedOwn = await call('bob', { request: { childSessionId: 's-child-bob', content: [
+      { type: 'weird', attachment: { attachmentId: ID_B } },
+    ] } }, '/api/subagents/prompt')
+    expect(nestedOwn?.result).toMatchObject({ ok: true, value: { accepted: true } })
+    expect(calls).toHaveLength(1)
+    expect(audits).toHaveLength(0)
+    calls = []
+    const flatOwn = await call('bob', { childSessionId: 's-child-bob', content: [
+      { type: 'weird', attachment: { attachmentId: ID_B } },
+    ] }, '/api/subagents/prompt')
+    expect(flatOwn?.result).toMatchObject({ ok: true, value: { accepted: true } })
+    expect(calls).toHaveLength(1)
+    expect(audits).toHaveLength(0)
+    // image/file 仍正常校验(没有因未知 type 分支放松)
+    calls = []
+    const fileForeign = await call('bob', { request: { sessionId: 's-bob', content: [
+      { type: 'file', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/session/prompt')
+    expect(fileForeign?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('M-2:真实 UserStore 故障注入(drop attachment_owners)后 session/attachment、session/prompt(已知/未知 type)、subagents/prompt(含平铺)均 deny lookup-failed,unknownOwner allow 也不放', async () => {
+    store.recordAttachmentOwner({ attachmentId: ID_A, kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a.png' })
+    store.recordSession('s-child-bob', bobId, null)
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.exec('DROP TABLE attachment_owners')
+    } finally {
+      db.close()
+    }
+    expect(() => store.attachmentOwners(ID_A)).toThrow()
+    expect(() => store.accountOwnsAttachment('bob', ID_A)).toThrow()
+    expect(store.getUserById(bobId)?.account).toBe('bob')
+    const subagents = {
+      prompt: (request: unknown) => {
+        calls.push({ service: 'subagents', method: 'prompt', params: [request] })
+        return { accepted: true }
+      },
+    }
+    for (const unknownOwner of ['allow', 'deny'] as const) {
+      audits = []
+      calls = []
+      const { call } = mount({ guardAttachmentRpc: true, unknownOwner }, { subagents })
+      const checks: Array<[string, Record<string, unknown>, string]> = [
+        ['session/attachment', requestOf('s-bob', ID_A), '/api/session/attachment'],
+        ['session/prompt image', { request: { sessionId: 's-bob', content: [{ type: 'image', attachment: { attachmentId: ID_A } }] } }, '/api/session/prompt'],
+        ['session/prompt unknown', { request: { sessionId: 's-bob', content: [{ type: 'weird', attachment: { attachmentId: ID_A } }] } }, '/api/session/prompt'],
+        ['subagents/prompt nested', { request: { childSessionId: 's-child-bob', content: [{ type: 'weird', attachment: { attachmentId: ID_A } }] } }, '/api/subagents/prompt'],
+        ['subagents/prompt flat', { childSessionId: 's-child-bob', content: [{ type: 'weird', attachment: { attachmentId: ID_A } }] }, '/api/subagents/prompt'],
+      ]
+      for (const [label, payload, path] of checks) {
+        const before = audits.length
+        const res = await call('bob', payload, path)
+        expect(res?.result, `${unknownOwner}:${label}`).toEqual({
+          ok: false,
+          error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+        })
+        expect(audits, `${unknownOwner}:${label}`).toHaveLength(before + 1)
+        expect(audits.at(-1), `${unknownOwner}:${label}`).toMatchObject({
+          account: 'bob', ok: false,
+          detail: { decision: 'deny', surface: 'rpc', reason: 'lookup-failed', objectId: ID_A },
+        })
+        expect((audits.at(-1)?.detail as Record<string, unknown>).reason, label).not.toBe('unknown-owner')
+      }
+      expect(calls, unknownOwner).toHaveLength(0)
+    }
+  })
+
 })

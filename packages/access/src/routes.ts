@@ -15,7 +15,7 @@ import {
 } from './companion.ts'
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
-import { PasswordPolicyError } from './password.ts'
+import { PasswordPolicyError, validateAccount } from './password.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
@@ -1552,6 +1552,15 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
   const password = typeof parsed.password === 'string' ? parsed.password : ''
   if (!deps.loginWindow.hit(`${ip}:${account}`)) return errorReply(429, '登录尝试过于频繁，请稍后再试')
   if (account === '' || password === '') return errorReply(400, '请输入账号与密码')
+  try {
+    validateAccount(account)
+  } catch (error) {
+    if (error instanceof PasswordPolicyError) {
+      deps.audit({ kind: 'access.login', account, ip, ok: false })
+      return errorReply(400, error.message)
+    }
+    throw error
+  }
   const user = deps.store.verifyLogin(account, password)
   if (user === null) {
     deps.audit({ kind: 'access.login', account, ip, ok: false })

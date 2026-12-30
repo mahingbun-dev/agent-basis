@@ -11,9 +11,9 @@
  * 供 81 守卫(`attachment-guard.ts`)与 83 读工具钳制(`installToolClamp`)共用的
  * 纯判定函数是 `attachmentPathDecision`(§3.6),不依赖 83 的代码,也不依赖钳制是否存在。
  */
-import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
+import { isAbsolute, join, normalize, resolve, sep } from 'node:path'
+import { resolvePhysicalTarget } from './within-root.ts'
 
 /** 附件库相关根目录(plugin.ts 从 DSH_HOME 推导,可 realpath 规范化传入)。 */
 export interface AttachmentRoots {
@@ -139,9 +139,10 @@ function homeDirectory(home: string | undefined): string | undefined {
 
 /**
  * 与上游 `dsh-fs-local` 的 `expandHomePrefix` 一致的家目录前缀展开(B-2):
- * `~`、`~/`(win32 亦含 `~\`)→ home;顺带 `$HOME/`、`${HOME}/`。
+ * 只展开 `~`、`~/`(win32 亦含 `~\`)→ home;与上游一致**不**展开 `$HOME/`、`${HOME}/`
+ * (B-2a:读工具/宿主服务经上游 fs.resolve 只做 ~ 展开;字面 `$HOME` 是普通目录名)。
  * home 缺省时回退 `os.homedir()`;无法展开(无 home)时原样返回 expanded:false。
- * 保留 `~/../...` 后续拼写(后续由 resolve 归一,与上游一致)。
+ * 保留 `~/../...` 后续拼写(随后由物理解析展开,与上游一致)。
  */
 export function expandHomePrefix(
   rawPath: string,
@@ -155,35 +156,19 @@ export function expandHomePrefix(
   if (rawPath.startsWith('~/') || (platform === 'win32' && rawPath.startsWith('~\\'))) {
     return { path: `${resolvedHome}${rawPath.slice(1)}`, expanded: true }
   }
-  if (rawPath.startsWith('$HOME/')) {
-    return { path: `${resolvedHome}${rawPath.slice('$HOME'.length)}`, expanded: true }
-  }
-  if (rawPath.startsWith('${HOME}/')) {
-    return { path: `${resolvedHome}${rawPath.slice('${HOME}'.length)}`, expanded: true }
-  }
   return { path: rawPath, expanded: false }
 }
 
 /**
- * 求真实路径:与 `within-root.ts` 同款「最近存在祖先 realpath + 尾部拼接」策略。
- * 路径不存在(ENOENT/ENOTDIR)时沿父目录向上找最近存在的祖先做实解析后拼回尾段;
- * 其他错误(循环符号链接 ELOOP、权限不足等)返回 undefined → 调用方判 `unresolvable`。
+ * 求真实路径(物理语义,与上游 resolveTarget 一致):
+ * 含 `..` 的 POSIX 路径保留原拼写经 realpath 物理展开;不存在路径沿最近存在祖先
+ * 实解析后拼回尾段;缺父目录时穿越 `..`、ENOTDIR、循环链接等返回 undefined。
  */
-function resolveRealPath(input: string): string | undefined {
-  let cur = resolve(input)
-  const tail: string[] = []
-  for (;;) {
-    try {
-      const real = realpathSync(cur)
-      return tail.length === 0 ? real : join(real, ...tail.reverse())
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined
-      tail.push(basename(cur))
-      const parent = dirname(cur)
-      if (parent === cur) return undefined
-      cur = parent
-    }
+function resolveRealPath(input: string, base: string = '/'): string | undefined {
+  try {
+    return resolvePhysicalTarget(base === '' ? '/' : base, input).real
+  } catch {
+    return undefined
   }
 }
 
@@ -251,9 +236,12 @@ function locateInRoot(absolutePath: string, roots: readonly RootEntry[]): { kind
 /**
  * 附件库路径分类(纯函数)。
  * - 空/非字符串 → `{kind:'suspicious', reason:'unresolvable'}`
- * - 相对路径按 cwd 解析;`..` 由 `resolve` 处理;重复/尾部斜杠由 `normalize` 处理
- * - 以最近存在祖先 realpath 后的真实路径比对 realpath 后的 roots(roots.store / roots.cache)
- * - 词法在库内但真实路径在库外 → `suspicious:symlink-escape`
+ * - B-1c/B-1b:与上游 displayPath/resolveTarget 同口径做**物理**解析——POSIX 含
+ *   `..` 段的路径保留原拼写经 realpath 沿 symlink 展开后再 `..`(不先词法 resolve);
+ *   不存在路径沿最近存在祖先 realpath 拼回尾段;缺父目录穿越 `..`/ENOTDIR/循环链接
+ *   → `suspicious:unresolvable`
+ * - 真实路径比对 realpath 后的 roots(roots.store / roots.cache)
+ * - 词法(规范化)在库内但真实路径在库外 → `suspicious:symlink-escape`
  * - 真实路径在库内 → `in-store` + `objectId?` + `rootKind` + `subpath`
  */
 export function classifyAttachmentPath(rawPath: string, cwd: string, roots: AttachmentRoots): AttachmentPathVerdict {
@@ -267,8 +255,12 @@ export function classifyAttachmentPath(rawPath: string, cwd: string, roots: Atta
   } catch {
     return { kind: 'suspicious', reason: 'unresolvable' }
   }
-  const realPath = resolveRealPath(lexical)
-  if (realPath === undefined) return { kind: 'suspicious', reason: 'unresolvable' }
+  let realPath: string
+  try {
+    realPath = resolvePhysicalTarget(base, rawPath).real
+  } catch {
+    return { kind: 'suspicious', reason: 'unresolvable' }
+  }
 
   const realRoots: readonly RootEntry[] = [
     { kind: 'store', root: resolveRealRoot(roots.store) },
@@ -348,17 +340,32 @@ export class TerminalLimitExceededError extends Error {
 
 /** raw 预扫候选的终止字符(引号/反斜杠/空白/shell 元字符与常见标点)。 */
 const RAW_TERMINATOR = /[\s'"`\\;|&()<>*?,:{}]/
+/** m-3:raw 预扫左边界——前一个字符须为词/路径边界(空白、引号、=、: 等),
+ *  避免外层目录前缀、URL 内嵌或 `./data` 相对写法被误切成绝对库路径。 */
+const RAW_LEFT_BOUNDARY = /[\s'"`=:,;(|&<>{}\[\]@!]/
+
+interface CommandChar {
+  readonly ch: string
+  readonly quote: '"' | "'" | undefined
+  readonly escaped: boolean
+}
+
+interface CommandToken {
+  readonly chars: readonly CommandChar[]
+}
 
 /**
  * 终端命令字面量路径抽取(尽力而为;设计 §3.6)。
  * token 化(空白 + shell 元字符 `;|&()<>` 与引号,处理 `\` 转义、`#` 注释与换行重置引号),
- * 每个 token 尝试展开:
- * - 绝对路径 `/...`
- * - `~/` → env.HOME(缺省回退 os.homedir())
- * - `$HOME/`、`${HOME}/` → env.HOME
- * - `$DSH_HOME/`、`${DSH_HOME}/` → env.DSH_HOME(缺省回退 `~/.dsh`)
- * - 相对路径 → resolve(cwd, token),仅当 classifyAttachmentPath 为 `in-store` 才收
- * 额外对命令原文做库根前缀预扫(m-6),捕获嵌在引号/脚本字符串中的库路径字面量。
+ * B-2a/M-6/M-1:保留每个字符的引号/转义上下文,按 bash 语义展开:
+ * - `~` 仅未引用未转义且位于词首(`~`/`~/`)时展开为 HOME;引号内/转义后保持字面;
+ * - `$HOME`/`${HOME}`、`$DSH_HOME`/`${DSH_HOME}` 仅在未引用或双引号内且未转义时展开;
+ *   单引号内/转义后保持字面;未知变量/命令替换 token 不解析(诚实边界);
+ * - `\` + 换行在单引号外删除并连接前后为同一 token(续行);
+ * - 相对路径与引号内字面 `~`/`$HOME` 交 classifyAttachmentPath 按 cwd **物理**解析
+ *   (可识破指向库的符号链接);
+ * 额外对命令原文(合并续行后)做库根前缀预扫(带左边界),捕获嵌在引号/脚本字符串中
+ * 的库路径字面量,同时按展开与字面两种解释分类。
  * m-2:token 超过 512 或命中超过 64 → 抛 TerminalLimitExceededError(不再静默截断)。
  * m-8:优先使用 rootsOverride(plugin 传入的 deps.roots),否则由 env 推导(展开 `~`)。
  * 不解析变量拼接(`$p/...`)、命令替换、编码、脚本语言。
@@ -380,37 +387,59 @@ export function extractTerminalPaths(
     { kind: 'store', root: normalize(resolve(roots.store)) },
     { kind: 'cache', root: normalize(resolve(roots.cache)) },
   ]
-  const consume = (rawToken: string): void => {
-    const expanded = expandTerminalToken(rawToken, env)
-    if (expanded === undefined) return
-    const candidate = expanded.startsWith('/') ? expanded : resolve(cwd, expanded)
+  const consumeExpanded = (expanded: string): void => {
+    if (expanded === '') return
     let verdict: AttachmentPathVerdict
     try {
-      verdict = classifyAttachmentPath(candidate, cwd, roots)
+      verdict = classifyAttachmentPath(expanded, cwd, roots)
     } catch {
       return
     }
-    // 评审 S1:词法位于附件库内的 suspicious(symlink-escape/unresolvable)也纳入命中,
-    // 由守卫按 other 拒绝(管理员放行),不再静默跳过。
     if (verdict.kind === 'not-in-store') return
+    const base = isAbsolute(expanded) ? '/' : (cwd === '' ? '/' : cwd)
     let normalized: string
     try {
-      normalized = normalize(candidate)
+      normalized = normalize(resolve(cwd === '' ? '/' : cwd, expanded))
     } catch {
       return
     }
+    let hitPath = normalized
+    let dedupKey = normalized
+    try {
+      const target = resolvePhysicalTarget(base, expanded)
+      dedupKey = target.real
+    } catch {
+      // 保留 normalized 作为路径与去重键
+    }
+    // 评审 S1:词法位于附件库内的 suspicious(symlink-escape/unresolvable)也纳入命中,
+    // 由守卫按 other 拒绝(管理员放行),不再静默跳过。命中路径保留词法拼写,
+    // 使守卫再次 classify 时仍判 suspicious(真实路径在库外会变成 not-in-store 而漏拒)。
     if (verdict.kind === 'suspicious') {
       if (locateInRoot(normalized, lexicalRoots) === undefined) return
+      hitPath = normalized
+      dedupKey = normalized
     }
-    if (seen.has(normalized)) return
+    if (seen.has(dedupKey)) return
     if (out.length >= TERMINAL_HIT_LIMIT) throw new TerminalLimitExceededError('command hit limit exceeded')
-    seen.add(normalized)
-    out.push({ path: normalized, arg: 'command' })
+    seen.add(dedupKey)
+    out.push({ path: hitPath, arg: 'command' })
+  }
+  const consumeRaw = (candidate: string): void => {
+    // 原文前缀按 shell 展开解释与字面解释各判一次:绝对路径两者相同;`$HOME`/`~`
+    // 前缀在脚本/引号里可能是字面目录名(符号链接指向 DSH_HOME),也可能是展开值。
+    const pseudo: CommandToken = {
+      chars: Array.from(candidate, ch => ({ ch, quote: undefined, escaped: false })),
+    }
+    const expanded = expandTokenChars(pseudo, env)
+    if (expanded !== undefined) consumeExpanded(expanded)
+    consumeExpanded(candidate)
   }
   for (const token of tokens) {
-    for (const rawToken of terminalTokenForms(token)) consume(rawToken)
+    const expanded = expandTokenChars(token, env)
+    if (expanded === undefined) continue
+    for (const candidate of terminalTokenForms(expanded)) consumeExpanded(candidate)
   }
-  for (const candidate of rawTerminalCandidates(command, roots, env)) consume(candidate)
+  for (const candidate of rawTerminalCandidates(command, roots, env)) consumeRaw(candidate)
   return out
 }
 
@@ -444,35 +473,72 @@ function terminalRootsOf(env: { DSH_HOME?: string; HOME?: string }): AttachmentR
   }
 }
 
-/** 库根前缀形态(绝对路径 + `~/` + `$HOME/` + `$DSH_HOME/`),按长度降序。 */
+/** 库根前缀形态(绝对路径 + `~/` + `$HOME/` + `$DSH_HOME/` + DSH 相对 `~`/`$HOME`),按长度降序。 */
 function rawPathPrefixes(roots: AttachmentRoots, env: { DSH_HOME?: string; HOME?: string }): string[] {
   const prefixes = new Set<string>()
   const storeAbs = normalize(resolve(roots.store))
   const cacheAbs = normalize(resolve(roots.cache))
   const home = homeOfEnv(env)
+  const homeNorm = home === undefined ? undefined : normalize(resolve(home))
   const dshHome = dshHomeOf(env)
+  const dshNorm = dshHome === undefined ? undefined : normalize(resolve(dshHome))
+  const addHomeForms = (rel: string): void => {
+    prefixes.add(`~/${rel}`)
+    prefixes.add(`$HOME/${rel}`)
+    prefixes.add(`\${HOME}/${rel}`)
+  }
   for (const abs of [storeAbs, cacheAbs]) {
     prefixes.add(abs)
-    if (home !== undefined) {
-      const relHome = relativeSubpath(abs, normalize(resolve(home)))
-      if (relHome !== undefined && relHome !== '') {
-        prefixes.add(`~/${relHome}`)
-        prefixes.add(`$HOME/${relHome}`)
-        prefixes.add(`\${HOME}/${relHome}`)
-      }
+    if (homeNorm !== undefined) {
+      const relHome = relativeSubpath(abs, homeNorm)
+      if (relHome !== undefined && relHome !== '') addHomeForms(relHome)
     }
-    if (dshHome !== undefined) {
-      const relDsh = relativeSubpath(abs, normalize(resolve(dshHome)))
+    if (dshNorm !== undefined) {
+      const relDsh = relativeSubpath(abs, dshNorm)
       if (relDsh !== undefined && relDsh !== '') {
         prefixes.add(`$DSH_HOME/${relDsh}`)
         prefixes.add(`\${DSH_HOME}/${relDsh}`)
+        // M-6:生产 HOME=/root、DSH_HOME=/data 时补 `~/attachments/v1`、`$HOME/attachments/v1`
+        // ——攻击者可在 cwd 建 `~`/`$HOME` 符号链接指向 DSH_HOME 后以引号字面路径进库。
+        addHomeForms(relDsh)
       }
     }
   }
   return [...prefixes].sort((a, b) => b.length - a.length)
 }
 
-/** m-6:在命令原文中定位库根前缀并截取到分隔符,捕获嵌在引号/脚本字符串中的库路径。 */
+/** 合并命令续行(`\`+换行,单引号外删除),供 raw 预扫在断行处仍能识别完整库路径。 */
+function joinLineContinuations(command: string): string {
+  let out = ''
+  let quote: '"' | "'" | undefined
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? ''
+    if (quote === "'") {
+      if (ch === "'") quote = undefined
+      out += ch
+      continue
+    }
+    if (ch === '\\') {
+      const next = command[i + 1]
+      if (next === '\n') { i += 1; continue }
+      if (next === '\r' && command[i + 2] === '\n') { i += 2; continue }
+      if (next === undefined) { out += ch; continue }
+      out += ch + next
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      if (quote === '"' && ch === '"') quote = undefined
+      else if (quote === undefined) quote = ch
+      out += ch
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/** m-6/m-3:在命令原文(合并续行)中定位库根前缀(带左边界)并截取到分隔符。 */
 function rawTerminalCandidates(
   command: string,
   roots: AttachmentRoots,
@@ -480,70 +546,98 @@ function rawTerminalCandidates(
 ): string[] {
   const prefixes = rawPathPrefixes(roots, env)
   if (prefixes.length === 0) return []
+  const joined = joinLineContinuations(command)
   const candidates: string[] = []
   for (const prefix of prefixes) {
     let from = 0
     for (;;) {
-      const idx = command.indexOf(prefix, from)
+      const idx = joined.indexOf(prefix, from)
       if (idx < 0) break
-      let end = idx + prefix.length
-      while (end < command.length && !RAW_TERMINATOR.test(command[end] ?? '')) end += 1
-      candidates.push(command.slice(idx, end))
       from = idx + prefix.length
+      if (idx > 0 && !RAW_LEFT_BOUNDARY.test(joined[idx - 1] ?? '')) continue
+      let end = idx + prefix.length
+      while (end < joined.length && !RAW_TERMINATOR.test(joined[end] ?? '')) end += 1
+      candidates.push(joined.slice(idx, end))
     }
   }
   return candidates
 }
 
 /**
- * 按空白与 shell 元字符(;|&()<>` 与引号)切分命令文本;引号内保持为一个 token。
- * m-6:处理 `\` 转义(单引号内不转义)、token 起始处 `#` 到行尾注释、换行重置引号。
- * m-2:token 数超过上限时返回 truncated:true,由调用方抛 TerminalLimitExceededError。
+ * 按空白与 shell 元字符(;|&()<>` 与引号)切分命令文本;引号内保持为一个 token,
+ * 并保留每字符的引号/转义上下文(M-6)。M-1:`\`+换行(单引号外)删除并连接前后
+ * 为同一 token。token 起始处 `#` 到行尾注释;换行重置引号。
+ * m-2:token 数超过上限时返回 truncated:true。
  */
-function tokenizeCommand(command: string): { tokens: string[]; truncated: boolean } {
-  const tokens: string[] = []
-  let current = ''
+function tokenizeCommand(command: string): { tokens: CommandToken[]; truncated: boolean } {
+  const tokens: CommandToken[] = []
+  let current: CommandChar[] = []
   let quote: '"' | "'" | undefined
   let hasToken = false
   const push = (): boolean => {
     if (!hasToken) return true
     if (tokens.length >= TERMINAL_TOKEN_LIMIT) return false
-    tokens.push(current)
-    current = ''
+    tokens.push({ chars: current })
+    current = []
     hasToken = false
     return true
   }
+  const append = (ch: string, charQuote: '"' | "'" | undefined, escaped: boolean): void => {
+    current.push({ ch, quote: charQuote, escaped })
+    hasToken = true
+  }
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i] ?? ''
-    // 换行在任何引号状态下都结束当前行并重置引号,避免未闭合引号吞掉后续命令
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = undefined
+        hasToken = true
+        continue
+      }
+      if (ch === '\n' || ch === '\r') {
+        if (!push()) return { tokens, truncated: true }
+        quote = undefined
+        continue
+      }
+      append(ch, "'", false)
+      continue
+    }
+    // 单引号外:换行结束当前行并重置引号,避免未闭合引号吞掉后续命令
     if (ch === '\n' || ch === '\r') {
       if (!push()) return { tokens, truncated: true }
       quote = undefined
       continue
     }
-    if (quote === "'") {
-      if (ch === "'") quote = undefined
-      else current += ch
-      hasToken = true
-      continue
-    }
     if (ch === '\\') {
       const next = command[i + 1]
       if (next === undefined) {
-        current += ch
-        hasToken = true
+        append(ch, quote, true)
         continue
       }
-      if (next === '\n') continue
-      current += next
-      hasToken = true
+      // M-1:续行删除 `\`+换行(含 CRLF),前后连接为同一 token
+      if (next === '\n') { i += 1; continue }
+      if (next === '\r' && command[i + 2] === '\n') { i += 2; continue }
+      if (quote === '"') {
+        // 双引号内反斜杠仅对 $ ` " \ 起转义作用;其它情形保留字面反斜杠
+        if (next === '"' || next === '$' || next === '`' || next === '\\') {
+          append(next, '"', true)
+          i += 1
+          continue
+        }
+        append('\\', '"', false)
+        continue
+      }
+      append(next, undefined, true)
       i += 1
       continue
     }
     if (quote === '"') {
-      if (ch === '"') quote = undefined
-      else current += ch
-      hasToken = true
+      if (ch === '"') {
+        quote = undefined
+        hasToken = true
+        continue
+      }
+      append(ch, '"', false)
       continue
     }
     if (ch === '"' || ch === "'") {
@@ -560,35 +654,85 @@ function tokenizeCommand(command: string): { tokens: string[]; truncated: boolea
       if (!push()) return { tokens, truncated: true }
       continue
     }
-    current += ch
-    hasToken = true
+    append(ch, undefined, false)
   }
   if (!push()) return { tokens, truncated: true }
   return { tokens, truncated: false }
 }
 
-/** 展开一个 token 的字面量前缀形式;无法展开(变量拼接/命令替换等)返回 undefined。 */
-function expandTerminalToken(token: string, env: { DSH_HOME?: string; HOME?: string }): string | undefined {
-  if (token === '') return undefined
-  if (token.startsWith('$HOME/') || token.startsWith('${HOME}/')) {
-    const home = homeOfEnv(env)
-    if (home === undefined) return undefined
-    const sliceAt = token.startsWith('$HOME/') ? '$HOME/'.length : '${HOME}/'.length
-    return join(home, token.slice(sliceAt))
+/**
+ * 按 bash 语义对带上下文的 token 做家目录/已知变量展开;无法确定(未知变量、
+ * 命令替换、无 HOME)返回 undefined(诚实边界:不猜)。
+ * M-6:`~` 仅未引用未转义且位于词首展开;`$HOME`/`$DSH_HOME` 仅未引用/双引号内
+ * 且未转义展开;单引号内与转义后保持字面。
+ */
+function expandTokenChars(
+  token: CommandToken,
+  env: { DSH_HOME?: string; HOME?: string },
+): string | undefined {
+  const chars = token.chars
+  if (chars.length === 0) return undefined
+  let out = ''
+  let start = 0
+  const first = chars[0]
+  if (first !== undefined && first.ch === '~' && first.quote === undefined && !first.escaped) {
+    const second = chars[1]
+    if (second === undefined || second.ch === '/') {
+      const home = homeOfEnv(env)
+      if (home === undefined) return undefined
+      out += home
+      start = 1
+    }
   }
-  if (token.startsWith('$DSH_HOME/') || token.startsWith('${DSH_HOME}/')) {
-    const dshHome = dshHomeOf(env)
-    if (dshHome === undefined) return undefined
-    const sliceAt = token.startsWith('$DSH_HOME/') ? '$DSH_HOME/'.length : '${DSH_HOME}/'.length
-    return join(dshHome, token.slice(sliceAt))
+  for (let i = start; i < chars.length; i += 1) {
+    const c = chars[i]
+    if (c === undefined) continue
+    if (c.ch === '`' && c.quote !== "'" && !c.escaped) return undefined
+    if (c.ch === '$' && c.quote !== "'" && !c.escaped) {
+      let name = ''
+      let j = i + 1
+      if (chars[j]?.ch === '{') {
+        j += 1
+        const close = (() => {
+          let k = j
+          while (k < chars.length) {
+            const ck = chars[k]
+            if (ck === undefined) return undefined
+            if (ck.ch === '}' && ck.quote !== "'" && !ck.escaped) return k
+            if (!/[A-Za-z0-9_]/.test(ck.ch) || ck.quote === "'" || ck.escaped) return undefined
+            k += 1
+          }
+          return undefined
+        })()
+        if (close === undefined) return undefined
+        for (let k = j; k < close; k += 1) name += chars[k]?.ch ?? ''
+        i = close
+      } else {
+        while (j < chars.length) {
+          const cj = chars[j]
+          if (cj === undefined || !/[A-Za-z0-9_]/.test(cj.ch) || cj.quote === "'" || cj.escaped) break
+          name += cj.ch
+          j += 1
+        }
+        if (name === '') return undefined
+        i = j - 1
+      }
+      if (name === 'HOME') {
+        const home = homeOfEnv(env)
+        if (home === undefined) return undefined
+        out += home
+      } else if (name === 'DSH_HOME') {
+        const dshHome = dshHomeOf(env)
+        if (dshHome === undefined) return undefined
+        out += dshHome
+      } else {
+        return undefined
+      }
+      continue
+    }
+    out += c.ch
   }
-  if (token.startsWith('~/')) {
-    const home = homeOfEnv(env)
-    return home === undefined ? undefined : join(home, token.slice(2))
-  }
-  // 未展开变量/命令替换的 token 不解析(诚实边界:不猜)
-  if (token.includes('$') || token.includes('`')) return undefined
-  return token
+  return out
 }
 
 /**

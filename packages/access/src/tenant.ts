@@ -14,6 +14,8 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
+import { validatedUserRoot } from './account-root.ts'
+export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
 import {
@@ -152,7 +154,7 @@ function userRoot(ctx: GuardContext): string {
 
 /** 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。 */
 export function userRootFor(tenantRoot: string, account: string): string {
-  const root = resolve(tenantRoot, account)
+  const root = validatedUserRoot(tenantRoot, account)
   mkdirSync(root, { recursive: true })
   return root
 }
@@ -355,7 +357,15 @@ function checkRpcAttachment(
   return deniedFrame(rpcId, RPC_DENY_REASON)
 }
 
-/** B-4:prompt content 中 image/file 附件的归属校验(逐项,任一不通过整条拒绝)。 */
+/**
+ * B-4/B-4a:prompt content 中附件引用的归属校验(逐项,任一不通过整条拒绝)。
+ * 对齐上游 `admitPromptContent`:除 `type === 'text'` 外,任何 part 只要携带
+ * `attachment` 键(包括未知 type,如 `{type:'foo', attachment:{attachmentId:...}}`)
+ * 都会被上游当作图片/文件引用原样准入并在后续读取——必须按同一口径校验归属,
+ * 不能只认 `image`/`file`(否则未知 type 可绕过租户校验引用他人附件)。
+ * `attachment` 非对象(null/字符串等)上游会包装为无效引用,保持交上游拒绝;
+ * 对象但缺/错 attachmentId 由 checkRpcAttachment 判 malformed 拒绝。
+ */
 function checkPromptContentAttachments(
   deps: TenantDeps,
   ctx: GuardContext,
@@ -367,7 +377,8 @@ function checkPromptContentAttachments(
   for (const part of content) {
     if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
     const record = part as Record<string, unknown>
-    if (record.type !== 'image' && record.type !== 'file') continue
+    if (record.type === 'text') continue
+    if (!Object.prototype.hasOwnProperty.call(record, 'attachment')) continue
     const attachment = record.attachment
     if (attachment === null || typeof attachment !== 'object' || Array.isArray(attachment)) continue
     const denied = checkRpcAttachment(

@@ -19,13 +19,14 @@
  * ACC-008/SEC-004 文件面门(2026-11-20 W5):`/api/workspaceFiles/*` 同因换血
  * (workspaceFileScope lookup=会话资源);`/api/mcpManager/*` 仅 admin(403/401/503)。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { installMuxIsolation, MUX_PATH } from '../src/mux.ts'
+import { DEFAULT_ATTACHMENT_ISOLATION_CONFIG, installAttachmentServiceWraps, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
 
 type Admission = { peer?: unknown; rejection?: number }
 
@@ -326,36 +327,39 @@ describe('T2 换血:admit 包装', () => {
     install?.dispose()
   })
 
-  it('B-1 officeKit/desktopFiles 一元路径:非 admin 403、无 cookie 401、admin 放行 owner Peer、近形路径不倒', () => {
+  it('M-5 officeKit/desktopFiles 一元路径:换血 per-user Peer(普通用户可用,包装层判权限)、无 cookie 401、近形路径不倒', () => {
     const connection = fakeConnection()
     const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
-    for (const path of ['/api/officeKit/render', '/api/desktopFiles/canOpen', '/api/desktopFiles/open', '/api/desktopFiles/applications']) {
-      expect(admitOf(connection)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
+    for (const path of ['/api/officeKit/render', '/api/officeKit/generation', '/api/desktopFiles/canOpen', '/api/desktopFiles/open', '/api/desktopFiles/applications']) {
+      const alice = admitOf(connection)(marketReq(path, aliceCookie))
+      expect((alice.peer as { principal: unknown }).principal, path).toEqual({ kind: 'eterna-user', userId: aliceId })
       expect(admitOf(connection)(marketReq(path)).rejection, path).toBe(401)
       expect(admitOf(connection)(marketReq(path, 'eterna_session=garbage')).rejection, path).toBe(401)
-      const allowed = admitOf(connection)(marketReq(path, adminCookie))
-      expect(allowed.peer, path).toBe('owner-peer')
+      const admin = admitOf(connection)(marketReq(path, adminCookie))
+      expect((admin.peer as { principal: unknown }).principal, path).toEqual({ kind: 'eterna-user', userId: adminId })
       // rc.2 authorize 桥同口径
-      expect(install?.authorize({ headers: { cookie: aliceCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
-        .toEqual({ kind: 'deny', status: 403 })
+      const bridgedAlice = install?.authorize({ headers: { cookie: aliceCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required') as { kind: string; peer?: { principal: unknown } }
+      expect(bridgedAlice.kind, path).toBe('allow')
+      expect(bridgedAlice.peer?.principal, path).toEqual({ kind: 'eterna-user', userId: aliceId })
       expect(install?.authorize({ headers: {}, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
         .toEqual({ kind: 'deny', status: 401 })
-      const bridged = install?.authorize({ headers: { cookie: adminCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required')
-      expect(bridged, path).toEqual({ kind: 'allow', peer: 'owner-peer' })
+      const bridged = install?.authorize({ headers: { cookie: adminCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required') as { kind: string; peer?: { principal: unknown } }
+      expect(bridged.kind, path).toBe('allow')
+      expect(bridged.peer?.principal, path).toEqual({ kind: 'eterna-user', userId: adminId })
     }
     for (const path of ['/api/officeKitX/render', '/api/officekit/render', '/api/desktopFilesX/open', '/api/desktopfiles/open']) {
       expect(admitOf(connection)(marketReq(path, aliceCookie)).peer, path).toBe('owner-peer')
     }
     install?.dispose()
 
-    // 策略面未就绪也不影响该门(只依赖产品会话与角色,非 admin 仍 403)
+    // 策略面未就绪:mux 换血面 fail-closed 503(含 officeKit/desktopFiles)
     const c2 = fakeConnection()
     const i2 = installMuxIsolation({ store, session }, c2, () => undefined)
     for (const path of ['/api/officeKit/render', '/api/desktopFiles/open']) {
-      expect(admitOf(c2)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
-      expect(admitOf(c2)(marketReq(path, adminCookie)).peer, path).toBe('owner-peer')
+      expect(admitOf(c2)(marketReq(path, aliceCookie)).rejection, path).toBe(503)
+      expect(admitOf(c2)(marketReq(path, adminCookie)).rejection, path).toBe(503)
       expect(i2?.authorize({ headers: { cookie: aliceCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
-        .toEqual({ kind: 'deny', status: 403 })
+        .toEqual({ kind: 'deny', status: 503 })
     }
     i2?.dispose()
   })
@@ -522,4 +526,111 @@ describe('T2 换血:admit 包装', () => {
       install?.dispose()
     })
   })
+  it('M-3 真实 mux admission(per-user Peer)驱动宿主包装:admin 每次调用写 allow+admin 审计,普通用户按租户/权限面判定', () => {
+    const tenantRoot = join(dir, 'workspaces')
+    const aliceRoot = join(tenantRoot, 'alice')
+    const adminRoot = join(tenantRoot, 'root')
+    const storeRoot = join(dir, 'data', 'attachments', 'v1')
+    const cacheRoot = join(dir, 'data', 'cache', 'attachments')
+    for (const p of [aliceRoot, adminRoot, join(storeRoot, 'objects'), cacheRoot]) mkdirSync(p, { recursive: true })
+    const aliceFile = join(aliceRoot, 'note.txt')
+    const adminFile = join(adminRoot, 'note.txt')
+    writeFileSync(aliceFile, 'alice')
+    writeFileSync(adminFile, 'admin')
+    const objPath = join(storeRoot, 'objects', 'aa', 'a'.repeat(64))
+    mkdirSync(join(storeRoot, 'objects', 'aa'), { recursive: true })
+    writeFileSync(objPath, 'secret')
+
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    const adminAdmission = admitOf(connection)(marketReq('/api/workspaceFiles/list', adminCookie))
+    const aliceAdmission = admitOf(connection)(marketReq('/api/officeKit/render', aliceCookie))
+    const adminPeer = (adminAdmission.peer as { principal: unknown } | undefined)
+    const alicePeer = (aliceAdmission.peer as { principal: unknown } | undefined)
+    expect(adminPeer?.principal).toEqual({ kind: 'eterna-user', userId: adminId })
+    expect(alicePeer?.principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+    expect(adminAdmission.peer).not.toBe('owner-peer')
+    // authorize 桥同一 per-user Peer 语义(用于 officeKit/desktopFiles)
+    const bridgedAdmin = install?.authorize({ headers: { cookie: adminCookie }, method: 'POST', url: new URL('http://app.local/api/desktopFiles/canOpen'), transport: 'http' }, 'required') as { kind: string; peer?: { principal?: unknown } }
+    expect(bridgedAdmin.kind).toBe('allow')
+    expect(bridgedAdmin.peer?.principal).toEqual({ kind: 'eterna-user', userId: adminId })
+    expect(bridgedAdmin.peer).not.toBe('owner-peer')
+
+    const audits: Array<Record<string, unknown>> = []
+    const calls: string[] = []
+    const workspaceFiles = {
+      read(...args: unknown[]) { void args; calls.push('wf.read'); return 'text' },
+      readBytes(...args: unknown[]) { void args; calls.push('wf.readBytes'); return new Uint8Array() },
+      stat(...args: unknown[]) { void args; calls.push('wf.stat'); return { size: 1 } },
+    }
+    const officeKit = { render(...args: unknown[]) { void args; calls.push('office.render'); return new Uint8Array() } }
+    const desktopFiles = {
+      canOpen(...args: unknown[]) { void args; calls.push('desktop.canOpen'); return true },
+      open(...args: unknown[]) { void args; calls.push('desktop.open'); return true },
+      applications(...args: unknown[]) { void args; calls.push('desktop.applications'); return [] },
+    }
+    const deps: AttachmentIsolationDeps = {
+      store,
+      sessionOwner: id => store.sessionOwner(id),
+      accountOf: id => store.getUserById(id)?.account,
+      roots: { store: storeRoot, cache: cacheRoot },
+      cwdOf: () => aliceRoot,
+      currentSessionId: () => undefined,
+      env: { DSH_HOME: join(dir, 'data'), HOME: dir },
+      config: DEFAULT_ATTACHMENT_ISOLATION_CONFIG,
+      accountRootOf: account => join(tenantRoot, account),
+      tenantRoot,
+      workspaceFiles,
+      officeKit,
+      desktopFiles,
+    }
+    const wraps = installAttachmentServiceWraps(deps, (record) => { audits.push(record) })
+    const adminCtx = { ctx: { invocation: { peer: adminAdmission.peer } } }
+    const aliceCtx = { ctx: { invocation: { peer: aliceAdmission.peer } } }
+    const denied = (run: () => unknown): Record<string, unknown> => {
+      try {
+        run()
+      } catch (error) {
+        expect(error).toMatchObject({ name: 'RemoteError', code: 'tenant/denied' })
+        return audits.at(-1) as Record<string, unknown>
+      }
+      throw new Error('expected throw')
+    }
+    try {
+      // admin(经真实 mux/admit 换血 per-user Peer): workspaceFiles/officeKit/desktopFiles 每次写 allow+admin
+      expect(workspaceFiles.read.call(adminCtx, { workspaceRoot: adminRoot }, adminFile)).toBe('text')
+      expect(audits.at(-1)).toMatchObject({
+        surface: 'host', tool: 'workspaceFiles.read', decision: 'allow', admin: true, account: 'root', path: adminFile,
+      })
+      expect(workspaceFiles.read.call(adminCtx, { workspaceRoot: adminRoot }, objPath)).toBe('text')
+      expect(audits.at(-1)).toMatchObject({ decision: 'allow', admin: true, account: 'root', objectId: `sha256:${'a'.repeat(64)}` })
+      expect(officeKit.render.call(
+        { ctx: { invocation: { peer: bridgedAdmin.peer } } },
+        { workspaceRoot: adminRoot },
+        adminFile,
+      )).toBeInstanceOf(Uint8Array)
+      expect(audits.at(-1)).toMatchObject({ surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true, account: 'root' })
+      for (const method of ['canOpen', 'open', 'applications'] as const) {
+        const fn: (...args: unknown[]) => unknown = desktopFiles[method]
+        expect(fn.call({ ctx: { invocation: { peer: bridgedAdmin.peer } } }, adminFile)).toBeDefined()
+        expect(audits.at(-1)).toMatchObject({ surface: 'host', tool: `desktopFiles.${method}`, decision: 'allow', admin: true, account: 'root' })
+      }
+      // 普通用户(经真实 mux/admit 换血 per-user Peer):普通路径放行无审计;库内拒绝;desktopFiles 仅 admin
+      const before = audits.length
+      expect(workspaceFiles.read.call(aliceCtx, { workspaceRoot: aliceRoot }, aliceFile)).toBe('text')
+      expect(officeKit.render.call(aliceCtx, { workspaceRoot: aliceRoot }, aliceFile)).toBeInstanceOf(Uint8Array)
+      expect(audits).toHaveLength(before)
+      expect(denied(() => workspaceFiles.read.call(aliceCtx, { workspaceRoot: aliceRoot }, objPath))).toMatchObject({
+        surface: 'host', tool: 'workspaceFiles.read', decision: 'deny', reason: 'attachment-store', account: 'alice',
+      })
+      expect(denied(() => desktopFiles.canOpen.call(aliceCtx, aliceFile))).toMatchObject({
+        surface: 'host', tool: 'desktopFiles.canOpen', decision: 'deny', reason: 'admin-only', account: 'alice',
+      })
+      expect(calls).toEqual(expect.arrayContaining(['wf.read', 'office.render', 'desktop.canOpen', 'desktop.open', 'desktop.applications']))
+    } finally {
+      wraps.dispose()
+      install?.dispose()
+    }
+  })
+
 })

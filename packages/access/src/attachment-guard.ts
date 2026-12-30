@@ -1,33 +1,36 @@
 /**
  * 81/82 全局附件库读面租户隔离:守卫与包装装配(不修改上游源码)。
  *
- * 五个面:
+ * 覆盖面(第三轮同步:m-11):
  * 1. `tools/pre-execute` 读工具守卫(白名单: read/read_image/glob/grep/document_* / office_* / present):
- *    只处理附件库内路径;他人对象拒绝,无归属按 `unknownOwner` 配置,库外路径放行
- *    (read/read_image/glob/grep 的账号根限制由 83 钳制负责)。
- *    架构设计师补充(81 §2.6):document_* / office_* / present 的非库路径须在账号目录之内,
- *    相对路径按会话工作目录解析、符号链接按真实路径判定(withinRoot),界外拒绝并写审计。
- * 2. `tools/pre-execute` 终端字面量拦截(bash/pwsh/terminal_send;尽力而为,非安全边界)。
+ *    以**物理路径**(realpath,保留 `..` 拼写)判定附件库归属;仅对上游会展开 `~` 的工具展开
+ *    `~`/`~/`(glob/grep 原样交 rg;`$HOME`/`${HOME}` 一律不展开)。他人/目录拒绝,无归属按
+ *    `unknownOwner` 配置;document_* / office_* / present 的非库路径须在账号目录内
+ *    (validatedUserRoot + 物理 withinRoot),界外拒绝并写审计。
+ * 2. `tools/pre-execute` 终端字面量拦截(bash/pwsh/terminal_send/terminal_open;尽力而为,
+ *    非安全边界):引号/转义感知 tokenizer、续行连接、物理 classify、workdir/cwd 预检。
  * 3. AttachmentStore 方法包装:saveImage/saveImages/saveFile/saveFileStream/readImageRequest
  *    记录归属(来源优先级:显式会话 → currentInitiator → promptSession ALS);
  *    fileHostPath/imageHostPath 对非本账号引用返回 undefined(句柄隐藏)。
  * 4. FileUploads.upload/uploadStream/uploadImageStream 包装:用显式会话记录归属。
- * 5. sessionController.prompt 包装:设置 promptSession ALS,供 admitPromptContent 内嵌
- *    base64 的 saveFile/saveImages 归属记录使用(不可包装时静默跳过,见 82 §9 第 7 条)。
+ * 5. 会话作用域包装(SESSION_SCOPE_BINDINGS 三入口):sessionController.prompt、
+ *    commands.execute、subagents.prompt 设置 promptSession ALS,供 admitPromptContent /
+ *    命令内嵌 base64 的 saveFile/saveImages 归属记录使用。
+ * 6. 宿主服务包装(per-user Peer,物理路径校验 + 租户边界):WorkspaceFiles
+ *    read/readBytes/stat/list/changes、OfficeKit.render、DesktopFiles canOpen/open/applications;
+ *    admin 每次产品调用写 allow+admin 审计,非 admin 库内一律拒绝、越租户拒绝。
+ * 装配按原始服务实例经 AttachmentWrapManager / SessionScopeManager 跟踪 reload 换实例
+ * (dispose 旧包装后对新实例重装),并保留 `Symbol.for('cordis.original')` 解包(评审 B1)。
  *
- * O7 默认值:管理员账号不拦截,但每次涉及附件的读取写 `decision:'allow', admin:true` 审计
- * (不采样);无会话/无账号的系统内部调用不拦截、不写审计。
+ * O7 默认值:管理员不拦截,但读工具/终端/宿主服务每次涉及附件或宿主调用写
+ * `decision:'allow', admin:true` 审计(不采样);无会话/无账号的系统内部调用不拦截、不写审计。
  * O8:所有拒绝、归属记录写入失败写审计;普通放行不记、不采样;句柄隐藏默认不记。
  *
- * 所有包装沿用 history-window.ts/session-search-scope.ts 先例:保存原函数 → 替换 →
- * dispose 时校验 `=== wrapped` 再恢复,保留 this 与参数透传。
- * 装配传入的可能是 Cordis 服务代理(traceable Proxy;`ctx.reflect.get` 返回值):
- * 先经 `Symbol.for('cordis.original')` 解包到原始服务实例再读取/赋值/比较还原
- * (同 #257 attachment-workspace.ts 做法),否则代理读取每次返回新 shadow 方法,
- * `=== wrapped` 恒为 false,dispose 无法恢复(评审 B1)。
+ * 所有包装保存原函数 → 替换 → dispose 时校验 `=== wrapped` 再恢复,保留 this 与参数透传。
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { dirname, isAbsolute, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, posix, resolve, sep, win32 } from 'node:path'
+import { validatedUserRoot } from './account-root.ts'
 import {
   ACCOUNT_ROOT_DENY_REASON,
   ACCOUNT_SCOPED_TOOL_NAMES,
@@ -47,7 +50,7 @@ import {
   type OwnershipLookup,
 } from './attachment-isolation.ts'
 import type { UserStore } from './store.ts'
-import { withinRoot } from './within-root.ts'
+import { resolvePhysicalTarget, withinRoot } from './within-root.ts'
 
 export interface AttachmentIsolationConfig {
   readonly enabled: boolean
@@ -114,6 +117,8 @@ export interface WorkspaceFilesFace {
   read?: (...args: unknown[]) => unknown
   readBytes?: (...args: unknown[]) => unknown
   stat?: (...args: unknown[]) => unknown
+  list?: (...args: unknown[]) => unknown
+  changes?: (...args: unknown[]) => unknown
   [key: string]: unknown
 }
 
@@ -149,7 +154,7 @@ export interface AttachmentIsolationDeps {
   readonly env: { DSH_HOME?: string; HOME?: string }
   readonly config: AttachmentIsolationConfig
   readonly logger?: AttachmentGuardLogger
-  /** 账号目录根(plugin 传 resolve(tenantRoot, account);缺省按 roots.store 反推 DSH_HOME/workspaces)。 */
+  /** 账号目录根(plugin 传 validatedUserRoot(tenantRoot, account);抛错/缺省异常按 fail-closed 拒绝)。 */
   readonly accountRootOf?: (account: string) => string
   /** 租户根基目录(B-1 宿主服务出租户根判定;缺省由 roots.store 反推 DSH_HOME/workspaces)。 */
   readonly tenantRoot?: string
@@ -214,11 +219,19 @@ function truncatePath(path: string): string {
   return path.length > MAX_AUDIT_PATH ? path.slice(0, MAX_AUDIT_PATH) : path
 }
 
-function accountRootFor(deps: AttachmentIsolationDeps, account: string): string {
-  if (typeof deps.accountRootOf === 'function') return deps.accountRootOf(account)
-  // 从 <DSH_HOME>/attachments/v1 反推 DSH_HOME 再拼默认 workspaces/<account>(plugin 总会显式传)
-  const dshHome = dirname(dirname(deps.roots.store))
-  return resolve(dshHome, 'workspaces', account)
+/**
+ * 账号根(fail-closed):plugin 传 `validatedUserRoot(tenantRoot, account)`,非法/越界
+ * 账号抛 `WorkspaceRootError`;这里捕获后回 undefined,调用方必须拒绝并审计,不得回退裸拼。
+ */
+function accountRootFor(deps: AttachmentIsolationDeps, account: string): string | undefined {
+  try {
+    if (typeof deps.accountRootOf === 'function') return deps.accountRootOf(account)
+    // 从 <DSH_HOME>/attachments/v1 反推 DSH_HOME 再取默认 workspaces/<account>(plugin 总会显式传)
+    const dshHome = dirname(dirname(deps.roots.store))
+    return validatedUserRoot(resolve(dshHome, 'workspaces'), account)
+  } catch {
+    return undefined
+  }
 }
 
 function lookupOf(deps: AttachmentIsolationDeps): OwnershipLookup {
@@ -396,9 +409,37 @@ function resolveCaller(
   return { sessionId, ownerId, account, cwd }
 }
 
-function absoluteFor(rawPath: string, cwd: string): string {
-  return resolve(cwd === '' ? '/' : cwd, rawPath)
+/**
+ * 拼接绝对路径但**不折叠 `..`**:保留用户拼写给 classifyAttachmentPath /
+ * attachmentPathDecision / withinRoot 做物理(realpath)解析(B-1c/B-1b)。
+ */
+function rawAbsolutePath(rawPath: string, cwd: string): string {
+  if (isAbsolute(rawPath)) return rawPath
+  const base = cwd === '' ? '/' : cwd
+  return base.endsWith('/') ? `${base}${rawPath}` : `${base}/${rawPath}`
 }
+
+/** 物理目标(experimental realpath 语义);不可解析时回退未折叠绝对路径。 */
+function physicalRealOf(rawPath: string, cwd: string): string {
+  try {
+    return resolvePhysicalTarget(cwd === '' ? '/' : cwd, rawPath).real
+  } catch {
+    return rawAbsolutePath(rawPath, cwd)
+  }
+}
+
+/** 上游会展开 `~` 的读工具(read/read_image/document_* / office_* / present);glob/grep 原样交 rg。 */
+const TILDE_EXPANDING_READ_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'read_image',
+  'document_render',
+  'document_convert',
+  'document_recalculate',
+  'office_render',
+  'office_convert',
+  'office_recalculate',
+  'present',
+])
 
 function classifySafe(rawPath: string, cwd: string, roots: AttachmentRoots): AttachmentPathVerdict {
   try {
@@ -423,14 +464,33 @@ function decideReadTool(
   if (paths.length === 0) return undefined
   const scoped = ACCOUNT_SCOPED_TOOL_NAMES.includes(tool)
   const accountRoot = scoped ? accountRootFor(deps, account) : undefined
+  if (scoped && accountRoot === undefined) {
+    // 跨 PR M-4 fail-closed:账号不符合规范或账号根越界/为根外 symlink,拒绝并审计
+    emitAudit(audit, {
+      account,
+      ok: false,
+      decision: 'deny',
+      surface: 'tool',
+      tool,
+      ...(paths[0]?.path === undefined ? {} : { path: paths[0].path }),
+      sessionId,
+      reason: 'outside-account-root',
+    })
+    return { kind: 'deny', reason: ACCOUNT_ROOT_DENY_REASON(tool) }
+  }
   const homeEnv = safeCall(() => deps.env.HOME, undefined)
+  const expandsTilde = TILDE_EXPANDING_READ_TOOLS.has(tool)
 
   for (const item of paths) {
     const rawPath = item.path
-    // B-2:与上游 fs-local 一致先展开 ~ / ~/（及 $HOME/）前缀,否则 `~/../<attachment-store>` 会被误判为库外放行
-    const homeExpansion = expandHomePrefix(rawPath, homeEnv)
+    // B-2a:仅上游会展开 `~` 的工具(且仅 `~`/`~/`)展开;glob/grep 把路径原样交 rg,
+    // 字面 `~`/`$HOME` 由物理 classify 按 cwd(可能经符号链接)识别。
+    const homeExpansion = expandsTilde
+      ? expandHomePrefix(rawPath, homeEnv)
+      : { path: rawPath, expanded: false }
     const effectivePath = homeExpansion.path
-    const absPath = absoluteFor(effectivePath, cwd)
+    // B-1c:不先词法 resolve 折叠 `..`,保留原拼写给物理解析(上游 displayPath 语义)
+    const absPath = rawAbsolutePath(effectivePath, cwd)
     const verdict = classifySafe(effectivePath, cwd, deps.roots)
     const decision = attachmentPathDecision(account, absPath, { roots: deps.roots, lookup })
     const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
@@ -518,6 +578,7 @@ function decideReadTool(
       continue
     }
     // not-in-store:document_* / office_* / present 额外限制在账号目录内(架构设计师补充,81 §2.6)
+    // withinRoot 为物理解析(账号根为根外 symlink 或路径经链接+`..` 越界均拒绝)
     if (scoped && accountRoot !== undefined && !withinRoot(absPath, accountRoot)) {
       emitAudit(audit, {
         account,
@@ -588,26 +649,38 @@ function decideTerminalTool(
   const caller = resolveCaller(deps, exec)
   if (caller === undefined) return undefined
   const { sessionId, ownerId, account, cwd } = caller
-  const baseCwd = cwd === '' ? accountRootFor(deps, account) : cwd
-  const homeEnv = safeCall(() => deps.env.HOME, undefined)
+  let baseCwd = cwd
+  if (baseCwd === '') {
+    const fallbackRoot = accountRootFor(deps, account)
+    if (fallbackRoot === undefined) {
+      emitAudit(audit, {
+        account,
+        ok: false,
+        decision: 'deny',
+        surface: 'tool',
+        tool,
+        sessionId,
+        reason: 'outside-account-root',
+      })
+      return { kind: 'deny', reason: TERMINAL_DENY_REASON(tool) }
+    }
+    baseCwd = fallbackRoot
+  }
   const preHits: { readonly path: string; readonly cwdTarget: true }[] = []
   let effectiveCwd = baseCwd
   if (cwdTargetRaw !== undefined) {
-    const expansion = expandHomePrefix(cwdTargetRaw, homeEnv)
-    let resolvedTarget: string
-    try {
-      resolvedTarget = resolve(baseCwd, expansion.path)
-    } catch {
-      resolvedTarget = expansion.path
-    }
-    effectiveCwd = resolvedTarget
-    // m-4: workdir/cwd 本身指向附件库(词法进库)即预置命中,即使没有命令(terminal_open)或命令不引用库路径
-    const targetVerdict = classifySafe(resolvedTarget, '/', deps.roots)
+    // B-2a:上游 bash resolveWorkdir 与 terminal_open resolve(sessionCwd,args.cwd)
+    // 都不展开 `~`/`$HOME`;按未展开字面路径物理解析(可识破 `~`/`$HOME` 符号链接)。
+    const targetRawAbs = rawAbsolutePath(cwdTargetRaw, baseCwd)
+    const targetReal = physicalRealOf(cwdTargetRaw, baseCwd)
+    effectiveCwd = targetReal
+    // m-4: workdir/cwd 本身指向附件库(物理或词法进库)即预置命中
+    const targetVerdict = classifySafe(cwdTargetRaw, baseCwd, deps.roots)
     if (
       targetVerdict.kind === 'in-store'
-      || lexicalInStore(resolvedTarget, deps.roots)
+      || lexicalInStore(targetRawAbs, deps.roots)
     ) {
-      preHits.push({ path: resolvedTarget, cwdTarget: true })
+      preHits.push({ path: targetRawAbs, cwdTarget: true })
     }
   }
   const commandHits = command === undefined
@@ -868,8 +941,23 @@ function wrapAttachmentStore(
         })
         return value
       }
+      // 跨 PR M-4:账号根解析失败(非法账号/根外 symlink)fail-closed 隐藏句柄并审计
+      const accountRoot = accountRootFor(deps, account)
+      if (accountRoot === undefined) {
+        emitAudit(audit, {
+          account,
+          ok: false,
+          decision: 'deny',
+          surface: 'handle',
+          tool: method,
+          objectId: info.attachmentId,
+          sessionId,
+          reason: 'outside-account-root',
+        })
+        return undefined
+      }
       // 79 叠加(§3.5):原包装若返回账号根内工作区副本(不在库 root 内)直接放行
-      if (typeof value === 'string' && isWorkspaceCopyPath(value, deps.roots, accountRootFor(deps, account))) {
+      if (typeof value === 'string' && isWorkspaceCopyPath(value, deps.roots, accountRoot)) {
         return value
       }
       let owns = false
@@ -962,14 +1050,15 @@ function hostDeniedError(message: string, details: Record<string, unknown> = {})
 
 const HOST_DENY_REASON = '该路径不可访问：不在你允许访问的目录内，或属于受保护的附件存储；请使用本人工作区内的文件，或通过上传接口重新上传'
 
-function tenantRootFor(deps: AttachmentIsolationDeps, account: string): string {
+/**
+ * 租户根(fail-closed):显式 tenantRoot 优先;否则仅在 accountRoot 校验成功时取其父目录;
+ * accountRoot 解析失败返回 undefined(不得从非法账号反推路径参与放行)。
+ */
+function tenantRootFor(deps: AttachmentIsolationDeps, account: string): string | undefined {
   if (typeof deps.tenantRoot === 'string' && deps.tenantRoot !== '') return resolve(deps.tenantRoot)
   if (typeof deps.accountRootOf === 'function') {
-    try {
-      return dirname(resolve(deps.accountRootOf(account)))
-    } catch {
-      /* 回退 roots 反推 */
-    }
+    const root = accountRootFor(deps, account)
+    return root === undefined ? undefined : dirname(root)
   }
   // 从 <DSH_HOME>/attachments/v1 反推 <DSH_HOME>/workspaces(与 accountRootFor 缺省一致)
   return resolve(dirname(dirname(deps.roots.store)), 'workspaces')
@@ -986,12 +1075,13 @@ function workspaceRootsOf(deps: AttachmentIsolationDeps, userId: number): readon
 }
 
 function withinTenantRoots(deps: AttachmentIsolationDeps, userId: number, account: string, target: string): boolean {
-  if (withinRoot(target, accountRootFor(deps, account))) return true
-  if (withinRoot(target, tenantRootFor(deps, account))) {
-    // 租户根下仅允许本人账号目录(防止跨账号目录直读)
-    const accountRoot = accountRootFor(deps, account)
-    if (withinRoot(target, accountRoot)) return true
-  }
+  const accountRoot = accountRootFor(deps, account)
+  // 账号根校验失败(fail-closed):不得放行到任何路径
+  if (accountRoot === undefined) return false
+  if (withinRoot(target, accountRoot)) return true
+  // 防御性:租户根下仅允许本人账号根(即使 tenantRoot 显式给出也不放宽到租户根整棵)
+  const tenantRoot = tenantRootFor(deps, account)
+  if (tenantRoot !== undefined && !withinRoot(accountRoot, tenantRoot)) return false
   for (const root of workspaceRootsOf(deps, userId)) {
     if (withinRoot(target, root)) return true
   }
@@ -1031,21 +1121,83 @@ function hostOwnersOf(deps: AttachmentIsolationDeps, objectId: string): readonly
   }, [])
 }
 
-function resolveHostTarget(raw: unknown, baseRoot: string, home: string | undefined): string | undefined {
-  if (typeof raw !== 'string' || raw === '') return undefined
+interface HostTarget {
+  readonly raw: string
+  readonly real: string
+}
+
+interface HostTargetSpec {
+  readonly targets: readonly HostTarget[]
+  readonly unresolved?: string
+}
+
+/** 物理目标解析(与上游 fs-local 一致仅展开 `~`,再由 resolvePhysicalTarget 沿 symlink+`..` 物理解析)。 */
+function physicalHostTarget(raw: string, baseRoot: string, home: string | undefined): HostTarget | undefined {
   const expanded = expandHomePrefix(raw, home).path
   try {
-    return resolve(baseRoot === '' ? '/' : baseRoot, expanded)
+    const { real } = resolvePhysicalTarget(baseRoot === '' ? '/' : baseRoot, expanded)
+    return { raw, real }
   } catch {
     return undefined
   }
 }
 
-/** 上游 readBytes(baseFile 相对解析)路径约束:相对、不以 / 开头、无 scheme、无 NUL。 */
-function isUpstreamRelativePath(path: string): boolean {
-  if (path === '' || path.startsWith('/') || path.startsWith('\\')) return false
-  if (path.includes('\0')) return false
-  return !/^[a-z][a-z\d+.-]*:/iu.test(path)
+/**
+ * 镜像上游 WorkspaceFiles 的目标解析(B-1a/B-1b):
+ * - read/stat/list/changes: fs.resolve(path,{cwd:workspaceRoot}) 物理展开;
+ * - readBytes + baseFile: 先 `path.replace(/\\/g,'/')`,再按上游 `relativePath`
+ *   校验相对性并用 posix/win32 `resolve(dirname(baseReal), relative)`(baseReal 为
+ *   locateFile 的物理 real),最后同样物理解析;非法相对路径上游在读取前抛 bad-request,
+ *   这里直接交上游处理。
+ */
+function hostTargetSpecOf(
+  method: 'read' | 'readBytes' | 'stat' | 'list' | 'changes',
+  args: readonly unknown[],
+  workspaceRoot: string,
+  home: string | undefined,
+): HostTargetSpec {
+  const baseRoot = workspaceRoot === '' ? '/' : workspaceRoot
+  if (method !== 'readBytes') {
+    const raw = args[1]
+    if (typeof raw !== 'string' || raw === '') return { targets: [] }
+    const target = physicalHostTarget(raw, baseRoot, home)
+    return target === undefined ? { targets: [], unresolved: raw } : { targets: [target] }
+  }
+  const options = args[2] !== null && typeof args[2] === 'object' && !Array.isArray(args[2])
+    ? args[2] as { baseFile?: unknown }
+    : undefined
+  const baseFile = typeof options?.baseFile === 'string' && options.baseFile !== '' ? options.baseFile : undefined
+  const pathArg = args[1]
+  if (baseFile === undefined) {
+    if (typeof pathArg !== 'string' || pathArg === '') return { targets: [] }
+    const target = physicalHostTarget(pathArg, baseRoot, home)
+    return target === undefined ? { targets: [], unresolved: pathArg } : { targets: [target] }
+  }
+  if (typeof pathArg !== 'string') return { targets: [] }
+  // 上游 relativePath:反斜杠先转正斜杠(防 `..\\..\\attachments\\...` 绕过,B-1a)
+  const relative = pathArg.replace(/\\/g, '/')
+  if (
+    relative.length === 0
+    || relative.startsWith('/')
+    || /^[a-z][a-z\d+.-]*:/iu.test(relative)
+    || relative.includes('\0')
+  ) {
+    return { targets: [] }
+  }
+  const base = physicalHostTarget(baseFile, baseRoot, home)
+  if (base === undefined) return { targets: [], unresolved: baseFile }
+  const paths = base.real.startsWith('/') ? posix : win32
+  const resolvedRaw = paths.resolve(paths.dirname(base.real), relative)
+  let finalTarget: HostTarget
+  try {
+    const { real } = resolvePhysicalTarget('/', resolvedRaw)
+    finalTarget = { raw: resolvedRaw, real }
+  } catch {
+    return { targets: [base], unresolved: resolvedRaw }
+  }
+  const targets: HostTarget[] = [base]
+  if (finalTarget.real !== base.real) targets.push(finalTarget)
+  return { targets }
 }
 
 function wrapWorkspaceFiles(
@@ -1053,7 +1205,7 @@ function wrapWorkspaceFiles(
   audit: (detail: AttachmentAuditFlat) => void,
   record: WrapSlot,
 ): void {
-  const wrap = (method: 'read' | 'readBytes' | 'stat'): void => {
+  const wrap = (method: 'read' | 'readBytes' | 'stat' | 'list' | 'changes'): void => {
     const tool = `workspaceFiles.${method}`
     installWrapped(record, method, original => function (this: unknown, ...args: unknown[]) {
       const caller = hostAccountOf(deps, audit, this, record.service, tool)
@@ -1064,82 +1216,70 @@ function wrapWorkspaceFiles(
         : undefined
       const workspaceRoot = typeof scope?.workspaceRoot === 'string' ? scope.workspaceRoot : ''
       const home = safeCall(() => deps.env.HOME, undefined)
-      const baseRoot = workspaceRoot === '' ? '/' : workspaceRoot
-      const resolveTarget = (raw: unknown): string | undefined => resolveHostTarget(raw, baseRoot, home)
-      const targets: string[] = []
-      if (method === 'readBytes') {
-        const options = args[2] !== null && typeof args[2] === 'object' && !Array.isArray(args[2])
-          ? args[2] as { baseFile?: unknown }
-          : undefined
-        const baseFile = typeof options?.baseFile === 'string' && options.baseFile !== '' ? options.baseFile : undefined
-        const pathArg = args[1]
-        if (baseFile !== undefined) {
-          const baseTarget = resolveTarget(baseFile)
-          if (baseTarget !== undefined) targets.push(baseTarget)
-          if (typeof pathArg === 'string' && pathArg !== '') {
-            if (baseTarget !== undefined && isUpstreamRelativePath(pathArg)) {
-              const resolved = resolve(dirname(baseTarget), pathArg)
-              if (!targets.includes(resolved)) targets.push(resolved)
-            } else {
-              const direct = resolveTarget(pathArg)
-              if (direct !== undefined && !targets.includes(direct)) targets.push(direct)
-            }
-          }
-        } else {
-          const direct = resolveTarget(pathArg)
-          if (direct !== undefined) targets.push(direct)
-        }
-      } else {
-        const direct = resolveTarget(args[1])
-        if (direct !== undefined) targets.push(direct)
-      }
       const isAdmin = isAdminOf(deps, caller.userId)
-      for (const target of targets) {
-        const verdict = classifySafe(target, '/', deps.roots)
-        const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
-        if (verdict.kind !== 'not-in-store') {
-          if (isAdmin) {
-            emitAudit(audit, {
-              account: caller.account,
-              ok: true,
-              decision: 'allow',
-              admin: true,
-              surface: 'host',
-              tool,
-              path: target,
-              ...(objectId === undefined ? {} : { objectId }),
-            })
-            continue
-          }
-          const reason: AttachmentAccessReason = verdict.kind === 'in-store'
-            ? 'attachment-store'
-            : verdict.reason
-          const owners = objectId === undefined ? [] : hostOwnersOf(deps, objectId)
-          emitAudit(audit, {
-            account: caller.account,
-            ok: false,
-            decision: 'deny',
-            surface: 'host',
-            tool,
-            path: target,
-            ...(objectId === undefined ? {} : { objectId }),
-            ...(owners.length > 0 ? { ownerAccounts: owners } : {}),
-            reason,
-          })
-          throw hostDeniedError(HOST_DENY_REASON, { tool, reason, target })
-        }
-        if (withinTenantRoots(deps, caller.userId, caller.account, target)) continue
-        if (isAdmin) continue
+      const denyTarget = (
+        path: string,
+        reason: AttachmentAccessReason,
+        extra: { objectId?: string; ownerAccounts?: readonly string[] } = {},
+      ): never => {
         emitAudit(audit, {
           account: caller.account,
           ok: false,
           decision: 'deny',
           surface: 'host',
           tool,
-          path: target,
-          reason: 'outside-tenant',
+          path,
+          ...(extra.objectId === undefined ? {} : { objectId: extra.objectId }),
+          ...(extra.ownerAccounts !== undefined && extra.ownerAccounts.length > 0 ? { ownerAccounts: extra.ownerAccounts } : {}),
+          reason,
         })
-        throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'outside-tenant', target })
+        throw hostDeniedError(HOST_DENY_REASON, { tool, reason, target: path })
+      }
+      const auditAdminAllow = (path: string, objectId?: string): void => {
+        emitAudit(audit, {
+          account: caller.account,
+          ok: true,
+          decision: 'allow',
+          admin: true,
+          surface: 'host',
+          tool,
+          path,
+          ...(objectId === undefined ? {} : { objectId }),
+        })
+      }
+      // 跨 PR M-4:账号根校验失败(非法账号/根外 symlink)一律拒绝并审计,admin 也不得回退裸拼
+      if (accountRootFor(deps, caller.account) === undefined) {
+        denyTarget(typeof args[1] === 'string' ? args[1] : '', 'outside-account-root')
+      }
+      const spec = hostTargetSpecOf(method, args, workspaceRoot, home)
+      if (isAdmin) {
+        // M-3:真实 admin(per-user Peer)每次宿主产品调用都写 allow+admin 审计
+        if (spec.targets.length === 0) {
+          auditAdminAllow(spec.unresolved ?? (typeof args[1] === 'string' ? args[1] : ''))
+          return original.apply(this, args)
+        }
+        for (const target of spec.targets) {
+          const verdict = classifySafe(target.real, '/', deps.roots)
+          const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
+          auditAdminAllow(target.raw, objectId)
+        }
+        if (spec.unresolved !== undefined) auditAdminAllow(spec.unresolved)
+        return original.apply(this, args)
+      }
+      if (spec.unresolved !== undefined) denyTarget(spec.unresolved, 'unresolvable')
+      for (const target of spec.targets) {
+        const verdict = classifySafe(target.real, '/', deps.roots)
+        const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
+        if (verdict.kind !== 'not-in-store') {
+          // m-10 统一策略:非 admin 库内一律拒绝(含本人对象与本人目录),避免以库目录为读面
+          const reason: AttachmentAccessReason = verdict.kind === 'in-store'
+            ? 'attachment-store'
+            : verdict.reason
+          const owners = objectId === undefined ? [] : hostOwnersOf(deps, objectId)
+          denyTarget(target.raw, reason, objectId === undefined ? {} : { objectId, ownerAccounts: owners })
+        }
+        if (withinTenantRoots(deps, caller.userId, caller.account, target.real)) continue
+        denyTarget(target.raw, 'outside-tenant')
       }
       return original.apply(this, args)
     }, deps.logger)
@@ -1147,6 +1287,8 @@ function wrapWorkspaceFiles(
   wrap('read')
   wrap('readBytes')
   wrap('stat')
+  wrap('list')
+  wrap('changes')
 }
 
 function wrapOfficeKit(
@@ -1158,30 +1300,64 @@ function wrapOfficeKit(
   installWrapped(record, 'render', original => function (this: unknown, ...args: unknown[]) {
     const caller = hostAccountOf(deps, audit, this, record.service, tool)
     if (!caller.product) return original.apply(this, args)
-    const path = args[1]
-    const pathRecord = typeof path === 'string' ? { path } : {}
-    if (!isAdminOf(deps, caller.userId)) {
-      // officeKit.render 内部经 workspaceFiles 读任意绝对路径并渲染 PDF,仅 admin 放行
+    const scope = args[0] !== null && typeof args[0] === 'object' && !Array.isArray(args[0])
+      ? args[0] as { workspaceRoot?: unknown }
+      : undefined
+    const workspaceRoot = typeof scope?.workspaceRoot === 'string' ? scope.workspaceRoot : ''
+    const pathArg = args[1]
+    const home = safeCall(() => deps.env.HOME, undefined)
+    const target = typeof pathArg === 'string' && pathArg !== ''
+      ? physicalHostTarget(pathArg, workspaceRoot === '' ? '/' : workspaceRoot, home)
+      : undefined
+    const deny = (
+      path: string | undefined,
+      reason: AttachmentAccessReason,
+      extra: { objectId?: string; ownerAccounts?: readonly string[] } = {},
+    ): never => {
       emitAudit(audit, {
         account: caller.account,
         ok: false,
         decision: 'deny',
         surface: 'host',
         tool,
-        ...pathRecord,
-        reason: 'admin-only',
+        ...(path === undefined ? {} : { path }),
+        ...(extra.objectId === undefined ? {} : { objectId: extra.objectId }),
+        ...(extra.ownerAccounts !== undefined && extra.ownerAccounts.length > 0 ? { ownerAccounts: extra.ownerAccounts } : {}),
+        reason,
       })
-      throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'admin-only' })
+      throw hostDeniedError(HOST_DENY_REASON, { tool, reason, ...(path === undefined ? {} : { target: path }) })
     }
-    emitAudit(audit, {
-      account: caller.account,
-      ok: true,
-      decision: 'allow',
-      admin: true,
-      surface: 'host',
-      tool,
-      ...pathRecord,
-    })
+    // 跨 PR M-4:账号根校验失败 fail-closed(admin 也不得绕过)
+    if (accountRootFor(deps, caller.account) === undefined) deny(typeof pathArg === 'string' ? pathArg : undefined, 'outside-account-root')
+    const isAdmin = isAdminOf(deps, caller.userId)
+    if (isAdmin) {
+      const verdict = target === undefined ? undefined : classifySafe(target.real, '/', deps.roots)
+      const objectId = verdict?.kind === 'in-store' ? verdict.objectId : undefined
+      emitAudit(audit, {
+        account: caller.account,
+        ok: true,
+        decision: 'allow',
+        admin: true,
+        surface: 'host',
+        tool,
+        ...(target === undefined ? (typeof pathArg === 'string' ? { path: pathArg } : {}) : { path: target.raw }),
+        ...(objectId === undefined ? {} : { objectId }),
+      })
+      return original.apply(this, args)
+    }
+    if (target === undefined) deny(typeof pathArg === 'string' ? pathArg : undefined, 'unresolvable')
+    const target0 = target as HostTarget
+    const verdict = classifySafe(target0.real, '/', deps.roots)
+    const objectId = verdict.kind === 'in-store' ? verdict.objectId : undefined
+    if (verdict.kind !== 'not-in-store') {
+      // M-5:Office 预览对普通用户放行本人工作区/账号根内非库文件;库内/可疑仍拒绝
+      const reason: AttachmentAccessReason = verdict.kind === 'in-store' ? 'attachment-store' : verdict.reason
+      const owners = objectId === undefined ? [] : hostOwnersOf(deps, objectId)
+      deny(target0.raw, reason, objectId === undefined ? {} : { objectId, ownerAccounts: owners })
+    }
+    if (!withinTenantRoots(deps, caller.userId, caller.account, target0.real)) {
+      deny(target0.raw, 'outside-tenant')
+    }
     return original.apply(this, args)
   }, deps.logger)
 }
@@ -1206,8 +1382,21 @@ function wrapDesktopFiles(
     installWrapped(record, method, original => function (this: unknown, ...args: unknown[]) {
       const caller = hostAccountOf(deps, audit, this, record.service, tool)
       if (!caller.product) return original.apply(this, args)
+      const path = desktopPathOf(args)
+      // 跨 PR M-4:账号根校验失败 fail-closed(admin 也不得绕过)
+      if (accountRootFor(deps, caller.account) === undefined) {
+        emitAudit(audit, {
+          account: caller.account,
+          ok: false,
+          decision: 'deny',
+          surface: 'host',
+          tool,
+          ...(path === undefined ? {} : { path }),
+          reason: 'outside-account-root',
+        })
+        throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'outside-account-root' })
+      }
       if (!isAdminOf(deps, caller.userId)) {
-        const path = desktopPathOf(args)
         emitAudit(audit, {
           account: caller.account,
           ok: false,
@@ -1219,6 +1408,16 @@ function wrapDesktopFiles(
         })
         throw hostDeniedError(HOST_DENY_REASON, { tool, reason: 'admin-only' })
       }
+      // M-3:admin 走 per-user Peer 时也写 allow+admin 审计
+      emitAudit(audit, {
+        account: caller.account,
+        ok: true,
+        decision: 'allow',
+        admin: true,
+        surface: 'host',
+        tool,
+        ...(path === undefined ? {} : { path }),
+      })
       return original.apply(this, args)
     }, deps.logger)
   }

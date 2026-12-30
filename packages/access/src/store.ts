@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
+import { ACCOUNT_PATTERN, hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
 import { decayBias } from './thinking-score.ts'
 
 /** WS-C(37 号 M-1):审批人第三角色。中文「审批人」仅 UI 文案层(index.tsx i18n),
@@ -473,8 +473,9 @@ export class UserStore {
     throw new SuffixExhaustedError(`账号 ${input.account} 的后缀候选已耗尽`)
   }
 
-  /** 登录校验:无此号/密码错一律 null(不区分,防枚举)。 */
+  /** 登录校验:无此号/密码错一律 null(不区分,防枚举);不合规账号(存量 `..`/`_ops` 等)直接拒绝。 */
   verifyLogin(account: string, password: string): UserRow | null {
+    if (!ACCOUNT_PATTERN.test(account)) return null
     const row = this.db.prepare(
       'SELECT id, account, nickname, role, password_hash, password_version FROM users WHERE account = ?',
     ).get(account) as StoredRow | undefined
@@ -701,28 +702,27 @@ export class UserStore {
     }
   }
 
-  /** 某附件对象的全部归属账号(去重、按 account 排序)。 */
+  /**
+   * 某附件对象的全部归属账号(去重、按 account 排序)。
+   * M-2:读失败(表缺失/触发器故障/DB 损坏)直接抛出,由调用方按 lookupFailed 拒绝;
+   * 不得吞成 `[]` 冒充「无归属」。
+   */
   attachmentOwners(attachmentId: string): string[] {
-    try {
-      const rows = this.db.prepare(
-        'SELECT DISTINCT account FROM attachment_owners WHERE attachment_id = ? ORDER BY account',
-      ).all(attachmentId) as Array<{ account: string }>
-      return rows.map(row => row.account)
-    } catch {
-      return []
-    }
+    const rows = this.db.prepare(
+      'SELECT DISTINCT account FROM attachment_owners WHERE attachment_id = ? ORDER BY account',
+    ).all(attachmentId) as Array<{ account: string }>
+    return rows.map(row => row.account)
   }
 
-  /** 该账号是否拥有该附件对象(任一 kind 命中即真)。 */
+  /**
+   * 该账号是否拥有该附件对象(任一 kind 命中即真)。
+   * M-2:读失败直接抛出(同 attachmentOwners),不吞成 false。
+   */
   accountOwnsAttachment(account: string, attachmentId: string): boolean {
-    try {
-      const row = this.db.prepare(
-        'SELECT 1 AS ok FROM attachment_owners WHERE attachment_id = ? AND account = ? LIMIT 1',
-      ).get(attachmentId, account) as { ok: number } | undefined
-      return row !== undefined
-    } catch {
-      return false
-    }
+    const row = this.db.prepare(
+      'SELECT 1 AS ok FROM attachment_owners WHERE attachment_id = ? AND account = ? LIMIT 1',
+    ).get(attachmentId, account) as { ok: number } | undefined
+    return row !== undefined
   }
 
   /** O11:删除该账号的全部归属记录(不删附件库对象);返回删除行数。 */

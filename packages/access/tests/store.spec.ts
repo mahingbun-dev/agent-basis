@@ -41,6 +41,20 @@ describe('UserStore 用户存储', () => {
     expect(store.verifyLogin('nobody', 'password8')).toBeNull()
   })
 
+  it('verifyLogin:旧正则存量非法账号(.. / _ops / . 等)即使密码正确也拒绝', () => {
+    const legacy = store.createUserWithSuffix({ account: 'legacy', password: 'password8' }).user
+    const db = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      db.prepare('UPDATE users SET account = ? WHERE id = ?').run('..', legacy.id)
+    } finally {
+      db.close()
+    }
+    expect(store.getUserById(legacy.id)?.account).toBe('..')
+    expect(store.verifyLogin('..', 'password8')).toBeNull()
+    expect(store.verifyLogin('_ops', 'password8')).toBeNull()
+    expect(store.verifyLogin('.', 'password8')).toBeNull()
+  })
+
   it('D11:基名可用直用;重名后缀从 01 递增', () => {
     const first = store.createUserWithSuffix({ account: 'zhangsan', password: 'password8' })
     expect(first.finalAccount).toBe('zhangsan')

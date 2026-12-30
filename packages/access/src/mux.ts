@@ -218,8 +218,9 @@ export function isWorkspaceFilesUnaryPath(pathname: string): boolean {
   return pathname.startsWith(WORKSPACE_FILES_UNARY_PATH_PREFIX)
 }
 
-/** officeKit 一元路径前缀(B-1:render 内部经 workspaceFiles 读任意绝对路径并渲染 PDF;
- *  通用 /api 分支回落 owner Peer 会跳过 decide,须在 mux 层按 admin-only 收口)。 */
+/** officeKit 一元路径前缀(B-1/M-5:render 内部经 workspaceFiles 读路径并渲染 PDF;
+ *  mux 换血 per-user Peer 让网关与宿主服务包装按 eterna-user 身份做物理路径/租户校验并审计;
+ *  普通用户本人工作区文件预览放行,库内/越租户拒绝)。 */
 export const OFFICE_KIT_PATH_PREFIX = '/api/officeKit/'
 
 /** 路径是否属 officeKit 一元 RPC。 */
@@ -227,7 +228,8 @@ export function isOfficeKitPath(pathname: string): boolean {
   return pathname.startsWith(OFFICE_KIT_PATH_PREFIX)
 }
 
-/** desktopFiles 一元路径前缀(B-1:可对宿主任意路径探测/打开,仅 admin)。 */
+/** desktopFiles 一元路径前缀(B-1/M-3:可对宿主路径探测/打开,服务包装仅 admin 放行并审计;
+ *  mux 换血 per-user Peer 使非 admin 拒绝也产生审计、admin 调用写 allow+admin 审计)。 */
 export const DESKTOP_FILES_PATH_PREFIX = '/api/desktopFiles/'
 
 /** 路径是否属 desktopFiles 一元 RPC。 */
@@ -535,6 +537,13 @@ export const GLOBAL_UNARY_ACTIONS: readonly string[] = [
   // 入口再按 principal.userId 过滤个人预设)。
   'agentPresets/list',
   'agentPresets/read',
+  // M-5/M-3(第三轮):officeKit/generation 与 desktopFiles 三方法无资源参数(GLOBAL);
+  // 不列入 ADMIN_ONLY_UNARY_ACTIONS——由宿主服务包装按 eterna-user 判定并写审计
+  // (desktopFiles 非 admin 在包装内 deny+审计,admin allow+admin 审计)。
+  'officeKit/generation',
+  'desktopFiles/canOpen',
+  'desktopFiles/open',
+  'desktopFiles/applications',
 ]
 
 /** 管理员专属一元门(角色 UI 门收窄面)。
@@ -652,6 +661,10 @@ export const SESSION_UNARY_ACTIONS: readonly string[] = [
   // 必须授在会话绑定(本人会话放行,他人会话 decide 拒)。
   'agentPresets/composed',
   'agentPresets/select',
+  // M-5(第三轮):officeKit/render 的 workspaceFileScope lookup 解析为 session 资源,
+  // 授在会话绑定;普通用户本人工作区 Office 预览放行(物理校验在服务包装),
+  // 他人会话由 decide 拒绝。
+  'officeKit/render',
 ]
 
 /** 工作区资源级一元动作(只授在用户自己的工作区绑定上——上游右键菜单
@@ -979,13 +992,14 @@ export function installMuxIsolation(
       return { peer: peerOf(userId) }
     }
     if (path !== '' && (isOfficeKitPath(path) || isDesktopFilesPath(path))) {
-      // B-1:officeKit.render / desktopFiles.* 无会话资源约束且走通用 /api 分支会回落
-      // owner Peer(网关跳过 decide,服务入口读不到 eterna-user principal);mux 层先按
-      // 产品会话 + admin-only 收口(服务入口包装仍做第二层防御)。
+      // B-1/M-3/M-5:换血 per-user Peer(同终端/workspaceFiles),不得回落 owner Peer
+      // (owner 跳过 decide 且包装读不到 eterna-user principal → 无审计/无租户判定)。
+      // 策略面未就绪 fail-closed 503;无产品会话 401;资源/角色裁决由网关 + 包装完成。
+      if (!muxActive && !retryPolicy()) return { rejection: 503 }
       const userId = eternaUserOf(deps, request)
       if (userId === undefined) return { rejection: 401 }
-      if (deps.store.getUserById(userId)?.role !== 'admin') return { rejection: 403 }
-      return originalAdmit(request)
+      if (typeof createPeerFn !== 'function') return { rejection: 503 }
+      return { peer: peerOf(userId) }
     }
     if (path !== '' && isAgentPresetsPath(path)) {
       // WP3.1:agentPresets 同终端换血——owner peer 下 preset-guard 读不到 userId,
@@ -1119,13 +1133,6 @@ export function installMuxIsolation(
       if (deps.store.getUserById(userId)?.role !== 'admin' && !marketMemberAllowed(path)) return { kind: 'deny', status: 403 }
       return base
     }
-    if (isOfficeKitPath(path) || isDesktopFilesPath(path)) {
-      // B-1:与 wrapped 同口径,仅产品会话 + admin。
-      const userId = eternaUserOf(deps, request)
-      if (userId === undefined) return { kind: 'deny', status: 401 }
-      if (deps.store.getUserById(userId)?.role !== 'admin') return { kind: 'deny', status: 403 }
-      return base
-    }
     if (isMcpManagerPath(path)) {
       if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
       const userId = eternaUserOf(deps, request)
@@ -1134,7 +1141,8 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { kind: 'deny', status: 503 }
       return { kind: 'allow', peer: peerOf(userId) }
     }
-    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)) {
+    if (isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
+      || isOfficeKitPath(path) || isDesktopFilesPath(path)) {
       if (!muxActive && !retryPolicy()) return { kind: 'deny', status: 503 }
       const userId = eternaUserOf(deps, request)
       if (userId === undefined) return { kind: 'deny', status: 401 }
