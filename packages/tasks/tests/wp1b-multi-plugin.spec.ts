@@ -98,9 +98,10 @@ describe('defineMultiAccountTasksPlugin:多账号形态', () => {
       const service = provided.find(entry => entry.id === 'tasks')?.value as Record<string, unknown> | undefined
       expect(service).toBeDefined()
       expect(service?.realm).toBe('*')
-      // 域面不伪造:多账号聚合服务没有单账号的 engine/settingsFace。
+      // 域面不伪造:多账号聚合服务没有单账号的 engine;设置面/模型策略面为按 realm 分派的聚合面。
       expect(service?.engine).toBeUndefined()
-      expect(service?.settingsFace).toBeUndefined()
+      expect((service?.settingsFace as { readonly realm?: string } | undefined)?.realm).toBe('*')
+      expect(service?.modelPolicyFace).toBeDefined()
       expect(typeof service?.hub).toBe('object')
       // 14 个工具名字,与 2 个账号无关(单次注册)。
       expect(registered).toHaveLength(14)

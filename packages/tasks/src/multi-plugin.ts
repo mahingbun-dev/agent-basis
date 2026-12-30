@@ -25,8 +25,12 @@ import {
   type TasksOptions, type TasksRuntime,
 } from './plugin.ts'
 import { TasksHub } from './session/tasks-hub.ts'
+import type { AccountContext } from './session/account.ts'
 import { perAccountOptions, type MultiAccountOptions } from './session/multi-account.ts'
 import type { AccountSessionDirectory } from './session/account-router.ts'
+import { masterSessionId } from './session/sessions.ts'
+import { createModelPolicyFace, type ModelPolicyFace } from './policy/model-policy-face.ts'
+import type { TasksSettingsFace } from './policy/face.ts'
 import { installMultiAccountWebchat, multiAccountActiveTickets, routedOrchestratorTools, toolVisibleOn } from './session/multi-account-wiring.ts'
 import type { OrchestratorToolsHost } from './tools/orchestrator.ts'
 import { toDshTool } from './tools/tool.ts'
@@ -46,13 +50,33 @@ export interface MultiAccountTasksConfig extends TasksOptions {
   readonly multiAccount?: MultiAccountOptions & { readonly directory: AccountSessionDirectory }
 }
 
-/** `ctx.tasks` 的多账号聚合面(刻意不含 engine/settingsFace——域面按账号取)。 */
+/** `ctx.tasks` 的多账号聚合面(刻意不含 engine——域面按账号取;设置/模型策略面按 realm 分派)。 */
 export interface TasksHubWorld {
   readonly id: typeof TASKS_SERVICE_ID
   /** 恒 `'*'`:聚合服务不冒充任何账号的 realm(单账号域面见 hub.get(realm))。 */
   readonly realm: '*'
   /** 账号 runtime 分派面(工具编排与运维面用)。 */
   readonly hub: TasksHub<TasksRuntime>
+  /**
+   * ★隔离②:账号 → realm 解析面。无参 = 聚合哨兵 `'*'`;有参 = 已知账号(目录/已装载)
+   * 才返回该账号名,未知/无上下文返回 undefined(fail-closed)。
+   */
+  realmOf(account?: string): string | undefined
+  /** ★隔离②:当前已知 realm(已登记账号 ∪ 已装载 runtime;排序去重)。 */
+  realms(): readonly string[]
+  /** ★隔离②:该账号的主会话 id(未知账号 undefined;未装载 runtime 时用约定派生 orchestrator-<realm>)。 */
+  masterIdFor(realm: string): string | undefined
+  /** ★隔离②:按需装载/预热某账号 runtime(未知账号抛错;供归属桥登记后拉起)。 */
+  warmAccount(realm: string): Promise<TasksRuntime>
+  /** ★隔离②:显式逐出某账号 runtime(关 sqlite + 释放;供隔离③);返回是否逐出了已装载项。 */
+  evict(realm: string): Promise<boolean>
+  /**
+   * 多账号聚合设置面(realm 恒 `'*'`):每次调用必须显式带账号 realm,分派到该账号
+   * runtime 的 settingsFace;realm 缺席/未装载一律抛错(fail-closed,不回落任意账号)。
+   */
+  readonly settingsFace: TasksSettingsFace
+  /** 多账号模型策略面:按调用方传入的账号工作区根分派(已装载账号共享其 runtime 快照)。 */
+  readonly modelPolicyFace: ModelPolicyFace
   /** 逐账号健康(键 `tasks:<realm>`;带 realm 是 §5.2 约束 3 的硬要求)。 */
   health(): { readonly state: 'ready' | 'error'; readonly accounts: Readonly<Record<string, unknown>> }
   /** 启动预热结果(有活动工作的账号在 boot 时已建实例)。 */
@@ -137,10 +161,82 @@ export function defineMultiAccountTasksPlugin(config: MultiAccountTasksConfig = 
           logger?.info?.(`[tasks] 账号 ${account.realm} runtime 就绪(master=${runtime.masterId ?? '-'})`)
         },
       })
+      const listAccounts = (): readonly AccountContext[] => {
+        try { return multi.accounts?.() ?? [] } catch { return [] }
+      }
+      const knownRealms = (): string[] => {
+        const set = new Set<string>()
+        for (const account of listAccounts()) set.add(account.realm)
+        for (const realm of hub.view().realms) set.add(realm)
+        return [...set].sort()
+      }
+      const resolveSettingsRuntime = (realm: string | undefined): TasksRuntime => {
+        if (realm === undefined || realm.trim() === '') {
+          throw new Error('多账号任务设置面必须显式提供账号 realm(fail-closed,拒绝跨账号回落)')
+        }
+        const runtime = hub.get(realm)
+        if (runtime === undefined) {
+          throw new Error(`任务设置面 realm「${realm}」未装载或不存在(fail-closed,拒绝跨账号回落)`)
+        }
+        return runtime
+      }
+      const settingsFace: TasksSettingsFace = {
+        realm: '*',
+        read: realm => resolveSettingsRuntime(realm).settingsFace.read(realm),
+        roles: realm => resolveSettingsRuntime(realm).settingsFace.roles(realm),
+        save: (block, value, revision, realm) => resolveSettingsRuntime(realm).settingsFace.save(block, value, revision, realm),
+      }
+      // 未装载 runtime 时按调用方给的账号工作区根惰性读写(每次调用都传 root;缺 root 一律 fail-closed)。
+      const fallbackModelPolicyFace = createModelPolicyFace({ workspaceRoot: '' })
+      const runtimeForRoot = (root: string): TasksRuntime | undefined => {
+        for (const realm of hub.view().realms) {
+          const runtime = hub.get(realm)
+          if (runtime !== undefined && runtime.store.workspaceDir === root) return runtime
+        }
+        return undefined
+      }
+      const modelPolicyFace: ModelPolicyFace = {
+        defaultWorkspaceRoot: '',
+        read: (workspaceRoot) => {
+          if (workspaceRoot === undefined || workspaceRoot.trim() === '') {
+            return { ok: false, code: 'corrupt', message: '多账号模型策略面必须提供账号工作区根(fail-closed)' }
+          }
+          return (runtimeForRoot(workspaceRoot)?.modelPolicyFace ?? fallbackModelPolicyFace).read(workspaceRoot)
+        },
+        save: (workspaceRoot, revision, changes, catalog) => {
+          if (workspaceRoot === undefined || workspaceRoot.trim() === '') {
+            return { ok: false, code: 'corrupt', message: '多账号模型策略面必须提供账号工作区根(fail-closed)' }
+          }
+          return (runtimeForRoot(workspaceRoot)?.modelPolicyFace ?? fallbackModelPolicyFace).save(workspaceRoot, revision, changes, catalog)
+        },
+      }
       const world: TasksHubWorld = {
         id: TASKS_SERVICE_ID,
         realm: '*',
         hub,
+        realmOf: (account?: string): string | undefined => {
+          if (account === undefined) return '*'
+          return knownRealms().includes(account) ? account : undefined
+        },
+        realms: knownRealms,
+        masterIdFor: (realm: string): string | undefined => {
+          if (!knownRealms().includes(realm)) return undefined
+          return hub.masterOf(realm) ?? masterSessionId(realm)
+        },
+        warmAccount: async (realm: string): Promise<TasksRuntime> => {
+          const account = listAccounts().find(entry => entry.realm === realm)
+          if (account === undefined) {
+            throw new Error(`账号「${realm}」未登记,无法预热任务内核(fail-closed)`)
+          }
+          return hub.forAccount(account)
+        },
+        evict: async (realm: string): Promise<boolean> => {
+          if (hub.get(realm) === undefined) return false
+          await hub.disposeAccount(realm)
+          return true
+        },
+        settingsFace,
+        modelPolicyFace,
         warm: { warmed: [], failed: [] },
         health: () => {
           const accounts: Record<string, unknown> = {}

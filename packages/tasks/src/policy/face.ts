@@ -58,17 +58,23 @@ export type TasksSettingsSaveResult =
 
 /** 设置面(挂在 ctx.tasks 服务上;access 经反射键 'tasks' 结构解析)。 */
 export interface TasksSettingsFace {
-  /** 当前设置视图 + 修订 + 健康/统计(内核关停后抛出)。 */
-  read(): TasksSettingsSnapshot
-  /** 会话角色判定面(主会话 id + 开放工单的 worker session id)。 */
-  roles(): TasksSessionRoles
+  /**
+   * 本设置面绑定的具体 realm(单账号栈为账号名;多账号聚合面为 `'*'` 哨兵)。
+   * 缺席(第三方/测试假件)视为不提供 realm 约束。
+   */
+  readonly realm?: string
+  /** 当前设置视图 + 修订 + 健康/统计(内核关停后抛出;传 realm 时必须等于本面 realm)。 */
+  read(realm?: string): TasksSettingsSnapshot
+  /** 会话角色判定面(主会话 id + 开放工单的 worker session id;传 realm 时必须等于本面 realm)。 */
+  roles(realm?: string): TasksSessionRoles
   /**
    * 分块保存一份完整 settings。
    * @param block - 保存目标块(分块 CAS 的修订域;`source:<name>` 为来源实例块)。
    * @param value - 完整 Settings(结构校验在 saveSettingsBlock 内统一做)。
    * @param revision - 调用方读到的块修订(过期即 conflict,什么也不存)。
+   * @param realm - 调用方登录账号 realm(必须等于本面 realm,否则 fail-closed 抛错)。
    */
-  save(block: SettingsSave, value: unknown, revision: number): TasksSettingsSaveResult
+  save(block: SettingsSave, value: unknown, revision: number, realm?: string): TasksSettingsSaveResult
 }
 
 /** 设置面装配依赖(createTasks 组参;全部端口注入,便于单测用假件直测)。 */
@@ -108,13 +114,23 @@ export function settingsBlockList(settings: Settings): readonly SettingsSave[] {
  */
 export function createTasksSettingsFace(deps: TasksSettingsFaceDeps): TasksSettingsFace {
   const workerSessionIds = (): readonly string[] => [...deps.workerSessionIds()]
-  const roles = (): TasksSessionRoles => ({
-    masterId: deps.masterId(),
-    masterTitle: deps.masterTitle,
-    workerSessionIds: workerSessionIds(),
-  })
+  const assertRealm = (realm?: string): void => {
+    if (realm !== undefined && realm !== deps.realm) {
+      throw new Error(`任务设置面 realm 不匹配(fail-closed):设置面属于「${deps.realm}」,拒绝「${realm}」的访问`)
+    }
+  }
+  const roles = (realm?: string): TasksSessionRoles => {
+    assertRealm(realm)
+    return {
+      masterId: deps.masterId(),
+      masterTitle: deps.masterTitle,
+      workerSessionIds: workerSessionIds(),
+    }
+  }
   return {
-    read: (): TasksSettingsSnapshot => {
+    realm: deps.realm,
+    read: (realm?: string): TasksSettingsSnapshot => {
+      assertRealm(realm)
       const settings = deps.host.store.settings()
       const revisions: Record<string, number> = {}
       for (const block of settingsBlockList(settings)) revisions[block] = deps.host.store.blockRevision(block)
@@ -132,7 +148,8 @@ export function createTasksSettingsFace(deps: TasksSettingsFaceDeps): TasksSetti
       }
     },
     roles,
-    save: (block, value, revision): TasksSettingsSaveResult => {
+    save: (block, value, revision, realm): TasksSettingsSaveResult => {
+      assertRealm(realm)
       try {
         const sides = deps.jointSides?.()
         const outcome = saveSettingsBlock(deps.host, block, value, revision, 'panel', sides)

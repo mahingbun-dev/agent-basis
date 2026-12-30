@@ -77,20 +77,94 @@ import { policyVersion } from './policy/version.ts'
 import { createTasksSettingsFace, type TasksSettingsFace } from './policy/face.ts'
 import { createModelPolicyFace, type ModelPolicyFace } from './policy/model-policy-face.ts'
 import type { AccountModelPolicy } from './session/model-policy-store.ts'
-import { accountDirectoryFromContext, ACCOUNTS_SERVICE_ID } from './session/account-directory.ts'
-import { defineMultiAccountTasksPlugin } from './multi-plugin.ts'
+import { accountDirectoryFromContext, ACCOUNTS_SERVICE_ID, multiAccountOptionsFrom, type AccountDirectoryService } from './session/account-directory.ts'
+import { defineMultiAccountTasksPlugin, type MultiAccountTasksConfig } from './multi-plugin.ts'
+import type { MultiAccountOptions } from './session/multi-account.ts'
+import type { AccountSessionDirectory } from './session/account-router.ts'
 import type { JointSides } from './policy/save.ts'
 import { activeTicketsFace, ACTIVE_TICKETS_SECTION_NAME, type ActiveTicketsSection } from './session/sections.ts'
 import { TasksRealmRouter } from './store/realm.ts'
 import { KV } from './store/kv.ts'
-import { defaultTenantRoot, Store } from './store/store.ts'
+import { assertRealmName, defaultTenantRoot, Store } from './store/store.ts'
 
 /** 组合层注册 ctx.tasks 服务时的唯一 ID(注册表 + 唯一 ID,provide 可交换;34 §2 通用要点④)。 */
 export const TASKS_SERVICE_ID = 'tasks'
 /** bundle 装载行 id(cordis.patch.yml 的 eterna-tasks 行;随 A25 预设一并登记)。 */
 export const TASKS_PLUGIN_NAME = 'eterna-tasks'
-/** 缺省租户 realm(单 realm 栈;多 realm 分栈随 A21 sources 归属接线扩展,35 号 §12-2)。 */
+/**
+ * 旧版缺省 realm 常量(仅兼容引用保留;隔离② 起 createTasks 不再用它兜底——
+ * 缺 realm 上下文一律 fail-closed 抛错,不落 `<tenantRoot>/default`,83 号 §7)。
+ */
 export const DEFAULT_TASKS_REALM = 'default'
+/** 固定 realm 环境变量(可选;空 = 多账号按账号 realm 路由,非空 = 单租户兼容固定 realm)。 */
+export const TASKS_REALM_ENV = 'ETERNA_TASKS_REALM'
+/** realm 池上限环境变量(可选正整数;优先于 options.maxRealms,缺省 8)。 */
+export const TASKS_MAX_REALMS_ENV = 'ETERNA_TASKS_MAX_REALMS'
+/**
+ * realm/账号名白名单(与 access/knowledge-admin 的 ACCOUNT_NAME 同口径,R-TASKS-4):
+ * 首字符字母或数字,余下仅字母/数字/`_`/`.`/`-`——拒绝 `..`、隐藏目录、路径分隔符。
+ */
+const REALM_NAME = /^[\p{Letter}\p{Number}][\p{Letter}\p{Number}_.-]*$/u
+
+/** realm 名是否合法(账号名白名单;Store 另有路径分隔符级 assertRealmName)。 */
+export function isValidRealmName(realm: string): boolean {
+  return REALM_NAME.test(realm)
+}
+
+/** 校验 realm 名:路径安全 + 账号名白名单(非法即抛,fail-closed)。 */
+function assertValidRealmName(realm: string, origin: string): void {
+  assertRealmName(realm)
+  if (!REALM_NAME.test(realm)) {
+    throw new Error(`tasks.realm 配置非法(${origin}=${JSON.stringify(realm)}):必须匹配账号名白名单(字母/数字开头,仅字母数字 _ . -)`)
+  }
+}
+
+/** 解析一个 realm 配置值:缺席/空白 → undefined;非字符串或非法账号名 → 抛错(fail-closed)。 */
+function parseRealm(raw: unknown, origin: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') throw new Error(`tasks.realm 配置非法(${origin}):必须是账号名字符串`)
+  const value = raw.trim()
+  if (value === '') return undefined
+  assertValidRealmName(value, origin)
+  return value
+}
+
+/**
+ * 解析固定 realm:环境变量 `ETERNA_TASKS_REALM` > 行配置 realm > 包配置 realm。
+ * 返回 undefined = 未配置固定 realm(走多账号按账号 realm 路由)。
+ * 非法值抛错(fail-closed,不静默退回默认库)。
+ */
+export function resolveFixedRealm(
+  configRealm?: unknown,
+  rowRealm?: unknown,
+  env: string | undefined = process.env[TASKS_REALM_ENV],
+): string | undefined {
+  return parseRealm(env, TASKS_REALM_ENV)
+    ?? parseRealm(rowRealm, 'tasks 行配置 realm')
+    ?? parseRealm(configRealm, 'tasks.realm')
+}
+
+/**
+ * 解析 realm 池上限:环境变量 `ETERNA_TASKS_MAX_REALMS` > options.maxRealms > undefined(router 缺省 8)。
+ * 非法值(非正整数)抛错(fail-closed)。
+ */
+export function resolveMaxRealms(
+  configured?: number,
+  env: string | undefined = process.env[TASKS_MAX_REALMS_ENV],
+): number | undefined {
+  if (env !== undefined && env.trim() !== '') {
+    const parsed = Number(env.trim())
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error(`tasks.maxRealms 配置非法(${TASKS_MAX_REALMS_ENV}=${JSON.stringify(env)}):必须是正整数`)
+    }
+    return parsed
+  }
+  if (configured === undefined) return undefined
+  if (!Number.isInteger(configured) || configured < 1) {
+    throw new Error(`tasks.maxRealms 配置非法(${JSON.stringify(configured)}):必须是正整数`)
+  }
+  return configured
+}
 /** pass 周期(28 号 §8-3「pass 周期(2s)刷新」,24a C6 拍板采纳后者;清单/时钟秒级延迟无害)。 */
 export const PASS_INTERVAL_MS = 2000
 
@@ -327,7 +401,11 @@ export class StubExecutor implements Executor {
 
 /** createTasks() 装配选项(全部可选;glue 层接线经端口注入,34 号 §1 依赖方向行)。 */
 export interface TasksOptions {
-  /** 任务栈绑定的租户 realm(账号;缺省 DEFAULT_TASKS_REALM。多 realm 分栈随 A21 扩展,35 号 §12-2)。 */
+  /**
+   * 任务栈绑定的租户 realm(账号名)。★隔离②(83 号 §7):createTasks 必须拿到合法 realm,
+   * 缺上下文一律 fail-closed 抛错、绝不回落 `default` 库;defineTasksPlugin 下优先级
+   * 环境变量 ETERNA_TASKS_REALM > 行配置 realm > 本键,三者皆空 → 按 access 账号 realm 路由。
+   */
   readonly realm?: string
   /** realm → 工作区目录(glue 按 access accountOf()/userRootFor 注入账号级解析,返回 undefined 即 fail-closed 不开库;缺省 defaultTasksDirOf——部署指名 realm 的直派生)。 */
   readonly dirOf?: (realm: string) => string | undefined
@@ -476,6 +554,13 @@ export interface TasksOptions {
   readonly onEvent?: (event: DomainEvent) => void
   /** 时钟注入(Effects 退避/健康时刻;缺省 Date.now)。 */
   readonly now?: () => number
+  /**
+   * ★隔离②:单运行时 realm 池上限(池命名空间与 store:realm.ts 一致;缺省 8;
+   * 环境变量 ETERNA_TASKS_MAX_REALMS 优先于本键)。
+   */
+  readonly maxRealms?: number
+  /** ★隔离②:realm 池闲置逐出时间 ms(缺省 600_000 = 10min;逐出时关 sqlite)。 */
+  readonly idleMs?: number
 }
 
 /** 聚合健康面(35 号 A16④「health() 供工作台与探针」):aggregate 单值 + 组件明细(HealthBoard.all)。 */
@@ -600,6 +685,17 @@ export interface TasksWorld {
    * 本包不 import access)。装配面与执行解析器共享同一内存快照(热改对新工单生效)。
    */
   readonly modelPolicyFace: ModelPolicyFace
+  /**
+   * ★隔离②(83 号 §7):账号 → realm 解析面。
+   * - 无参:本服务当前绑定的 realm(多账号聚合世界恒 `'*'` 哨兵)。
+   * - 有参(账号名):该账号对应 realm;未知/无上下文返回 undefined(fail-closed)。
+   * 调用方拿不到 realm 一律不得落库。
+   */
+  realmOf(account?: string): string | undefined
+  /** ★隔离②:当前已知的全部 realm(排序去重;多账号聚合世界 = 已登记账号 ∪ 已装载 runtime)。 */
+  realms(): readonly string[]
+  /** ★隔离②:显式逐出某 realm(关 sqlite + 释放 runtime;供隔离③删账号/迁移);返回是否逐出了在池项。 */
+  evict(realm: string): Promise<boolean>
   /** 关停:装配逆序回放(34 §4-E「关停配逆」);幂等。 */
   dispose(): void
 }
@@ -785,7 +881,6 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   // WP2.9/D9:官方 schedule 无 tenant/creator 隔离,当前只允许 off;isolated 预留但未
   // 实现 → 装配期 fail-closed 抛错(不静默桥接全局 schedule.json,也不静默降级)。
   const scheduleSource = assertSupportedScheduleSource(options.scheduleSource)
-  const realm = options.realm ?? DEFAULT_TASKS_REALM
   const tenantRoot = options.tenantRoot ?? defaultTenantRoot()
   const dirOf = options.dirOf ?? defaultTasksDirOf(tenantRoot)
   const intervalMs = options.passIntervalMs ?? PASS_INTERVAL_MS
@@ -798,6 +893,13 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   if (policyErrors.length) {
     throw new Error(`subagent_policies 声明段未过校验(fail-closed,24a D1):${policyErrors.join('; ')}`)
   }
+  // ★隔离②(83 号 §7):realm 上下文必须显式给出且合法——缺省/fail-closed 抛错,
+  // 绝不回落 DEFAULT_TASKS_REALM 落 `<tenantRoot>/default` 共享库。
+  const realm = parseRealm(options.realm, 'createTasks options.realm')
+  if (realm === undefined) {
+    throw new Error('任务内核 realm 上下文缺席(fail-closed,83 号 §7):必须显式提供合法账号 realm;不落默认库,不猜租户')
+  }
+  const maxRealms = resolveMaxRealms(options.maxRealms)
   const board = new HealthBoard()
   // 装配级健康项(34 §2.6「健康面并入装配与 effects」):starting → ready;dispose 时注销。
   const self = board.claim('tasks', { state: 'starting', detail: '任务内核装配中', at: nowIso() })
@@ -830,10 +932,12 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   const router = new TasksRealmRouter({
     dirOf,
     create: (dir, realmName) => new Store(realmName, { workspaceDir: dir, report: (error): void => { self.set({ state: 'error', detail: `afterCommit 回调失败:${String(error)}`, at: nowIso() }) } }),
+    ...(maxRealms === undefined ? {} : { maxRealms }),
+    ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
   })
   const store = router.forRealm(realm)
   if (store === undefined) {
-    throw new Error(`任务内核 realm「${realm}」的工作区目录不存在(fail-closed 不开库,23 号 §3.1):${join(tenantRoot, realm)}`)
+    throw new Error(`任务内核 realm「${realm}」的工作区目录不存在(fail-closed 不开库,23 号 §3.1):${dirOf(realm) ?? join(tenantRoot, realm)}`)
   }
   // 库由 router 池持有:store 是首个装配步,其关停(全池 close)在逆序回放中最后执行。
   begin('store', (): void => { router.dispose() })
@@ -1203,6 +1307,20 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     workspaceRoot: store.workspaceDir,
     ...(options.modelPolicy === undefined ? {} : { share: options.modelPolicy }),
   })
+  const disposeRuntime = (): void => {
+    if (disposed) return
+    disposed = true
+    // 宿主生命周期先行中止:在跑的 Sessions.prompt/投递拒绝继续(lifetime.throwIfAborted)。
+    lifetime.abort()
+    // 订阅面收口:退订全部(关停后不再有多播;订阅方持有退订闭包亦为 no-op)。
+    eventListeners.clear()
+    // 关停配逆(34 §4-E):按装配登记逆序回放;每步执行后记入 shutdown 序。
+    for (const step of [...steps].reverse()) {
+      step.stop()
+      shutdownLog.push(step.name)
+    }
+    self.release()
+  }
   const runtime: TasksRuntime = {
     id: TASKS_SERVICE_ID,
     realm,
@@ -1247,20 +1365,17 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
       }
       return store.db.prepare(sql).all(...(parameters as SQLInputValue[]))
     },
-    dispose: (): void => {
-      if (disposed) return
-      disposed = true
-      // 宿主生命周期先行中止:在跑的 Sessions.prompt/投递拒绝继续(lifetime.throwIfAborted)。
-      lifetime.abort()
-      // 订阅面收口:退订全部(关停后不再有多播;订阅方持有退订闭包亦为 no-op)。
-      eventListeners.clear()
-      // 关停配逆(34 §4-E):按装配登记逆序回放;每步执行后记入 shutdown 序。
-      for (const step of [...steps].reverse()) {
-        step.stop()
-        shutdownLog.push(step.name)
-      }
-      self.release()
+    realmOf: (account?: string): string | undefined => {
+      if (account === undefined) return realm
+      return account === realm ? realm : undefined
     },
+    realms: (): readonly string[] => [realm],
+    evict: (target: string): Promise<boolean> => {
+      if (target !== realm || disposed) return Promise.resolve(false)
+      disposeRuntime()
+      return Promise.resolve(true)
+    },
+    dispose: disposeRuntime,
   }
   return runtime
 }
@@ -1271,7 +1386,10 @@ function loggerFor(ctx: Context): { readonly info?: (...args: unknown[]) => void
   return (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
 }
 
-export type TasksPluginConfig = TasksOptions
+export type TasksPluginConfig = TasksOptions & {
+  /** 显式多账号账号接线(缺省由 eternaAccounts 账号目录服务自派生;仅在无固定 realm 时生效)。 */
+  readonly multiAccount?: MultiAccountOptions & { readonly directory: AccountSessionDirectory }
+}
 
 /**
  * tasks 插件(35 号 A16②;34 §1 plugin.ts 行):createTasks() 真实装配为 ctx.tasks 服务
@@ -1303,64 +1421,20 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
       // 解析成功即整栈装配;stopped 防关停竞态;显式 config.sessionHost 无需等待。
       let stopped = false
       let disposeTasks: (() => void) | undefined
-      /** 单账号已装配 → 后到的多账号切换(每宿主一次;服务缺席时永不触发)。 */
-      let armedSwitch = false
-      const armMultiAccountSwitch = (): void => {
-        if (armedSwitch) return
-        armedSwitch = true
-        const inject = (ctx as unknown as {
-          readonly inject?: (deps: readonly string[], callback: (inner: Context) => void) => unknown
-        }).inject
-        if (typeof inject !== 'function') return
-        // 子 fiber:服务就绪才回调(access 缺席的部署永不回调 = 保持单账号,零副作用)。
-        inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
-          if (stopped) return
-          // 未显式配置 multiAccount 端口时**不切换**:defineMultiAccountTasksPlugin 会回落
-          // 单账号 createTasks(缺 derived sessionHost 与 rowConfig 的 realm),既把已装配好的
-          // 单账号 runtime 拆掉,又落到缺省 realm `default` 在 tenantRoot 下建出伪账号目录
-          // `workspaces/default/`(2026-12-24 生产数据排查实证)。保持已 boot 的单账号形态。
-          if ((config as { readonly multiAccount?: unknown }).multiAccount === undefined) {
-            loggerFor(ctx)?.info?.('[tasks] eternaAccounts 就绪但未配置 multiAccount 端口,保持单账号形态')
-            return
-          }
-          const directory = accountDirectoryFromContext(inner)
-          if (directory === undefined) return
-          // 先撤单账号装配(上游 ctx 服务与工具/section 全部反注册),再装多账号。
-          // 顺序不可换:两个形态都用 TASKS_SERVICE_ID provide,并存会让工具面重复注册。
-          disposeTasks?.()
-          disposeTasks = undefined
-          const multi = defineMultiAccountTasksPlugin(config)
-          disposeTasks = multi.apply(ctx, rowConfig)
-          loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
-        })
-      }
-      const bootTasks = (): void => {
-        // inject 已声明(见 defineTasksPlugin):apply 时点五服务+宿主面均就绪,无需重试。
-        if (stopped) return
-        // ★多账号形态自派生(60 号 WP8 接线,2026-12-01):access 的账号目录服务
-        // (`eternaAccounts`)在位时,本行自动切到 defineMultiAccountTasksPlugin——同一模板行
-        // 在 base(无该服务)与 super(多租户)两形态通用,部署面零改动。
-        //
-        // 为什么不做成模板里换 name:super 模板与 profiles 清单是两份真源(双清单陷阱),
-        // 而「access 账号目录服务在不在」本身就是最准的形态判据——单账号部署没有该服务。
-        //
-        // ★时序(2026-12-01 实测):access 在 apply 内异步 provide,bootTasks早于它就绪时
-        // reflect 读不到 → 会误判成单账号并**永久**停在单账号(多账号能力静默不启用)。
-        // 故用 `ctx.inject(['eternaAccounts'], ...)` 子 fiber 等它就绪再决定形态:服务出现
-        // 就切多账号(先撤单账号装配),始终不出现则保持单账号(单账号部署的正常结果)。
-        //
-        // 显式 config.sessionHost(测试/自定义装配)不参与多账号:账号隔离依赖宿主真实会话面,
-        // 假会话面下按账号建 runtime 只会造出无法回收的空实例。
-        if (config.sessionHost === undefined && (config as { readonly multiAccount?: unknown }).multiAccount !== undefined) {
-          const directory = accountDirectoryFromContext(ctx)
-          if (directory !== undefined) {
-            const multi = defineMultiAccountTasksPlugin(config)
-            disposeTasks = multi.apply(ctx, rowConfig)
-            return
-          }
-          // 服务尚未就绪:先按单账号装配保证 boot 即刻可用;服务到位后由子 fiber 切多账号。
-          armMultiAccountSwitch()
-        }
+      /**
+       * ★隔离②(83 号 §7.3):固定 realm 解析——环境变量 ETERNA_TASKS_REALM > 行配置 realm >
+       * 包配置 realm。有值 = 单租户兼容固定 realm;空 = 按 access 账号 realm 路由。
+       * 非法值在 apply 期即抛错(fail-closed,不落默认库)。
+       */
+      const fixedRealm = resolveFixedRealm(config.realm, rowConfig?.realm)
+      /**
+       * 基础派生(sessionHost/channels/compaction/logger;单账号与多账号共用):
+       * 行配置 + 派生束 + 显式注入恒优先合并。不含 realm 覆写(由调用方处理)。
+       */
+      const deriveBase = (): {
+        readonly resolved: TasksPluginConfig
+        readonly logger: { readonly info?: (...args: unknown[]) => void; readonly debug?: (...args: unknown[]) => void } | undefined
+      } => {
         const derived = config.sessionHost === undefined ? sessionHostFromContext(ctx) : undefined
         // ★channels 投递面自派生(★A1 回执接线,2026-11-19):glue 未显式注入 config.channels
         // 时,自宿主 ctx 机会读取 channels 服务束(channels-delivery.ts 结构端口,双路反射
@@ -1418,15 +1492,81 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
             ? { compactionDebugLog }
             : {}),
         }
+        return { resolved, logger }
+      }
+      /**
+       * 多账号装配(隔离②:无固定 realm 时按 access 账号 realm 路由)。
+       * directory = access 账号目录服务(可缺席——显式 multiAccount 自带 directory);
+       * explicit = 显式 multiAccount 端口(测试/部署覆写)。
+       */
+      const bootMulti = (
+        directory: AccountDirectoryService | undefined,
+        explicit: (MultiAccountOptions & { readonly directory: AccountSessionDirectory }) | undefined,
+      ): void => {
+        const { resolved: base } = deriveBase()
+        const fromDirectory = directory === undefined ? undefined : multiAccountOptionsFrom(directory, undefined)
+        const multiAccount = explicit !== undefined
+          ? { ...(fromDirectory ?? {}), ...explicit }
+          : fromDirectory
+        if (multiAccount === undefined) {
+          console.error('[tasks] 多账号装配缺少账号接线(directory/accounts 均不可得),fail-closed 不装配')
+          return
+        }
+        const multiConfig: MultiAccountTasksConfig = { ...base, multiAccount }
+        const multi = defineMultiAccountTasksPlugin(multiConfig)
+        disposeTasks = multi.apply(ctx, undefined)
+        if (directory !== undefined) {
+          loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+        }
+      }
+      const bootTasks = (): void => {
+        // inject 已声明(见 defineTasksPlugin):apply 时点五服务+宿主面均就绪,无需重试。
+        if (stopped) return
+        // ★隔离②(83 号 §7):无固定 realm 时按 access 账号 realm 路由。
+        // 显式 config.sessionHost(测试/自定义装配)不参与多账号:账号隔离依赖宿主真实会话面。
+        if (fixedRealm === undefined && config.sessionHost === undefined && rowConfig?.sessionHost === undefined) {
+          const explicitMulti = rowConfig?.multiAccount ?? config.multiAccount
+          const directory = accountDirectoryFromContext(ctx)
+          if (explicitMulti !== undefined) {
+            bootMulti(directory, explicitMulti)
+            return
+          }
+          if (directory !== undefined) {
+            bootMulti(directory, undefined)
+            return
+          }
+          // 服务尚未就绪(access 在 apply 内异步 provide):子 fiber 等它就绪再装配。
+          const inject = (ctx as unknown as {
+            readonly inject?: (deps: readonly string[], callback: (inner: Context) => void) => unknown
+          }).inject
+          if (typeof inject === 'function') {
+            loggerFor(ctx)?.info?.('[tasks] 未配置固定 realm,等待 eternaAccounts 账号目录服务就绪后按账号 realm 装配')
+            inject.call(ctx, [ACCOUNTS_SERVICE_ID], (inner: Context) => {
+              if (stopped || disposeTasks !== undefined) return
+              const late = accountDirectoryFromContext(inner)
+              if (late === undefined) return
+              bootMulti(late, undefined)
+            })
+            return
+          }
+          // 无固定 realm 又无账号目录:fail-closed 不装配,不落默认库。
+          console.error('[tasks] 固定 realm 缺席且 eternaAccounts 账号目录服务不可用:任务内核不装配(fail-closed,不落默认库)')
+          return
+        }
+        bootSingle()
+      }
+      const bootSingle = (): void => {
+        if (stopped) return
+        const { resolved, logger } = deriveBase()
+        const singleRealmResolved: TasksPluginConfig = fixedRealm === undefined ? resolved : { ...resolved, realm: fixedRealm }
         // ★sessionHost 装配面注入(④;2026-11-18 三断点④):glue 未显式注入 config.sessionHost
         // 时,自宿主 ctx 机会读取 session 服务束(反射惯例,见 sessionHostFromContext 注)派生
         // 注入——宿主服务缺席(裸 cordis ctx/测试裸宿主)即不派生,createTasks 回落
         // StubExecutor(TasksRuntime.executor 联合保持,34 §4-E)。显式注入恒优先(glue 的
         // 适配面可按需覆写,masterId 等部署决策照旧归 glue)。
-        // fail-closed:注入的 dirOf 解析失败时 createTasks 抛错 → 插件装载失败(宿主日志可见),
-        // 不静默降级为无内核的空服务(23 号 §3.1 铁律的服务化表达);缺省派生的部署指名
-        // realm 由 Store 引导自建目录(defaultTasksDirOf 注)。
-        const runtime = createTasks(resolved)
+        // fail-closed:注入的 dirOf 解析失败或 realm 上下文缺席时 createTasks 抛错 → 插件
+        // 装载失败(宿主日志可见),不静默降级为无内核的空服务(23 号 §3.1 铁律的服务化表达)。
+        const runtime = createTasks(singleRealmResolved)
         // 主会话白名单(35-A21 诊断清单①/②共用的注入面;★master 会话引导①):取 createTasks
         // 的解析结果——config.masterId → config.sessionHost.masterId → KV 既有约定 →
         // 宿主 session 面在场时的约定派生(orchestrator-<realm>),解析结果已写 KV
