@@ -249,7 +249,11 @@ class ShellActivityTracker {
   private invalidated: string | undefined
   private state: 'idle' | 'busy' | 'unknown' = 'unknown'
 
-  constructor(private readonly directory: string) {}
+  private readonly directory: string
+
+  constructor(directory: string) {
+    this.directory = directory
+  }
 
   invalidate(): void {
     this.invalidated = this.read()
