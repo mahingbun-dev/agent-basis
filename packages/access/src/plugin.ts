@@ -17,7 +17,7 @@
  * 只为几个方法签名,不值得。
  */
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
 import { companionTokenOf } from './companion.ts'
@@ -72,12 +72,14 @@ import { installToolClamp } from './sandbox.ts'
 import { isDegradedMode } from './isolation-state.ts'
 import { isAccountQuarantined, updateQuarantine } from './isolation-quarantine.ts'
 import { ensureAccountUser } from './os-identity.ts'
+import { isValidAccountName } from './account-name.ts'
 import {
   bootstrapIsolation,
   createAccountPathResolver,
   createEnsureSandbox,
   createIdentityResolver,
 } from './isolation-wiring.ts'
+import { installFsPermissions } from './fs-permissions-wrap.ts'
 import { runWithCallerSession } from './caller-context.ts'
 import { installTerminalTenant } from './terminal.ts'
 import { BADGE_SCRIPT } from './pages.ts'
@@ -968,7 +970,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         isQuarantined,
         audit,
       })
-      const ensureSandbox = createEnsureSandbox({
+      const ensureSandboxBase = createEnsureSandbox({
         reflect: ctx.reflect,
         tenantRoot,
         sandboxDeps,
@@ -983,6 +985,38 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         addDisposer: (dispose) => { disposers.push(dispose) },
         audit,
       })
+      // P0-1（开发 84 §2.4）：fs 写后权限/属主归一化包装（ctx.fs 主路径 + tools/execute 退路）。
+      let fsPermissionsDone = false
+      const ensureSandbox = (): void => {
+        ensureSandboxBase()
+        if (fsPermissionsDone) return
+        fsPermissionsDone = true
+        try {
+          const rootPrefix = resolve(tenantRoot) + sep
+          const fsDispose = installFsPermissions(ctx as never, {
+            tenantRoot,
+            uidForPath: (absPath: string): number | undefined => {
+              if (isDegradedMode(process.env)) return undefined
+              const abs = resolve(absPath)
+              if (!abs.startsWith(rootPrefix)) return undefined
+              const account = abs.slice(rootPrefix.length).split(sep)[0]
+              if (account === undefined || account.length === 0 || !isValidAccountName(account)) return undefined
+              const userId = store.userIdByAccount(account)
+              if (userId === undefined) return undefined
+              return identityForSubprocess(userId, account)?.uid
+            },
+            log: (message: string) => { console.warn(`[eterna-access] ${message}`) },
+          })
+          if (fsDispose !== undefined) disposers.push(fsDispose)
+          if (!isDegradedMode(process.env)) {
+            audit({ kind: 'access.isolation.fsPermissions', detail: { installed: fsDispose !== undefined } })
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          console.error('[eterna-access] fs-permissions-wrap 安装失败：', message)
+          audit({ kind: 'access.isolation.fsPermissions', ok: false, detail: { action: 'install', error: message } })
+        }
+      }
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
       // 已用真实 session 解析策略并在 spawnArgv 内 confine(见 terminal.ts 末注)。
