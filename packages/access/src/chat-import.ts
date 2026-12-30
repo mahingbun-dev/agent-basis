@@ -55,6 +55,8 @@
  * - 上游 owner 检查保留(纵深;本模块不替代它,也不依赖它)。
  */
 import type { AccessAuditEvent } from './audit.ts'
+import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { cookieAccountRejection } from './account-http.ts'
 
 /** 上游上传路由(绝对路径,含 /api 前缀;rc.2 src/protocol.ts:4 UPLOAD_PATH)。 */
 export const CHAT_IMPORT_ARCHIVE_PATH = '/api/deepseek-chat-import/archive'
@@ -108,14 +110,18 @@ export interface ChatImportGateDeps {
     sessionOwner(sessionId: string): number | undefined
     recordSession(sessionId: string, ownerId: number, workspaceId: string | null): void
     getPasswordVersion(userId: number): number | undefined
-    getUserById(userId: number): { readonly id: number } | undefined
+    getUserById(userId: number): { readonly id: number; readonly account: string } | undefined
   }
   readonly session: {
     resolveUser(cookieHeader: string | undefined): { readonly userId: number; readonly passwordVersion: number } | undefined
+    clearCookieHeader?(): string
   }
   /** `workspaceRegistry.get(id).sessionIds`(reflect 惰性读;服务未就绪返回 undefined)。 */
   readonly workspaceSessionIds: (workspaceId: string) => readonly string[] | undefined
   audit(event: AccessAuditEvent): void
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
+  readonly dataDir?: string | undefined
 }
 
 /** `connection/request` 的注册面(cordis ctx.on 的结构子集)。 */
@@ -278,17 +284,13 @@ function audit(deps: ChatImportGateDeps, action: AuditAction, detail: Record<str
 
 /** cookie → 登录用户(与 tenant.ts currentUser 同口径:pwv 比对 + 用户存在)。 */
 function userIdOfCookie(deps: ChatImportGateDeps, cookie: string | undefined): number | undefined {
-  const claims = deps.session.resolveUser(cookie)
-  if (claims === undefined) return undefined
-  const passwordVersion = deps.store.getPasswordVersion(claims.userId)
-  if (passwordVersion === undefined || passwordVersion !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
-  if (user === undefined) return undefined
-  return user.id
+  return sessionAccountUser(deps.session, deps.store, cookie, quarantineCheckerOf(deps))?.id
 }
 
 /** 早拒:写状态与短文本,不读请求体;响应冲完再掐断未读上传(上游 413 同款)。 */
-function reject(request: ChatImportRequest, response: ChatImportResponse, status: number, body: string): void {
+function reject(
+  request: ChatImportRequest, response: ChatImportResponse, status: number, body: string, setCookie?: string,
+): void {
   const destroyBody = (): void => {
     try {
       request.destroy?.()
@@ -305,6 +307,7 @@ function reject(request: ChatImportRequest, response: ChatImportResponse, status
       'cache-control': 'no-store',
       'content-type': 'text/plain; charset=utf-8',
       connection: 'close',
+      ...(setCookie === undefined ? {} : { 'set-cookie': setCookie }),
     })
   } catch {
     // 头部已发:尽力而为,下面仍试 end
@@ -329,6 +332,12 @@ export function createChatImportGate(deps: ChatImportGateDeps): ChatImportGate {
     // 再拒:未登录 401、已登录 403 account-disabled;不 next()、不读 JSON body。
     if (pathname === CHAT_IMPORT_ACCOUNT_PATH) {
       const cookie = headerOf(request, 'cookie')
+      const rejection = cookieAccountRejection(deps, cookie)
+      if (rejection !== undefined) {
+        audit(deps, 'denied', { reason: rejection.reason })
+        reject(request, response, 403, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader?.())
+        return
+      }
       const userId = userIdOfCookie(deps, cookie)
       if (userId === undefined) {
         audit(deps, 'denied', { reason: 'unauthenticated' })
@@ -345,6 +354,12 @@ export function createChatImportGate(deps: ChatImportGateDeps): ChatImportGate {
     if ((typeof request.method === 'string' ? request.method : 'GET').toUpperCase() !== 'POST') return next()
 
     const cookie = headerOf(request, 'cookie')
+    const rejection = cookieAccountRejection(deps, cookie)
+    if (rejection !== undefined) {
+      audit(deps, 'denied', { reason: rejection.reason })
+      reject(request, response, 403, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader?.())
+      return
+    }
     const userId = userIdOfCookie(deps, cookie)
     if (userId === undefined) {
       audit(deps, 'denied', { reason: 'unauthenticated' })

@@ -91,6 +91,16 @@ describe('隔离② A2 部署透传任务 realm 配置', () => {
     expect(readme).toContain('ETERNA_TASKS_REALM')
     expect(readme).toContain('ETERNA_TASKS_MAX_REALMS')
     expect(readme).toMatch(/缺省 8/)
+    // m-E:§7.1 步骤 4 的真实任务接口前缀为 /access/api/tasks/(不是 /api/tasks/)。
+    expect(readme).toContain('`/access/api/tasks/settings*`')
+    expect(readme).toContain('`/access/api/tasks/session-roles*`')
+    expect(readme).not.toContain('`/api/tasks/settings*`')
+    expect(readme).not.toContain('`/api/tasks/session-roles*`')
+    // m-F:遗留非法账号改名前置依赖 #262 的检查/迁移脚本与手工改名步骤。
+    expect(readme).toContain('#262')
+    expect(readme).toContain('deploy/check-accounts.mjs')
+    expect(readme).toContain('UPDATE users SET account=')
+    expect(readme).toContain('请联系管理员改名后再登录')
   })
 
   it.runIf(!hasDockerCompose)('无 docker compose CLI:文本/结构断言透传行在对应 service 环境块内', () => {

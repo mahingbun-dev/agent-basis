@@ -58,6 +58,7 @@ describe('B14 个人 MCP:存储/路由', () => {
   let config: McpPersonalConfig
   let masterKey: Buffer | undefined
   let runtimeDisposed: number[]
+  let cwdOfOverride: ((userId: number) => string | undefined) | undefined
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-mcp-personal-'))
@@ -100,6 +101,7 @@ describe('B14 个人 MCP:存储/路由', () => {
       runtime: { disposeUser: async (userId) => { runtimeDisposed.push(userId) } },
       probe: (...args) => probe(...args),
       cwdOf: (userId) => {
+        if (cwdOfOverride !== undefined) return cwdOfOverride(userId)
         const user = store.getUserById(userId)
         if (user === undefined) return undefined
         try {
@@ -212,7 +214,7 @@ describe('B14 个人 MCP:存储/路由', () => {
     }
   })
 
-  it('存量非法账号(..):stdio upsert/probe 一律拒绝且不调用 probe(spawn),留审计', async () => {
+  it('M-2 存量非法账号(..)旧 cookie:个人 MCP 入口统一拒绝且不调用 probe(spawn),留审计', async () => {
     const raw = new DatabaseSync(join(dir, 'users.db'))
     let legacyId = 0
     try {
@@ -236,11 +238,12 @@ describe('B14 个人 MCP:存储/路由', () => {
       request: { name: 'evil-fs', transport: 'stdio', catalogId: 'fs' },
     })
     expect(upsert.ok).toBe(false)
-    expect(upsert.error?.message).toBe('账号工作区根不可用,禁止配置 stdio MCP')
+    expect(upsert.error?.code).toBe('tenant/unauthenticated')
+    expect(upsert.error?.message).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
     expect(store.listMcpServers(legacyId)).toEqual([])
     expect(probeCalls).toBe(0)
 
-    // 存量行(直接落库模拟历史数据)probe 同样拒绝
+    // 存量行(直接落库模拟历史数据)probe 同样被守卫拒绝
     store.upsertMcpServer(legacyId, {
       name: 'legacy-fs',
       serverName: `p${legacyId}_legacyfs`,
@@ -250,16 +253,53 @@ describe('B14 个人 MCP:存储/路由', () => {
     })
     const row = store.listMcpServers(legacyId)[0]
     expect(row).toBeDefined()
+    auditEvents.length = 0
     const probeOutcome = await call('/api/mcp-personal/probe', legacyCookie, { request: { id: row?.id } })
     expect(probeOutcome.ok).toBe(false)
-    expect(probeOutcome.error?.message).toBe('账号工作区根不可用,拒绝探测 stdio MCP')
+    expect(probeOutcome.error?.code).toBe('tenant/unauthenticated')
+    expect(probeOutcome.error?.message).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
     expect(probeCalls).toBe(0)
     expect(auditEvents.some(event => event.ok === false
-      && event.detail?.['action'] === 'mcp.personal.upsert.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
-    expect(auditEvents.some(event => event.ok === false
-      && event.detail?.['action'] === 'mcp.personal.probe.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
+      && event.kind === 'access.session.rejected'
+      && event.detail?.['reason'] === 'invalid-account-name')).toBe(true)
     expect(existsSync(join(dir, 'workspaces'))).toBe(false)
     expect(existsSync(join(dir, '.eterna'))).toBe(false)
+  })
+
+  it('合规账号但 cwdOf 缺失:stdio upsert/probe 仍 fail-closed(不调用 probe/spawn)', async () => {
+    cwdOfOverride = () => undefined
+    try {
+      let probeCalls = 0
+      probe = async () => {
+        probeCalls += 1
+        return { ok: true, toolCount: 1 }
+      }
+      auditEvents.length = 0
+      const upsert = await call('/api/mcp-personal/upsert', aliceCookie, {
+        request: { name: 'no-cwd-fs', transport: 'stdio', catalogId: 'fs' },
+      })
+      expect(upsert.ok).toBe(false)
+      expect(upsert.error?.message).toBe('账号工作区根不可用,禁止配置 stdio MCP')
+      expect(probeCalls).toBe(0)
+      store.upsertMcpServer(aliceId, {
+        name: 'legacy-no-cwd',
+        serverName: `p${aliceId}_legacynocwd`,
+        transport: 'stdio',
+        catalogId: 'fs',
+        enabled: true,
+      })
+      const row = store.listMcpServers(aliceId)[0]
+      const probeOutcome = await call('/api/mcp-personal/probe', aliceCookie, { request: { id: row?.id } })
+      expect(probeOutcome.ok).toBe(false)
+      expect(probeOutcome.error?.message).toBe('账号工作区根不可用,拒绝探测 stdio MCP')
+      expect(probeCalls).toBe(0)
+      expect(auditEvents.some(event => event.ok === false
+        && event.detail?.['action'] === 'mcp.personal.upsert.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
+      expect(auditEvents.some(event => event.ok === false
+        && event.detail?.['action'] === 'mcp.personal.probe.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
+    } finally {
+      cwdOfOverride = undefined
+    }
   })
 
   it('stdio:目录外 catalogId 拒绝', async () => {

@@ -103,6 +103,13 @@ export interface MemoryAccountsFaceLike {
   readonly accountOfSession?: (sessionId: string) => string | undefined
   /** 缺席可选(开通面;setDistillParticipate 用它懒开通无库账号)。 */
   readonly memoryForAccount?: (account: string) => unknown
+  /**
+   * 可选:账号路由当前是否生效(动态判定,与写入路径同口径)。auto 模式身份库缺席
+   * 时返回 false(单库回落),此时 domains 回落部署根库才能与写入一致。
+   */
+  readonly routingActive?: () => boolean
+  /** 可选:身份源(access users.db)当前是否可用(诊断/测试观测面)。 */
+  readonly identityDbAvailable?: () => boolean
 }
 
 /** 域清单条目(domains 端点与面板域浏览共用)。 */
@@ -556,11 +563,25 @@ export class EternaMemoryGateway extends TypertRemoteService {
    *
    * M-3(2026-12-30):账号面存在即账号路由生效;解析不到账号库时 fail-closed
    * 返回 unavailable,绝不回落 deps.dbPath(否则非法/未知会话可读全局域元数据)。
+   *
+   * m-B(2026-12-30):账号面显式声明路由未生效(routingActive()===false:auto
+   * 模式身份库缺席)时回落部署根库——与写入路径 sessionResolver.forSession 的
+   * 单库回退同口径,不在 face 在场但路由未启用时误报 unavailable。
    */
   domains(payload?: unknown): MemoryDomainsView | MemoryStateError {
     const sessionId = optionalSessionArgOf(payload)
     const face = this.accountsFace()
     if (face === undefined) {
+      return { ok: true, domains: listDomainViews(this.deps.dbPath) }
+    }
+    let active = true
+    try {
+      active = face.routingActive?.() ?? true
+    } catch {
+      // 路由状态判定异常时保守按路由生效处理(fail-closed,不回落根库)。
+      active = true
+    }
+    if (!active) {
       return { ok: true, domains: listDomainViews(this.deps.dbPath) }
     }
     let dbPath: string | undefined

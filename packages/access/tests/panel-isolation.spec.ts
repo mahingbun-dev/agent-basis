@@ -347,12 +347,15 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
           headers: { 'content-type': 'application/json', cookie: legacyCookie },
           body: JSON.stringify({ type: 'client-request', rpcId: 'g-legacy-real', method: path.slice(5), payload: { args: { payload } } }),
         }))
-        const result = (JSON.parse(await response.text()) as { result: { ok?: boolean; error?: { code?: string } } }).result
+        const result = (JSON.parse(await response.text()) as {
+          result: { ok?: boolean; error?: { code?: string; message?: string } }
+        }).result
         expect(result.ok, path).toBe(false)
-        expect(result.error?.code, path).toBe('tenant/denied')
+        expect(result.error?.code, path).toBe('tenant/unauthenticated')
+        expect(result.error?.message, path)
+          .toBe('账号名不符合当前规范，请联系管理员改名后再登录')
       }
       expect(domainFaceCalls).toEqual(faceCallsBefore)
-      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('/api/eternaMemory 拒绝非法账号'))).toBe(true)
     } finally {
       errorSpy.mockRestore()
     }
@@ -401,13 +404,13 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
       ] as const) {
         const out = await invoke(path, args)
         expect(out.ok, path).toBe(false)
-        expect(out.error?.code, path).toBe('tenant/denied')
+        expect(out.error?.code, path).toBe('tenant/unauthenticated')
+        expect(out.error?.message, path).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
       }
       expect(calls).toEqual([])
       // tenantRoot=dir/workspaces;.. 账号父目录 dir 下不得出现 .eterna/NOTES
       expect(existsSync(join(dir, '.eterna'))).toBe(false)
       expect(existsSync(join(dir, 'NOTES'))).toBe(false)
-      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('/api/eternaMemory 拒绝非法账号'))).toBe(true)
     } finally {
       errorSpy.mockRestore()
     }

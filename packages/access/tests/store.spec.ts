@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { hashPassword, PasswordPolicyError } from '../src/password.ts'
 import {
-  accountCandidates, LastAdminError, OldPasswordMismatchError, SelfDeleteError,
+  AccountCaseConflictError, accountCandidates, LastAdminError, OldPasswordMismatchError, SelfDeleteError,
   UserNotFoundError, UserStore,
 } from '../src/store.ts'
 
@@ -20,6 +20,14 @@ describe('UserStore 用户存储', () => {
   afterEach(() => {
     store.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('m-C:账号大小写不敏感唯一(alice 已存在时 ALICE 拒绝,不走后缀重试)', () => {
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+    expect(alice.finalAccount).toBe('alice')
+    expect(() => store.createUserWithSuffix({ account: 'ALICE', password: 'password8' })).toThrow(AccountCaseConflictError)
+    expect(() => store.createUserWithSuffix({ account: 'Alice', password: 'password8' })).toThrow(/仅大小写不同/)
+    expect(store.listUsers().map(user => user.account)).toEqual(['alice'])
   })
 
   it('seedAdmin:仅空表播种,幂等,无 env 不播种', () => {

@@ -70,6 +70,8 @@ import { installHistoryWindowClamp, resolvedPageMessages, type ClampableService 
 import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQueryService } from './session-search-scope.ts'
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
+import { isAccountQuarantined } from './isolation-quarantine.ts'
+import { sessionAccountUser } from './account-auth.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
 import { installTerminalTenant } from './terminal.ts'
@@ -296,6 +298,12 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
       const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
+      const isQuarantined = (account: string): boolean => isAccountQuarantined(dir, account)
+      // M-2:升级吊销遗留非法账号会话（递增 password_version 使旧 HMAC cookie 失效）。
+      const revokedLegacyAccounts = store.revokeLegacyInvalidAccountSessions()
+      if (revokedLegacyAccounts.length > 0) {
+        audit({ kind: 'access.session.revoked', detail: { reason: 'invalid-account-name', accounts: revokedLegacyAccounts } })
+      }
       const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
       if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
         audit({ kind: 'access.user.seed', account: seededAccount })
@@ -442,6 +450,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const deps: AccessDeps = {
         store,
         session,
+        isAccountQuarantined: isQuarantined,
         loginWindow: new SlidingWindow(5, 60_000),
         globalWindow: new SlidingWindow(30, 60_000),
         uploadWindow: new SlidingWindow(
@@ -723,7 +732,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // WORKBENCH_STREAM_ENDPOINT 守卫清单登记行):GET + 登录会话守卫,数据面 =
         // eterna-workbench live hub(tasks DomainEvents,反射键 eternaWorkbenchStream)。
         // 铁律 T2 路由面独占——workbench/tasks 不得自注册,登记面只在 access。
-        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit }) }),
+        ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit, isAccountQuarantined: isQuarantined, accessDir: dir }) }),
         // 工作区文件上传(77 号 §4.6):精确路由绕开 createNodeHandler 的 2 MiB collectBody 上限;
         // 独立流式 multipart 解析 + 独立限流窗口,鉴权/归属/targetDir/文件名校验后锁内原子落盘。
         ctx.webServer.register({ kind: 'exact', path: '/access/api/workspace-files/upload', auth: 'required', handler: createWorkspaceFileUploadHandler(deps) }),
@@ -749,7 +758,10 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // (glue knowledge/memory 先例;inject ['tools'] 使 ctx.tools 就绪),失败只降级
       // (审计+日志,不炸装配);装载器 disposer 随插件卸载(全部 mount 子树回收)。
       try {
-        const toolDeps = { tenantDeps: { store, session, reflect: ctx.reflect, tenantRoot, audit }, loader: pluginLoader }
+        const toolDeps = {
+          tenantDeps: { store, session, reflect: ctx.reflect, tenantRoot, audit, isAccountQuarantined: isQuarantined, accessDir: dir },
+          loader: pluginLoader,
+        }
         disposers.push(ctx.tools.register(defineInstallPersonalPluginTool(toolDeps)))
         // 一键发布(2026-11-19):submit_plugin_to_market——个人插件 → eterna-plugins
         // 分支 commit + PR(main 分支保护,永不直推);凭据走 ETERNA_MARKET_GITHUB_TOKEN
@@ -772,14 +784,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             if (current === undefined) throw new Error('connection.admit unavailable')
             return current.call(ctx.connection, request)
           },
-          // WP3.1:索引页还要求有效产品会话(eterna_session 签名 + pwv + 用户存在);
+          // WP3.1:索引页还要求有效产品会话(eterna_session 签名 + pwv + 用户存在 + 账号策略);
           // 官方 dsh-auth 单独有效(登出残留/直接入口)时回 /login 登录产品账号。
-          hasProductSession: (request) => {
-            const claims = session.resolveUser(request.headers.cookie)
-            if (claims === undefined) return false
-            if (store.getPasswordVersion(claims.userId) !== claims.passwordVersion) return false
-            return store.getUserById(claims.userId) !== undefined
-          },
+          hasProductSession: request => (
+            sessionAccountUser(session, store, request.headers.cookie, isQuarantined) !== undefined
+          ),
         })
       }
       if (loginGateDispose !== undefined) disposers.push(loginGateDispose)
@@ -812,7 +821,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         const connService = ctx.connection as unknown
         const accessService = ctx.reflect.get('remoteAccess', false)
         muxInstall = installMuxIsolation(
-          { store, session, tenantRoot },
+          { store, session, tenantRoot, isAccountQuarantined: isQuarantined, accessDir: dir },
           connService as never,
           () => ctx.reflect.get('remoteAccess', false) as never,
         )
@@ -900,6 +909,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       const chatImportDispose = installChatImportGate({
         store,
         session,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         workspaceSessionIds: (workspaceId: string) => workspaceSessionIdsOf(ctx.reflect, workspaceId),
         audit,
       }, ctx as unknown as ChatImportEventHost)
@@ -1023,6 +1034,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         reflect: ctx.reflect,
         tenantRoot,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         ensureMux: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
         pluginLoader,
         // 个人 MCP:会话归属行写入后补挂(见 runtime agentsOf 注)。
@@ -1041,6 +1054,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
             reflect: ctx.reflect,
             tenantRoot,
             audit,
+            isAccountQuarantined: isQuarantined,
+            accessDir: dir,
             pluginLoader,
             ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
           },
@@ -1108,6 +1123,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         store,
         session,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         config: mcpPersonalConfig,
         masterKey: mcpMasterKey,
         runtime: mcpRuntime,
@@ -1125,6 +1142,8 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         skills: skillStore,
         session,
         audit,
+        isAccountQuarantined: isQuarantined,
+        accessDir: dir,
         runtime: skillsRuntime,
         userOf: (userId: number) => {
           const user = store.getUserById(userId)
@@ -1187,16 +1206,21 @@ export async function provisionTenantWorkspace(
 /** T2.5:存量 workspace(dsh storages/workspace.json)一次性划归首个 admin。 */
 function adoptLegacyWorkspaces(store: UserStore, tenantRoot: string): void {
   try {
-    const admin = store.listUsers().find(user => user.role === 'admin')
-    if (admin === undefined) return
-    let adminRoot: string
-    try {
-      adminRoot = validatedUserRoot(tenantRoot, admin.account)
-    } catch (error) {
-      if (!(error instanceof WorkspaceRootError)) throw error
-      console.error(`[eterna-access] 存量工作区划归跳过非法管理员账号: account=${JSON.stringify(admin.account)} reason=${error.message}`)
-      return
+    // m-F:逐个扫描管理员,选中首个账号根合法的管理员;非法者仅记日志跳过,
+    // 不再因首个 admin 非法而整体放弃存量划归。
+    let admin: { id: number; account: string } | undefined
+    let adminRoot: string | undefined
+    for (const candidate of store.listUsers().filter(user => user.role === 'admin')) {
+      try {
+        adminRoot = validatedUserRoot(tenantRoot, candidate.account)
+        admin = { id: candidate.id, account: candidate.account }
+        break
+      } catch (error) {
+        if (!(error instanceof WorkspaceRootError)) throw error
+        console.error(`[eterna-access] 存量工作区划归跳过非法管理员账号: account=${JSON.stringify(candidate.account)} reason=${error.message}`)
+      }
     }
+    if (admin === undefined || adminRoot === undefined) return
     const file = join(process.env.DSH_HOME ?? process.cwd(), 'storages', 'workspace.json')
     const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
     const tables = (parsed as { tables?: { workspaces?: Record<string, { path?: string }> } }).tables

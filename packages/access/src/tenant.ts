@@ -12,7 +12,7 @@
  *   守卫层在 gateway 校验之前,读原始 body 自行解包
  */
 import { mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
 import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
 export { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
@@ -38,6 +38,8 @@ import type { AccessAuditEvent, AuditReflect } from './audit.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore } from './store.ts'
 import { runWithSessionSearchUser } from './session-search-scope.ts'
+import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { cookieAccountRejection } from './account-http.ts'
 
 /** 守卫消费的 connection.fetch 注册面(结构子集,register 返回 async disposer)。 */
 export interface TenantFetchRegistry {
@@ -75,6 +77,10 @@ export interface TenantDeps {
   readonly pluginLoader?: UserPluginLoader
   /** 个人 MCP 补挂:会话归属行写入后调用(agent/created 早于账本,见 runtime 注)。 */
   readonly ensurePersonalMcp?: ((sessionId: string) => Promise<void>) | undefined
+  /** 账号隔离名单查询（M-2；缺省按 accessDir/dataDir 下 isolation-quarantine.json）。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
+  readonly dataDir?: string | undefined
 }
 
 /**
@@ -146,12 +152,12 @@ function userRoot(ctx: GuardContext): string {
 /**
  * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
  *
- * 双重护栏(A3 安全修复):账号必须是规范白名单形态(ACCOUNT_PATTERN,为 tasks REALM_NAME 的严格子集),
- * 且 resolve 结果必须经 withinRoot 钳制在 tenantRoot 内。存量库中不合规账号
- * (如 `..`、`_x`、`.x`、`-x`)在此 fail-closed:先记日志再抛错,绝不 mkdir 或返回
- * 越界路径。M-2(2026-12-30):verifyLogin 对不合规存量账号直接以
- * 「账号名不符合当前命名规则，请联系管理员改名」拒绝登录(路由 400 + 审计),
- * 本函数则兜底拒绝持有旧会话的请求,不影响其他合规账号。
+ * 双重护栏(A3 安全修复):账号必须是规范白名单形态(ACCOUNT_PATTERN,与 tasks REALM_NAME
+ * 同口径、本地副本,修改须同步),且 resolve 结果必须经 withinRoot 钳制在 tenantRoot 内。
+ * 存量库中不合规账号(如 `..`、`_x`、`.x`、`-x`)在此 fail-closed:先记日志再抛错,
+ * 绝不 mkdir 或返回越界路径。M-2(2026-12-30):verifyLogin 对不合规存量账号直接以
+ * 「账号名不符合当前命名规则，请联系管理员改名」拒绝登录(路由 400 + 审计);
+ * currentUser/userByCookie/hasProductSession 统一在认证面拦截旧 cookie,本函数仍兜底。
  */
 export function userRootFor(tenantRoot: string, account: string): string {
   const base = resolve(tenantRoot)
@@ -249,8 +255,14 @@ function deniedFrame(rpcId: string, message: string): Response {
   return frame(rpcId, { ok: false, error: { code: 'tenant/denied', message, details: {} } })
 }
 
-function unauthenticatedFrame(rpcId: string): Response {
-  return frame(rpcId, { ok: false, error: { code: 'tenant/unauthenticated', message: '未登录', details: {} } })
+function unauthenticatedFrame(rpcId: string, message = '未登录', setCookie?: string): Response {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (setCookie !== undefined) headers['set-cookie'] = setCookie
+  return new Response(JSON.stringify({
+    type: 'server-response',
+    rpcId,
+    result: { ok: false, error: { code: 'tenant/unauthenticated', message, details: {} } },
+  }), { status: 200, headers })
 }
 
 function failureFrame(rpcId: string, error: unknown): Response {
@@ -268,11 +280,9 @@ function errorFrame(rpcId: string, code: string, message: string, details: Recor
 
 /** 归属解析:cookie → 会话(pwv 比对)→ 用户;失败返回 undefined(由守卫回 401 帧)。 */
 function currentUser(ctx: { deps: TenantDeps }, request: Request): GuardContext | undefined {
-  const claims = ctx.deps.session.resolveUser(request.headers.get('cookie') ?? undefined)
-  if (claims === undefined) return undefined
-  const pwv = ctx.deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  const user = ctx.deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(
+    ctx.deps.session, ctx.deps.store, request.headers.get('cookie') ?? undefined, quarantineCheckerOf(ctx.deps),
+  )
   if (user === undefined) return undefined
   return { deps: ctx.deps, userId: user.id, account: user.account }
 }
@@ -326,6 +336,16 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
         const body = await readJson(request)
         const unpacked = unpack(body)
         if (unpacked === undefined) return new Response('invalid client-request message', { status: 400 })
+        const rejection = cookieAccountRejection(deps, request.headers.get('cookie') ?? undefined)
+        if (rejection !== undefined) {
+          deps.audit({
+            kind: 'access.session.rejected',
+            account: rejection.account,
+            ok: false,
+            detail: { reason: rejection.reason, surface: 'tenant-guard' },
+          })
+          return unauthenticatedFrame(unpacked.rpcId, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader())
+        }
         const ctx = currentUser({ deps }, request)
         if (ctx === undefined) return unauthenticatedFrame(unpacked.rpcId)
         try {
@@ -481,15 +501,16 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     }
     const root = userRoot(ctx)
     const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined
-    // B-1(2026-12-30):守卫必须校验**将要转发的同一个原始字符串**,不能先 resolve。
-    // Node resolve 会词法折叠 `..`(`<根>/link/../etc` 折成 `<根>/etc` 放行),而上游按
-    // 原串做真实路径遍历,物理上落到根外。withinRoot 自身按物理语义解析相对路径。
+    // B-1/B-1'(2026-12-30,与 #261 同口径):守卫必须校验**将要转发的同一个原始字符串**,
+    // 不能先 resolve。Node resolve 会词法折叠 `..`(`<根>/link/../etc` 折成 `<根>/etc` 放行),
+    // 而上游按原串做真实路径遍历,物理上落到根外。withinRoot 自身按物理语义逐段解析
+    // (相对输入锚定 process.cwd 且不词法折叠);会话载荷 cwd 仍强制绝对路径(与 mux 一致)。
     const cwd = typeof request?.cwd === 'string' ? request.cwd : undefined
     if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
       return deniedFrame(rpcId, '该工作区不属于你：请在左侧点击你自己的工作区（家目录）新建会话')
     }
-    if (workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
-      return deniedFrame(rpcId, `会话目录必须在你的目录 ${root} 之内`)
+    if (workspaceId === undefined && cwd !== undefined && (!isAbsolute(cwd) || !withinRoot(cwd, root))) {
+      return deniedFrame(rpcId, `会话目录必须是你目录 ${root} 之内的绝对路径`)
     }
     // G5 修复(2026-11-11):不带 workspaceId 且不带 cwd 的缺省分支——上游落宿主 defaultCwd
     // (session-controller lib/index.js:673 附近),多用户下即落共享宿主目录;钳制为强制 cwd=用户根。
@@ -515,6 +536,14 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (workspaceId !== undefined && cwd === undefined && registry !== undefined) {
       const workspace = registry.get(workspaceId)
       if (workspace !== undefined) {
+        // B-2:registry.path 只是创建时快照,转发前必须按当前文件系统物理复核是否仍在
+        // 本人账号根内(替换成指向他人/宿主机目录的 symlink 会被 withinRoot 识破)。
+        if (!isAbsolute(workspace.path) || !withinRoot(workspace.path, root)) {
+          tenantAudit(deps, 'session.create.denied', ctx.account, {
+            reason: 'workspace-path-outside-root', workspaceId, source: 'registry', path: workspace.path,
+          })
+          return deniedFrame(rpcId, `该工作区目录不在你的目录 ${root} 之内，已拒绝新建会话`)
+        }
         // 与宿主 reusable 谓词同构:未归档 + 本工作区成员;否则按全新会话建(剥掉残留 id)。
         const reusable = reuseId !== undefined
           && workspace.sessionIds.includes(reuseId)
@@ -531,13 +560,32 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
           try {
             await workspace.attachSession(sessionId)
           } catch (error) {
+            // B-2:首次创建的会话在 attach 失败时回滚归属行,不留下可经 sessionValidated
+            // 继续使用(且 cwd 已落到错误位置)的"已创建"会话;复用旧会话保持原归属不变。
+            if (!reusable) deps.store.deleteSession(sessionId)
+            tenantAudit(deps, 'session.create.attach-failed', ctx.account, {
+              workspaceId, sessionId, rolledBack: !reusable,
+              error: error instanceof Error ? error.message : String(error),
+            })
             return errorFrame(rpcId, 'session/workspace-attach-failed',
               `session "${sessionId}" was created but could not attach to workspace "${workspaceId}": ${error instanceof Error ? error.message : String(error)}`,
-              { sessionId, workspaceId })
+              { sessionId, workspaceId, rolledBack: !reusable })
           }
         }
         tenantAudit(deps, 'session.create', ctx.account, { workspaceId, cwd: null })
         return okFrame(rpcId, value)
+      }
+    }
+
+    // B-2:fallback(无 registry / registry 缺条目 / 注册表缺席)仍把 workspaceId 交给
+    // 上游解析,转发前按账本登记路径校验物理边界,脏账本行(fail-closed)不得穿透。
+    if (workspaceId !== undefined) {
+      const workspacePath = deps.store.workspacePath(workspaceId)
+      if (workspacePath === undefined || !isAbsolute(workspacePath) || !withinRoot(workspacePath, root)) {
+        tenantAudit(deps, 'session.create.denied', ctx.account, {
+          reason: 'workspace-path-outside-root', workspaceId, source: 'store', path: workspacePath ?? null,
+        })
+        return deniedFrame(rpcId, `该工作区目录不在你的目录 ${root} 之内，已拒绝新建会话`)
       }
     }
 
@@ -576,8 +624,9 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
         return deniedFrame(rpcId, '工作区不存在或不属于你')
       }
-      if (sessionId === undefined && workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
-        return deniedFrame(rpcId, `路径必须在你的目录 ${root} 之内`)
+      if (sessionId === undefined && workspaceId === undefined && cwd !== undefined
+        && (!isAbsolute(cwd) || !withinRoot(cwd, root))) {
+        return deniedFrame(rpcId, `路径必须是你目录 ${root} 之内的绝对路径`)
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
@@ -857,8 +906,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   register('/api/session/workspacePathApplications', async (rpcId, args, ctx, signal) => {
     const request0 = args.request as { path?: string } | undefined
     const path = typeof request0?.path === 'string' ? request0.path : firstString(args, 'path')
-    if (path !== undefined && !withinRoot(path, userRoot(ctx))) {
-      return deniedFrame(rpcId, `路径必须在你的目录 ${userRoot(ctx)} 之内`)
+    if (path !== undefined && (!isAbsolute(path) || !withinRoot(path, userRoot(ctx)))) {
+      return deniedFrame(rpcId, `路径必须是你目录 ${userRoot(ctx)} 之内的绝对路径`)
     }
     const sc = serviceOf(deps, 'sessionController')
     if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))

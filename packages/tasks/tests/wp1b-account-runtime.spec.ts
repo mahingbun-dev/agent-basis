@@ -454,13 +454,15 @@ describe('M-1 并发回收/关停竞态', () => {
     expect(manager.get('b')).toBe(b)
   })
 
-  it('M-1b:maxRealms=1 并发装配不返回已 dispose 的 runtime', async () => {
+  it('M-1b:maxRealms=1 并发装配不返回已 dispose 的 runtime,终态收敛到上限内', async () => {
     let releaseA: (() => void) | undefined
     let releaseC: (() => void) | undefined
     const gateA = new Promise<void>((resolve) => { releaseA = resolve })
     const gateC = new Promise<void>((resolve) => { releaseC = resolve })
+    let tick = 0
     const manager = new AccountRuntimeManager<FakeRuntime>({
       maxRealms: 1,
+      now: () => (tick += 10),
       create: async (account) => {
         await (account.realm === 'a' ? gateA : gateC)
         return new FakeRuntime(account.realm)
@@ -479,7 +481,79 @@ describe('M-1 并发回收/关停竞态', () => {
     const [a, c] = await Promise.all([pendingA, pendingC])
     expect(a.realm).toBe('a')
     expect(c.realm).toBe('c')
+    // 交付窗口保护:并发首建返回给调用方时两个实例都不得已 disposed。
     expect(seenDisposedAtReturn).toEqual([false, false])
+    // 终态池大小收敛到 maxRealms 以内,且按 LRU 逐出最旧的 a(保留 c)。
+    expect(manager.realms().length).toBeLessThanOrEqual(1)
+    expect(manager.realms()).toEqual(['c'])
+    expect(a.disposed).toBe(true)
+    expect(c.disposed).toBe(false)
+  })
+
+  it('M-1b:3 个 realm 并发 maxRealms=2,逐出最旧且返回实例当时未 dispose,终态不超上限', async () => {
+    const releases = new Map<string, () => void>()
+    const gates = new Map<string, Promise<void>>()
+    for (const realm of ['a', 'b', 'c']) {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      releases.set(realm, release)
+      gates.set(realm, gate)
+    }
+    let tick = 0
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      maxRealms: 2,
+      now: () => (tick += 10),
+      create: async (account) => {
+        await gates.get(account.realm)
+        return new FakeRuntime(account.realm)
+      },
+    })
+    const seenDisposedAtReturn: boolean[] = []
+    const track = (promise: Promise<FakeRuntime>): Promise<FakeRuntime> =>
+      promise.then((runtime) => {
+        seenDisposedAtReturn.push(runtime.disposed)
+        return runtime
+      })
+    const pendingA = track(manager.forAccount(ctx('a')))
+    const pendingB = track(manager.forAccount(ctx('b')))
+    const pendingC = track(manager.forAccount(ctx('c')))
+    // 控制首建完成序 a→b→c(最旧 = a)。
+    releases.get('a')?.()
+    releases.get('b')?.()
+    releases.get('c')?.()
+    const [a, b, c] = await Promise.all([pendingA, pendingB, pendingC])
+    expect(seenDisposedAtReturn).toEqual([false, false, false])
+    expect(manager.realms().length).toBeLessThanOrEqual(2)
+    expect([...manager.realms()].sort()).toEqual(['b', 'c'])
+    expect(a.disposed).toBe(true)
+    expect(b.disposed).toBe(false)
+    expect(c.disposed).toBe(false)
+  })
+
+  it('M-1b:existing 分支发现池超限(size>max,此前被 pinned 挡住)也触发容量回收', async () => {
+    let now = 100
+    let pinned = true
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      maxRealms: 1,
+      now: () => now,
+      pinned: () => pinned,
+      create: account => new FakeRuntime(account.realm),
+    })
+    const a = await manager.forAccount(ctx('a'))
+    now = 110
+    const b = await manager.forAccount(ctx('b'))
+    // 两个都 pinned:容量回收无可回收候选,池暂时超限。
+    expect(manager.realms()).toEqual(['a', 'b'])
+    expect(a.disposed).toBe(false)
+    expect(b.disposed).toBe(false)
+    // 解除 pin 后经 existing 分支访问 b:保留 b,按 LRU 逐出 a。
+    pinned = false
+    now = 120
+    const bAgain = await manager.forAccount(ctx('b'))
+    expect(bAgain).toBe(b)
+    expect(manager.realms()).toEqual(['b'])
+    expect(a.disposed).toBe(true)
+    expect(b.disposed).toBe(false)
   })
 
   it('M-1c:disposeAll 等待在飞 createTasks 完成并回收,不再 post-close 创建', async () => {

@@ -107,9 +107,10 @@ export const TASKS_REALM_ENV = 'ETERNA_TASKS_REALM'
 /** realm 池上限环境变量(可选正整数;优先于 options.maxRealms,缺省 8)。 */
 export const TASKS_MAX_REALMS_ENV = 'ETERNA_TASKS_MAX_REALMS'
 /**
- * realm/账号名白名单(与 access `ACCOUNT_PATTERN` 同口径,R-TASKS-4):
+ * realm/账号名白名单(与 access `ACCOUNT_NAME_PATTERN` 同口径、本地副本,修改须同步):
  * 2-32 位 ASCII,首字符字母或数字,余下仅字母/数字/`_`/`.`/`-`——拒绝 Unicode 宽口径、
- * `..`、隐藏目录、路径分隔符。access 侧 ACCOUNT_PATTERN 为登录账号唯一权威来源。
+ * `..`、隐藏目录、路径分隔符。access 侧 `packages/access/src/account-name.ts` 为登录账号
+ * 规则实现,本文件保持同口径并在修改时同步。
  */
 const REALM_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 

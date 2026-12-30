@@ -283,46 +283,39 @@ describe('模型策略端点(access)', () => {
     expect(typeof (receivedCatalog as { capabilitiesOf?: unknown }).capabilitiesOf).toBe('function')
   })
 
-  it('存量 .. 账号(有效会话)策略读写 503 + 日志 + 审计,不触达数据面且不影响合规账号', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  it('存量 .. 账号(旧有效会话)策略读写 403 + 清 cookie + 审计,不触达数据面且不影响合规账号', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
     try {
-      const raw = new DatabaseSync(join(dir, 'users.db'))
-      let legacyId = 0
-      try {
-        raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
-          .run('..', 'legacy', hashPassword('Test-only-pass-11'), 'user')
-        legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
-      } finally {
-        raw.close()
-      }
-      // M-2:登录现在明确拒绝非法账号名,故此处直接签发有效会话验证后续数据面仍 fail-closed。
-      const legacy = store.getUserById(legacyId)!
-      const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
-      const readEventsBefore = auditEvents.length
-      const read = await post('read', {}, legacyCookie)
-      expect(read.status).toBe(503)
-      expect(bodyOf(read)).toMatchObject({ ok: false, error: '账号工作区未开通' })
-      expect(readRoots).toHaveLength(0)
-      const denied = auditEvents.slice(readEventsBefore).at(-1)
-      expect(denied).toMatchObject({
-        kind: 'access.model-policy.denied',
-        account: '..',
-        ok: false,
-        detail: { action: 'workspace' },
-      })
-      expect(JSON.stringify(denied)).toContain('账号不符合规范白名单')
-      const logs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
-      expect(logs.some(line => line.includes('[eterna-access] model-policy 拒绝账号工作区') && line.includes('"account":".."'))).toBe(true)
-
-      const save = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, legacyCookie)
-      expect(save.status).toBe(503)
-      expect(saved).toHaveLength(0)
-      // 合规账号不受影响
-      const ok = await post('read', {}, userCookie)
-      expect(ok.status).toBe(200)
-      expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('Test-only-pass-11'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
     } finally {
-      errorSpy.mockRestore()
+      raw.close()
     }
+    // M-2:升级前签发的旧 cookie，路由面即按账号策略 403 拒绝并清 cookie。
+    const legacy = store.getUserById(legacyId)!
+    const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
+    const readEventsBefore = auditEvents.length
+    const read = await post('read', {}, legacyCookie)
+    expect(read.status).toBe(403)
+    expect(read.headers.find(([name]) => name === 'set-cookie')?.[1]).toContain('Max-Age=0')
+    expect(bodyOf(read)).toMatchObject({ error: '账号名不符合当前规范，请联系管理员改名后再登录' })
+    expect(readRoots).toHaveLength(0)
+    const denied = auditEvents.slice(readEventsBefore).at(-1)
+    expect(denied).toMatchObject({
+      kind: 'access.session.rejected',
+      account: '..',
+      ok: false,
+      detail: { reason: 'invalid-account-name' },
+    })
+
+    const save = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, legacyCookie)
+    expect(save.status).toBe(403)
+    expect(saved).toHaveLength(0)
+    // 合规账号不受影响
+    const ok = await post('read', {}, userCookie)
+    expect(ok.status).toBe(200)
+    expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
   })
 })

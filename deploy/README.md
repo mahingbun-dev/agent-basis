@@ -219,14 +219,31 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 `docker-compose.super.yml` 均已透传 `ETERNA_TASKS_REALM`（及可选
 `ETERNA_TASKS_MAX_REALMS`），空字符串视同未设置（多账号路由）。
 
+**升级前置（遗留非法账号，依赖 #262）**：#260 本身不提供遗留账号改名/迁移能力，
+须先合入 #262（其 `3079a884` 提交包含 `deploy/check-accounts.mjs` 改名检查与
+`scripts/migrate-isolation.mjs` 迁移脚本），并在升级前按 `deploy/check-accounts.mjs`
+输出完成手工改名：
+
+1. 更新 `users` 表：`UPDATE users SET account='<新名>' WHERE id=<id>;`；
+2. 迁移账号工作区目录：`mv <实例目录>/workspaces/<旧名> <实例目录>/workspaces/<新名>`
+   （目录不存在可跳过）；
+3. OS 用户名 `eterna-u<id>` 不随账号名变化，按脚本指引
+   `chown -R eterna-u<id>:eterna-u<id> <实例目录>/workspaces/<新名>`；
+4. 重跑 `node deploy/check-accounts.mjs <实例目录>` 与迁移，确认无非法账号。
+
+未改名的遗留非法账号（`_ops`/`_admin`/`-svc`/`.bot`/`..` 等）升级后：旧会话一律吊销
+（递增 `password_version`，旧 cookie 访问管理/个人面返回 401/403 并清除 cookie），
+登录返回 403「账号名不符合当前规范，请联系管理员改名后再登录」（提示管理员按上述
+步骤改名），不会触发全局降级。
+
 **单租户兼容回退**（仅单账号部署；设计 84 §8.1「隔离② 回退」）：
 
 1. 在 `.env` 设 `ETERNA_TASKS_REALM=<主账号>`（如 `Mr.Ma`；**须与该登录账号名一致**），确认账号名合法；
 2. `bash deploy/pre-restart-check.sh`（活动会话会中断）并 `bash deploy/backup-data.sh`；
 3. `docker compose up -d` 重启容器，`bash deploy/verify.sh`；
 4. 验证固定账号登录时接口按角色与归属裁定，且只落一个 realm 库：
-   - **任务设置**（`/api/tasks/settings*`）：要求 admin **且**登录账号即固定 realm；仅当固定账号为 admin 时返回 200。另一 admin 账号（登录账号≠固定 realm）同样 403，非 admin 的固定账号也 403。
-   - **会话角色**（`/api/tasks/session-roles*`）：无 admin 门禁，但同样要求登录账号即固定 realm，固定账号（不论是否 admin）返回 200；其他账号 403。
+   - **任务设置**（`/access/api/tasks/settings*`）：要求 admin **且**登录账号即固定 realm；仅当固定账号为 admin 时返回 200。另一 admin 账号（登录账号≠固定 realm）同样 403，非 admin 的固定账号也 403。
+   - **会话角色**（`/access/api/tasks/session-roles*`）：无 admin 门禁，但同样要求登录账号即固定 realm，固定账号（不论是否 admin）返回 200；其他账号 403。
    - **其他账号**的任务设置/会话角色预期 403（无 Webchat 入口）。
 
 > ⚠️ 固定 realm 是临时单租户回退，**仅限单账号部署**：多账号部署下其他账号的任务设置/角色

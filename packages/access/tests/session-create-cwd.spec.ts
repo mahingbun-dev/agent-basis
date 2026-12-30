@@ -4,7 +4,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
@@ -127,5 +127,25 @@ describe('T1(G5):session/create defaultCwd 钳制', () => {
     const r = await create({ cwd: raw })
     expect(JSON.stringify(r)).not.toContain('tenant/denied')
     expect((lastCreatePayload as { cwd?: string }).cwd).toBe(raw)
+  })
+
+  it('B-1\':相对 cwd(含 symlink + ..)在路由入口拒绝,不触达上游', async () => {
+    const aliceRoot = join(root, 'alice')
+    mkdirSync(join(aliceRoot, 'sub'), { recursive: true })
+    mkdirSync(join(root, 'bob'), { recursive: true })
+    const link = join(aliceRoot, 'link')
+    symlinkSync(join(root, 'bob'), link)
+    // 相对 process.cwd() 拼接,保留原始 `link/../x` 段(不先 relative 折叠)
+    const relBase = relative(process.cwd(), aliceRoot)
+    for (const cwd of [
+      `${relBase}/link/../x`,
+      `${relBase}/sub/../notes`,
+      'workspaces/alice/link/../x',
+    ]) {
+      lastCreatePayload = undefined
+      const r = await create({ cwd })
+      expect(JSON.stringify(r), cwd).toContain('tenant/denied')
+      expect(lastCreatePayload, cwd).toBeUndefined()
+    }
   })
 })

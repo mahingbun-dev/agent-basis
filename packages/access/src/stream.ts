@@ -15,6 +15,8 @@ import type { AccessAuditEvent } from './audit.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore } from './store.ts'
 import { WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { cookieAccountRejection } from './account-http.ts'
 
 /** 服务反射面(tenant.ts AuditReflect 同款结构子集;缺席返回 undefined)。 */
 export interface StreamReflect {
@@ -50,6 +52,8 @@ export interface StreamBridgeDeps {
   readonly session: SessionService
   readonly reflect: StreamReflect
   audit(event: AccessAuditEvent): void
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 interface StreamUser {
@@ -60,11 +64,10 @@ interface StreamUser {
 
 /** 会话 → 用户(routes.ts currentUser 同一身份面:cookie→pwv 比对→用户)。 */
 function currentUser(deps: StreamBridgeDeps, req: IncomingMessage): StreamUser | undefined {
-  const claims = deps.session.resolveUser(req.headers.cookie)
-  if (claims === undefined) return undefined
-  const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(
+    deps.session, deps.store, typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+    quarantineCheckerOf(deps),
+  )
   if (user === undefined) return undefined
   return { id: user.id, account: user.account, role: user.role }
 }
@@ -78,10 +81,11 @@ function tasksRealmOf(deps: StreamBridgeDeps): string | undefined {
 }
 
 /** JSON 错误应答(中文文案,AGENTS.md「UI 面向用户文字一律中文」)。 */
-function errorJson(res: ServerResponse, status: number, message: string): void {
+function errorJson(res: ServerResponse, status: number, message: string, setCookie?: string): void {
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
+  if (setCookie !== undefined) res.setHeader('set-cookie', setCookie)
   res.end(JSON.stringify({ error: message }))
 }
 
@@ -101,6 +105,18 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       const method = (req.method ?? 'GET').toUpperCase()
       if (method !== 'GET') {
         errorJson(res, 405, '仅支持 GET')
+        return
+      }
+      const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+      const rejection = cookieAccountRejection(deps, cookie)
+      if (rejection !== undefined) {
+        deps.audit({
+          kind: 'access.session.rejected',
+          account: rejection.account,
+          ok: false,
+          detail: { reason: rejection.reason, surface: 'workbench-stream' },
+        })
+        errorJson(res, 403, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader())
         return
       }
       const user = currentUser(deps, req)

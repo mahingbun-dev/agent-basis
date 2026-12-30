@@ -58,7 +58,11 @@ const IPA = 'henling-1.0-unsigned.ipa'
 /** 假件：只需要 audit 能在下载成功时被记一次。 */
 function makeDeps() {
   const events: unknown[] = []
-  const deps = { audit: (event: unknown) => { events.push(event) } }
+  const deps = {
+    audit: (event: unknown) => { events.push(event) },
+    session: { resolveUser: () => undefined, clearCookieHeader: () => 'eterna_session=; Max-Age=0' },
+    store: { getPasswordVersion: () => undefined, getUserById: () => undefined },
+  }
   return { deps: deps as never, events }
 }
 

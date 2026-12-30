@@ -49,10 +49,12 @@ export function validatedUserRoot(tenantRoot: string, account: string): string {
   // 以 tenantRoot 的物理解析结果为基准比较,兼容 macOS tmpdir `/var -> /private/var`
   // 这类宿主前缀别名;账号根自身已由 lstat 保证非符号链接,故此处不一致只可能是
   // 祖先链把账号根重定向到了别处。生产 canonical tenantRoot 下等价于 realpath(root)===root。
-  const realBase = existsSync(base) ? realpathSync(base) : base
+  // m-C:用 realpathSync.native 取磁盘真实拼写（macOS APFS 大小写不敏感，普通 realpath
+  // 会保留调用方拼写导致 ALICE 与 alice 被误判同名账号根）。
+  const realBase = existsSync(base) ? realpathSync.native(base) : base
   let realRoot: string
   try {
-    realRoot = realpathSync(root)
+    realRoot = realpathSync.native(root)
   } catch {
     throw new WorkspaceRootError(account, '账号根真实路径不可解析')
   }

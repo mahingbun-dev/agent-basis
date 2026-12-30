@@ -58,6 +58,7 @@
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
 import { isAbsolute, resolve } from 'node:path'
+import { accountPolicyRejection, quarantineCheckerOf } from './account-auth.ts'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
@@ -739,6 +740,9 @@ export interface MuxPolicyDeps {
    *  归属口径=`<tenantRoot>/<account>`;缺省时 fail-closed(已登记 workspace 也必须
    *  落在本人账号根内)。 */
   readonly tenantRoot?: string
+  /** 账号隔离名单查询（M-2；缺省按 accessDir 下 isolation-quarantine.json）。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -796,6 +800,7 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
+  if (accountPolicyRejection(user.account, quarantineCheckerOf(deps)) !== undefined) return undefined
   return claims.userId
 }
 

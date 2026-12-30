@@ -163,7 +163,12 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // =Denied,绝不静默退回全局库)。
       const routingConfig = config.routing ?? {}
       const routingMode = routingConfig.mode ?? 'auto'
-      const accessDbPath = routingConfig.accessDbPath ?? join(process.env.DSH_HOME ?? cwd, 'access', 'users.db')
+      // m-B:身份库目录与 access 插件同口径——ETERNA_ACCESS_DIR 优先,缺省才落
+      // $DSH_HOME/access(access plugin.ts 的 dir 解析;修改须同步)。
+      const accessDir = process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
+        ? process.env.ETERNA_ACCESS_DIR
+        : join(process.env.DSH_HOME ?? cwd, 'access')
+      const accessDbPath = routingConfig.accessDbPath ?? join(accessDir, 'users.db')
       const accessQuery = <T>(query: (db: DatabaseSync) => T): T | undefined => {
         try {
           const db = new DatabaseSync(accessDbPath, { readOnly: true })
@@ -233,8 +238,10 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         }
         return ledger
       }
+      /** 身份源(access users.db)当前是否在场(按调用判定:auto 模式注册后可即时路由)。 */
+      const identityDbAvailable = (): boolean => existsSync(accessDbPath)
       /** 路由当前是否生效(按调用判定;与 wireConsolidation 的 routing.active 同口径)。 */
-      const routingActive = (): boolean => routingMode === 'per-account' || (routingMode !== 'global' && existsSync(accessDbPath))
+      const routingActive = (): boolean => routingMode === 'per-account' || (routingMode !== 'global' && identityDbAvailable())
       if (routingMode !== 'global') {
         resolveAccount = (sessionId: string): string | undefined => {
           const userId = accessFace.sessionOwner(sessionId)
@@ -263,7 +270,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
             // auto 模式按调用判定身份源:users.db 缺席或会话上下文缺席 → 全局单库
             //(本地 TUI 永久缺席=全程单库;新部署注册后即时路由,无需重启)。
             // per-account 显式模式不回退:身份源缺席/会话不可归属一律 fail-closed(Denied)。
-            if (routingMode === 'auto' && (sessionId === undefined || !existsSync(accessDbPath))) return auditedMemory
+            if (routingMode === 'auto' && (sessionId === undefined || !identityDbAvailable())) return auditedMemory
             if (sessionId === undefined) return undefined
             const account = resolveAccount?.(sessionId)
             if (account === undefined) return undefined
@@ -289,6 +296,10 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
             accountOfSession: (sessionId: string): string | undefined => resolveAccount?.(sessionId),
             memoryForAccount,
             dbPathForAccount,
+            // m-B:与写入路径同口径暴露路由状态(动态):auto+身份库缺席时
+            // routingActive()=false,memory 网关 domains() 据此回落部署根库。
+            routingActive,
+            identityDbAvailable,
             // S-6 修复(23 号 M-T2):unary 通道 principal 不带 userId——panel 的
             // 记忆三端点改走 access 守卫面(身份在守卫),守卫经本 face 的账号级
             // 原语完成组装与裁决;view 组装在 memory 包(buildMemoryAccountView)。

@@ -13,7 +13,7 @@
  * 故这里自写逐段解析器。
  */
 import { lstatSync, readlinkSync } from 'node:fs'
-import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, sep } from 'node:path'
 
 /** 单次解析允许经过的符号链接数上限(同 Linux ELOOP 阈值;超过按越界处理)。 */
 const MAX_SYMLINKS = 40
@@ -21,34 +21,58 @@ const MAX_SYMLINKS = 40
 /**
  * 物理解析:返回 `input` 的真实路径。逐段处理——`.` 跳过、`..` 回退到**已解析**的
  * 真实父目录、符号链接读取目标后递归解析(相对目标相对于链接所在目录)、其余段原样接续。
- * 不存在/不可 lstat 的段按字面接续(其后不可能再有符号链接;内核对这类路径同样只能
- * 落在该字面位置或失败),但其后的 `..` 仍按已解析前缀回退——结果只会偏严,不会放宽。
- * 符号链接层数超限抛错(由 withinRoot 按越界处理)。
+ *
+ * 相对输入不先做词法折叠(B-1'):直接以 `process.cwd() + sep + input` 锚定后按物理
+ * 语义逐段解析。`path.resolve` 会在解析前折叠 `..`,令 `link/../x`(link 指根外)
+ * 被误判成根内;锚定后与绝对路径同一套逐段解析。
+ *
+ * 缺失段(B-1' 一般级 TOCTOU):首次遇到 ENOENT/ENOTDIR 后进入「缺失尾」模式——其后只
+ * 允许普通名字段按字面接续(创建新目录/文件需要),**一旦再出现 `..` 即抛错(fail-closed)**:
+ * 缺失祖先本身无法 lstat,校验后若被放入指向根外的 symlink,`缺失段/..` 可落到根外;
+ * 拒绝 `..` 关闭该逃逸。lstat 失败且非 ENOENT/ENOTDIR 同样抛错(fail-closed,不把权限
+ * 错误当不存在)。缺失尾内的创建路径仍属典型 path-shape 检查:真正打开/写入方须复核
+ * 目标句柄(如 workspace-files-fs 的 fd realpath 复核)。符号链接层数超限抛错(由
+ * withinRoot 按越界处理)。
  */
 function physical(input: string, state: { links: number } = { links: 0 }): string {
-  const absolute = isAbsolute(input) ? input : resolve(input)
+  const absolute = isAbsolute(input) ? input : `${process.cwd()}${sep}${input}`
   let resolved = parse(absolute).root
-  for (const part of absolute.split(sep)) {
+  let missing = false
+  const parts = absolute.split(sep)
+  for (const part of parts) {
     if (part === '' || part === '.') continue
     if (part === '..') {
+      // 缺失祖先之后出现 `..`:无法确认该缺失段是否已被换成指向根外的 symlink,
+      // fail-closed(physical 抛错 → withinRoot 返回 false / resolvePhysical 返回 undefined)。
+      if (missing) throw new Error(`parent traversal after missing segment: ${input}`)
       resolved = dirname(resolved)
       continue
     }
-    const candidate = join(resolved, part)
-    let target: string | undefined
-    try {
-      if (lstatSync(candidate).isSymbolicLink()) target = readlinkSync(candidate)
-    } catch {
-      // 段不存在或不可读:按字面接续(见函数注)
+    if (missing) {
+      // 缺失尾只按字面接续普通名字段(不重做 lstat;创建路径的句柄复核见函数注)。
+      resolved = join(resolved, part)
+      continue
     }
-    if (target === undefined) {
+    const candidate = join(resolved, part)
+    let stat
+    try {
+      stat = lstatSync(candidate)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+      missing = true
       resolved = candidate
       continue
     }
-    // 计数跨递归共享:符号链接环在总步数超限时抛错,而不会递归到栈溢出。
-    if (++state.links > MAX_SYMLINKS) throw new Error(`too many symbolic links: ${input}`)
-    // 目标不做词法规范化:`..` 同样要按物理语义逐段解析。
-    resolved = physical(isAbsolute(target) ? target : `${dirname(candidate)}${sep}${target}`, state)
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(candidate)
+      // 计数跨递归共享:符号链接环在总步数超限时抛错,而不会递归到栈溢出。
+      if (++state.links > MAX_SYMLINKS) throw new Error(`too many symbolic links: ${input}`)
+      // 目标不做词法规范化:`..` 同样要按物理语义逐段解析。
+      resolved = physical(isAbsolute(target) ? target : `${dirname(candidate)}${sep}${target}`, state)
+    } else {
+      resolved = candidate
+    }
   }
   return resolved
 }

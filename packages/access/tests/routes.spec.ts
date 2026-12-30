@@ -99,15 +99,107 @@ describe('access 路由核心', () => {
       raw.close()
     }
     for (const account of ['_ops', '-svc', '.bot', '..']) {
+      auditEvents.length = 0
       const reply = handleAccessRequest(deps, req({
         method: 'POST', pathname: '/login', contentType: 'application/json',
         body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
       }))
-      expect(reply.status, account).toBe(400)
-      expect(cookieOf(reply), account).toBeUndefined()
-      expect(bodyOf(reply)['error'], account).toBe('账号名不符合当前命名规则，请联系管理员改名')
+      expect(reply.status, account).toBe(403)
+      expect(cookieOf(reply), account).toContain('Max-Age=0')
+      expect(bodyOf(reply)['error'], account).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
+      expect(auditEvents.find(e => e.kind === 'access.login')?.detail).toMatchObject({ reason: 'invalid-account-name' })
     }
     expect(login('Mr.Ma', 'Test-only-pass-9')).not.toBe('')
+  })
+
+  it('M-2 旧 cookie 遗留非法账号:管理面/个人面统一 403 + 清 cookie + 审计,不触达数据面', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('_ops', 'legacy-admin', hashPassword('password8'), 'admin')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '_ops'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    const legacy = store.getUserById(legacyId)!
+    const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
+    const surfaces: Array<{ pathname: string; method?: string; body?: string }> = [
+      { pathname: '/access/api/me' },
+      { pathname: '/access/api/nickname', method: 'POST', body: '{"nickname":"x"}' },
+      { pathname: '/access/api/password', method: 'POST', body: JSON.stringify({ oldPassword: 'password8', newPassword: 'password9' }) },
+      { pathname: '/access/api/users' },
+      { pathname: '/access/api/users', method: 'POST', body: JSON.stringify({ account: 'newuser', password: 'password8', role: 'admin' }) },
+      { pathname: '/access/api/plugins' },
+      { pathname: '/access/api/plugins/eterna-memory/enable', method: 'POST' },
+      { pathname: '/access/api/my-plugins/ui' },
+    ]
+    const usersBefore = store.listUsers().length
+    for (const surface of surfaces) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({
+        pathname: surface.pathname, method: surface.method ?? 'GET', cookie: legacyCookie,
+        body: surface.body === undefined ? undefined : Buffer.from(surface.body),
+      }))
+      expect(reply.status, surface.pathname).toBe(403)
+      expect(cookieOf(reply), surface.pathname).toContain('Max-Age=0')
+      expect(auditEvents.find(e => e.kind === 'access.session.rejected')).toMatchObject({
+        account: '_ops', ok: false, detail: { reason: 'invalid-account-name' },
+      })
+    }
+    const tenantReply = await handleTenantPluginHttpRequest(deps, req({
+      pathname: '/access/api/my-plugins/http', method: 'POST', cookie: legacyCookie,
+      origin: 'http://localhost:3210', contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({})),
+    }))
+    expect(tenantReply.status).toBe(403)
+    expect(cookieOf(tenantReply)).toContain('Max-Age=0')
+    expect(store.listUsers()).toHaveLength(usersBefore)
+    expect(store.getUserById(legacyId)?.nickname).toBe('legacy-admin')
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
+  })
+
+  it('M-2 隔离账号:旧有效 cookie 在管理面/个人面 403 + 清 cookie + 审计(quarantined)', () => {
+    const target = store.createUserWithSuffix({ account: 'quarantined1', password: 'Test-only-pass-12', role: 'admin' }).user
+    const cookie = login('quarantined1', 'Test-only-pass-12')
+    deps = { ...deps, isAccountQuarantined: (account: string) => account === 'quarantined1' }
+    for (const surface of [
+      { pathname: '/access/api/me' },
+      { pathname: '/access/api/users' },
+      { pathname: '/access/api/plugins' },
+    ]) {
+      auditEvents.length = 0
+      const reply = handleAccessRequest(deps, req({ pathname: surface.pathname, cookie }))
+      expect(reply.status, surface.pathname).toBe(403)
+      expect(cookieOf(reply)).toContain('Max-Age=0')
+      expect(bodyOf(reply)['error']).toBe('账号已被隔离，请联系管理员处理')
+      expect(auditEvents.find(e => e.kind === 'access.session.rejected')).toMatchObject({
+        account: 'quarantined1', ok: false, detail: { reason: 'quarantined' },
+      })
+    }
+    expect(target.id).toBeGreaterThan(0)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
+  })
+
+  it('M-2 升级吊销:revokeLegacyInvalidAccountSessions 递增遗留非法账号 pwv,旧 cookie 生效失效、合规账号不变', () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('-svc', 'legacy', hashPassword('password8'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '-svc'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    const before = store.getUserById(legacyId)!
+    const oldCookie = `eterna_session=${deps.session.issue({ userId: before.id, passwordVersion: before.passwordVersion })}`
+    const adminBefore = store.getUserById(adminId)!.passwordVersion
+    const revoked = store.revokeLegacyInvalidAccountSessions()
+    expect(revoked).toEqual(['-svc'])
+    expect(store.getUserById(legacyId)!.passwordVersion).toBe(before.passwordVersion + 1)
+    expect(store.getUserById(adminId)!.passwordVersion).toBe(adminBefore)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: oldCookie })).status).toBe(401)
+    expect(handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie: adminCookie })).status).toBe(200)
   })
 
   it('GET /login:匿名渲染登录页;已登录跳桥接', () => {

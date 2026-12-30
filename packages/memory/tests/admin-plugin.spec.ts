@@ -230,6 +230,44 @@ describe('domains(域清单只读投影)与 memoryStatsOf(统计面)', () => {
       rmSync(account, { recursive: true, force: true })
     }
   })
+
+  it('m-B:accountsFace.routingActive()=false(auto 身份库缺席)→ domains 与写入同口径回落部署根库', () => {
+    const account = mkdtempSync(join(tmpdir(), 'eterna-memory-admin-inactive-'))
+    try {
+      mkdirSync(join(account, '.eterna'), { recursive: true })
+      const rootDb = join(account, '.eterna', 'root.sqlite3')
+      const accountDb = join(account, '.eterna', 'account.sqlite3')
+      const registry = new DomainRegistryStore(rootDb)
+      registry.ensureWorkspaceDomain('root-domain', '根域')
+      registry.close()
+      const inactiveFace = () => ({
+        accountOfUser: () => 'alice',
+        accountOfSession: () => undefined,
+        dbPathForAccount: () => accountDb,
+        routingActive: () => false,
+        identityDbAvailable: () => false,
+      })
+      const inactive = gatewayOf(fakeCtxOf(), () => undefined, rootDb, inactiveFace)
+      const fallback = inactive.domains({ sessionId: 's-any' })
+      expect(fallback.ok).toBe(true)
+      if (fallback.ok) expect(fallback.domains.map(domain => domain.domainKey)).toEqual(['root-domain'])
+
+      // 路由生效但账号库不可解析:仍 fail-closed(不回落根库)
+      const activeFace = () => ({
+        accountOfUser: () => undefined,
+        accountOfSession: () => undefined,
+        dbPathForAccount: () => undefined,
+        routingActive: () => true,
+        identityDbAvailable: () => true,
+      })
+      const active = gatewayOf(fakeCtxOf(), () => undefined, rootDb, activeFace)
+      const deniedView = active.domains({ sessionId: 's-unknown' })
+      expect(deniedView.ok).toBe(false)
+      if (!deniedView.ok) expect(deniedView.code).toBe('unavailable')
+    } finally {
+      rmSync(account, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('sessionDomain/selectDomain(会话域切换面转发)', () => {

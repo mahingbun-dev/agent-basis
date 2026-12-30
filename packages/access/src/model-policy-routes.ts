@@ -19,6 +19,8 @@
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
+import { accountRejectionReply } from './account-http.ts'
+import { sessionAccountUser, quarantineCheckerOf } from './account-auth.ts'
 import { classifyModelCapability, readHostModelCatalog } from './model-catalog.ts'
 import { validatedUserRoot, WorkspaceRootError } from './tenant.ts'
 
@@ -81,11 +83,7 @@ interface ModelPolicyUser {
  * `name=token; name2=token2`——直接传会让 verify 恒 undefined。
  */
 function requireUserSafe(deps: AccessDeps, req: AccessRequest): ModelPolicyUser | undefined {
-  const claims = deps.session.resolveUser(req.cookie)
-  if (claims === undefined) return undefined
-  const passwordVersion = deps.store.getPasswordVersion(claims.userId)
-  if (passwordVersion === undefined || passwordVersion !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(deps.session, deps.store, req.cookie, quarantineCheckerOf(deps))
   return user === undefined ? undefined : { id: user.id, account: user.account }
 }
 
@@ -303,7 +301,7 @@ export async function handleModelPolicyRequest(deps: AccessDeps, req: AccessRequ
   if (!isSameOriginSafe(deps, req)) return reject(403, '跨源请求被拒绝')
   if (!deps.globalWindow.hit(ip)) return reject(429, '请求过于频繁，请稍后再试')
   const user = requireUserSafe(deps, req)
-  if (user === undefined) return reject(401, '未登录')
+  if (user === undefined) return accountRejectionReply(deps, req) ?? reject(401, '未登录')
   const body = bodyOf(req)
   const mismatch = realmParamMismatch(req, body, user.account)
   if (mismatch !== undefined) return denyModelPolicyCrossAccount(deps, user, ip, mismatch)

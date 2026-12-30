@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -52,5 +52,15 @@ describe('validatedUserRoot(A3/B-1 统一账号工作区根校验)', () => {
     expect(validatedUserRoot(tenantRoot, 'alice')).toBe(join(resolve(tenantRoot), 'alice'))
     writeFileSync(join(tenantRoot, 'notdir'), 'x')
     expect(() => validatedUserRoot(tenantRoot, 'notdir')).toThrow(/不是真实目录/)
+  })
+
+  it('m-C:大小写不敏感文件系统(macOS APFS)上 alice/ALICE 别名必须拒绝', () => {
+    mkdirSync(join(tenantRoot, 'alice'))
+    expect(validatedUserRoot(tenantRoot, 'alice')).toBe(join(resolve(tenantRoot), 'alice'))
+    // Linux ext4 等大小写敏感文件系统上 ALICE 是独立路径(不存在→放行),
+    // 仅在文件系统实际把 ALICE 解析到既有 alice 目录时断言拒绝。
+    if (!existsSync(join(tenantRoot, 'ALICE'))) return
+    expect(() => validatedUserRoot(tenantRoot, 'ALICE')).toThrow(WorkspaceRootError)
+    expect(() => validatedUserRoot(tenantRoot, 'Alice')).toThrow(/账号根真实路径不一致/)
   })
 })
