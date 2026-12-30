@@ -5,7 +5,13 @@ import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { installTerminalTenant, TERMINAL_METHODS } from '../src/terminal.ts'
+import {
+  TERMINAL_METHODS,
+  TERMINAL_PAUSED_REASON,
+  TERMINAL_TOOL_NAMES,
+  installTerminalTenant,
+  installTerminalToolPause,
+} from '../src/terminal.ts'
 import { UserStore } from '../src/store.ts'
 
 /** 上游 dsh-terminal-bash lib/index.js(读实库,TERM-006 修复锚)。 */
@@ -175,6 +181,81 @@ describe('T4:终端租户校验', () => {
     const upstream = upstreamTerminalMethods()
     expect(upstream.length).toBeGreaterThanOrEqual(8)
     expect([...TERMINAL_METHODS].sort()).toEqual(upstream)
+  })
+
+  it('临时止血(设计文档 85):paused=true 时 10 个方法全部拒绝并抛出「终端暂时停用」', () => {
+    const principals = [
+      { kind: 'eterna-user', userId: aliceId }, // 可信/普通 eterna 用户均拒
+      { kind: 'owner' }, // 本地 owner Peer 同样拒
+      undefined, // 无 principal 同样拒
+    ]
+    for (const principal of principals) {
+      const { svc, calls } = fakeService(principal)
+      const dispose = installTerminalTenant(deps, svc, { paused: true })
+      expect(dispose).toBeDefined()
+      for (const m of TERMINAL_METHODS) {
+        const fn = (svc as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>)[m]
+        if (fn === undefined) throw new Error(`${m} missing`)
+        let caught: unknown
+        try {
+          if (m === 'list' || m === 'watch' || m === 'retain') fn(aliceSession)
+          else fn({ session: { id: aliceSession } }, {})
+        } catch (error) {
+          caught = error
+        }
+        expect(caught, `${m} (${principal?.kind ?? 'none'})`).toBeInstanceOf(Error)
+        expect((caught as Error).message).toBe(TERMINAL_PAUSED_REASON)
+        expect((caught as { code?: string }).code).toBe('terminal/paused')
+      }
+      expect(calls).toHaveLength(0)
+      dispose?.()
+    }
+  })
+
+  it('临时止血:paused=true 拒绝先于租户校验(他人会话也返回「终端暂时停用」);paused=false 行为不变', () => {
+    const foreign = fakeService({ kind: 'eterna-user', userId: aliceId + 1 })
+    installTerminalTenant(deps, foreign.svc, { paused: true })
+    const foreignList = foreign.svc.list as unknown as (id: string) => unknown
+    expect(() => foreignList(aliceSession)).toThrow(TERMINAL_PAUSED_REASON)
+    expect(foreign.calls).toHaveLength(0)
+
+    const normal = fakeService({ kind: 'eterna-user', userId: aliceId })
+    installTerminalTenant(deps, normal.svc, { paused: false })
+    const normalList = normal.svc.list as unknown as (id: string) => unknown
+    expect(normalList(aliceSession)).toEqual([])
+    expect(normal.calls).toEqual(['list'])
+  })
+
+  it('临时止血:paused 包装 dispose 后恢复上游方法', () => {
+    const { svc, calls } = fakeService({ kind: 'owner' })
+    const dispose = installTerminalTenant(deps, svc, { paused: true })
+    expect(() => svc.shells()).toThrow(TERMINAL_PAUSED_REASON)
+    dispose?.()
+    expect(svc.shells()).toEqual([])
+    expect(calls).toEqual(['shells'])
+  })
+
+  it('临时止血:installTerminalToolPause 拒绝 8 个终端工具并审计;非终端工具放行', async () => {
+    expect([...TERMINAL_TOOL_NAMES].sort()).toEqual([
+      'terminal_close', 'terminal_list', 'terminal_open', 'terminal_read',
+      'terminal_send', 'terminal_signal', 'user_terminal_list', 'user_terminal_read',
+    ])
+    const listeners: Array<(exec: { name: string }, next: () => Promise<{ kind: 'allow' }>) => Promise<unknown>> = []
+    const on = (_event: string, listener: never) => { listeners.push(listener); return () => {} }
+    const audit = vi.fn()
+    const dispose = installTerminalToolPause(on as never, audit)
+    expect(dispose).toBeDefined()
+    const listener = listeners[0]
+    if (listener === undefined) throw new Error('pause listener missing')
+    const next = async () => ({ kind: 'allow' as const })
+    for (const name of TERMINAL_TOOL_NAMES) {
+      const decision = await listener({ name }, next)
+      expect(decision).toEqual({ kind: 'deny', reason: TERMINAL_PAUSED_REASON })
+    }
+    expect(audit).toHaveBeenCalledTimes(TERMINAL_TOOL_NAMES.length)
+    expect(audit).toHaveBeenCalledWith('terminal_open')
+    expect(await listener({ name: 'read' }, next)).toEqual({ kind: 'allow' })
+    expect(audit).toHaveBeenCalledTimes(TERMINAL_TOOL_NAMES.length)
   })
 })
 

@@ -68,8 +68,9 @@ import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQ
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
-import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
-import { installTerminalTenant } from './terminal.ts'
+import { installToolClamp, installSandboxBoundary, type ToolExecLike } from './sandbox.ts'
+import { installTerminalTenant, installTerminalToolPause } from './terminal.ts'
+import { parseLockdownEnv, resolveLockdown } from './lockdown.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
 export const ACCESS_PLUGIN_NAME = 'eterna-access'
@@ -287,6 +288,17 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         ?? (process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
           ? process.env.ETERNA_ACCESS_DIR
           : join(process.env.DSH_HOME ?? process.cwd(), 'access'))
+      // ── 临时止血(2026-12-30 负责人临时处置;设计文档 85):配置严格校验 ──────
+      // cordis 会吞掉 apply 内异常并继续启动,故非法配置必须 console.error + exit(1),
+      // 不能只 throw(entrypoint 侧另有同规则预检 check-lockdown-config.mjs 双保险)。
+      const lockdownParsed = parseLockdownEnv(process.env)
+      if (!lockdownParsed.ok) {
+        console.error(`[eterna-access] FATAL 临时限制配置非法,拒绝启动: ${lockdownParsed.error}`)
+        process.exit(1)
+      }
+      if (!lockdownParsed.enabled && lockdownParsed.warning !== undefined) {
+        console.warn(`[eterna-access] WARNING ${lockdownParsed.warning}`)
+      }
       const store = new UserStore(join(dir, 'users.db'))
       store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
       store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
@@ -295,8 +307,27 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
         audit({ kind: 'access.user.seed', account: seededAccount })
       }
+      // 名单账号须在 users.db 存在(首启空库时上面刚播种的管理员算存在),否则拒启
+      // ——防「名单没配好把所有人锁在外面」;措施关闭时 activeLockdown=undefined。
+      const lockdownResolved = resolveLockdown(lockdownParsed, account => store.userIdByAccount(account))
+      if (!lockdownResolved.ok) {
+        console.error(`[eterna-access] FATAL 临时限制配置非法,拒绝启动: ${lockdownResolved.error}`)
+        process.exit(1)
+      }
+      const activeLockdown = lockdownResolved.lockdown
+      audit({
+        kind: 'access.lockdown',
+        detail: {
+          enabled: activeLockdown !== undefined,
+          trustedCount: activeLockdown === undefined ? 0 : activeLockdown.trustedAccounts.size,
+          terminalPaused: activeLockdown !== undefined,
+        },
+      })
       const session = new SessionService(loadOrCreateSecret(process.env.ETERNA_ACCESS_SECRET, dir), {
         secure: process.env.ETERNA_ACCESS_SECURE === '1',
+        ...(activeLockdown === undefined
+          ? {}
+          : { isUserIdAllowed: (userId: number) => activeLockdown.isTrustedUserId(userId) }),
       })
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
@@ -453,6 +484,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         },
         publicOrigin: process.env.ETERNA_PUBLIC_URL !== undefined && process.env.ETERNA_PUBLIC_URL !== '' ? process.env.ETERNA_PUBLIC_URL : undefined,
         dataDir: dir,
+        lockdown: activeLockdown,
         tenantRoot,
         reflect: ctx.reflect,
         provisionWorkspace: user => provisionTenantWorkspace({
@@ -706,6 +738,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         ctx.webServer.register({ kind: 'exact', path: '/access/api/workspace-files/upload', auth: 'required', handler: createWorkspaceFileUploadHandler(deps) }),
         ctx.webServer.tapIndex(html => injectBadge(html)),
       ]
+      // 临时止血(设计文档 85):暂停网页终端——终端相关工具一律在 pre-execute 拒绝
+      // (先于 installToolClamp 安装,保证 terminal_open 也返回「终端暂时停用」)。
+      if (activeLockdown !== undefined) {
+        const onPauseFn = (ctx as unknown as {
+          on: (event: string, listener: unknown) => () => void
+        }).on
+        disposers.push(installTerminalToolPause(onPauseFn, (tool: string) => {
+          audit({ kind: 'access.terminal.paused', ok: false, detail: { tool } })
+        }))
+      }
       disposers.push(offCompanionIdentity)
       ensureCompanionWrap()
       disposers.push(offApprovalAnswerer)
@@ -891,6 +933,26 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         sessionOwner: (id: string) => store.sessionOwner(id),
         accountOf: (id: number) => store.getUserById(id)?.account,
         tenantRoot,
+        // 相对路径基准(设计文档 85 / 83 §10.11.3):优先 workingDirectory 服务的 projection
+        // (工具自身用 ensure 解析同源),服务缺席时退回 session.header.cwd;都取不到 →
+        // sandbox.ts 拒绝相对路径。
+        sessionCwd: (exec: ToolExecLike): string | undefined => {
+          const session = exec.agent?.session
+          if (session === undefined) return undefined
+          try {
+            const wd = ctx.reflect.get('workingDirectory', false) as
+              | { get?: (target: unknown) => unknown }
+              | undefined
+            if (typeof wd?.get === 'function') {
+              const dir = wd.get(session)
+              if (typeof dir === 'string' && dir !== '') return dir
+            }
+          } catch {
+            // 服务未就绪/会话形态不匹配:回退 header.cwd
+          }
+          const cwd = session.header?.cwd
+          return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+        },
       }
       const tenantAudit = (detail: Record<string, unknown>): void => { audit({ kind: 'access.sandbox.clamp', detail }) }
       if (typeof (ctx as unknown as { on?: unknown }).on === 'function') {
@@ -910,21 +972,36 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
       // 已用真实 session 解析策略并在 spawnArgv 内 confine(见 terminal.ts 末注)。
+      // 2026-12-30(设计文档 85):临时止血措施开启时 paused=true 让 10 个终端方法
+      // 统一抛「终端暂时停用」。修复 terminalDone 在服务缺席时被置位的漏装问题:
+      // 只有成功安装才置位,并补 ctx.inject(['terminalController']) 随服务就绪即装,
+      // 不依赖「先有受守卫请求」的时机。措施关闭时 paused=false,行为与历史一致。
       let terminalDone = false
-      const ensureTerminal = (): void => {
+      const installTerminalOn = (terminalSvc: unknown): void => {
         if (terminalDone) return
+        const tenantDispose = installTerminalTenant(sandboxDeps, terminalSvc as never, {
+          paused: activeLockdown !== undefined,
+        })
+        if (tenantDispose === undefined) return
         terminalDone = true
-        const terminalSvc = ctx.reflect.get('terminalController', false) as never
-        const tenantDispose = installTerminalTenant(sandboxDeps, terminalSvc)
-        if (tenantDispose !== undefined) disposers.push(tenantDispose)
+        disposers.push(tenantDispose)
         audit({
           kind: 'access.terminal.install',
           detail: {
-            tenant: tenantDispose !== undefined,
+            tenant: true,
             ptySandbox: 'upstream',
+            paused: activeLockdown !== undefined,
           },
         })
       }
+      const ensureTerminal = (): void => {
+        if (terminalDone) return
+        installTerminalOn(ctx.reflect.get('terminalController', false))
+      }
+      ensureTerminal()
+      ctx.inject(['terminalController'], (inner: Context) => {
+        installTerminalOn(inner.reflect.get('terminalController', false))
+      })
       if (typeof storeProvide === 'function') {
         disposers.push(storeProvide.call(ctx, 'eternaAccessStore', {
           sessionOwner: (id: string) => store.sessionOwner(id),

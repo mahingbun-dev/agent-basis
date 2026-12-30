@@ -56,10 +56,47 @@ interface TerminalRemoteErrorLike extends Error {
   readonly code?: string
 }
 
+/** 临时止血(设计文档 85):网页终端暂停时所有终端方法统一抛出的中文说明。 */
+export const TERMINAL_PAUSED_REASON = '终端暂时停用'
+
+/** 上游终端相关工具(rc.2 实核):dsh-tool-terminal 6 个 + dsh-terminal-panel 2 个(后者
+ *  仅在 readUserTerminals=true 注册;模板设 false,保险一并拒绝)。 */
+export const TERMINAL_TOOL_NAMES: readonly string[] = [
+  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
+  'user_terminal_list', 'user_terminal_read',
+] as const
+
 function tenantDenied(): TerminalRemoteErrorLike {
   const error = new Error('终端不存在或不属于你的会话') as TerminalRemoteErrorLike & { code: string }
   error.code = 'terminal/tenant-denied'
   return error
+}
+
+function terminalPaused(): TerminalRemoteErrorLike {
+  const error = new Error(TERMINAL_PAUSED_REASON) as TerminalRemoteErrorLike & { code: string }
+  error.code = 'terminal/paused'
+  return error
+}
+
+export type TerminalPauseDecision = { kind: 'deny'; reason: string } | { kind: 'allow' }
+
+/**
+ * 临时止血(设计文档 85):终端相关工具在 tools/pre-execute 一律拒绝(对所有账号、
+ * 有无会话/owner 都拒绝,先于路径钳制)。返回 disposer;措施关闭时不安装。
+ */
+export function installTerminalToolPause(
+  on: (
+    event: 'tools/pre-execute',
+    listener: (exec: { readonly name: string }, next: () => Promise<TerminalPauseDecision>) => Promise<TerminalPauseDecision>,
+  ) => () => void,
+  audit: (tool: string) => void,
+): () => void {
+  const blocked: ReadonlySet<string> = new Set(TERMINAL_TOOL_NAMES)
+  return on('tools/pre-execute', async (exec, next) => {
+    if (!blocked.has(exec.name)) return next()
+    audit(exec.name)
+    return { kind: 'deny', reason: TERMINAL_PAUSED_REASON }
+  })
 }
 
 /** 从方法参数提取 sessionId:list 首参是字符串;其余首参是 agent(带 .session.id)。 */
@@ -84,11 +121,15 @@ function invocationOf(holder: unknown, fallback: TerminalServiceLike): Invocatio
 
 /**
  * 服务入口租户校验:eterna-user principal 只能访问归属会话的终端。
- * owner Peer(本地流)与非 eterna principal 原样放行。返回 disposer。
+ * owner Peer(本地流)与非 eterna principal 原样放行。
+ * 临时止血(设计文档 85):options.paused=true 时先于租户校验对所有 10 个方法
+ * 抛 `terminal/paused`(中文「终端暂时停用」),对可信账号/owner/无 principal 同样拒绝。
+ * 返回 disposer。
  */
 export function installTerminalTenant(
   deps: TerminalDeps,
   terminalService: TerminalServiceLike | undefined,
+  options: { readonly paused?: boolean } = {},
 ): (() => void) | undefined {
   if (terminalService === undefined) return undefined
   const originals = new Map<string, unknown>()
@@ -104,6 +145,7 @@ export function installTerminalTenant(
     // ctx 追踪钉在装配侧上下文,上游 `this.ctx.invocation`(attach/retain 的流面)
     // 将退化为 undefined("Terminal attachment requires a Remote invocation")。
     const guarded = function (this: unknown, ...args: unknown[]): unknown {
+      if (options.paused === true) throw terminalPaused()
       const principal = principalOf(invocationOf(this, terminalService))
       if (principal?.kind === 'eterna-user' && typeof principal.userId === 'number') {
         const sessionId = sessionIdOf(args)

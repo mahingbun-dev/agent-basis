@@ -16,6 +16,7 @@ import {
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
+import type { ActiveLockdown } from './lockdown.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
@@ -49,6 +50,11 @@ export interface AccessDeps {
   readonly provisionWorkspace: (user: { readonly id: number; readonly account: string }) => Promise<void>
   /** companion 中继公网 ws 地址(ETERNA_RELAY_PUBLIC_URL;缺省=指引页按本机端口展示)。 */
   readonly relayPublicWsUrl?: string | undefined
+  /**
+   * 临时止血(设计文档 85):只允许可信账号使用 + 暂停网页终端。undefined/缺席 = 措施
+   * 关闭,所有行为与历史一致。
+   */
+  readonly lockdown?: ActiveLockdown | undefined
   /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
   readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
@@ -1557,6 +1563,11 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
     deps.audit({ kind: 'access.login', account, ip, ok: false })
     return errorReply(401, '账号或密码不正确')
   }
+  // 临时止血(设计文档 85):措施开启时非可信账号不能登录(不签发 cookie、不开通工作区)
+  if (deps.lockdown !== undefined && !deps.lockdown.isTrustedAccount(user.account)) {
+    deps.audit({ kind: 'access.login', account: user.account, ip, ok: false, detail: { reason: 'lockdown-untrusted' } })
+    return errorReply(403, '当前仅允许可信账号登录，请联系管理员')
+  }
   const token = deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
   deps.audit({ kind: 'access.login', account: user.account, ip, ok: true })
   // 登录即开通(问题4):零工作区用户自动建根工作区;异步不阻断登录应答
@@ -1707,6 +1718,17 @@ function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   const admin = requireUser(deps, req)
   if (admin === undefined) return errorReply(401, '未登录')
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
+  // 临时止血(设计文档 85):措施开启时关闭新账号注册(保持 admin 鉴权在前)
+  if (deps.lockdown !== undefined) {
+    deps.audit({
+      kind: 'access.user.add',
+      account: admin.account,
+      ip,
+      ok: false,
+      detail: { reason: 'lockdown-registration-closed' },
+    })
+    return errorReply(403, '当前已暂停新账号注册，请联系管理员')
+  }
   const body = parseJsonBody(req.body)
   const account = typeof body?.account === 'string' ? body.account : ''
   const password = typeof body?.password === 'string' ? body.password : ''
@@ -1743,6 +1765,22 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
   const target = deps.store.getUserById(id)
   if (target === undefined) return errorReply(404, '用户不存在')
+  // 临时止血(设计文档 85):不能删除最后一位可信账号(否则名单全失效把所有人锁在外面)
+  if (deps.lockdown !== undefined && deps.lockdown.isTrustedAccount(target.account)) {
+    const remaining = deps.store.listUsers().filter(user =>
+      user.id !== target.id && deps.lockdown !== undefined && deps.lockdown.isTrustedAccount(user.account),
+    ).length
+    if (remaining === 0) {
+      deps.audit({
+        kind: 'access.user.delete',
+        account: target.account,
+        ip,
+        ok: false,
+        detail: { reason: 'lockdown-last-trusted' },
+      })
+      return errorReply(400, '不能删除最后一位可信账号')
+    }
+  }
   try {
     deps.store.deleteUser(id, admin.id)
   } catch (error) {
