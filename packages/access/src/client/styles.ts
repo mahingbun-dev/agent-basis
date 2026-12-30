@@ -5,6 +5,26 @@
 import { injectDesignTokens } from '@eterna/ui'
 
 const CSS = `
+/* 文件页原生动作槽。确认行留在文件页内，不遮挡对话或其他分栏。 */
+[data-files-page]:has([data-et-files]) { position: relative; }
+[data-et-files], [data-et-file-confirm] { display: flex; align-items: center; gap: var(--et-space-1); }
+[data-et-files] button {
+  padding: 0 var(--et-space-2); min-height: 36px; min-width: 36px; border: none;
+  border-radius: var(--et-radius-xs); background: transparent; color: var(--et-fg);
+  font: inherit; white-space: nowrap; cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) { [data-et-files] button:hover { background: var(--et-accent-soft); } }
+[data-files-page] [data-et-drop] { background: var(--et-accent-soft); }
+[data-et-files] button:disabled { color: var(--et-muted); cursor: wait; }
+[data-et-files] button:focus-visible { outline: 2px solid var(--et-accent); outline-offset: -2px; }
+[data-et-files] button[data-danger] { color: var(--et-danger); background: var(--et-danger-soft); }
+[data-files-page][data-et-drop], [data-files-page] [data-et-drop] { outline: 2px solid var(--et-accent); outline-offset: -2px; }
+[data-et-file-confirm] {
+  position: absolute; inset: 40px 8px auto; z-index: 40; flex-wrap: wrap; justify-content: flex-end;
+  background: var(--et-surface); color: var(--et-fg); padding: 8px; border-radius: var(--et-radius-md);
+  border: 1px solid var(--et-border-soft); box-shadow: var(--et-shadow-r1);
+}
+[data-et-file-confirm] span { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; max-height: 30vh; overflow: auto; }
 [data-eterna-access-root] { width: 100%; font-family: var(--et-font-body); font-size: var(--et-text-body); font-weight: var(--et-weight-body); line-height: var(--et-leading-body); color: var(--et-fg); max-width: none; }
 [data-eterna-access-root], [data-eterna-access-root] *, [data-eterna-access-root] *::before, [data-eterna-access-root] *::after { box-sizing: border-box; }
 [data-eterna-access-root] * { min-width: 0; overflow-wrap: anywhere; }
