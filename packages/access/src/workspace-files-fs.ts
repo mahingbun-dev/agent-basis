@@ -14,7 +14,8 @@
  * - chmod 一律经 O_NOFOLLOW(目录加 O_DIRECTORY)打开子项、fstat 核对创建/打开时记录的 dev/ino 与类型后
  *   用句柄 fchmod(绝不对 /proc/self/fd/<父fd>/<name> 路径直接 chmod);
  * - 内部清理(removeEntryLenient)全程句柄递归:每层子项相对已打开目录句柄 lstat/readdir/unlink/rmdir,
- *   不按拼接路径递归。
+ *   不按拼接路径递归;递归深度上限 MAX_TREE_DEPTH(被清理条目自身为深度 0,每向下一层目录 +1;
+ *   超过则停止下探,尽力清理)。
  */
 import { constants as FS } from 'node:fs'
 import type { Stats } from 'node:fs'
@@ -24,6 +25,9 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import type { WorkspaceFileErrorCode } from './workspace-files-ops.ts'
 
 export type HandleHook = (event: string, path: string) => void | Promise<void>
+
+/** 目录树内部深度上限(被操作条目自身为第 0 层,其下每嵌套一层目录 +1;与 ops.ts 共用,覆盖清理递归)。 */
+export const MAX_TREE_DEPTH = 128
 
 export class SafeFsError extends Error {
   readonly code: WorkspaceFileErrorCode
@@ -773,13 +777,16 @@ function isSafeEntryName(name: string): boolean {
  * 全程句柄递归:每层子项相对已打开目录句柄 lstat/readdir/unlink/rmdir,目录经 O_NOFOLLOW|O_DIRECTORY
  * 打开并核对 dev/ino;不拼接目标路径字符串递归,外层目录事后被换成符号链接也不会越界删除他处内容。
  * 永不抛出;目标名在清理期间被替换成符号链接时只 unlink 链接本身(不留残留、不跟随)。
+ * 递归超过 MAX_TREE_DEPTH 层即停止下探(仅保留该层及更浅部分被清理;不抛出)。
  */
 export async function removeEntryLenient(parent: DirHandle, name: string, roots: Roots, hook?: HandleHook): Promise<void> {
   if (!isSafeEntryName(name)) return
-  await removeEntryHandle(parent, name, roots, hook)
+  await removeEntryHandle(parent, name, roots, hook, 0)
 }
 
-async function removeEntryHandle(parent: DirHandle, name: string, roots: Roots, hook?: HandleHook): Promise<void> {
+async function removeEntryHandle(
+  parent: DirHandle, name: string, roots: Roots, hook: HandleHook | undefined, depth: number,
+): Promise<void> {
   try {
     await verifyHandle(parent, roots)
   } catch {
@@ -793,6 +800,7 @@ async function removeEntryHandle(parent: DirHandle, name: string, roots: Roots, 
   }
   if (info === undefined) return
   if (info.isDirectory() && !info.isSymbolicLink()) {
+    if (depth > MAX_TREE_DEPTH) return
     let dir: DirHandle | undefined
     try {
       dir = await openDirNoFollow(parent, name, roots, info, hook, 'remove-open-dir')
@@ -813,7 +821,7 @@ async function removeEntryHandle(parent: DirHandle, name: string, roots: Roots, 
       }
       for (const child of names) {
         if (!isSafeEntryName(child)) continue
-        await removeEntryHandle(dir, child, roots, hook)
+        await removeEntryHandle(dir, child, roots, hook, depth + 1)
       }
     } finally {
       await dir.close().catch(() => {})

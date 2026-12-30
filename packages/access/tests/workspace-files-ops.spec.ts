@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
-  openRootDir, prepareRoots, removeEntryLenient,
+  MAX_TREE_DEPTH, openRootDir, prepareRoots, removeEntryLenient,
 } from '../src/workspace-files-fs.ts'
 import {
   copyEntry, deleteEntry, moveEntry, parseRelPath, resolveWorkspaceRoot, sanitizeFileName,
@@ -459,11 +459,121 @@ describe('ops(copy/move/delete/upload)', () => {
     expect(existsSync(join(root, 'dest/big'))).toBe(false)
     // 4 条目上限时成功
     expect(await copyEntry(root, 'big', 'dest', { ...opts, maxEntries: 4 })).toMatchObject({ ok: true, path: 'dest/big', entries: 4 })
-    // delete 超限:413 too-large(已删部分不回滚)
+    // delete 超限:先计数再删除 → 413 too-large 且目录内容完全不变
     mkdirSync(join(root, 'bigdel/sub'), { recursive: true })
     writeFileSync(join(root, 'bigdel/a.txt'), 'a')
     writeFileSync(join(root, 'bigdel/sub/b.txt'), 'b')
     expect(await deleteEntry(root, 'bigdel', limit)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(readdirSync(join(root, 'bigdel')).sort()).toEqual(['a.txt', 'sub'])
+    expect(readFileSync(join(root, 'bigdel/a.txt'), 'utf8')).toBe('a')
+    expect(readdirSync(join(root, 'bigdel/sub'))).toEqual(['b.txt'])
+    expect(readFileSync(join(root, 'bigdel/sub/b.txt'), 'utf8')).toBe('b')
+    // 4 条目上限时成功删除
+    expect(await deleteEntry(root, 'bigdel', { ...opts, maxEntries: 4 })).toMatchObject({ ok: true, path: 'bigdel', entries: 4 })
+    expect(existsSync(join(root, 'bigdel'))).toBe(false)
+  })
+
+  it('U31b 删除先计数:10 个文件的目录 maxEntries=5 → 413 且 10 个文件全部保留;符号链接子项同样计数', async () => {
+    mkdirSync(join(root, 'many'))
+    for (let i = 0; i < 10; i += 1) writeFileSync(join(root, 'many', `f${i}.txt`), 'x')
+    const limit = { ...opts, maxEntries: 5 }
+    expect(await deleteEntry(root, 'many', limit)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(readdirSync(join(root, 'many')).sort()).toEqual(Array.from({ length: 10 }, (_, i) => `f${i}.txt`).sort())
+    expect(await deleteEntry(root, 'many', { ...opts, maxEntries: 11 })).toMatchObject({ ok: true, path: 'many', entries: 11 })
+    expect(existsSync(join(root, 'many'))).toBe(false)
+    // 目录内符号链接也计入(与删除时 unlink 实际条目同口径):链接自身 + 2 文件 = 3 条目(链接目标不计入)
+    mkdirSync(join(root, 'withlink/sub'), { recursive: true })
+    writeFileSync(join(root, 'withlink/a.txt'), 'a')
+    writeFileSync(join(root, 'withlink/sub/b.txt'), 'b')
+    symlinkSync(join(base, 'outside-target.txt'), join(root, 'withlink/lnk'))
+    expect(await deleteEntry(root, 'withlink', { ...opts, maxEntries: 4 })).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(readdirSync(join(root, 'withlink')).sort()).toEqual(['a.txt', 'lnk', 'sub'])
+    expect(lstatSync(join(root, 'withlink/lnk')).isSymbolicLink()).toBe(true)
+    expect(readFileSync(join(root, 'withlink/a.txt'), 'utf8')).toBe('a')
+    expect(await deleteEntry(root, 'withlink', { ...opts, maxEntries: 5 })).toMatchObject({ ok: true, path: 'withlink', entries: 5 })
+  })
+
+  it('U46 目录树内部深度上限:128 层合法、129 层 → 413 too-large;copy/move 无目标残留、delete 不改动任何内容', async () => {
+    expect(MAX_TREE_DEPTH).toBe(128)
+    const buildTree = (top: string, childDirs: number): void => {
+      mkdirSync(join(root, top))
+      const old = process.cwd()
+      process.chdir(join(root, top))
+      try {
+        for (let i = 0; i < childDirs; i += 1) {
+          mkdirSync('d')
+          process.chdir('d')
+        }
+        writeFileSync('leaf.txt', 'leaf')
+      } finally {
+        process.chdir(old)
+      }
+    }
+    // ok128:顶层 gen(深度 0)+ 128 层嵌套 d(d#127 深度 128)+ leaf.txt(继承深度 128)
+    buildTree('gen', MAX_TREE_DEPTH)
+    mkdirSync(join(root, 'dest'))
+    // gen 含 1 个顶层目录 + 128 个嵌套目录 + 1 个 leaf = 130 条目
+    expect(await copyEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+    expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: false, code: 'already-exists', httpStatus: 409 })
+    expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+    expect(existsSync(join(root, 'dest/gen'))).toBe(false)
+    // 128 层目录 move 成功(EXDEV 回退路径同样走 copy+删源)
+    expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+    expect(existsSync(join(root, 'gen'))).toBe(false)
+    expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+
+    // over129:顶层 gen2(深度 0)+ 129 层嵌套 d(d#128 深度 129)+ leaf.txt
+    buildTree('gen2', MAX_TREE_DEPTH + 1)
+    expect(await copyEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(existsSync(join(root, 'dest/gen2'))).toBe(false)
+    expect(await moveEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    expect(existsSync(join(root, 'dest/gen2'))).toBe(false)
+    expect(existsSync(join(root, 'gen2'))).toBe(true)
+    expect(await deleteEntry(root, 'gen2', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+    // 深度超限时删除不改动任何内容:顶层目录、逐层目录与 leaf 全部保留
+    expect(existsSync(join(root, 'gen2'))).toBe(true)
+    let probe = join(root, 'gen2')
+    for (let i = 0; i < MAX_TREE_DEPTH + 1; i += 1) {
+      probe = join(probe, 'd')
+      expect(existsSync(probe)).toBe(true)
+    }
+    expect(readFileSync(join(probe, 'leaf.txt'), 'utf8')).toBe('leaf')
+  }, 30_000)
+
+  it('U47 清理递归深度上限:removeEntryLenient 对超过 128 层的深层树停止下探且不抛错', async () => {
+    // victim 深度 0;d#127 为深度 128 的目录:其直接子文件 boundary.txt 被清理,
+    // d#128 为深度 129 的目录:不打开/不下探,其子项 deeper.txt 与更深 leaf 均保留;不抛错、不越界
+    mkdirSync(join(root, 'victim'))
+    const old = process.cwd()
+    process.chdir(join(root, 'victim'))
+    try {
+      for (let i = 0; i < 135; i += 1) {
+        mkdirSync('d')
+        process.chdir('d')
+        if (i === 127) writeFileSync('boundary.txt', 'boundary')
+        if (i === 128) writeFileSync('deeper.txt', 'deeper')
+      }
+      writeFileSync('leaf.txt', 'leaf')
+    } finally {
+      process.chdir(old)
+    }
+    const roots = await prepareRoots(root, opts.accountRoot)
+    const rootHandle = await openRootDir(roots.workspaceRoot, roots)
+    try {
+      await removeEntryLenient(rootHandle, 'victim', roots)
+    } finally {
+      await rootHandle.close()
+    }
+    let at128 = join(root, 'victim')
+    for (let i = 0; i < 128; i += 1) at128 = join(at128, 'd')
+    // d#127(深度 128)内的直接子文件被清理
+    expect(existsSync(join(at128, 'boundary.txt'))).toBe(false)
+    // d#128(深度 129)不打开/不下探,其子项与更深 leaf 均保留
+    const at129 = join(at128, 'd')
+    expect(existsSync(join(at129, 'deeper.txt'))).toBe(true)
+    let probe = at129
+    for (let i = 0; i < 6; i += 1) probe = join(probe, 'd')
+    expect(readFileSync(join(probe, 'leaf.txt'), 'utf8')).toBe('leaf')
   })
 
   it('U32 锁按账号根(accountRoot)串行:同账号不同 workspaceRoot 也串行,不同账号并行', async () => {

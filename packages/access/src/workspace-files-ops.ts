@@ -12,7 +12,10 @@
  * - 目标目录内临时文件先以 0o600 创建,落最终文件前才 chmod 到最终权限(copy=源 mode,upload=0o644);
  * - 任何退出路径清理 `.eterna-upload-*` 临时文件;
  * - 源路径本身是符号链接时 copy/move/delete 一律 403 outside-workspace(§7.2;删除目录时目录内
- *   符号链接只 unlink 链接本身,不跟随)。
+ *   符号链接只 unlink 链接本身,不跟随);
+ * - 目录树内部深度上限 128 层(被操作条目自身为第 0 层,其下每嵌套一层目录 +1;覆盖复制/移动/删除/
+ *   条目计数与清理递归),超限 413 too-large;copy/move/delete 均在写入/改动前因预检或计数拒绝,
+ *   不留目标残留、不改动源。
  */
 import { randomBytes } from 'node:crypto'
 import type { Stats } from 'node:fs'
@@ -21,7 +24,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { userRootFor } from './tenant.ts'
 import { withinRoot } from './within-root.ts'
 import {
-  SafeFsError, chmodChild, copyHandleToHandle, copyTempFileIntoHandle, createTempChild,
+  MAX_TREE_DEPTH, SafeFsError, chmodChild, copyHandleToHandle, copyTempFileIntoHandle, createTempChild,
   errnoOf, expectationOfHandle, filePathOf, inspectTempFile, linkChild, lstatChild, mkdirChild,
   openDirNoFollow, openRootDir, openSourceFile, prepareRoots, readdirHandle, removeEntryLenient, renameBetween,
   renameChild, resolveDirWalk, rmdirChild, unlinkChild, verifyHandle, withinReal,
@@ -373,6 +376,8 @@ function maxEntriesOf(opts: OpsOptions): number {
 
 class EntryLimitExceeded extends Error {}
 
+class TreeDepthExceeded extends Error {}
+
 class StopOp extends Error {
   readonly result: WorkspaceFileFailure
   constructor(result: WorkspaceFileFailure) {
@@ -402,6 +407,7 @@ const FS_DEFAULT_MESSAGES: Readonly<Record<WorkspaceFileErrorCode, string>> = {
 
 function mapFsError(error: unknown): WorkspaceFileFailure {
   if (error instanceof EntryLimitExceeded) return workspaceFileFail('too-large', '目录条目数超过上限')
+  if (error instanceof TreeDepthExceeded) return workspaceFileFail('too-large', '目录层级超过上限')
   if (error instanceof StopOp) return error.result
   if (error instanceof SafeFsError) {
     const message = error.message !== '' && error.message !== error.code ? error.message : FS_DEFAULT_MESSAGES[error.code]
@@ -627,6 +633,8 @@ interface CopyCounters {
  *   → chmod 源 mode → link 原子不覆盖(不支持 link 时 lstat+rename);
  * - 目录:mkdirChild 独占 → 用 openDirNoFollow 打开源/目标句柄逐项递归;内部符号链接跳过并计 skippedLinks;
  *   特殊文件明确报 io-error;结束后 chmod 目录为源 mode;
+ * - 目录内部深度超过 MAX_TREE_DEPTH(被操作条目自身为第 0 层,每嵌套一层目录 +1;文件/符号链接继承
+ *   所在目录层级) → 413 too-large,在任何创建前拒绝;递归下探超限时清理已建目标树后返回;
  * - 失败:清理已创建的目标树(经目录句柄,不跟随符号链接),源保持不变。
  */
 async function copyItemLocked(
@@ -639,7 +647,9 @@ async function copyItemLocked(
   opts: OpsOptions,
   counters: CopyCounters,
   maxEntries: number,
+  depth: number,
 ): Promise<void> {
+  if (depth > MAX_TREE_DEPTH) throw new TreeDepthExceeded()
   if (counters.entries + 1 > maxEntries) throw new EntryLimitExceeded()
   if (srcStat.isFile()) {
     const src = await openSourceFile(srcParent, srcName, roots, opts.hook)
@@ -678,11 +688,11 @@ async function copyItemLocked(
           continue
         }
         if (childStat.isDirectory()) {
-          await copyItemLocked(srcDir, childName, childStat, destDir, childName, roots, opts, counters, maxEntries)
+          await copyItemLocked(srcDir, childName, childStat, destDir, childName, roots, opts, counters, maxEntries, depth + 1)
           continue
         }
         if (childStat.isFile()) {
-          await copyItemLocked(srcDir, childName, childStat, destDir, childName, roots, opts, counters, maxEntries)
+          await copyItemLocked(srcDir, childName, childStat, destDir, childName, roots, opts, counters, maxEntries, depth)
           continue
         }
         throw new SafeFsError('io-error', '不支持的文件类型')
@@ -727,7 +737,7 @@ export async function copyEntry(
       const counters: CopyCounters = { entries: 0, skippedLinks: 0 }
       await copyItemLocked(
         target.srcParent, target.srcName, target.srcInfo, target.destParent, target.srcName,
-        roots, opts, counters, maxEntriesOf(opts),
+        roots, opts, counters, maxEntriesOf(opts), 0,
       )
       return {
         ok: true,
@@ -750,7 +760,12 @@ interface TreeCount {
   skippedLinks: number
 }
 
-/** 统计句柄下目录树条目数(与 copyItemLocked 同口径:目录自身 + 其后代文件/目录;符号链接计 skippedLinks 不计数)。 */
+/**
+ * 统计句柄下目录树条目数(与 copyItemLocked 同口径:目录自身 + 其后代文件/目录;符号链接计 skippedLinks 不计数)。
+ * - countLinksAsEntries=true(删除预检用):目录内符号链接也要被 unlink,计入 entries 以保证超限时不删任何内容;
+ * - 目录深度超过 MAX_TREE_DEPTH(被操作条目自身为第 0 层,每嵌套一层目录 +1;文件/符号链接继承
+ *   所在目录层级) → 413 too-large(读取前拒绝)。
+ */
 async function countDirTree(
   parent: DirHandle,
   name: string,
@@ -759,7 +774,10 @@ async function countDirTree(
   hook: HandleHook | undefined,
   counters: TreeCount,
   maxEntries: number,
+  depth: number,
+  countLinksAsEntries: boolean,
 ): Promise<void> {
+  if (depth > MAX_TREE_DEPTH) throw new TreeDepthExceeded()
   if (counters.entries + 1 > maxEntries) throw new EntryLimitExceeded()
   counters.entries += 1
   if (!info.isDirectory()) return
@@ -770,11 +788,20 @@ async function countDirTree(
       const childStat = await lstatChild(dir, childName, roots, hook)
       if (childStat === undefined) throw new SafeFsError('not-found', '源文件或目标目录不存在')
       if (childStat.isSymbolicLink()) {
-        counters.skippedLinks += 1
+        if (countLinksAsEntries) {
+          if (counters.entries + 1 > maxEntries) throw new EntryLimitExceeded()
+          counters.entries += 1
+        } else {
+          counters.skippedLinks += 1
+        }
         continue
       }
-      if (!childStat.isDirectory() && !childStat.isFile()) throw new SafeFsError('io-error', '不支持的文件类型')
-      await countDirTree(dir, childName, childStat, roots, hook, counters, maxEntries)
+      if (childStat.isDirectory()) {
+        await countDirTree(dir, childName, childStat, roots, hook, counters, maxEntries, depth + 1, countLinksAsEntries)
+        continue
+      }
+      if (!childStat.isFile()) throw new SafeFsError('io-error', '不支持的文件类型')
+      await countDirTree(dir, childName, childStat, roots, hook, counters, maxEntries, depth, countLinksAsEntries)
     }
   } finally {
     await dir.close().catch(() => {})
@@ -801,7 +828,7 @@ export async function moveEntry(
     try {
       // 先计数(目录 move 审计 detail.entries 要求;超过 maxEntries 拒绝,防超大目录被原子移走)
       const counters: TreeCount = { entries: 0, skippedLinks: 0 }
-      await countDirTree(target.srcParent, target.srcName, target.srcInfo, roots, opts.hook, counters, maxEntries)
+      await countDirTree(target.srcParent, target.srcName, target.srcInfo, roots, opts.hook, counters, maxEntries, 0, false)
       try {
         await renameBetween(target.srcParent, target.srcName, target.destParent, target.srcName, roots, opts.hook, opts.rename)
         return {
@@ -817,12 +844,12 @@ export async function moveEntry(
       const copyCounters: CopyCounters = { entries: 0, skippedLinks: 0 }
       await copyItemLocked(
         target.srcParent, target.srcName, target.srcInfo, target.destParent, target.srcName,
-        roots, opts, copyCounters, maxEntries,
+        roots, opts, copyCounters, maxEntries, 0,
       )
       try {
         const deleteCounters = { entries: 0 }
         await removeTreeUnderHandle(
-          target.srcParent, target.srcName, target.srcInfo, roots, opts.hook, deleteCounters, maxEntries,
+          target.srcParent, target.srcName, target.srcInfo, roots, opts.hook, deleteCounters, maxEntries, true, 0,
         )
       } catch (removeError) {
         await removeEntryLenient(target.destParent, target.srcName, roots, opts.hook)
@@ -853,7 +880,10 @@ interface DeleteCounters {
  * - 入口先复核 parent 句柄并在 parent 句柄上 lstat;符号链接(source 自身)一律拒绝 403 outside-workspace(A7);
  * - 目录经 openDirNoFollow(O_NOFOLLOW + dev/ino 比对)打开句柄后遍历子项,子项删除同样在目录句柄上逐层进行;
  *   目录内符号链接只 unlink 链接本身,不跟随;
- * - 特殊文件(non-file/non-dir)拒绝 io-error;maxEntries 超限 413 too-large(已删部分不回滚)。
+ * - 特殊文件(non-file/non-dir)拒绝 io-error;
+ * - 调用前 deleteEntry 已按同口径预计数(条目数与 MAX_TREE_DEPTH 深度上限,超限 413 too-large 且不删除任何
+ *   内容);本函数内仍保留深度防御检查与 maxEntries 计数检查。执行中途因 I/O 错误/EAGAIN/EMFILE 等失败时
+ *   已删部分不回滚(目录删除非原子)。
  */
 async function removeTreeUnderHandle(
   parent: DirHandle,
@@ -864,7 +894,9 @@ async function removeTreeUnderHandle(
   counters: DeleteCounters,
   maxEntries: number,
   isEntry = true,
+  depth = 0,
 ): Promise<void> {
+  if (depth > MAX_TREE_DEPTH) throw new TreeDepthExceeded()
   await verifyHandle(parent, roots)
   if (info.isSymbolicLink()) {
     if (isEntry) throw new SafeFsError('outside-workspace', '路径超出工作区')
@@ -880,7 +912,8 @@ async function removeTreeUnderHandle(
       for (const childName of names) {
         const childStat = await lstatChild(dir, childName, roots, hook)
         if (childStat === undefined) continue
-        await removeTreeUnderHandle(dir, childName, childStat, roots, hook, counters, maxEntries, false)
+        const childDepth = childStat.isDirectory() && !childStat.isSymbolicLink() ? depth + 1 : depth
+        await removeTreeUnderHandle(dir, childName, childStat, roots, hook, counters, maxEntries, false, childDepth)
       }
     } finally {
       await dir.close().catch(() => {})
@@ -933,13 +966,17 @@ export async function deleteEntry(
         if (real === roots.wsReal || real === roots.acReal || real === roots.accountRoot) {
           return workspaceFileFail('invalid-delete', '不允许删除此项目')
         }
-        const counters: DeleteCounters = { entries: 0 }
-        await removeTreeUnderHandle(parent, name, info, roots, opts.hook, counters, maxEntriesOf(opts))
-        return { ok: true, path: parsed.rel, entries: counters.entries }
+      } else if (!info.isFile()) {
+        return workspaceFileFail('io-error', '不支持的文件类型')
       }
-      if (!info.isFile()) return workspaceFileFail('io-error', '不支持的文件类型')
+      const maxEntries = maxEntriesOf(opts)
+      // 先计数(与 move 一致):超 maxEntries 或目录深度超 MAX_TREE_DEPTH → 413 too-large,不删除任何内容;
+      // 目录内符号链接也计入(skippedLinks=false),与删除时 unlink 的实际条目数同口径。
+      // 预检通过后开始删除:中途 I/O/EMFILE 失败时已删部分不回滚。
+      const preCount: TreeCount = { entries: 0, skippedLinks: 0 }
+      await countDirTree(parent, name, info, roots, opts.hook, preCount, maxEntries, 0, true)
       const counters: DeleteCounters = { entries: 0 }
-      await removeTreeUnderHandle(parent, name, info, roots, opts.hook, counters, maxEntriesOf(opts))
+      await removeTreeUnderHandle(parent, name, info, roots, opts.hook, counters, maxEntries, true, 0)
       return { ok: true, path: parsed.rel, entries: counters.entries }
     } catch (error) {
       return mapFsError(error)

@@ -5,6 +5,7 @@
  * - createWorkspaceFileUploadHandler: upload 精确路由(绕开 collectBody 2 MiB 上限),
  *   原始流 → multipart 流式解析到 os.tmpdir() 临时文件 → 鉴权/归属/targetDir/文件名校验 →
  *   ops.uploadInto 锁内原子落盘(不覆盖)。
+ * - JSON 顶层对象重复 sessionId/path/targetDir → 400 bad-request(与 multipart 重复字段契约一致)。
  * 所有响应 content-type: application/json; charset=utf-8 + cache-control: no-store;
  * 错误体 {error:'workspace-files/<code>', message?:'中文'(不含绝对路径)}。
  */
@@ -79,10 +80,116 @@ function safeAudit(deps: AccessDeps, event: Parameters<AccessDeps['audit']>[0]):
 const AUDIT_FIELD_MAX_CHARS = 512
 const AUDIT_TRUNCATE_MARKER = '…[truncated]'
 
-/** 审计字段长度上限(防超长 path/targetDir/sessionId 膨胀审计日志);超限截断并加标记。 */
+/**
+ * 审计字段长度上限(防超长 path/targetDir/sessionId 膨胀审计日志);按 UTF-16 编码单元计数,超限截断并加标记。
+ * 截断点落在代理对(高代理单元)中间时往前退一个单元,避免产生孤立 surrogate(输出始终 well-formed)。
+ */
 function capAudit(value: string): string {
   if (value.length <= AUDIT_FIELD_MAX_CHARS) return value
-  return value.slice(0, AUDIT_FIELD_MAX_CHARS - AUDIT_TRUNCATE_MARKER.length) + AUDIT_TRUNCATE_MARKER
+  let cut = AUDIT_FIELD_MAX_CHARS - AUDIT_TRUNCATE_MARKER.length
+  const last = value.charCodeAt(cut - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1
+  return value.slice(0, cut) + AUDIT_TRUNCATE_MARKER
+}
+
+/**
+ * JSON 顶层对象出现重复即拒绝的字段(与 multipart 重复 sessionId/targetDir → 400 bad-request 的契约一致;
+ * JSON 另有 path)。其它字段保持 last-wins。仅比较顶层对象键(嵌套对象/数组内不计)。
+ */
+const JSON_DUPLICATE_REJECT_FIELDS: ReadonlySet<string> = new Set(['sessionId', 'path', 'targetDir'])
+
+/** 扫描游标(仅在 hasDuplicateJsonField 内使用)。 */
+interface JsonScan {
+  readonly raw: string
+  i: number
+}
+
+function skipJsonWs(scan: JsonScan): void {
+  const { raw } = scan
+  while (scan.i < raw.length) {
+    const code = raw.charCodeAt(scan.i)
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) scan.i += 1
+    else break
+  }
+}
+
+/** 读取一个 JSON 字符串字面量并返回解码前的原始片段(含引号;\uXXXX 的转义反斜杠只占两字符起点)。 */
+function readJsonString(scan: JsonScan): string {
+  const { raw } = scan
+  const start = scan.i
+  scan.i += 1
+  while (scan.i < raw.length) {
+    const code = raw.charCodeAt(scan.i)
+    if (code === 0x5c) { scan.i += 2; continue }
+    scan.i += 1
+    if (code === 0x22) break
+  }
+  return raw.slice(start, scan.i)
+}
+
+/** 跳过一个 JSON 值(字符串/嵌套对象或数组/原始字面量);raw 已由 JSON.parse 确认合法。 */
+function skipJsonValue(scan: JsonScan): void {
+  skipJsonWs(scan)
+  const { raw } = scan
+  const code = raw.charCodeAt(scan.i)
+  if (code === 0x22) { readJsonString(scan); return }
+  if (code === 0x7b || code === 0x5b) {
+    let depth = 0
+    while (scan.i < raw.length) {
+      const c = raw.charCodeAt(scan.i)
+      if (c === 0x22) { readJsonString(scan); continue }
+      if (c === 0x7b || c === 0x5b) depth += 1
+      else if (c === 0x7d || c === 0x5d) {
+        depth -= 1
+        scan.i += 1
+        if (depth === 0) return
+        continue
+      }
+      scan.i += 1
+    }
+    return
+  }
+  while (scan.i < raw.length) {
+    const c = raw.charCodeAt(scan.i)
+    if (c === 0x2c || c === 0x7d || c === 0x5d || c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) break
+    scan.i += 1
+  }
+}
+
+/**
+ * 检测 JSON 顶层对象中是否出现重复的必填字段(调用前 parseJsonBody 已确认 raw 是合法 JSON 对象)。
+ * 转义写法(如 "session\u0049d")按解码后的键名比较;任何无法判定的形态一律返回 false(不误拒)。
+ */
+function hasDuplicateJsonField(raw: string): boolean {
+  const scan: JsonScan = { raw, i: 0 }
+  skipJsonWs(scan)
+  if (raw.charCodeAt(scan.i) !== 0x7b) return false
+  scan.i += 1
+  skipJsonWs(scan)
+  if (raw.charCodeAt(scan.i) === 0x7d) return false
+  const seen = new Set<string>()
+  for (;;) {
+    skipJsonWs(scan)
+    if (scan.i >= raw.length || raw.charCodeAt(scan.i) !== 0x22) return false
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(readJsonString(scan)) as unknown
+    } catch {
+      return false
+    }
+    if (typeof decoded !== 'string') return false
+    if (JSON_DUPLICATE_REJECT_FIELDS.has(decoded)) {
+      if (seen.has(decoded)) return true
+      seen.add(decoded)
+    }
+    skipJsonWs(scan)
+    if (raw.charCodeAt(scan.i) !== 0x3a) return false
+    scan.i += 1
+    skipJsonValue(scan)
+    skipJsonWs(scan)
+    if (raw.charCodeAt(scan.i) !== 0x2c) return false
+    scan.i += 1
+  }
 }
 
 function auditDetail(
@@ -156,6 +263,9 @@ export async function handleWorkspaceFilesRequest(deps: AccessDeps, req: AccessR
     }
     const body = parseJsonBody(req.body)
     if (body === undefined) return auditFail({}, '请求体不是合法 JSON', 'bad-request')
+    if (req.body !== undefined && hasDuplicateJsonField(new TextDecoder().decode(req.body))) {
+      return auditFail({}, '请求体包含重复字段', 'bad-request')
+    }
     if (typeof body.sessionId !== 'string') return auditFail({}, '缺少会话 id', 'bad-request')
     const sessionId = body.sessionId
     const pathInput = body.path

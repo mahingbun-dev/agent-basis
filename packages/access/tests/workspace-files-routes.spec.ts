@@ -3,7 +3,7 @@
  * 405/403/429/401/404/400 错误码、copy/move/delete 成功与冲突、审计事件、
  * cache-control no-store、响应不含绝对路径、审计故障不影响响应、handleAccessRequest 同步。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -405,6 +405,90 @@ describe('workspace-files JSON 路由(/access/api/workspace-files/{copy,move,del
     const okReply = await call('copy', { sessionId: 's-alice', path: 'a.txt', targetDir: 'dest' })
     expect(okReply.status).toBe(200)
     expect(auditEvents.at(-1)?.detail).toMatchObject({ sessionId: 's-alice', path: 'a.txt', targetDir: 'dest', dest: 'dest/a.txt' })
+  })
+
+  it('回归:审计截断代理对安全(截断点落在代理对中间时回退一个编码单元,不产生孤立 surrogate)', async () => {
+    // 截断点 cut=500:高代理位于 499 → 回退到 499,结果长度 511 且 well-formed
+    const splitSid = 's'.repeat(499) + '😀' + 'x'.repeat(30)
+    expect(splitSid.length).toBe(531)
+    auditEvents.length = 0
+    const r1 = await call('delete', { sessionId: splitSid, path: 'a.txt' })
+    expect(r1.status).toBe(404)
+    const sid1 = auditEvents.at(-1)?.detail?.['sessionId'] as string
+    expect(sid1.length).toBe(511)
+    expect(sid1.isWellFormed()).toBe(true)
+    expect(sid1).toBe('s'.repeat(499) + '…[truncated]')
+    // 高代理位于 498(成对编码单元完整落在 500 内)→ 不回退,长度 512 且保留完整 emoji
+    const cleanSid = 's'.repeat(498) + '😀' + 'x'.repeat(30)
+    auditEvents.length = 0
+    const r2 = await call('delete', { sessionId: cleanSid, path: 'a.txt' })
+    expect(r2.status).toBe(404)
+    const sid2 = auditEvents.at(-1)?.detail?.['sessionId'] as string
+    expect(sid2.length).toBe(512)
+    expect(sid2.isWellFormed()).toBe(true)
+    expect(sid2).toBe('s'.repeat(498) + '😀' + '…[truncated]')
+    // path 字段同样代理对安全:255 段 + '/' + 253 字符段(第 499 单元为高代理)+ '/' + 段
+    const segA = 'a'.repeat(255)
+    const splitSeg = 'a'.repeat(243) + '😀' + 'b'.repeat(8)
+    expect(Buffer.byteLength(splitSeg, 'utf8')).toBe(255)
+    auditEvents.length = 0
+    const r3 = await call('delete', { sessionId: 's-alice', path: `${segA}/${splitSeg}/tail` })
+    expect(r3.status).toBe(404)
+    const path3 = auditEvents.at(-1)?.detail?.['path'] as string
+    expect(path3.length).toBe(511)
+    expect(path3.isWellFormed()).toBe(true)
+    expect(path3.endsWith('…[truncated]')).toBe(true)
+    // 非切分 path:高代理位于 498,保留 emoji,长度 512
+    const cleanSeg = 'a'.repeat(242) + '😀' + 'b'.repeat(9)
+    expect(Buffer.byteLength(cleanSeg, 'utf8')).toBe(255)
+    auditEvents.length = 0
+    const r4 = await call('delete', { sessionId: 's-alice', path: `${segA}/${cleanSeg}/tail` })
+    expect(r4.status).toBe(404)
+    const path4 = auditEvents.at(-1)?.detail?.['path'] as string
+    expect(path4.length).toBe(512)
+    expect(path4.isWellFormed()).toBe(true)
+    expect(path4).toBe(`${segA}/${cleanSeg}`.slice(0, 500) + '…[truncated]')
+  })
+
+  it('回归:JSON 顶层重复 sessionId/path/targetDir → 400 bad-request 且不执行操作;其它字段仍 last-wins', async () => {
+    writeFileSync(join(accountRoot, 'a.txt'), 'a')
+    mkdirSync(join(accountRoot, 'dest'))
+    mkdirSync(join(accountRoot, 'dest2'))
+    const rawCases: Array<[string, string]> = [
+      ['copy', '{"sessionId":"s-alice","sessionId":"s-alice","path":"a.txt","targetDir":"dest"}'],
+      ['copy', '{"sessionId":"s-alice","path":"a.txt","targetDir":"dest","targetDir":"dest2"}'],
+      ['copy', '{"sessionId":"s-alice","path":"a.txt","path":"a.txt","targetDir":"dest"}'],
+      ['move', '{"sessionId":"s-alice","path":"a.txt","path":"a.txt","targetDir":"dest"}'],
+      ['delete', '{"sessionId":"s-alice","sessionId":"s-alice","path":"a.txt"}'],
+      // 转义写法按解码后键名比较(JSON 文本 \u0049 → I)
+      ['copy', '{"sessionId":"s-alice","session\\u0049d":"s-alice","path":"a.txt","targetDir":"dest"}'],
+      ['copy', '{"sessionId":"s-alice","path":"a.txt","targetDir":"dest","pa\\u0074h":"a.txt"}'],
+    ]
+    for (const [action, raw] of rawCases) {
+      auditEvents.length = 0
+      const reply = await call(action, raw)
+      expect(reply.status, raw).toBe(400)
+      expect(bodyOf(reply)['error']).toBe('workspace-files/bad-request')
+      expect(reply.headers).toContainEqual(['cache-control', 'no-store'])
+      expect(auditEvents.at(-1)).toMatchObject({ kind: `access.workspace-files.${action}`, account: 'alice', ok: false })
+      expect(auditEvents.at(-1)?.detail?.['code']).toBe('bad-request')
+    }
+    // 重复字段被拒前不执行任何文件操作
+    expect(readdirSync(join(accountRoot, 'dest'))).toEqual([])
+    expect(existsSync(join(accountRoot, 'a.txt'))).toBe(true)
+    // 嵌套对象/数组内的同名键、其它字段重复仍允许(last-wins);字符串值中的伪键不干扰扫描
+    auditEvents.length = 0
+    const okRaw = '{"sessionId":"s-alice","path":"a.txt","targetDir":"dest","extra":1,"extra":2,'
+      + '"nested":{"path":"x","path":"y"},"arr":[{"targetDir":"z","targetDir":"w"}],"note":"\\"path\\":\\"zz\\""}'
+    const okReply = await call('copy', okRaw)
+    expect(okReply.status).toBe(200)
+    expect(bodyOf(okReply)).toEqual({ ok: true, path: 'dest/a.txt' })
+    // 鉴权顺序不变:未登录(401)/跨源(403)/非 POST(405)优先于重复字段校验;非 JSON Content-Type 仍 400
+    const dup = '{"sessionId":"s-alice","sessionId":"s-alice","path":"a.txt","targetDir":"dest"}'
+    expect((await call('copy', dup, { cookie: undefined })).status).toBe(401)
+    expect((await call('copy', dup, { origin: 'http://evil.example' })).status).toBe(403)
+    expect((await call('copy', dup, { method: 'GET' })).status).toBe(405)
+    expect((await call('copy', dup, { contentType: 'text/plain' })).status).toBe(400)
   })
 
   it('目录 move 审计含 entries;maxEntries 注入超限 → 413 too-large 并写审计', async () => {
