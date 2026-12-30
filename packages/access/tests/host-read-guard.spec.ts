@@ -2,7 +2,8 @@
  * PR #261 第二轮评审 B-3/B-4 回归:宿主读面守卫。
  * - workspaceFiles.read/readBytes/stat(含 options.baseFile)按调用者账号根物理 withinRoot 钳制;
  * - 绝对路径/`~`/symlink 越界/跨租户/受保护文件(users.db、secret.key、.secrets)全拒;
- * - officeKit.render 与 desktopFiles.* 仅 admin,且路径同样钳在本人账号根;
+ * - officeKit.render 对全部产品用户按本人账号根钳制(非 admin 放行本人根内);
+ *   desktopFiles.* 仅 admin,且路径同样钳在本人账号根;
  * - 拒绝给标准 RemoteError(tenant/denied)并审计;非产品 principal(owner/system)原样放行;
  * - 服务实例级幂等 + dispose 还原 + 新实例重装。
  */
@@ -90,9 +91,10 @@ describe('宿主读面守卫(B-3/B-4)', () => {
       fn()
       throw new Error('expected denied')
     } catch (error) {
-      const err = error as Error & { code?: string; details?: Record<string, unknown>; name?: string }
+      const err = error as Error & { code?: string; details?: Record<string, unknown>; name?: string; isDSHRemoteError?: boolean }
       expect(err.message).toBe(HOST_READ_DENY_REASON)
       expect(err.name).toBe('RemoteError')
+      expect(err.isDSHRemoteError).toBe(true)
       expect(err.code).toBe('tenant/denied')
       if (reason !== undefined) expect(err.details?.reason).toBe(reason)
     }
@@ -104,7 +106,7 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     })
     return {
       original,
-      service: { read: original, readBytes: original, stat: original },
+      service: { read: original, readBytes: original, stat: original, changes: original },
     }
   }
 
@@ -205,9 +207,14 @@ describe('宿主读面守卫(B-3/B-4)', () => {
       () => readBytes.call(alice, scope, 'x.txt', { baseFile: '~/.bashrc' }, signal),
       'home-prefix',
     )
-    // 派生路径越界:.. 逃出账号根
+    // 派生路径越界:.. 逃出账号根 → outside-tenant
     expectDenied(
       () => readBytes.call(alice, scope, '../../bob/secret.txt', { baseFile: 'doc.txt' }, signal),
+      'outside-tenant',
+    )
+    // 派生路径越界且目标存在 → outside-tenant
+    expectDenied(
+      () => readBytes.call(alice, scope, '../bob/secret.txt', { baseFile: 'doc.txt' }, signal),
       'outside-tenant',
     )
     // baseFile 提供时 path 必须相对(绝对路径即便指向账号根内也由上游拒绝,这里 fail-closed)
@@ -222,6 +229,48 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     expectDenied(() => readBytes.call(alice, scope, 'doc.txt', { baseFile: 123 }, signal), 'invalid-path')
   })
 
+  it('M-2 workspaceFiles.changes:账号根内放行;根外/受保护/绝对/~ /symlink/跨租户会话全拒', () => {
+    const wf = makeWorkspaceFiles()
+    installHostReadGuards(deps, { workspaceFiles: wf.service })
+    const changes = wf.service.changes as AnyFn
+    const alice = invocation('eterna-user', 1)
+    const scope = { sessionId: 's1', workspaceRoot: aliceRoot }
+    const signal = new AbortController().signal
+
+    for (const p of ['doc.txt', join(aliceRoot, 'doc.txt'), 'ok-link.txt']) {
+      expect(changes.call(alice, scope, p, signal)).toEqual({ ok: true })
+    }
+    const allowedCalls = wf.original.mock.calls.length
+    expect(allowedCalls).toBe(3)
+
+    for (const [p, reason] of [
+      ['/etc/passwd', 'outside-tenant'],
+      [join(bobRoot, 'secret.txt'), 'outside-tenant'],
+      [join(tenantRoot, 'secret.txt'), 'outside-tenant'],
+      ['../bob/secret.txt', 'outside-tenant'],
+      [join(accessDir, 'users.db'), 'protected-path'],
+      [join(accessDir, 'secret.key'), 'protected-path'],
+      [join(accessDir, '.secrets', 'token'), 'protected-path'],
+      ['users.db', 'protected-path'],
+      ['.secrets/nested', 'protected-path'],
+      ['~/.ssh/id_rsa', 'home-prefix'],
+      ['escape.txt', 'outside-tenant'],
+      ['link/secret.txt', 'outside-tenant'],
+      ['link/../secret.txt', 'outside-tenant'],
+    ] as Array<[string, string]>) {
+      expectDenied(() => changes.call(alice, scope, p, signal), reason)
+    }
+    expectDenied(
+      () => changes.call(alice, { sessionId: 's2', workspaceRoot: aliceRoot }, 'doc.txt', signal),
+      'session-owner-mismatch',
+    )
+    expect(wf.original).toHaveBeenCalledTimes(allowedCalls)
+    expect(audits.at(-1)).toMatchObject({ account: 'alice', ok: false, decision: 'deny', tool: 'workspaceFiles.changes' })
+    // 缺 sessionId 的内部形态仍须受账号根钳制
+    expect(changes.call(alice, { workspaceRoot: aliceRoot }, 'doc.txt', signal)).toEqual({ ok: true })
+    expectDenied(() => changes.call(alice, { workspaceRoot: aliceRoot }, join(accessDir, 'users.db'), signal), 'protected-path')
+  })
+
   it('非产品调用(owner/system)原样放行;受限账号/管理员同样受账号根限制', () => {
     const wf = makeWorkspaceFiles()
     installHostReadGuards(deps, { workspaceFiles: wf.service })
@@ -229,7 +278,7 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     const owner = { ctx: { invocation: { principal: { kind: 'owner' } } } }
     expect(read.call(owner, { workspaceRoot: aliceRoot }, '/etc/passwd', {}, new AbortController().signal))
       .toEqual({ ok: true })
-    // 管理员在 workspaceFiles 读面同样只允许本人账号根(与 officeKit/desktopFiles 仅 admin 不同)
+    // 管理员在 workspaceFiles 读面同样只允许本人账号根(与 desktopFiles 仅 admin 不同)
     const admin = invocation('eterna-user', 3)
     expectDenied(
       () => read.call(admin, { workspaceRoot: adminRoot }, join(aliceRoot, 'doc.txt'), {}, new AbortController().signal),
@@ -255,7 +304,7 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     expect(audits[0]).toMatchObject({ ok: false, decision: 'deny', reason: 'unresolvable', tool: 'workspaceFiles.read' })
   })
 
-  it('officeKit.render:仅 admin 且限本人账号根;非 admin/跨租户会话/越界/symlink 拒绝', () => {
+  it('officeKit.render:全部产品用户限本人账号根(非 admin 根内放行);跨租户/越界/symlink/他人会话拒绝', () => {
     const original = vi.fn(() => ({ pdf: true }))
     const service = { render: original }
     installHostReadGuards(deps, { officeKit: service })
@@ -265,14 +314,24 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     const admin = invocation('eterna-user', 3)
     const owner = { ctx: { invocation: { principal: { kind: 'owner' } } } }
 
-    expectDenied(
-      () => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, 'doc.txt', 'normal', signal),
-      'admin-only',
-    )
-    expect(audits.at(-1)).toMatchObject({ account: 'alice', tool: 'officeKit.render', reason: 'admin-only' })
-    expect(original).not.toHaveBeenCalled()
+    // M-3:非 admin 本人根内放行并审计 allow(admin:false)
+    expect(render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, 'doc.txt', 'normal', signal))
+      .toEqual({ pdf: true })
+    expect(original).toHaveBeenCalledTimes(1)
+    expect(audits.at(-1)).toMatchObject({
+      account: 'alice', ok: true, decision: 'allow', admin: false, tool: 'officeKit.render', path: 'doc.txt',
+    })
+    // 非 admin 绝对路径/跨租户/受保护/~ /越界 symlink/他人会话拒绝
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, '/etc/passwd', 'normal', signal), 'outside-tenant')
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, join(bobRoot, 'secret.txt'), 'normal', signal), 'outside-tenant')
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, join(accessDir, 'secret.key'), 'normal', signal), 'protected-path')
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, '~/.bashrc', 'normal', signal), 'home-prefix')
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, 'escape.txt', 'normal', signal), 'outside-tenant')
+    expectDenied(() => render.call(alice, { sessionId: 's1', workspaceRoot: aliceRoot }, 'link/secret.txt', 'normal', signal), 'outside-tenant')
+    expectDenied(() => render.call(alice, { sessionId: 's2', workspaceRoot: aliceRoot }, 'doc.txt', 'normal', signal), 'session-owner-mismatch')
+    expect(original).toHaveBeenCalledTimes(1)
 
-    // admin 正常文档放行并审计 allow
+    // admin 正常文档放行并审计 allow(admin:true)
     expect(render.call(admin, { sessionId: 's3', workspaceRoot: adminRoot }, 'admin.txt', 'normal', signal))
       .toEqual({ pdf: true })
     expect(audits.at(-1)).toMatchObject({
@@ -349,21 +408,21 @@ describe('宿主读面守卫(B-3/B-4)', () => {
       disposers,
       onInstall: (info) => { installed.push(info) },
     })
-    const wf1 = { read: vi.fn(), readBytes: vi.fn(), stat: vi.fn() }
+    const wf1 = { read: vi.fn(), readBytes: vi.fn(), stat: vi.fn(), changes: vi.fn() }
     const wf1Read = wf1.read
     const cleanup1 = registry.installOn('workspaceFiles', wf1)
     expect(cleanup1).toBeDefined()
     expect(registry.installOn('workspaceFiles', wf1)).toBe(cleanup1)
     expect(wf1.read).not.toBe(wf1Read)
     expect(disposers).toContain(cleanup1)
-    expect(installed.at(-1)).toMatchObject({ service: 'workspaceFiles', wrapped: ['workspaceFiles.read', 'workspaceFiles.readBytes', 'workspaceFiles.stat'] })
+    expect(installed.at(-1)).toMatchObject({ service: 'workspaceFiles', wrapped: ['workspaceFiles.read', 'workspaceFiles.readBytes', 'workspaceFiles.stat', 'workspaceFiles.changes'] })
 
     // 缺失方法:跳过并记录
     const partial = { read: vi.fn() }
     const cleanupP = registry.installOn('workspaceFiles', partial)
     expect(cleanupP).toBeDefined()
     expect(installed.at(-1)).toMatchObject({ wrapped: ['workspaceFiles.read'] })
-    expect(installed.at(-1)?.skipped).toEqual(['workspaceFiles.readBytes', 'workspaceFiles.stat'])
+    expect(installed.at(-1)?.skipped).toEqual(['workspaceFiles.readBytes', 'workspaceFiles.stat', 'workspaceFiles.changes'])
     cleanupP?.()
 
     // dispose 还原原方法并移出 disposers
@@ -371,7 +430,7 @@ describe('宿主读面守卫(B-3/B-4)', () => {
     expect(wf1.read).toBe(wf1Read)
     expect(disposers).not.toContain(cleanup1)
     // 新实例重新包装
-    const wf2 = { read: vi.fn(), readBytes: vi.fn(), stat: vi.fn() }
+    const wf2 = { read: vi.fn(), readBytes: vi.fn(), stat: vi.fn(), changes: vi.fn() }
     const original2 = wf2.read
     expect(registry.installOn('workspaceFiles', wf2)).toBeDefined()
     expect(wf2.read).not.toBe(original2)

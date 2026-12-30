@@ -319,7 +319,70 @@ describe('access 路由核心', () => {
       account: 'dave',
       detail: { reason: 'cleanup-failed', cleanup: '令牌簿损坏' },
     })
+    expect(bodyOf(reply).cleanupError).toBe('令牌簿损坏')
     expect(store.getUserById(dave.id)).toBeUndefined()
+
+    // throw undefined 不能被 cleanupError !== undefined 误判成清理成功
+    const erin = store.createUserWithSuffix({ account: 'erin', password: 'password8' }).user
+    auditEvents.length = 0
+    const throwUndef: AccessDeps = {
+      ...deps,
+      onUserDeleted: () => { throw undefined },
+    }
+    const undefReply = handleAccessRequest(throwUndef, req({ method: 'DELETE', pathname: `/access/api/users/${erin.id}`, cookie: adminCookie }))
+    expect(undefReply.status).toBe(200)
+    expect(bodyOf(undefReply)).toMatchObject({ ok: true, cleanupFailed: true, cleanupError: '非 Error 异常' })
+    expect(auditEvents.filter(e => e.kind === 'access.user.delete')).toMatchObject([
+      { ok: false, detail: { reason: 'cleanup-failed', cleanup: '非 Error 异常' } },
+    ])
+  })
+
+  it('清理重试端点:admin-only、幂等重跑 onUserDeleted、失败仍显式告警并审计', () => {
+    const frank = store.createUserWithSuffix({ account: 'frank', password: 'password8' }).user
+    store.createUserWithSuffix({ account: 'bobretry', password: 'password8' })
+    const bobCookie = login('bobretry', 'password8')
+    let fail = true
+    const calls: Array<{ id: number; account: string }> = []
+    const retryDeps: AccessDeps = {
+      ...deps,
+      onUserDeleted: (user: { id: number; account: string }) => {
+        calls.push(user)
+        if (fail) throw new Error('技能目录只读')
+      },
+    }
+    const body = (payload: unknown): Buffer => Buffer.from(JSON.stringify(payload))
+    // 非 admin 拒绝
+    expect(handleAccessRequest(retryDeps, req({
+      method: 'POST', pathname: '/access/api/users/cleanup-retry', cookie: bobCookie, body: body({ id: frank.id, account: 'frank' }),
+    })).status).toBe(403)
+    // 参数非法 400
+    expect(handleAccessRequest(retryDeps, req({
+      method: 'POST', pathname: '/access/api/users/cleanup-retry', cookie: adminCookie, body: body({ id: 0, account: '' }),
+    })).status).toBe(400)
+    auditEvents.length = 0
+    const failedReply = handleAccessRequest(retryDeps, req({
+      method: 'POST', pathname: '/access/api/users/cleanup-retry', cookie: adminCookie, body: body({ id: frank.id, account: 'frank' }),
+    }))
+    expect(failedReply.status).toBe(200)
+    expect(bodyOf(failedReply)).toMatchObject({ ok: true, cleanupFailed: true, cleanupError: '技能目录只读' })
+    expect(auditEvents.at(-1)).toMatchObject({
+      kind: 'access.user.delete', account: 'frank', ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: '技能目录只读', retry: true },
+    })
+    fail = false
+    const okReply = handleAccessRequest(retryDeps, req({
+      method: 'POST', pathname: '/access/api/users/cleanup-retry', cookie: adminCookie, body: body({ id: frank.id, account: 'frank' }),
+    }))
+    expect(okReply.status).toBe(200)
+    expect(bodyOf(okReply)).toEqual({ ok: true })
+    expect(auditEvents.at(-1)).toMatchObject({
+      kind: 'access.user.delete', account: 'frank', ok: true,
+      detail: { retry: true, cleanup: 'ok', targetId: frank.id },
+    })
+    expect(calls).toEqual([
+      { id: frank.id, account: 'frank' },
+      { id: frank.id, account: 'frank' },
+    ])
   })
 
   // ── WS-C(37 号 M-3):角色变更端点 + 建号 approver 档 + 审计 ─────────────────

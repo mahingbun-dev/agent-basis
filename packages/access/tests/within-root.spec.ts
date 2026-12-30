@@ -5,7 +5,7 @@
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
@@ -120,7 +120,7 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
   })
 
   it('符号链接环 → 拒绝(计数跨递归共享,不栈溢出)', async () => {
-    const { withinRoot } = await import('../src/within-root.ts')
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
     const dir = mkdtempSync(join(tmpdir(), 'eterna-within-loop-'))
     try {
       const root = join(dir, 'root')
@@ -132,13 +132,16 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       symlinkSync(join(root, 'loop', 'b'), join(root, 'loop', 'a'))
       symlinkSync(join(root, 'loop', 'a'), join(root, 'loop', 'b'))
       expect(withinRoot(join(root, 'loop', 'a', 'x'), root)).toBe(false)
+      // resolvePhysical:解析失败(环)返回 undefined
+      expect(resolvePhysical(join(root, 'a', 'b', 'x'))).toBeUndefined()
+      expect(resolvePhysical(join(root, 'loop', 'a', 'x'))).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
   it('相对目标 symlink:相对根外逃逸拒绝;相对根内别名放行', async () => {
-    const { withinRoot } = await import('../src/within-root.ts')
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
     const dir = mkdtempSync(join(tmpdir(), 'eterna-within-rel-'))
     try {
       const root = join(dir, 'workspaces')
@@ -153,13 +156,19 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       expect(withinRoot(join(root, 'alice', 'rel-escape'), root)).toBe(false)
       expect(withinRoot(join(root, 'alice', 'rel-inside'), root)).toBe(true)
       expect(withinRoot(join(root, 'alice', 'rel-inside', 'nested.txt'), root)).toBe(true)
+      // resolvePhysical 输出断言:相对目标按链接所在目录解析、不词法折叠
+      expect(resolvePhysical(join(root, 'alice', 'rel-escape'))).toBe(realpathSync(join(dir, 'outside')))
+      expect(resolvePhysical(`${root}/alice/rel-escape/../secret.txt`)).toBe(realpathSync(join(dir, 'secret.txt')))
+      expect(resolvePhysical(join(root, 'alice', 'rel-inside'))).toBe(realpathSync(join(root, 'alice', 'inside-b')))
+      expect(resolvePhysical(join(root, 'alice', 'rel-inside', 'nested.txt')))
+        .toBe(join(realpathSync(join(root, 'alice', 'inside-b')), 'nested.txt'))
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
   it('MAX_SYMLINKS 精确边界:40 层放行、41 层拒绝(链尾均在根内)', async () => {
-    const { withinRoot } = await import('../src/within-root.ts')
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
     // macOS tmpdir(/var→/private/var)本身是 symlink,不先 realpath 会多计 1 层
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'eterna-within-max-')))
     try {
@@ -180,32 +189,78 @@ describe('A1:withinRoot 物理语义(不先词法折叠 ..)', () => {
       const chain41 = build('c41-', 41)
       expect(withinRoot(chain40, root)).toBe(true)
       expect(withinRoot(chain41, root)).toBe(false)
+      // resolvePhysical:40 层解析到链尾真实目录;41 层超限返回 undefined
+      expect(resolvePhysical(chain40)).toBe(join(root, 'real'))
+      expect(resolvePhysical(chain41)).toBeUndefined()
       // 非 symlink 的实目录对照
       expect(withinRoot(join(root, 'real'), root)).toBe(true)
+      expect(resolvePhysical(join(root, 'real'))).toBe(join(root, 'real'))
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
   it('缺失祖先目录的 /.. 用例:字面回退不越根,再 ../ 越根拒绝', async () => {
-    const { withinRoot } = await import('../src/within-root.ts')
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
     const dir = mkdtempSync(join(tmpdir(), 'eterna-within-missing-'))
     try {
       const root = join(dir, 'root')
       mkdirSync(join(root, 'alice'), { recursive: true })
-      // 缺失段按字面接续:alice/missing/.. → alice,仍在根内
-      expect(withinRoot(`${root}/alice/missing/..`, root)).toBe(true)
-      expect(withinRoot(`${root}/alice/missing/../ok`, root)).toBe(true)
-      // alice/missing/../../outside → root/outside,仍在根内
-      expect(withinRoot(`${root}/alice/missing/../../outside`, root)).toBe(true)
-      // alice/missing/../../../outside → dir/outside,越根拒绝
+      // B-1' 一般级 TOCTOU:缺失段后仍跟 `..`/后续段一律 fail-closed(防止校验后
+      // 在缺失祖先处放入指向根外的 symlink 使 `..` 逃逸);纯缺失末段(待创建文件)仍放行。
+      expect(withinRoot(`${root}/alice/missing/..`, root)).toBe(false)
+      expect(withinRoot(`${root}/alice/missing/../ok`, root)).toBe(false)
+      expect(withinRoot(`${root}/alice/missing/../../outside`, root)).toBe(false)
       expect(withinRoot(`${root}/alice/missing/../../../outside`, root)).toBe(false)
-      // 根自身缺失段再 /.. 到父目录 → 拒绝
-      expect(withinRoot(`${root}/missing/..`, root)).toBe(true)
+      expect(withinRoot(`${root}/missing/..`, root)).toBe(false)
       expect(withinRoot(`${root}/missing/../..`, root)).toBe(false)
+      expect(withinRoot(`${root}/alice/missing`, root)).toBe(true)
+      // 缺失尾的纯普通名字段(待创建子路径)按字面接续放行;一旦出现 `..` 即拒绝。
+      expect(withinRoot(`${root}/alice/missing/new-file.txt`, root)).toBe(true)
+      expect(withinRoot(`${root}/alice/missing/sub/new-file.txt`, root)).toBe(true)
+      expect(withinRoot(`${root}/alice/missing/sub/../new-file.txt`, root)).toBe(false)
+      expect(withinRoot(`${root}/alice/missing/sub/../../outside`, root)).toBe(false)
+      // resolvePhysical:缺失尾按字面接续(物理前缀已解析);缺失段后出现 `..` 返回 undefined
+      expect(resolvePhysical(`${root}/alice/missing`)).toBe(join(realpathSync(dir), 'root', 'alice', 'missing'))
+      expect(resolvePhysical(`${root}/alice/missing/new-file.txt`))
+        .toBe(join(realpathSync(dir), 'root', 'alice', 'missing', 'new-file.txt'))
+      expect(resolvePhysical(`${root}/alice/missing/..`)).toBeUndefined()
+      expect(resolvePhysical(`${root}/alice/missing/sub/../x`)).toBeUndefined()
       // 另一账号根不是本账号根的子路径:拒绝
       mkdirSync(join(root, 'bob'), { recursive: true })
       expect(withinRoot(join(root, 'bob'), join(root, 'alice'))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('B-1\':相对输入不先词法折叠:相对 symlink 指根外 + .. 拒绝,相对根内放行', async () => {
+    const { withinRoot, resolvePhysical } = await import('../src/within-root.ts')
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'eterna-within-relative-')))
+    try {
+      const root = join(dir, 'workspaces')
+      mkdirSync(join(root, 'alice'), { recursive: true })
+      mkdirSync(join(dir, 'outside'), { recursive: true })
+      symlinkSync('/', join(root, 'alice', 'escape'))
+      const raw = `${root}/alice/escape/../etc`
+      expect(withinRoot(raw, root)).toBe(false)
+      // 相对输入:以 process.cwd() 锚定后逐段物理判定,不得词法折叠成根内。
+      // 注意不能对 raw 调 path.relative——它自身会词法折叠 `escape/..`,必须手工拼接保留。
+      const relRoot = relative(process.cwd(), root)
+      const relRaw = `${relRoot}/alice/escape/../etc`
+      expect(withinRoot(relRaw, root)).toBe(false)
+      const relInside = relative(process.cwd(), join(root, 'alice'))
+      expect(withinRoot(relInside, root)).toBe(true)
+      // 相对 symlink 目标指向根外再挂 `..` 同样拒绝。
+      symlinkSync('../../outside', join(root, 'alice', 'rel-escape'))
+      expect(withinRoot(`${root}/alice/rel-escape/..`, root)).toBe(false)
+      expect(withinRoot(`${relRoot}/alice/rel-escape/..`, root)).toBe(false)
+      // resolvePhysical 输出与 withinRoot 同一物理语义(相对输入锚定在 cwd)。
+      expect(resolvePhysical(raw)).toBe(realpathSync('/etc'))
+      expect(resolvePhysical(relRaw)).toBe(realpathSync('/etc'))
+      expect(resolvePhysical(join(root, 'alice', 'escape'))).toBe('/')
+      expect(resolvePhysical(join(root, 'alice', 'missing'))).toBe(join(root, 'alice', 'missing'))
+      expect(resolvePhysical(`${root}/alice/missing/..`)).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

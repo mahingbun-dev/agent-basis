@@ -2,7 +2,7 @@
  * Skill 文件库:个人/共享生命周期、frontmatter 校验、配额、zip 安装、
  * 共享资源按用户缓存、账户路径越界。
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -156,5 +156,28 @@ describe('SkillStore', () => {
     store.removeUserRoots('alice')
     expect(existsSync(skillsRoot)).toBe(false)
     expect(store.listPersonal('alice')).toEqual([])
+  })
+
+  it('removeUserRoots 返回失败列表(不再吞掉):非法账号校验失败与 rm 失败均可见', () => {
+    // 非法账号:personalRoot 校验失败计入失败列表
+    expect(store.removeUserRoots('..')).toEqual([
+      expect.stringContaining('个人技能根校验失败'),
+    ])
+    // rm 失败:把 .eterna 设为只读,删除 skills 子目录失败 → 返回清理失败原因
+    const skillsRoot = store.personalRoot('alice')
+    mkdirSync(skillsRoot, { recursive: true })
+    writeFileSync(join(skillsRoot, 'keep.txt'), 'x')
+    const eternaDir = join(root, 'tenant', 'alice', '.eterna')
+    chmodSync(eternaDir, 0o555)
+    try {
+      const failures = store.removeUserRoots('alice')
+      // root 身份下只读目录仍可删,跳过失败断言(CI 非 root)
+      if (process.getuid?.() !== 0) {
+        expect(failures).toEqual([expect.stringContaining('清理 skills 失败')])
+        expect(existsSync(skillsRoot)).toBe(true)
+      }
+    } finally {
+      chmodSync(eternaDir, 0o755)
+    }
   })
 })

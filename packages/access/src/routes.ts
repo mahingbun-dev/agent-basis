@@ -414,6 +414,7 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname.startsWith('/access/api/users/') && req.pathname.endsWith('/role') && method === 'POST') {
     return handleUserRoleSet(deps, req, ip)
   }
+  if (req.pathname === '/access/api/users/cleanup-retry' && method === 'POST') return handleUserCleanupRetry(deps, req, ip)
   if (req.pathname.startsWith('/access/api/users/') && method === 'DELETE') return handleUserDelete(deps, req, ip)
   if (req.pathname === '/access/api/companion' && method === 'GET') return handleCompanionView(deps, req)
   if (req.pathname === '/access/api/companion/reset' && method === 'POST') return handleCompanionReset(deps, req, ip)
@@ -1790,30 +1791,82 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   // m-4:清理回调(个人技能目录 + companion 设备令牌吊销)失败不能当干净成功——
   // 用户行已删除,但若静默返回 {ok:true},旧 companion 令牌仍会被 relay 接受。
   // 这里落 ok:false 审计(不写成功审计)并在响应中显式标记 cleanupFailed。
-  let cleanupError: unknown
+  // 评审一般级:用布尔标志而非 cleanupError !== undefined——throw undefined 时
+  // catch 到 undefined,旧判定会误当清理成功。清理失败附带 cleanupError 原因与
+  // 可重试端点(POST /access/api/users/cleanup-retry),客户端显式警示并可重试。
+  let cleanupFailed = false
+  let cleanupMessage = ''
   try {
     deps.onUserDeleted?.({ id: target.id, account: target.account })
   } catch (error) {
-    cleanupError = error
+    cleanupFailed = true
+    cleanupMessage = cleanupErrorText(error)
   }
-  if (cleanupError !== undefined) {
-    const message = cleanupError instanceof Error
-      ? cleanupError.message
-      : typeof cleanupError === 'string' ? cleanupError : '非 Error 异常'
+  if (cleanupFailed) {
     deps.audit({
       kind: 'access.user.delete',
       account: target.account,
       ip,
       ok: false,
-      detail: { reason: 'cleanup-failed', cleanup: message },
+      detail: { reason: 'cleanup-failed', cleanup: cleanupMessage },
     })
     return jsonResponse(200, {
       ok: true,
       cleanupFailed: true,
-      warning: '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请检查日志并重试清理',
+      cleanupError: cleanupMessage,
+      warning: '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请重试清理',
     })
   }
   deps.audit({ kind: 'access.user.delete', account: target.account, ip })
+  return jsonResponse(200, { ok: true })
+}
+
+function cleanupErrorText(error: unknown): string {
+  if (error instanceof Error) return error.message === '' ? '未知错误' : error.message
+  if (typeof error === 'string') return error === '' ? '未知错误' : error
+  return '非 Error 异常'
+}
+
+/** 删除主体已成功但关联清理失败后的重试入口(admin-only)。幂等:
+ *  按账号清个人技能根、按 id 吊销 companion 设备令牌(清不到/不存在都算成功)。 */
+function handleUserCleanupRetry(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const admin = requireUser(deps, req)
+  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
+  const body = parseJsonBody(req.body)
+  const id = typeof body?.id === 'number' ? body.id : Number.NaN
+  const account = typeof body?.account === 'string' ? body.account : ''
+  if (!Number.isInteger(id) || id <= 0 || account === '') return errorReply(400, '参数无效')
+  let failed = false
+  let message = ''
+  try {
+    deps.onUserDeleted?.({ id, account })
+  } catch (error) {
+    failed = true
+    message = cleanupErrorText(error)
+  }
+  if (failed) {
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    return jsonResponse(200, {
+      ok: true,
+      cleanupFailed: true,
+      cleanupError: message,
+      warning: '关联数据清理仍未完成，请检查日志后重试',
+    })
+  }
+  deps.audit({
+    kind: 'access.user.delete',
+    account,
+    ip,
+    ok: true,
+    detail: { retry: true, cleanup: 'ok', targetId: id },
+  })
   return jsonResponse(200, { ok: true })
 }
 

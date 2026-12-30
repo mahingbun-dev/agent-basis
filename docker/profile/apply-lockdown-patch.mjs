@@ -2,7 +2,8 @@
 /**
  * 临时止血(2026-12-30 负责人临时处置;设计文档 85):在渲染后的 profile patch 里
  * 动态追加/移除「隐藏网页终端 UI」的覆盖行(不改静态模板,避免破坏模板默认校验;
- * 关闭时恢复无痕)。
+ * 关闭时语义级还原:marker 移除、原值恢复;不保证逐字节——无末尾换行文件会补换行,
+ * 上游整文档改写后可能残留分隔空行)。
  *
  * 用法:
  *   node apply-lockdown-patch.mjs strip <cordis.patch.yml>
@@ -19,11 +20,14 @@
  *   (条目被删、disabled 被改成 false、或追加了别的条目)则按「已被外部接管」处理:
  *   **仅清理 marker 行,保留外部写入的条目/值,不 throw**;仅 marker 自身不成对/
  *   重复/顺序错误/附带无法识别的恢复信息才抛错(enable/strip 双向校验);
- * - marker 恢复信息(m-5):改写已有 disabled 行时在 BEGIN 行保存**原始行** base64url
- *   (`restore=line:<b64url>`),strip 原样写回(保留原大小写/行尾注释/缩进);
- *   向后兼容旧 `restore=disabled:false`(按 `  disabled: false` 还原);无显式行则
- *   `restore=absent`;无条目块追加的整块为无负载 standalone。CRLF 文件按原行尾处理,
- *   不把 `\r` 误当内容/注释;
+ * - marker 恢复信息(m-5/M-3):改写已有 disabled 行时在 BEGIN 行保存**原始行**
+ *   base64url(`restore=line:<b64url>`),strip 写回时保留原值/大小写/行尾注释并取
+ *   当前 `disabled` 行的前导缩进重建(上游 writePluginEnabled 整文档重写会把根缩进
+ *   归一成 0/2,原样写回 4 空格原行会产出非法 YAML);严格校验 base64url 往返与
+ *   值行形态,损坏 marker 拒绝而非写回 null;向后兼容旧 `restore=disabled:false`
+ *   (按当前缩进重建 `disabled: false`);无显式行则 `restore=absent`;无条目块追加
+ *   的整块为无负载 standalone,strip 按 mapping 结构删除整个注入条目(含外部追加
+ *   的键),不留下失属/dangling 键行。CRLF 文件按原行尾处理,不把 `\r` 误当内容/注释;
  * - marker 识别(m-6):只认**独立注释行**(行首空白后 `# __ETERNA...`),并用 YAML AST
  *   的标量区段排除块标量/多行引号字符串内出现的同文文本;strip 后残留检查同样走
  *   结构化识别(块标量里的 marker 文本不算残留);
@@ -219,11 +223,17 @@ function decodeOriginalLine(token) {
   }
   let decoded
   try {
-    decoded = Buffer.from(token, 'base64url').toString('utf8')
+    const bytes = Buffer.from(token, 'base64url')
+    // base64url 严格往返:截断/非法尾位会被 Buffer.from 静默接受,往返不等即损坏。
+    if (bytes.toString('base64url') !== token) {
+      throw new Error('non-canonical')
+    }
+    decoded = bytes.toString('utf8')
   } catch {
     throw new Error('lockdown marker 的原始行无法解码(可能已损坏)')
   }
-  if (decoded === '' || decoded.includes('\n') || decoded.includes('\r') || !/^\s*disabled:/i.test(decoded)) {
+  if (decoded === '' || decoded.includes('\n') || decoded.includes('\r') || decoded.includes('\0')
+    || !/^\s*disabled:\s*(?:true|false)\s*(?:#.*)?$/i.test(decoded)) {
     throw new Error('lockdown marker 的原始行解码结果不是合法 disabled 行(可能已损坏)')
   }
   return decoded
@@ -367,32 +377,59 @@ export function stripLockdownBlock(text) {
   const inner = lines.slice(beginIdx + 1, endIdx)
   let kept = inner
   if (restore === 'standalone') {
-    // 注入形态:BEGIN / `- id` / `  disabled: true` / END(根缩进可能非 0)。
-    const pairs = []
-    for (let i = 0; i + 1 < inner.length; i++) {
-      const first = bodyOf(inner[i])
-      const second = bodyOf(inner[i + 1])
-      if (/^ *- id:\s*(?:"ui-sidebar-terminal"|'ui-sidebar-terminal'|ui-sidebar-terminal)\s*$/.test(first)
-        && /^ *disabled:\s*true\s*(?:#.*)?$/i.test(second)) {
-        pairs.push(i)
-      }
+    // 注入形态:BEGIN / `<indent>- id: ui-sidebar-terminal` / `<indent+2>disabled: true` / END。
+    // 按 mapping 结构删除整个注入条目:外部给该条目追加的键(更深缩进/嵌套块)一并移除,
+    // 不留下失属键行挂到上一插件;仅当该条目仍为我们的注入态(直接子键 disabled: true)
+    // 时删除,外部把 disabled 改成 false 或改了 id 视为已接管,保留其内容只清 marker。
+    const idRe = /^( *)- id:\s*(?:"ui-sidebar-terminal"|'ui-sidebar-terminal'|ui-sidebar-terminal)\s*(?:#.*)?$/
+    const candidates = []
+    for (let i = 0; i < inner.length; i++) {
+      const m = idRe.exec(bodyOf(inner[i]))
+      if (m !== null) candidates.push({ index: i, indent: m[1].length })
     }
-    if (pairs.length === 1) {
-      const pairStart = pairs[0]
-      kept = inner.filter((_, i) => i !== pairStart && i !== pairStart + 1)
+    if (candidates.length === 1) {
+      const { index, indent } = candidates[0]
+      let end = index + 1
+      let mappingIndent
+      let directDisabled = false
+      while (end < inner.length) {
+        const body = bodyOf(inner[end])
+        if (body.trim() === '') break
+        const lead = /^( *)/.exec(body)[1].length
+        const trimmed = body.trimStart()
+        if (lead <= indent) break
+        if (trimmed.startsWith('#')) { end++; continue }
+        if (mappingIndent === undefined) mappingIndent = lead
+        if (lead === mappingIndent) {
+          const dm = /^disabled:(.*)$/.exec(trimmed)
+          if (dm !== null) {
+            const vm = /^\s*(true|false)\s*(?:#.*)?$/i.exec(dm[1])
+            directDisabled = vm !== null && vm[1].toLowerCase() === 'true'
+          }
+        }
+        // 更深缩进(嵌套映射/块标量)属该条目 mapping,一并吸收。
+        end++
+      }
+      kept = directDisabled
+        ? inner.filter((_, i) => i < index || i >= end)
+        : inner
     } else {
-      // 条目被删 / 改成 disabled:false / 格式已被外部接管 → 只清理 marker。
+      // 条目被删 / 改了 id / 重复候选 → 只清理 marker。
       kept = inner
     }
   } else if (restore === 'line') {
-    const target = originalLine ?? '  disabled: false'
+    const target = originalLine ?? 'disabled: false'
     const nonblank = inner.flatMap((line, i) => (bodyOf(line).trim() !== '' ? [i] : []))
     if (nonblank.length === 1) {
       const idx = nonblank[0]
       const body = bodyOf(inner[idx])
       if (/^ *disabled:\s*true\s*(?:#.*)?$/i.test(body)) {
+        // M-3:按当前行的前导缩进重建原行(保留原值/大小写/行尾注释),避免上游
+        // 整文档改写归一根缩进后把旧绝对缩进写回产出非法 YAML。
+        const currentIndent = /^ */.exec(body)[0]
+        const rebuilt = `${currentIndent}${target.replace(/^[ \t]+/, '')}`
         const suffix = inner[idx].endsWith('\r') ? '\r' : (crlfSuffix(text))
-        kept = inner.map((line, i) => (i === idx ? `${target}${suffix}` : line))
+        kept = inner.map((line, i) => (i === idx ? `${rebuilt}${suffix}` : line))
       } else {
         // 外部把 disabled 改成 false 或其它值 → 已被外部接管,保留其值只清理 marker。
         kept = inner

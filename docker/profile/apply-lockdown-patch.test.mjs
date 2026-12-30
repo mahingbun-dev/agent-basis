@@ -437,6 +437,126 @@ test('m-7:AST 判定接受 %YAML 指令、... 结束符、根缩进 block 序列
   }
 })
 
+/** 上游 setIn 其它条目(整文档 String(doc) 重写,会把根缩进归一成 0/2)。 */
+function upstreamSetInRow(text, rowId, key, value) {
+  const yaml = loadYaml()
+  const doc = yaml.parseDocument(text, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }] })
+  if (doc.errors.length > 0) throw new Error(doc.errors[0].message)
+  const items = doc.contents.items
+  const index = items.findIndex(item => yaml.isMap(item) && item.get('id') === rowId)
+  assert.ok(index >= 0, `row ${rowId} not found`)
+  doc.setIn([index, key], value)
+  return String(doc)
+}
+
+test('M-3:根缩进文件 + 上游 setIn 改写其它行归一缩进后 strip 按当前缩进重建原行,YAML 合法且 lockdown=0 不 FATAL', () => {
+  const rootIndented = [
+    '  - id: ui-sidebar-terminal',
+    '    disabled: false',
+    '  - id: eterna-access',
+    '    disabled: true',
+    '',
+  ].join('\n')
+  const enabled = enableLockdownBlock(rootIndented)
+  assert.equal(enabled.changed, true)
+  const markerLine = enabled.text.split('\n').find(l => l.includes('restore=line:'))
+  assert.ok(markerLine !== undefined)
+  const token = markerLine.slice(markerLine.indexOf('restore=line:') + 'restore=line:'.length).trim()
+  assert.equal(Buffer.from(token, 'base64url').toString('utf8'), '    disabled: false')
+
+  // 上游 writePluginEnabled 改写另一行 → 整文档被 String(doc) 归一成根缩进 0/子行 2
+  const rewritten = upstreamSetInRow(enabled.text, 'eterna-access', 'disabled', false)
+  assert.ok(rewritten.includes('- id: ui-sidebar-terminal\n'))
+  const stripped = stripLockdownBlock(rewritten)
+  assert.equal(stripped.changed, true)
+  assert.ok(!stripped.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  const parsed = parsePatch(stripped.text)
+  assert.deepEqual(parsed.map(x => x.id), ['ui-sidebar-terminal', 'eterna-access'])
+  assert.equal(parsed[0].disabled, false)
+  assert.equal(parsed[1].disabled, false)
+  // 缩进为当前 2 空格而非旧 4 空格
+  assert.ok(stripped.text.includes('\n  disabled: false\n'))
+  assert.ok(!stripped.text.includes('\n    disabled: false\n'))
+
+  // lockdown=0 启动路径:CLI strip 同样成功(不抛 YAML 错 / 不 exit 1)
+  const dir = mkdtempSync(join(tmpdir(), 'lockdown-m3-'))
+  try {
+    const file = join(dir, 'cordis.patch.yml')
+    writeFileSync(file, rewritten)
+    const run = spawnSync(process.execPath, [SCRIPT, 'strip', file], { encoding: 'utf8' })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(readFileSync(file, 'utf8'), stripped.text)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('M-3/decodeOriginalLine:损坏 base64(截断/非规范/空/非法行形态)拒绝,不写回 null', () => {
+  const valid = Buffer.from('  disabled: false', 'utf8').toString('base64url')
+  const badTokens = [
+    '',
+    'A',
+    valid.slice(0, -2),
+    `${valid}A`,
+    Buffer.from('  disabled: null', 'utf8').toString('base64url'),
+    Buffer.from('  enabled: false', 'utf8').toString('base64url'),
+  ]
+  for (const token of badTokens) {
+    const text = `${BASE}${LOCKDOWN_TERMINAL_BEGIN} restore=line:${token}\n  disabled: true\n${LOCKDOWN_TERMINAL_END}\n`
+    assert.throws(() => stripLockdownBlock(text), /marker|原始行/, JSON.stringify(token))
+  }
+  // 合法 token 正常还原
+  const ok = stripLockdownBlock(`${BASE}${LOCKDOWN_TERMINAL_BEGIN} restore=line:${valid}\n  disabled: true\n${LOCKDOWN_TERMINAL_END}\n`)
+  assert.equal(ok.text, `${BASE}  disabled: false\n`)
+})
+
+test('m-5/m-6:旧 restore=disabled:false 兼容(按当前缩进重建);多行引号内 marker 不误判', () => {
+  const legacy = `${BASE}${LOCKDOWN_TERMINAL_BEGIN} restore=disabled:false\n  disabled: true\n${LOCKDOWN_TERMINAL_END}\n`
+  const strippedLegacy = stripLockdownBlock(legacy)
+  assert.equal(strippedLegacy.changed, true)
+  assert.equal(strippedLegacy.text, `${BASE}  disabled: false\n`)
+  assert.equal(parsePatch(strippedLegacy.text)[0].disabled, false)
+
+  // 多行双引号标量里出现成对 marker 文本:不算真实 marker,strip 零写、enable 追加外部块后可还原
+  const quoted = [
+    '# sample',
+    '- id: eterna-access',
+    "  name: '@eterna/access'",
+    '  config:',
+    '    script: "',
+    `      ${LOCKDOWN_TERMINAL_BEGIN}`,
+    `      ${LOCKDOWN_TERMINAL_END}`,
+    '      "',
+    '',
+  ].join('\n')
+  const plain = stripLockdownBlock(quoted)
+  assert.equal(plain.changed, false)
+  assert.equal(plain.text, quoted)
+  const enabled = enableLockdownBlock(quoted)
+  assert.equal(enabled.changed, true)
+  assert.equal(stripLockdownBlock(enabled.text).text, quoted)
+})
+
+test('standalone:外部给注入条目追加键/嵌套块后 strip 按 mapping 结构整体删除,不残留失属键', () => {
+  const enabled = enableLockdownBlock(BASE).text
+  const endLine = `${LOCKDOWN_TERMINAL_END}\n`
+  const idx = enabled.lastIndexOf(endLine)
+  assert.ok(idx > 0)
+  const augmented = `${enabled.slice(0, idx)}  note: external\n  config:\n    foo: bar\n${enabled.slice(idx)}`
+  assert.equal(parsePatch(augmented).find(x => x.id === 'ui-sidebar-terminal').config.foo, 'bar')
+  const stripped = stripLockdownBlock(augmented)
+  assert.equal(stripped.changed, true)
+  assert.equal(stripped.text, BASE)
+  assert.deepEqual(parsePatch(stripped.text).map(x => x.id), ['eterna-access'])
+
+  // 外部把 disabled 改成 false(接管)时保留其条目与追加键,只清 marker
+  const tookOver = enabled.replace('  disabled: true\n', '  disabled: false\n  note: keep\n')
+  const kept = stripLockdownBlock(tookOver)
+  assert.ok(!kept.text.includes(LOCKDOWN_TERMINAL_BEGIN))
+  assert.equal(effectiveDisabled(parsePatch(kept.text)), false)
+  assert.equal(parsePatch(kept.text).find(x => x.id === 'ui-sidebar-terminal').note, 'keep')
+})
+
 test('B-2 脚本级:entrypoint 迁移 heredoc 不吞顶层注释/marker;enable 在迁移之后且 lockdown=0 只 strip', () => {
   const entrypoint = readFileSync(join(HERE, '..', 'entrypoint.sh'), 'utf8')
   const enableIdx = entrypoint.indexOf('apply-lockdown-patch.mjs enable')

@@ -702,7 +702,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
           // 任一失败都汇总抛回 routes(落 cleanup-failed 审计并在删除响应显式告警)。
           const failures: string[] = []
           try {
-            skillStore.removeUserRoots(user.account)
+            for (const message of skillStore.removeUserRoots(user.account)) {
+              failures.push(`技能目录清理失败: ${message}`)
+            }
           } catch (error) {
             failures.push(`技能目录清理失败: ${error instanceof Error ? error.message : String(error)}`)
           }
@@ -1098,9 +1100,10 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         return cleanup === undefined ? undefined : () => { cleanup() }
       })
       // ── B-3/B-4(PR #261 第二轮评审):宿主读面守卫 ─────────────────────────
-      // workspaceFiles.read/readBytes/stat(含 baseFile 派生路径)按调用者账号根做
-      // 物理 withinRoot 钳制;officeKit.render / desktopFiles.* 按 admin-only +
-      // 账号根钳制。服务晚于本插件挂载时经 inject 惰性安装,实例级幂等。
+      // workspaceFiles.read/readBytes/stat/changes(含 baseFile 派生路径)与
+      // officeKit.render 按调用者账号根做物理 withinRoot 钳制(M-3:officeKit 对
+      // 全部产品用户按账号根放行);desktopFiles.* 仍 admin-only + 账号根钳制。
+      // 服务晚于本插件挂载时经 inject 惰性安装,实例级幂等。
       const hostReadAudit = (entry: HostReadAuditEntry): void => {
         const { ok, account, ...detail } = entry
         audit({

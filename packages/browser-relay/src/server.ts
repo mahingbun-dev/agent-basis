@@ -265,8 +265,14 @@ export class RelayServer {
       out.set(token, entry)
     }
     // v2 users 段（存在即收，不 early-return——半迁移文件里可能残留 v1 形状条目）
-    const users = raw['users']
-    if (raw['version'] === 2 && users !== null && users !== undefined && typeof users === 'object') {
+    // 结构校验对齐 access companion.ts parseBook：version=2 时 users 必须是非 null、
+    // 非数组对象，否则整本按 corrupt 处理并 fail-closed（数组不会被 Object.values 误收）。
+    if (raw['version'] === 2) {
+      const users = raw['users']
+      if (users === null || typeof users !== 'object' || Array.isArray(users)) {
+        this.markTokensFileBroken('顶层结构非法', undefined)
+        return new Map()
+      }
       for (const userEntry of Object.values(users as Record<string, unknown>)) {
         if (userEntry === null || typeof userEntry !== 'object') continue
         const devices = (userEntry as { devices?: unknown }).devices

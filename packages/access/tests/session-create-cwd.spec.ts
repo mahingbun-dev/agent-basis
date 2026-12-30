@@ -117,6 +117,20 @@ describe('T1(G5):session/create defaultCwd 钳制', () => {
     expect(lastCreatePayload).toBeUndefined()
   })
 
+  it('相对 raw cwd + 根内 symlink 指根外再 /.. → 拒绝且不调上游(B-1\')', async () => {
+    const aliceRoot = join(root, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    symlinkSync('/', join(aliceRoot, 'escape'))
+    // 以相对形式给出(含 symlink/..),isAbsolute 前置拒绝;不得因相对路径锚定/折叠放行。
+    const r = await create({ cwd: 'workspaces/alice/escape/../etc' })
+    expect(JSON.stringify(r)).toContain('tenant/denied')
+    expect(lastCreatePayload).toBeUndefined()
+    const relativeWithRoot = `${root.slice(1)}/alice/escape/../etc`.replace(/^/, '')
+    const r2 = await create({ cwd: relativeWithRoot })
+    expect(JSON.stringify(r2)).toContain('tenant/denied')
+    expect(lastCreatePayload).toBeUndefined()
+  })
+
   it('根内合法路径原样转发(不替换为 resolve 后的带 .. 折叠值)', async () => {
     const aliceRoot = join(root, 'alice')
     mkdirSync(join(aliceRoot, 'sub'), { recursive: true })

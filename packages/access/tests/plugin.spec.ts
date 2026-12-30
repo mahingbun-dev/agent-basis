@@ -3,7 +3,7 @@
  * 已有工作区不重复开通;控制器缺席/异常不阻断(吞异常+审计留痕)。
  * provisionTenantWorkspace 现为导出函数,reflect 用记录器替身(与 tenant.spec 同构)。
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { Readable } from 'node:stream'
 import { join } from 'node:path'
@@ -510,6 +510,65 @@ describe('C3/B2:defineAccessPlugin lockdown 装配路径', () => {
         db.close()
       }
     } finally {
+      cleanup()
+    }
+  })
+
+  it('m-4 装配级:技能目录清理失败经真实路由显式 cleanupFailed,且不阻断 companion 令牌吊销', async () => {
+    process.env.ETERNA_ACCESS_DIR = dir
+    process.env.ETERNA_ACCESS_ADMIN_USER = 'admin'
+    process.env.ETERNA_ACCESS_ADMIN_PASSWORD = 'password8'
+    process.env.ETERNA_TENANT_ROOT = join(dir, 'workspaces')
+    process.env[LOCKDOWN_SWITCH_ENV] = '0'
+    const host = fakeHost()
+    const cleanup = defineAccessPlugin({ dir }).apply(host.ctx as never)
+    const eternaDir = join(dir, 'workspaces', 'carol', '.eterna')
+    try {
+      const db = new UserStore(join(dir, 'users.db'))
+      try {
+        const carol = db.createUserWithSuffix({ account: 'carol', password: 'password8' }).user
+        const device = createCompanionDevice(dir, carol.id, 'CarolMac')
+        expect(device).toBeDefined()
+        // 造出个人技能目录并把 .eterna 设为只读,使 rmSync 清理失败
+        mkdirSync(join(eternaDir, 'skills'), { recursive: true })
+        writeFileSync(join(eternaDir, 'skills', 'keep.txt'), 'x')
+        chmodSync(eternaDir, 0o555)
+
+        const handler = host.registrations.find(entry => entry.path === '/login')?.handler
+        if (handler === undefined) throw new Error('route handler not registered')
+        const login = await invokeRoute(handler, {
+          method: 'POST',
+          url: '/login',
+          headers: { host: 'localhost:3210', 'content-type': 'application/json' },
+          body: JSON.stringify({ account: 'admin', password: 'password8' }),
+        })
+        const sessionCookie = (login.headers.get('set-cookie') ?? [])
+          .map(line => line.split(';')[0]).find(part => part?.startsWith('eterna_session='))
+        if (sessionCookie === undefined) throw new Error('login did not set session cookie')
+        const del = await invokeRoute(handler, {
+          method: 'DELETE',
+          url: `/access/api/users/${carol.id}`,
+          headers: { host: 'localhost:3210', cookie: sessionCookie },
+        })
+        expect(del.status).toBe(200)
+        const body = JSON.parse(del.body) as Record<string, unknown>
+        if (process.getuid?.() !== 0) {
+          expect(body).toMatchObject({ ok: true, cleanupFailed: true })
+          expect(String(body.cleanupError)).toContain('技能目录清理失败')
+        }
+        // 即使技能清理失败,companion 令牌吊销仍独立完成
+        expect(companionDevicesOf(dir, carol.id)).toEqual([])
+        expect(db.getUserById(carol.id)).toBeUndefined()
+        const auditFailed = audits.filter(entry => entry.kind === 'access.user.delete' && entry.ok === false)
+        if (process.getuid?.() !== 0) {
+          const failed = auditFailed.at(-1)
+          expect(failed?.detail).toMatchObject({ reason: 'cleanup-failed' })
+        }
+      } finally {
+        db.close()
+      }
+    } finally {
+      chmodSync(eternaDir, 0o755)
       cleanup()
     }
   })

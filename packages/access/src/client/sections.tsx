@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { Icon } from '@eterna/ui/icons'
-import { api, fileToAvatarDataUrl, type CompanionView, type Me, type UserRowView } from './api.ts'
+import { api, cleanupIssueReason, fileToAvatarDataUrl, type CompanionView, type DeleteUserResult, type Me, type UserRowView } from './api.ts'
 import { ArmedDelete, DeleteButton, TwoClickButton } from './confirm-button.tsx'
 import { relayBaseFromGuideUrl } from './link-opening.ts'
 import type { UserRole } from '../store.ts'
@@ -391,37 +391,81 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
   const [account, setAccount] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<UserRole>('user')
-  const [msg, setMsg] = useState<{ ok: boolean; text: string }>({ ok: true, text: '' })
+  const [msg, setMsg] = useState<{ tone: 'ok' | 'err' | 'warn'; text: string }>({ tone: 'ok', text: '' })
   const [busy, setBusy] = useState(false)
+  // 删除主体已成功但关联清理失败(或删除请求整体失败)时保留的重试目标。
+  const [pendingRetry, setPendingRetry] = useState<
+    { kind: 'delete' | 'cleanup'; id: number; account: string } | null
+  >(null)
 
   useEffect(() => {
     api.users().then(value => { setUsers(value.users) }).catch(() => {})
     api.me().then(me => { setSelfId(me.id) }).catch(() => {})
   }, [])
 
+  const cleanupReason = useCallback((result: DeleteUserResult): string => {
+    // 空字符串/缺省不算异常:只有 cleanupFailed===true 或非空 warning/cleanupError
+    // 才提示警示级反馈(不把 `warning: ''` 误判成清理失败)。
+    const issue = cleanupIssueReason(result)
+    if (!issue.failed) return ''
+    return issue.reason !== '' ? issue.reason : t('users.cleanupUnknown')
+  }, [t])
+
   const create = useCallback(() => {
     setBusy(true)
-    setMsg({ ok: true, text: '' })
+    setMsg({ tone: 'ok', text: '' })
     api.createUser(account, password, role).then((result) => {
       setBusy(false)
-      setMsg({ ok: true, text: (result.finalAccount === account ? t('users.created') : t('users.createdSuffix')).replace('{account}', result.finalAccount) })
+      setMsg({ tone: 'ok', text: (result.finalAccount === account ? t('users.created') : t('users.createdSuffix')).replace('{account}', result.finalAccount) })
       setAccount('')
       setPassword('')
       return api.users().then(value => { setUsers(value.users) })
     }).catch((error: unknown) => {
       setBusy(false)
-      setMsg({ ok: false, text: error instanceof Error ? error.message : t('users.createFailed') })
+      setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.createFailed') })
     })
   }, [account, password, role, t])
 
-  const remove = useCallback((id: number) => {
-    api.deleteUser(id).then(() => {
-      setUsers(previous => previous.filter(user => user.id !== id))
-      setMsg({ ok: true, text: t('users.deleted') })
+  const remove = useCallback((target: { id: number; account: string }) => {
+    api.deleteUser(target.id).then((result) => {
+      setUsers(previous => previous.filter(user => user.id !== target.id))
+      const reason = cleanupReason(result)
+      if (reason !== '') {
+        // 主体已移除但清理未完成:绝不显示为干净成功,警示并给出重试入口。
+        setMsg({ tone: 'warn', text: t('users.cleanupPartial').replace('{reason}', reason) })
+        setPendingRetry({ kind: 'cleanup', id: target.id, account: target.account })
+      } else {
+        setMsg({ tone: 'ok', text: t('users.deleted') })
+        setPendingRetry(null)
+      }
     }).catch((error: unknown) => {
-      setMsg({ ok: false, text: error instanceof Error ? error.message : t('users.deleteFailed') })
+      // 整体失败(非 2xx/抛错):不显示成功,保留重试入口。
+      setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.deleteFailed') })
+      setPendingRetry({ kind: 'delete', id: target.id, account: target.account })
     })
-  }, [t])
+  }, [cleanupReason, t])
+
+  const retry = useCallback(() => {
+    if (pendingRetry === null) return
+    if (pendingRetry.kind === 'delete') {
+      remove(pendingRetry)
+      return
+    }
+    const target = pendingRetry
+    api.retryUserCleanup(target.id, target.account).then((result) => {
+      const reason = cleanupReason(result)
+      if (reason !== '') {
+        setMsg({ tone: 'warn', text: t('users.cleanupPartial').replace('{reason}', reason) })
+        setPendingRetry(target)
+      } else {
+        setMsg({ tone: 'ok', text: t('users.cleanupRetrySuccess') })
+        setPendingRetry(null)
+      }
+    }).catch((error: unknown) => {
+      setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.deleteFailed') })
+      setPendingRetry(target)
+    })
+  }, [cleanupReason, pendingRetry, remove, t])
 
   const changeRole = useCallback((user: UserRowView, nextRole: 'approver' | 'user') => {
     if (nextRole === user.role) return
@@ -429,7 +473,7 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
       setUsers(previous => previous.map(row => row.id === user.id ? result.user : row))
     }).catch((error: unknown) => {
       // 失败行内提示;select 值由 users 状态驱动,服务端值即回滚(§4 对照表 S2)
-      setMsg({ ok: false, text: error instanceof Error ? error.message : t('users.roleChangeFailed') })
+      setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.roleChangeFailed') })
     })
   }, [t])
 
@@ -467,11 +511,14 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
             <td className="ea-hint">{user.createdAt}</td>
             <td>{user.id === selfId
               ? <span className="ea-hint">{t('users.current')}</span>
-              : <DeleteButton onConfirm={() => { remove(user.id) }} label={t('users.delete')} confirmLabel={t('users.deleteConfirm')} />}</td>
+              : <DeleteButton onConfirm={() => { remove({ id: user.id, account: user.account }) }} label={t('users.delete')} confirmLabel={t('users.deleteConfirm')} />}</td>
           </tr>)}
         </tbody>
       </table>
     </div>
-    <p className={msg.ok ? 'ea-ok' : 'ea-err'}>{msg.text}</p>
+    <p className={msg.tone === 'ok' ? 'ea-ok' : msg.tone === 'warn' ? 'ea-warn' : 'ea-err'}>{msg.text}</p>
+    {pendingRetry !== null && <button className="ea-btn" onClick={retry}>
+      {pendingRetry.kind === 'delete' ? t('users.deleteRetry') : t('users.cleanupRetry')}
+    </button>}
   </div>
 }

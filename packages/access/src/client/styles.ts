@@ -141,6 +141,7 @@ const CSS = `
 [data-eterna-access-root] .ea-row select.ea-input { flex: 0 0 110px; width: 110px; }
 /* 表单内联反馈 = 说明行(caption 13);11px 在设置面板里已不可读 */
 [data-eterna-access-root] .ea-ok { color: var(--et-success); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; }
+[data-eterna-access-root] .ea-warn { color: var(--et-warn); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; white-space: pre-wrap; }
 [data-eterna-access-root] .ea-err, [data-eterna-access-root] .ea-error { color: var(--et-danger); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; white-space: pre-wrap; }
 [data-eterna-access-root] .ea-hint { color: var(--et-muted); font-size: var(--et-text-meta); line-height: var(--et-leading-body); }
 [data-eterna-access-root] .ea-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--et-accent-fill); color: var(--et-accent-on);

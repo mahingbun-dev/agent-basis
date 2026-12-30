@@ -47,9 +47,14 @@ describe('临时止血:parseLockdownEnv / resolveLockdown', () => {
       { [LIST]: ',alice' },
       { [LIST]: 'alice,,bob' },
       { [LIST]: 'a' },
+      { [LIST]: '.hidden' },
+      { [LIST]: '-dash' },
+      { [LIST]: '_under' },
+      { [LIST]: '..' },
       { [LIST]: 'bad account' },
       { [LIST]: 'bad/account' },
       { [LIST]: 'bad@account' },
+      { [LIST]: 'a'.repeat(33) },
       { [LIST]: 'alice,alice' },
     ]) {
       const parsed = parseLockdownEnv({ [SWITCH]: '1', ...extra })
@@ -58,6 +63,9 @@ describe('临时止血:parseLockdownEnv / resolveLockdown', () => {
     }
     const ok = parseLockdownEnv({ [SWITCH]: ' 1 ', [LIST]: ' alice , bob ' })
     expect(ok).toEqual({ ok: true, enabled: true, trustedAccounts: ['alice', 'bob'] })
+    // n-2 ACCOUNT_RE 边界:2 字符、中间双点、32 字符合法
+    const boundary = parseLockdownEnv({ [SWITCH]: '1', [LIST]: 'ab,a..b,' + 'a'.repeat(32) })
+    expect(boundary).toEqual({ ok: true, enabled: true, trustedAccounts: ['ab', 'a..b', 'a'.repeat(32)] })
   })
 
   it('resolveLockdown:关闭返回 undefined;开启校验账号存在;成功构造集合与判定函数', () => {

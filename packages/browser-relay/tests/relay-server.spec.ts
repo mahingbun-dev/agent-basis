@@ -3,7 +3,7 @@
 // 多连接 status 汇总、按令牌探测的设备视图。
 // 起真实 http server（随机端口），ws 用 ws 库客户端。
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
@@ -262,6 +262,86 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
         },
         '8': { token: 'tok-legacy-8', createdAt: '2026-11-11T00:00:00Z' },
       }))
+    }
+  })
+
+  it('m-4:令牌簿结构损坏(users 字符串/数组/null)与顶层非对象同样 corrupt fail-closed', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    const brokenPayloads = [
+      JSON.stringify({ version: 2, users: 'oops' }),
+      JSON.stringify({ version: 2, users: ['not', 'a', 'map'] }),
+      JSON.stringify({ version: 2, users: null }),
+      JSON.stringify(['not', 'a', 'book']),
+    ]
+    try {
+      for (const payload of brokenPayloads) {
+        logs.length = 0
+        writeFileSync(tokensFile, payload)
+        const res = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(res.status).toBe(401)
+        const warnings = logs.filter(line => line.includes('fail-closed'))
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0]).toContain('顶层结构非法')
+        // 损坏标记在恢复合法簿后清除
+        writeFileSync(tokensFile, validBook)
+        const restored = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(restored.status).toBe(200)
+      }
+    } finally {
+      writeFileSync(tokensFile, validBook)
+    }
+  })
+
+  it('m-4:无主 token 时损坏/读取失败/有令牌但无 presented 均 fail-closed(401);缺省空目录才放行', async () => {
+    const noPrimaryDir = mkdtempSync(join(tmpdir(), 'relay-no-primary-'))
+    const noPrimaryTokens = join(noPrimaryDir, 'companion-tokens.json')
+    const localLogs: string[] = []
+    const noPrimary = new RelayServer({
+      port: 0,
+      tokensFile: noPrimaryTokens,
+      log: (line: string) => { localLogs.push(line) },
+    })
+    await noPrimary.start()
+    try {
+      const addr = (noPrimary as unknown as { httpServer: { address(): { port: number } } }).httpServer.address()
+      const url = `http://127.0.0.1:${String(addr.port)}/api/tools`
+      const call = (token?: string) => fetch(url, {
+        method: 'POST',
+        headers: token === undefined ? { 'content-type': 'application/json' } : { 'content-type': 'application/json', 'x-relay-token': token },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      // 文件不存在(ENOENT) + 无主 token + 无 presented = 开发形态放行
+      expect((await call()).status).toBe(200)
+      // 有主(token)用户但未提供 presented → 拒绝
+      writeFileSync(noPrimaryTokens, JSON.stringify({
+        version: 2,
+        users: { '7': { selected: 'd1', devices: [{ id: 'd1', name: 'Mac', token: 'tok-np-1', createdAt: '2026-01-01T00:00:00Z' }] } },
+      }))
+      expect((await call()).status).toBe(401)
+      // 结构损坏 → 无 presented 也 fail-closed
+      writeFileSync(noPrimaryTokens, JSON.stringify({ version: 2, users: ['broken'] }))
+      expect((await call()).status).toBe(401)
+      // 先恢复合法簿(重置一次性告警标记),再测读取失败(路径成目录 → EISDIR) → fail-closed
+      writeFileSync(noPrimaryTokens, JSON.stringify({ version: 2, users: {} }))
+      expect((await call('invalid')).status).toBe(401)
+      rmSync(noPrimaryTokens)
+      mkdirSync(noPrimaryTokens)
+      expect((await call()).status).toBe(401)
+      const warnings = localLogs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(2)
+      expect(warnings[0]).toContain('顶层结构非法')
+      expect(warnings[1]).toContain('读取失败')
+    } finally {
+      void noPrimary.stop()
+      rmSync(noPrimaryDir, { recursive: true, force: true })
     }
   })
 

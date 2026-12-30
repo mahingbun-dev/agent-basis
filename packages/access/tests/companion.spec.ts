@@ -1,6 +1,6 @@
 // companion 设备令牌簿与端点测试（2026-12-02 每设备令牌）：v1 兼容迁移、多设备 CRUD、
 // 选中语义、文件落盘（0600+原子结构）、guideUrl 推导、未登录拒绝、审计不落令牌值。
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -381,6 +381,28 @@ describe('C1:删除用户吊销 companion 设备令牌', () => {
     writeFileSync(path, originalText)
     expect(companionDevicesOf(dir, 1).map(d => d.token)).toEqual([a1.token])
     expect(companionDevicesOf(dir, 2).map(d => d.token)).toEqual([b1.token])
+  })
+
+  it('m-4:令牌簿写回失败时 revoke 抛 CompanionTokenBookError(io-error) 且原文件未被改坏', () => {
+    const path = companionTokenPath(dir)
+    const a1 = createCompanionDevice(dir, 1, 'A1')!
+    const before = readFileSync(path, 'utf8')
+    // 目录只读 → writeBook 写临时文件失败(非 ENOENT)
+    chmodSync(dir, 0o555)
+    try {
+      if (process.getuid?.() !== 0) {
+        expect(() => revokeCompanionTokensOfUser(dir, 1)).toThrow(
+          expect.objectContaining({ name: 'CompanionTokenBookError', kind: 'io-error' }),
+        )
+        expect(readFileSync(path, 'utf8')).toBe(before)
+        expect(companionDevicesOf(dir, 1).map(d => d.token)).toEqual([a1.token])
+      }
+    } finally {
+      chmodSync(dir, 0o755)
+    }
+    // 权限恢复后可正常吊销
+    expect(revokeCompanionTokensOfUser(dir, 1)).toBe(true)
+    expect(companionDevicesOf(dir, 1)).toEqual([])
   })
 
   it('m-4:令牌簿不可读(路径是目录 → EISDIR)时 revoke 抛 CompanionTokenBookError(io-error)', () => {

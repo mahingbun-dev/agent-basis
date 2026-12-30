@@ -1,8 +1,10 @@
 /**
- * 宿主读面守卫(设计文档 85 / PR #261 第二轮评审 B-3/B-4):workspaceFiles 读 RPC
- * (`read`/`readBytes`/`stat`,含 `readBytes` 的 `options.baseFile` 派生路径)对产品
- * 调用(principal.kind === 'eterna-user')强制限制在调用者账号根内;`officeKit.render`
- * 与 `desktopFiles.*` 仅 admin 可调用(路径同样限制在调用者账号根内)。
+ * 宿主读面守卫(设计文档 85 / PR #261 第二轮 B-3/B-4 + 第三轮 M-2/M-3):
+ * workspaceFiles 读 RPC(`read`/`readBytes`/`stat`/`changes`,含 `readBytes` 的
+ * `options.baseFile` 派生路径)与 `officeKit.render` 对产品调用
+ * (principal.kind === 'eterna-user')强制限制在调用者账号根内;`desktopFiles.*`
+ * 仅 admin 可调用(路径同样限制在调用者账号根内)。`officeKit.render` 对普通产品
+ * 用户放行(默认 Office 预览按账号根钳制),不再 admin-only。
  *
  * 为什么要在服务入口再守一层:上游 workspaceFiles 的 `read`/`stat` 明确允许
  * 「files outside it are allowed」(绝对路径直接读宿主任意文件),而 `/api/officeKit/*`
@@ -62,17 +64,21 @@ export interface HostReadAuditEntry {
   readonly admin?: boolean
 }
 
-export const HOST_READ_DENY_REASON = '该路径不可访问：仅可访问本人账号目录内的文件'
+export const HOST_READ_DENY_REASON = '该路径不可访问：仅可访问本人账号目录内的文件，请将文件移动到本人目录后重试'
 
 export function hostReadDeniedError(tool: string, reason: string, target?: string): Error {
   const error = new Error(HOST_READ_DENY_REASON) as Error & {
     code: string
     details: Record<string, unknown>
     name: string
+    isDSHRemoteError: true
   }
   error.name = 'RemoteError'
   error.code = 'tenant/denied'
   error.details = { tool, reason, ...(target === undefined ? {} : { target }) }
+  // 上游 dsh-typert-protocol remoteErrorOf 只认 isDSHRemoteError 标记;缺失时
+  // 网关 rpcFailure 会把 tenant/denied 重写为 gateway/internal(客户端丢 code/details)。
+  error.isDSHRemoteError = true
   return error
 }
 
@@ -314,7 +320,10 @@ function wrapWorkspaceFiles(
   deps: HostReadGuardDeps,
   record: WrapSlot,
 ): void {
-  const wrapMethod = (method: 'read' | 'readBytes' | 'stat'): void => {
+  // M-2(PR #261 第三轮评审):`changes` 也必须包——上游 follow 仅对目录做
+  // workspace 包含校验,普通文件可 watch 任意宿主路径并回传 {absolutePath,version}/
+  // {absent:true}(存在性与变更 oracle)。参数形态同 read/stat(scope, path)。
+  const wrapMethod = (method: 'read' | 'readBytes' | 'stat' | 'changes'): void => {
     const tool = `workspaceFiles.${method}`
     installWrapped(record, method, original => function (this: unknown, ...args: unknown[]) {
       const caller = callerOf(deps, this, record.service, tool)
@@ -365,6 +374,7 @@ function wrapWorkspaceFiles(
   wrapMethod('read')
   wrapMethod('readBytes')
   wrapMethod('stat')
+  wrapMethod('changes')
 }
 
 function wrapOfficeKit(
@@ -379,9 +389,6 @@ function wrapOfficeKit(
     const workspaceRoot = typeof scope?.workspaceRoot === 'string' ? scope.workspaceRoot : ''
     const pathArg = args[1]
     const pathRecord = typeof pathArg === 'string' ? { path: pathArg } : {}
-    if (!caller.admin) {
-      deny(deps, caller, tool, 'admin-only', pathRecord)
-    }
     verifyScopeOwner(deps, caller, tool, scope, typeof pathArg === 'string' ? pathArg : '')
     if (typeof pathArg !== 'string') {
       deny(deps, caller, tool, 'invalid-path')
@@ -393,7 +400,7 @@ function wrapOfficeKit(
       account: caller.account,
       ok: true,
       decision: 'allow',
-      admin: true,
+      admin: caller.admin,
       surface: 'host',
       tool,
       ...pathRecord,

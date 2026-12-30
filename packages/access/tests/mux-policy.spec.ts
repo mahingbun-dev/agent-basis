@@ -8,13 +8,16 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
-import { ADMIN_ONLY_STREAM_ACTIONS, ADMIN_ONLY_UNARY_ACTIONS, bindingsFor, GLOBAL_EVENT_ACTIONS, GLOBAL_STREAM_ACTIONS, GLOBAL_UNARY_ACTIONS, SESSION_EVENT_ACTIONS, SESSION_STREAM_ACTIONS, SESSION_UNARY_ACTIONS, TERMINAL_UNARY_ACTIONS, WORKSPACE_FILE_UNARY_ACTIONS, WORKSPACE_STREAM_ACTIONS, WORKSPACE_UNARY_ACTIONS, visibilityScopeOf } from '../src/mux.ts'
+import { ADMIN_ONLY_SESSION_UNARY_ACTIONS, ADMIN_ONLY_STREAM_ACTIONS, ADMIN_ONLY_UNARY_ACTIONS, bindingsFor, GLOBAL_EVENT_ACTIONS, GLOBAL_STREAM_ACTIONS, GLOBAL_UNARY_ACTIONS, SESSION_EVENT_ACTIONS, SESSION_STREAM_ACTIONS, SESSION_UNARY_ACTIONS, TERMINAL_UNARY_ACTIONS, WORKSPACE_FILE_UNARY_ACTIONS, WORKSPACE_STREAM_ACTIONS, WORKSPACE_UNARY_ACTIONS, visibilityScopeOf } from '../src/mux.ts'
 
 /** 非 admin 的全局一元动作 = 全员清单减去管理员专属 UI 门(T6.2 起只剩系统 MCP 管理面)。 */
 const memberUnary = GLOBAL_UNARY_ACTIONS.filter(action => !ADMIN_ONLY_UNARY_ACTIONS.includes(action))
 
-/** 管理员专属门(UI 一元门 + 系统 MCP 流门)统一视为收窄面。 */
-const adminOnlyActions = [...ADMIN_ONLY_UNARY_ACTIONS, ...ADMIN_ONLY_STREAM_ACTIONS]
+/** 非 admin 的会话一元动作 = 会话一元清单减去管理员专属会话门(M-3 起清单为空)。 */
+const memberSessionUnary = SESSION_UNARY_ACTIONS.filter(action => !ADMIN_ONLY_SESSION_UNARY_ACTIONS.includes(action))
+
+/** 管理员专属门(UI 一元门 + 系统 MCP 流门 + 会话管理员一元门)统一视为收窄面。 */
+const adminOnlyActions = [...ADMIN_ONLY_UNARY_ACTIONS, ...ADMIN_ONLY_STREAM_ACTIONS, ...ADMIN_ONLY_SESSION_UNARY_ACTIONS]
 
 /** 内容绑定对比视图:剥掉管理员专属门,只比内容动作与资源(WS-C 零放宽口径)。 */
 const contentView = (bindings: ReturnType<typeof bindingsFor>): unknown =>
@@ -61,7 +64,7 @@ describe('T2:mux 策略绑定', () => {
     // 会话角色含 workspace/follow(workspace 视图 sessionIds 逐项 allows 用,见 mux.ts 注释)
     expect(sessions[0]?.role.actions).toEqual([
       ...SESSION_STREAM_ACTIONS, ...TERMINAL_UNARY_ACTIONS, ...WORKSPACE_FILE_UNARY_ACTIONS,
-      ...WORKSPACE_STREAM_ACTIONS, ...SESSION_UNARY_ACTIONS, ...SESSION_EVENT_ACTIONS,
+      ...WORKSPACE_STREAM_ACTIONS, ...memberSessionUnary, ...SESSION_EVENT_ACTIONS,
     ])
     // ACC-008/SEC-004(2026-11-20):文件面五一元动作资源=会话(workspaceFileScope
     // lookup),必须授会话绑定——缺项=本人文件面板恒 no-allow;授 global 永不命中。
@@ -128,7 +131,7 @@ describe('T2:mux 策略绑定', () => {
       .find(b => b.resource.kind === 'session' && (b.resource as { id: string }).id === 's-a1-child')
     expect(childBinding?.role.actions).toEqual([
       ...SESSION_STREAM_ACTIONS, ...TERMINAL_UNARY_ACTIONS, ...WORKSPACE_FILE_UNARY_ACTIONS,
-      ...WORKSPACE_STREAM_ACTIONS, ...SESSION_UNARY_ACTIONS, ...SESSION_EVENT_ACTIONS,
+      ...WORKSPACE_STREAM_ACTIONS, ...memberSessionUnary, ...SESSION_EVENT_ACTIONS,
     ])
     expect(childBinding?.role.actions).toContain('session/follow')
     expect(childBinding?.role.actions).toContain('session/observeProjections')
@@ -199,6 +202,39 @@ describe('T2:mux 策略绑定', () => {
     store.setUserRole(bobId, 'user')
     // 系统层 MCP 管理面仍按 admin 收窄(T6.2 未动)
     for (const action of ['mcpManager/restart', 'mcpManager/probe']) expect(unaryOf(bobId)).not.toContain(action)
+    // B-2/M-3(PR#261 三轮):desktopFiles 全局管理员门 ⊆ GLOBAL 且仅 admin 可见;
+    // officeKit 默认预览按账号根钳制放行:generation 全员全局、render 全员会话绑定。
+    for (const action of ADMIN_ONLY_SESSION_UNARY_ACTIONS) expect(SESSION_UNARY_ACTIONS).toContain(action)
+    for (const action of ADMIN_ONLY_UNARY_ACTIONS) {
+      expect(GLOBAL_UNARY_ACTIONS).toContain(action)
+      expect(SESSION_UNARY_ACTIONS).not.toContain(action)
+      expect(unaryOf(bobId)).not.toContain(action)
+    }
+    for (const action of ADMIN_ONLY_SESSION_UNARY_ACTIONS) {
+      expect(GLOBAL_UNARY_ACTIONS).not.toContain(action)
+      expect(GLOBAL_STREAM_ACTIONS).not.toContain(action)
+      expect(unaryOf(bobId)).not.toContain(action)
+    }
+    for (const action of ['desktopFiles/canOpen', 'desktopFiles/applications', 'desktopFiles/open']) {
+      expect(unaryOf(bobId)).not.toContain(action)
+    }
+    expect(unaryOf(bobId)).toContain('officeKit/generation')
+    store.recordSession('s-bob-member', bobId, null)
+    const bobMemberSessions = bindingsFor(deps, bobId).filter(b => b.resource.kind === 'session')
+    expect(bobMemberSessions.length).toBeGreaterThan(0)
+    for (const binding of bobMemberSessions) expect(binding.role.actions).toContain('officeKit/render')
+    // 金丝雀:admin 的全局绑定含 desktopFiles 四动作、会话绑定含 officeKit/render
+    store.recordSession('s-bob-admin', bobId, null)
+    store.setUserRole(bobId, 'admin')
+    expect(unaryOf(bobId)).toEqual(expect.arrayContaining(['desktopFiles/canOpen', 'desktopFiles/applications', 'desktopFiles/open', 'officeKit/generation']))
+    const bobSessions = bindingsFor(deps, bobId).filter(b => b.resource.kind === 'session')
+    expect(bobSessions.length).toBeGreaterThan(0)
+    for (const binding of bobSessions) expect(binding.role.actions).toContain('officeKit/render')
+    store.setUserRole(bobId, 'user')
+    for (const binding of bindingsFor(deps, bobId).filter(b => b.resource.kind === 'session')) {
+      expect(binding.role.actions).toContain('officeKit/render')
+      expect(binding.role.actions).not.toContain('desktopFiles/open')
+    }
     // 其余全员门不受影响(设置弹窗/新建会话/日程入口)
     for (const action of ['settings/describe', 'session/create', 'schedule/list']) {
       expect(unaryOf(bobId)).toContain(action)
