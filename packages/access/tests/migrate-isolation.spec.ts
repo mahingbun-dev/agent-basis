@@ -4,8 +4,8 @@
  */
 import { spawnSync } from 'node:child_process'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
-  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -35,6 +35,7 @@ interface PermissionStats {
 interface ModeStats {
   desired: string
   changed: boolean
+  chownChanged?: boolean
   error?: string
 }
 
@@ -708,6 +709,83 @@ describe('migrate-isolation 脚本', () => {
     expect(lstatSync(join(cliRoot, '.tmp')).mode & 0o777).toBe(0o700)
     expect(lstatSync(join(cliRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
     expect(existsSync(join(cliHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+  })
+
+  it('m-6 --prepare 属主与 OS 身份不一致：经 fd 修复顶层属主/0700，不因未定义引用隔离账号', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    const tmpDir = join(aliceRoot, '.tmp')
+    mkdirSync(aliceRoot, { recursive: true })
+    mkdirSync(tmpDir, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    chmodSync(tmpDir, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+
+    const fakeUid = tmpUid + 1000
+    const fakeGid = tmpGid + 2000
+    const chownCalls: Array<{ fd: number; uid: number; gid: number; path: string; ino: number }> = []
+    const chmodCalls: Array<{ fd: number; mode: number; path: string; ino: number }> = []
+    const stats = await mod.runMigration(
+      { DSH_HOME: dshHome },
+      {
+        prepare: true,
+        lookup: name => ({ uid: fakeUid, gid: fakeGid, user: name }),
+        // 非 root CI 无法真实 chown 到 fakeUid/fakeGid：注入 fchown 记录调用（fd 仍由实现真实打开）；
+        // fchmod 注入后转发给真实 fchmodSync，验证钩子接线与磁盘 0700 同时生效。
+        fchown: (fd, uid, gid, path) => { chownCalls.push({ fd, uid, gid, path, ino: fstatSync(fd).ino }) },
+        fchmod: (fd, mode, path) => {
+          chmodCalls.push({ fd, mode, path, ino: fstatSync(fd).ino })
+          fchmodSync(fd, mode)
+        },
+      },
+    )
+    expect(stats.ok).toBe(true)
+    expect(stats.fatal).toBe(false)
+    expect(stats.errors).toEqual([])
+    expect(stats.quarantined).toEqual([])
+    expect(JSON.stringify(stats)).not.toMatch(/is not defined/u)
+    const alice = stats.accounts.find(a => a.account === 'alice') as AccountStats
+    expect(alice).toMatchObject({
+      prepared: true,
+      osUser: 'eterna-u1',
+      uid: fakeUid,
+      gid: fakeGid,
+      osUidUpdated: true,
+      errors: [],
+    })
+    expect(alice.quarantined).toBeUndefined()
+    expect(alice.rootMode).toMatchObject({ desired: '0700', changed: true, chownChanged: true })
+    expect(alice.tmpMode).toMatchObject({ desired: '0700', changed: true, chownChanged: true })
+    expect(chownCalls).toHaveLength(2)
+    expect(chownCalls.every(call => Number.isInteger(call.fd) && call.fd >= 0)).toBe(true)
+    expect(chownCalls.map(call => ({ uid: call.uid, gid: call.gid, path: call.path, ino: call.ino }))).toEqual([
+      { uid: fakeUid, gid: fakeGid, path: aliceRoot, ino: lstatSync(aliceRoot).ino },
+      { uid: fakeUid, gid: fakeGid, path: tmpDir, ino: lstatSync(tmpDir).ino },
+    ])
+    expect(chmodCalls).toHaveLength(2)
+    expect(chmodCalls.every(call => Number.isInteger(call.fd) && call.fd >= 0)).toBe(true)
+    expect(chmodCalls.map(call => ({ mode: call.mode, path: call.path, ino: call.ino }))).toEqual([
+      { mode: 0o700, path: aliceRoot, ino: lstatSync(aliceRoot).ino },
+      { mode: 0o700, path: tmpDir, ino: lstatSync(tmpDir).ino },
+    ])
+    expect(existsSync(join(dshHome, 'access', 'isolation-quarantine.json'))).toBe(false)
+    expect(existsSync(join(dshHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+    expect(dbOsRows(dbPath)[0]).toMatchObject({ os_uid: fakeUid, os_user: 'eterna-u1' })
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(tmpDir).mode & 0o777).toBe(0o700)
+    expect(lstatSync(aliceRoot).uid).toBe(tmpUid)
+    expect(lstatSync(tmpDir).uid).toBe(tmpUid)
+    // 全树归一仍未执行
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+  })
+
+  it('防回归：migrate-isolation.mjs 的 node:fs 导入覆盖顶层修复所用 fs 函数，无未导入 chownSync 调用', () => {
+    const source = readFileSync(migrateScriptPath, 'utf8')
+    const fsImport = /import\s*\{([\s\S]*?)\}\s*from 'node:fs'/u.exec(source)?.[1] ?? ''
+    expect(fsImport).toContain('fchownSync')
+    expect(fsImport).toContain('fchmodSync')
+    expect(source).not.toMatch(/(?:^|[^\w])chownSync\s*\(/mu)
   })
 
   it('m-6 完成标记存在但账号根漂移：prepare/full 均按账号隔离且不自动修复；人工修复后 prepare 清隔离并可恢复', async () => {

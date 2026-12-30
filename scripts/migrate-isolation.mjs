@@ -5,7 +5,8 @@
  * 仅非降级模式执行（`ETERNA_DEGRADED_MODE=1` → 跳过并输出 JSON）。
  * 两阶段（m-6）：
  * - `--prepare`（自检前最小修复）：只做账号根/.tmp 校验/重建、OS 身份补分配、账号根/.tmp
- *   属主与 0700 修复、写回 os_uid；不做全树 chown/权限归一、不写完成标记、不清历史隔离记录。
+ *   属主与 0700 修复（经 `open(O_DIRECTORY|O_NOFOLLOW)` 句柄 `fstat/fchown/fchmod`）、写回 os_uid；
+ *   不做全树 chown/权限归一、不写完成标记、不清历史隔离记录。
  *   已完成迁移（完成标记存在且身份一致）但账号根/.tmp 权限/属主/类型异常的账号按账号隔离，
  *   不自动修复（fail-closed）；人工修复后再次运行 --prepare 会清掉该隔离记录。
  * - 默认（自检通过后全量迁移）：全树 chown + P0-1 权限归一 + 写完成标记并清隔离记录；
@@ -37,9 +38,15 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
+  constants as FS,
   existsSync,
+  fchmodSync,
+  fchownSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -213,64 +220,98 @@ function checkMarkerRootHealth(root, tmpDir, identity) {
   return { healthy: true, detail: 'ok' }
 }
 
-/** --prepare 最小修复：只修账号根与 .tmp 的属主/0700（自检前置），不遍历子树。 */
-function repairAccountRootTopLevel(root, tmpDir, identity, options) {
+/**
+ * --prepare 最小修复：只修账号根与 .tmp 的属主/0700（自检前置），不遍历子树。
+ * 通过 `open(O_RDONLY|O_DIRECTORY|O_NOFOLLOW)` 句柄执行 `fstat/fchown/fchmod`（不按路径
+ * chown/chmod）；测试可注入 `fchown(fd, uid, gid, path)` / `fchmod(fd, mode, path)`。
+ */
+function repairAccountRootTopLevel(root, tmpDir, identity, options = {}) {
+  const dryRun = options.dryRun === true
+  const fchown = typeof options.fchown === 'function' ? options.fchown : undefined
+  const fchmod = typeof options.fchmod === 'function' ? options.fchmod : undefined
   const result = {
     rootMode: { desired: '0700', changed: false },
     tmpMode: { desired: '0700', changed: false },
     errors: [],
   }
+  const oCloexec = FS.O_CLOEXEC ?? 0
+  const openFlags = FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW | oCloexec
   for (const [target, label, key] of [[root, '账号根', 'rootMode'], [tmpDir, '.tmp', 'tmpMode']]) {
-    let stats
+    let fd
     try {
-      stats = lstatSync(target)
+      fd = openSync(target, openFlags)
     } catch (error) {
-      if (options.dryRun && error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : undefined
+      if (dryRun && code === 'ENOENT') {
         result[key] = { desired: '0700', changed: true }
         continue
       }
-      const message = `lstat ${label}失败：${error instanceof Error ? error.message : String(error)}`
+      const message = code === 'ELOOP' || code === 'ENOTDIR'
+        ? `${label}不是真实目录`
+        : `打开${label}失败：${error instanceof Error ? error.message : String(error)}`
       result[key] = { desired: '0700', changed: false, error: message }
       result.errors.push(message)
       continue
     }
-    if (stats.isSymbolicLink() || !stats.isDirectory()) {
-      const message = `${label}不是真实目录`
-      result[key] = { desired: '0700', changed: false, error: message }
-      result.errors.push(message)
-      continue
-    }
-    let chownError
-    if (stats.uid !== identity.uid || stats.gid !== identity.gid) {
-      if (options.dryRun) {
-        result[key].chownChanged = true
-      } else {
-        try {
-          chownSync(target, identity.uid, identity.gid)
-        } catch (error) {
-          chownError = `chown ${label}失败：${error instanceof Error ? error.message : String(error)}`
-          result.errors.push(chownError)
+    try {
+      let stats
+      try {
+        stats = fstatSync(fd)
+      } catch (error) {
+        const message = `fstat ${label}失败：${error instanceof Error ? error.message : String(error)}`
+        result[key] = { desired: '0700', changed: false, error: message }
+        result.errors.push(message)
+        continue
+      }
+      if (!stats.isDirectory()) {
+        const message = `${label}不是真实目录`
+        result[key] = { desired: '0700', changed: false, error: message }
+        result.errors.push(message)
+        continue
+      }
+      let chownChanged = false
+      let chownError
+      if (stats.uid !== identity.uid || stats.gid !== identity.gid) {
+        if (dryRun) {
+          chownChanged = true
+        } else {
+          try {
+            if (fchown !== undefined) fchown(fd, identity.uid, identity.gid, target)
+            else fchownSync(fd, identity.uid, identity.gid)
+            chownChanged = true
+          } catch (error) {
+            chownError = `chown ${label}失败：${error instanceof Error ? error.message : String(error)}`
+            result.errors.push(chownError)
+          }
         }
       }
-    }
-    let modeChanged = false
-    let chmodError
-    if ((stats.mode & 0o7777) !== 0o700) {
-      modeChanged = true
-      if (!options.dryRun) {
-        try {
-          chmodSync(target, 0o700)
-        } catch (error) {
-          chmodError = `chmod ${label}失败：${error instanceof Error ? error.message : String(error)}`
-          result.errors.push(chmodError)
+      let modeChanged = false
+      let chmodError
+      if ((stats.mode & 0o7777) !== 0o700) {
+        modeChanged = true
+        if (!dryRun) {
+          try {
+            if (fchmod !== undefined) fchmod(fd, 0o700, target)
+            else fchmodSync(fd, 0o700)
+          } catch (error) {
+            chmodError = `chmod ${label}失败：${error instanceof Error ? error.message : String(error)}`
+            result.errors.push(chmodError)
+          }
         }
       }
-    }
-    result[key] = {
-      desired: '0700',
-      changed: modeChanged,
-      ...(chownError ? { error: chownError } : {}),
-      ...(chmodError ? { error: chmodError } : {}),
+      result[key] = {
+        desired: '0700',
+        changed: modeChanged,
+        ...(chownChanged ? { chownChanged: true } : {}),
+        ...(chownError ? { error: chownError } : {}),
+        ...(chmodError ? { error: chmodError } : {}),
+      }
+    } finally {
+      try {
+        closeSync(fd)
+      } catch {
+        // 关闭失败不覆盖已记录的属主/模式结果
+      }
     }
   }
   return result
@@ -631,7 +672,7 @@ export async function runMigration(env = process.env, options = {}) {
             quarantineAccount('OS 身份不可用（无法修复账号根属主）')
             continue
           }
-          const top = repairAccountRootTopLevel(root, tmpDir, identity, { dryRun })
+          const top = repairAccountRootTopLevel(root, tmpDir, identity, { ...normalizeHooks, dryRun })
           accountStats.rootMode = top.rootMode
           accountStats.tmpMode = top.tmpMode
           accountStats.chown = { visited: 0, changed: 0, skipped: 0, errors: [] }
