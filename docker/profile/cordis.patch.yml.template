@@ -730,6 +730,11 @@
       workspace-write:
         sandbox: workspace-write
         approval: never
+      # __ETERNA_FULL_ACCESS_PRESET_BEGIN__
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+      # __ETERNA_FULL_ACCESS_PRESET_END__
 
 # ── 2026-11-19 静默拍板:审批面收敛 ──
 # 治理规则 default allow(governance.rules.yml 头注)后,残余 ask 仅剩沙箱升级企图
