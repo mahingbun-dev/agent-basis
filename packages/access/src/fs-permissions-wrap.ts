@@ -2,11 +2,14 @@
  * P0-1 写路径权限归一包装（`ctx.fs` 优先，`tools/execute` 退路）。
  *
  * 优先包装 `ctx.fs` 服务的写入方法（writeText/writeBytes/editText/patchText/moveFile），
- * 在成功返回后调用 `normalizeWorkspaceEntry` 归一权限/属主；
- * `ctx.fs` 不可包装时退路为包装 `tools/execute` 的 write/edit/apply_patch；
+ * 在成功返回后调用 `normalizeWorkspaceEntry` 归一目标及其新建父目录（逐级向上至账号根内）
+ * 的权限/属主；
+ * `ctx.fs` 不可包装时退路为包装 `tools/execute` 的 write/edit/apply_patch：仅在成功结果
+ * （`isError !== true`）上从 `value.path`（write/edit）或 `value.affectedPaths`（apply_patch）
+ * 取规范绝对路径归一，相对 `file_path`/patch 路径由此覆盖；
  * 两路均不可行时抛错（不静默跳过）。降级模式不安装。
  */
-import { isAbsolute } from 'node:path'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import { isDegradedMode } from './isolation-state.ts'
 import {
   isInsideTenantWorkdir,
@@ -25,7 +28,8 @@ interface OnLike {
 
 export interface FsPermissionsContext {
   reflect?: ReflectLike
-  on?: OnLike
+  /** Cordis Context.on 的运行时形态；类型放宽以兼容真实 Context 的事件重载。 */
+  on?: unknown
 }
 
 interface ToolExecutionLike {
@@ -80,28 +84,28 @@ function targetPathOf(service: FsServiceLike, target: unknown): string | undefin
   return undefined
 }
 
-function extractToolPaths(exec: ToolExecutionLike): string[] {
+interface ToolResultLike {
+  readonly isError?: unknown
+  readonly value?: unknown
+}
+
+/** 从成功工具结果提取实际改动的规范绝对路径（m-16/m-17）；失败结果不归一。 */
+function pathsFromToolResult(exec: ToolExecutionLike, result: unknown): string[] {
+  if (result === null || typeof result !== 'object') return []
+  const outcome = result as ToolResultLike
+  if (outcome.isError === true) return []
+  const value = outcome.value
+  if (value === null || typeof value !== 'object') return []
   const name = typeof exec.name === 'string' ? exec.name : ''
-  const args = exec.arguments
-  if (!args || typeof args !== 'object') return []
-  const record = args as Record<string, unknown>
   if (name === 'write' || name === 'edit') {
-    const filePath = record['file_path']
-    return typeof filePath === 'string' && isAbsolute(filePath) ? [filePath] : []
+    const path = (value as { path?: unknown }).path
+    return typeof path === 'string' && path.length > 0 ? [path] : []
   }
   if (name === 'apply_patch') {
-    const input = typeof record['input'] === 'string'
-      ? record['input']
-      : typeof record['patch'] === 'string'
-        ? record['patch']
-        : ''
-    const paths: string[] = []
-    const pattern = /^\*\*\* (?:Add File|Update File|Move to|Delete File): (.+)$/gmu
-    for (const match of input.matchAll(pattern)) {
-      const raw = (match[1] ?? '').trim()
-      if (raw.length > 0 && isAbsolute(raw)) paths.push(raw)
-    }
-    return paths
+    const affected = (value as { affectedPaths?: unknown }).affectedPaths
+    return Array.isArray(affected)
+      ? affected.filter((path): path is string => typeof path === 'string' && path.length > 0)
+      : []
   }
   return []
 }
@@ -125,17 +129,30 @@ export function installFsPermissions(
   const applyNormalize = (rawPath: string | undefined): void => {
     if (!rawPath || !isAbsolute(rawPath)) return
     if (!isInsideTenantWorkdir(rawPath, deps.tenantRoot)) return
-    try {
-      const uid = deps.uidForPath?.(rawPath)
-      const opts: NormalizeWorkspaceOptions = {
-        tenantRoot: deps.tenantRoot,
-        env,
-        log,
-        ...(uid !== undefined ? { uid, gid: uid } : {}),
+    const uid = deps.uidForPath?.(rawPath)
+    const opts: NormalizeWorkspaceOptions = {
+      tenantRoot: deps.tenantRoot,
+      env,
+      log,
+      ...(uid !== undefined ? { uid, gid: uid } : {}),
+    }
+    const normalizeOne = (absPath: string): void => {
+      try {
+        normalize(absPath, opts)
+      } catch (error) {
+        log(`fs-permissions-wrap: 归一失败 ${absPath}: ${error instanceof Error ? error.message : String(error)}`)
       }
-      normalize(rawPath, opts)
-    } catch (error) {
-      log(`fs-permissions-wrap: 归一失败 ${rawPath}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    normalizeOne(rawPath)
+    // M-4：上游 publish 以 fs.mkdir(recursive) 创建缺失父目录（0755/root），
+    // 需自 dirname(target) 向上逐级归一，账号根/.tmp→0700，其余目录→0755，失败仅记录。
+    const root = resolve(deps.tenantRoot)
+    let current = dirname(resolve(rawPath))
+    while (current !== root && isInsideTenantWorkdir(current, deps.tenantRoot)) {
+      normalizeOne(current)
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
     }
   }
 
@@ -192,9 +209,9 @@ export function installFsPermissions(
   }
 
   // 退路：包装 tools/execute
-  const on = ctx.on
+  const on = typeof ctx.on === 'function' ? ctx.on as OnLike : undefined
   const register = deps.registerToolExecute
-    ?? (typeof on === 'function'
+    ?? (on
       ? (listener: ToolExecuteListener) => on('tools/execute', listener, { global: true })
       : undefined)
   if (!register) {
@@ -202,7 +219,7 @@ export function installFsPermissions(
   }
   const listener: ToolExecuteListener = async (exec, next) => {
     const result = await next()
-    for (const path of extractToolPaths(exec)) applyNormalize(path)
+    for (const path of pathsFromToolResult(exec, result)) applyNormalize(path)
     return result
   }
   const dispose = register(listener)

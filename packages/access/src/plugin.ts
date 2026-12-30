@@ -993,7 +993,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         fsPermissionsDone = true
         try {
           const rootPrefix = resolve(tenantRoot) + sep
-          const fsDispose = installFsPermissions(ctx as never, {
+          const fsDispose = installFsPermissions(ctx, {
             tenantRoot,
             uidForPath: (absPath: string): number | undefined => {
               if (isDegradedMode(process.env)) return undefined
