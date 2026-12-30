@@ -224,7 +224,8 @@ function workspaceOf(deps: AccessDeps, account: string, ip: string): string | un
     return validatedUserRoot(tenantRoot, account)
   } catch (error) {
     if (!(error instanceof WorkspaceRootError)) throw error
-    console.error(JSON.stringify({
+    // 与 #260 合并契约对齐:保留中文前缀 + JSON 载荷(含 account),供上游/回归断言匹配。
+    console.error('[eterna-access] model-policy 拒绝账号工作区', JSON.stringify({
       event: 'access.model-policy.denied',
       account,
       ip,

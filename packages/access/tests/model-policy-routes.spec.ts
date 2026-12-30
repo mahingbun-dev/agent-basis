@@ -9,10 +9,10 @@
  * - 全部响应 no-store;审计只记 revision 与角色名,不记模型值。
  * 数据面用假件(face 三键),不涉真实 tasks 内核——语义面由 tasks 侧本地化覆盖。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import type { AccessReply, AccessRequest } from '../src/http.ts'
 import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
@@ -149,6 +149,32 @@ describe('模型策略端点(access)', () => {
       method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, body: Buffer.from('{}'),
     }))
     expect(reply.status).toBe(503)
+  })
+
+  it('账号工作区根异常(符号链接越界) → 503 账号工作区未开通 + 审计 + #260 兼容日志前缀', async () => {
+    const target = join(dir, 'outside-target')
+    symlinkSync(target, join(dir, 'worker1'))
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const reply = await post('read', {}, userCookie)
+      expect(reply.status).toBe(503)
+      expect(bodyOf(reply)).toMatchObject({ ok: false, error: '账号工作区未开通' })
+      const denied = auditEvents.filter(event => event.kind === 'access.model-policy.denied')
+      expect(denied).toHaveLength(1)
+      expect(denied[0]).toMatchObject({
+        account: 'worker1',
+        ok: false,
+        detail: { action: 'workspace', reason: expect.stringContaining('账号根不是真实目录') },
+      })
+      const logged = errorSpy.mock.calls.map(args => args.map(String).join(' ')).join('\n')
+      expect(logged).toContain('[eterna-access] model-policy 拒绝账号工作区')
+      expect(logged).toContain('"account":"worker1"')
+      // 合法账号根仍正常(不因单账号异常整体受影响)
+      const adminReply = await post('read', {}, adminCookie)
+      expect(adminReply.status).toBe(200)
+    } finally {
+      errorSpy.mockRestore()
+    }
   })
 
   it('读面坏文件 → 503 + 中文原因(不返回空策略)', async () => {
