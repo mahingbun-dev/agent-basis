@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -38,5 +38,19 @@ describe('validatedUserRoot(A3/B-1 统一账号工作区根校验)', () => {
     // 创建链接作为账号目录,resolve 后 withinRoot(realpath) 必须拒绝
     symlinkSync(outside, join(tenantRoot, 'evil'))
     expect(() => validatedUserRoot(tenantRoot, 'evil')).toThrow(WorkspaceRootError)
+  })
+
+  it('M-4/m-10:账号根是同级兄弟符号链接(bob -> alice)也必须拒绝', () => {
+    mkdirSync(join(tenantRoot, 'alice'))
+    symlinkSync(join(tenantRoot, 'alice'), join(tenantRoot, 'bob'))
+    expect(() => validatedUserRoot(tenantRoot, 'bob')).toThrow(WorkspaceRootError)
+    expect(() => validatedUserRoot(tenantRoot, 'bob')).toThrow(/不是真实目录/)
+    // 指向自身根内其它目录的符号链接同样不是真实账号根
+    symlinkSync(join(tenantRoot, 'alice'), join(tenantRoot, 'carol'))
+    expect(() => validatedUserRoot(tenantRoot, 'carol')).toThrow(/不是真实目录/)
+    // 真实目录正常返回;普通文件不是目录拒绝
+    expect(validatedUserRoot(tenantRoot, 'alice')).toBe(join(resolve(tenantRoot), 'alice'))
+    writeFileSync(join(tenantRoot, 'notdir'), 'x')
+    expect(() => validatedUserRoot(tenantRoot, 'notdir')).toThrow(/不是真实目录/)
   })
 })

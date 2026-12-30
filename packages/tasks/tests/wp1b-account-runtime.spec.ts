@@ -376,3 +376,180 @@ describe('池上限(LRU)与闲置回收', () => {
     expect(rebuilt.disposed).toBe(false)
   })
 })
+
+
+describe('M-1 并发回收/关停竞态', () => {
+  it('M-1a:回收候选在 await 窗口内被重新访问 → 跳过不关库', async () => {
+    let now = 1_000
+    let releaseA: (() => void) | undefined
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve })
+    let aDisposeStarted: (() => void) | undefined
+    const startedA = new Promise<void>((resolve) => { aDisposeStarted = resolve })
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        if (account.realm === 'a') {
+          runtime.dispose = async () => {
+            aDisposeStarted?.()
+            await gateA
+            runtime.disposed = true
+          }
+        }
+        return runtime
+      },
+      idleMs: 100,
+      now: () => now,
+    })
+    const a = await manager.forAccount(ctx('a'))
+    now = 1_100
+    const b = await manager.forAccount(ctx('b'))
+    now = 1_300 // a(闲置 300ms)、b(闲置 200ms)均超阈值
+    // 建 c 触发惰性回收:候选 [a, b],先 await a 的异步 dispose。
+    const buildingC = manager.forAccount(ctx('c'))
+    await startedA
+    // 窗口内 b 被再次访问(刷新 lastUsedAt),a 回收完成后不得继续回收 b。
+    const bAgain = await manager.forAccount(ctx('b'))
+    expect(bAgain).toBe(b)
+    releaseA?.()
+    const c = await buildingC
+    expect(a.disposed).toBe(true)
+    expect(b.disposed).toBe(false)
+    expect(manager.get('b')).toBe(b)
+    expect(manager.get('c')).toBe(c)
+  })
+
+  it('M-1a:回收候选在 await 窗口内被 pin → 跳过不关库', async () => {
+    let now = 1_000
+    let pinned = false
+    let releaseA: (() => void) | undefined
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve })
+    let aDisposeStarted: (() => void) | undefined
+    const startedA = new Promise<void>((resolve) => { aDisposeStarted = resolve })
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        if (account.realm === 'a') {
+          runtime.dispose = async () => {
+            aDisposeStarted?.()
+            await gateA
+            runtime.disposed = true
+          }
+        }
+        return runtime
+      },
+      pinned: (_account, runtime) => runtime.realm === 'b' && pinned,
+      idleMs: 100,
+      now: () => now,
+    })
+    await manager.forAccount(ctx('a'))
+    now = 1_100
+    const b = await manager.forAccount(ctx('b'))
+    now = 1_300
+    const buildingC = manager.forAccount(ctx('c'))
+    await startedA
+    pinned = true // 窗口内 b 变为活动(pin)
+    releaseA?.()
+    await buildingC
+    expect(b.disposed).toBe(false)
+    expect(manager.get('b')).toBe(b)
+  })
+
+  it('M-1b:maxRealms=1 并发装配不返回已 dispose 的 runtime', async () => {
+    let releaseA: (() => void) | undefined
+    let releaseC: (() => void) | undefined
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve })
+    const gateC = new Promise<void>((resolve) => { releaseC = resolve })
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      maxRealms: 1,
+      create: async (account) => {
+        await (account.realm === 'a' ? gateA : gateC)
+        return new FakeRuntime(account.realm)
+      },
+    })
+    const seenDisposedAtReturn: boolean[] = []
+    const track = (promise: Promise<FakeRuntime>): Promise<FakeRuntime> =>
+      promise.then((runtime) => {
+        seenDisposedAtReturn.push(runtime.disposed)
+        return runtime
+      })
+    const pendingA = track(manager.forAccount(ctx('a')))
+    const pendingC = track(manager.forAccount(ctx('c')))
+    releaseA?.()
+    releaseC?.()
+    const [a, c] = await Promise.all([pendingA, pendingC])
+    expect(a.realm).toBe('a')
+    expect(c.realm).toBe('c')
+    expect(seenDisposedAtReturn).toEqual([false, false])
+  })
+
+  it('M-1c:disposeAll 等待在飞 createTasks 完成并回收,不再 post-close 创建', async () => {
+    let releaseCreate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { releaseCreate = resolve })
+    let createCalls = 0
+    let created: FakeRuntime | undefined
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: async (account) => {
+        createCalls += 1
+        await gate
+        created = new FakeRuntime(account.realm)
+        return created
+      },
+    })
+    const building = manager.forAccount(ctx('alice'))
+    await Promise.resolve() // 让 #build 进入 create
+    let closeSettled = false
+    const closing = manager.disposeAll().then((result) => {
+      closeSettled = true
+      return result
+    })
+    await Promise.resolve()
+    expect(manager.disposed).toBe(true)
+    expect(createCalls).toBe(1)
+    releaseCreate?.()
+    await expect(building).rejects.toThrow('已关闭')
+    const result = await closing
+    expect(closeSettled).toBe(true)
+    expect(result).toEqual({ disposed: [], pinned: [] })
+    expect(created?.disposed).toBe(true)
+    expect(createCalls).toBe(1)
+    expect(manager.realms()).toEqual([])
+  })
+
+  it('M-1c:已登记实例仍在装配收尾时 disposeAll 等待装配收敛后回收其 runtime', async () => {
+    let now = 1_000
+    let releaseSlow: (() => void) | undefined
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve })
+    let slowStarted: (() => void) | undefined
+    const startedSlow = new Promise<void>((resolve) => { slowStarted = resolve })
+    const manager = new AccountRuntimeManager<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm)
+        if (account.realm === 'old') {
+          runtime.dispose = async () => {
+            slowStarted?.()
+            await slowGate
+            runtime.disposed = true
+          }
+        }
+        return runtime
+      },
+      idleMs: 100,
+      now: () => now,
+    })
+    const old = await manager.forAccount(ctx('old'))
+    now = 1_300
+    // 'new' 注册后会在 #build 内 awaitold 的慢 dispose;期间调用 disposeAll。
+    const buildingNew = manager.forAccount(ctx('new'))
+    await startedSlow
+    let closeSettled = false
+    const closing = manager.disposeAll().then((result) => { closeSettled = true; return result })
+    await Promise.resolve()
+    expect(closeSettled).toBe(false)
+    releaseSlow?.()
+    await expect(buildingNew).rejects.toThrow(/已关闭|回收/)
+    await closing
+    expect(old.disposed).toBe(true)
+    expect(manager.realms()).toEqual([])
+    expect(manager.get('new')).toBeUndefined()
+  })
+})

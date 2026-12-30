@@ -214,10 +214,16 @@ describe('domains(域清单只读投影)与 memoryStatsOf(统计面)', () => {
         expect(agui?.memoryCount).toBe(1)
         expect(agui?.pendingCount).toBe(1)
       }
-      // 账号面解析不到会话 → 回落根库(空)
+      // M-3:账号面存在但解析不到会话/登录者 → fail-closed,绝不回落部署根库
       const unknownView = gateway.domains({ sessionId: 's-unknown' })
-      expect(unknownView.ok).toBe(true)
-      if (unknownView.ok) expect(unknownView.domains).toEqual([])
+      expect(unknownView.ok).toBe(false)
+      if (!unknownView.ok) expect(unknownView.code).toBe('unavailable')
+
+      // 显式本地单库形态(账号面缺席)→ 仍回落 deps.dbPath(现有行为)
+      const local = gatewayOf(fakeCtxOf(), () => undefined, dbPath)
+      const localView = local.domains()
+      expect(localView.ok).toBe(true)
+      if (localView.ok) expect(localView.domains.length).toBe(2)
       // 统计面域数:memory_entity 派生兜底(无 registry 表也如实计数)
       expect(memoryStatsOf(accountDb)).toMatchObject({ entityCount: 1, pendingCount: 1, domainCount: 1 })
     } finally {

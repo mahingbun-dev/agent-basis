@@ -237,7 +237,8 @@ export class AdviserService {
 
   /**
    * 健康项(ticket-tools 的 adviser_tickets 可用性):多账号聚合形态下工具不注册时
-   * 暴露 state='warning' + 原因,供探针/运维观测。
+   * 暴露 state='warning' + 原因,m-2 起**仅供嵌入/测试调用**(当前无生产 health 端点
+   * 消费方);生产可观测信号是 ticket-tools.ts 的一次性 `[adviser] ...` console.warn。
    */
   health(): AdviserHealth {
     const item = this.ports.ticketToolHealth?.()

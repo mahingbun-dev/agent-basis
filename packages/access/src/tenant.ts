@@ -149,7 +149,9 @@ function userRoot(ctx: GuardContext): string {
  * 双重护栏(A3 安全修复):账号必须是规范白名单形态(ACCOUNT_PATTERN,为 tasks REALM_NAME 的严格子集),
  * 且 resolve 结果必须经 withinRoot 钳制在 tenantRoot 内。存量库中不合规账号
  * (如 `..`、`_x`、`.x`、`-x`)在此 fail-closed:先记日志再抛错,绝不 mkdir 或返回
- * 越界路径;登录查找本身不校验(verifyLogin 仍按原账号匹配),不影响其他账号。
+ * 越界路径。M-2(2026-12-30):verifyLogin 对不合规存量账号直接以
+ * 「账号名不符合当前命名规则，请联系管理员改名」拒绝登录(路由 400 + 审计),
+ * 本函数则兜底拒绝持有旧会话的请求,不影响其他合规账号。
  */
 export function userRootFor(tenantRoot: string, account: string): string {
   const base = resolve(tenantRoot)
@@ -185,8 +187,11 @@ export async function ensureTenantWorkspace(
     { workspace?: { workspaceId?: string; path?: string } } | undefined
   const id = value?.workspace?.workspaceId
   if (typeof id !== 'string') return undefined
-  deps.store.recordWorkspace(id, userId, value?.workspace?.path ?? root)
-  return { workspaceId: id, path: value?.workspace?.path ?? root, created: true }
+  const recordedPath = value?.workspace?.path ?? root
+  // m-9:登记入口校验控制器返回路径仍在本人账号根内,拒绝把他人/根外路径入账。
+  if (!withinRoot(recordedPath, root)) throw new Error(`工作区路径超出账号根: ${recordedPath}`)
+  deps.store.recordWorkspace(id, userId, recordedPath)
+  return { workspaceId: id, path: recordedPath, created: true }
 }
 
 /**
@@ -345,7 +350,14 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     if (wc === undefined) return failureFrame(rpcId, new Error('workspaceController not ready'))
     const value = await callService(wc, 'create', request) as { workspace?: { workspaceId?: string; path?: string } } | undefined
     const id = value?.workspace?.workspaceId
-    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, value?.workspace?.path ?? path)
+    if (typeof id === 'string') {
+      const recordedPath = value?.workspace?.path ?? path
+      if (!withinRoot(recordedPath, root)) {
+        tenantAudit(deps, 'workspace.create.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
+        return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
+      }
+      deps.store.recordWorkspace(id, ctx.userId, recordedPath)
+    }
     tenantAudit(deps, 'workspace.create', ctx.account, { path })
     return okFrame(rpcId, value)
   })
@@ -358,7 +370,14 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     const root = userRoot(ctx)
     const value = await callService(wc, 'create', { path: root }) as { workspace?: { workspaceId?: string; path?: string } } | undefined
     const id = value?.workspace?.workspaceId
-    if (typeof id === 'string') deps.store.recordWorkspace(id, ctx.userId, value?.workspace?.path ?? root)
+    if (typeof id === 'string') {
+      const recordedPath = value?.workspace?.path ?? root
+      if (!withinRoot(recordedPath, root)) {
+        tenantAudit(deps, 'workspace.initializeDefault.denied', ctx.account, { reason: 'path-outside-root', path: recordedPath })
+        return deniedFrame(rpcId, `工作区路径必须在你的目录 ${root} 之内`)
+      }
+      deps.store.recordWorkspace(id, ctx.userId, recordedPath)
+    }
     return okFrame(rpcId, value)
   })
 
@@ -462,7 +481,10 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     }
     const root = userRoot(ctx)
     const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined
-    const cwd = typeof request?.cwd === 'string' ? resolve(request.cwd) : undefined
+    // B-1(2026-12-30):守卫必须校验**将要转发的同一个原始字符串**,不能先 resolve。
+    // Node resolve 会词法折叠 `..`(`<根>/link/../etc` 折成 `<根>/etc` 放行),而上游按
+    // 原串做真实路径遍历,物理上落到根外。withinRoot 自身按物理语义解析相对路径。
+    const cwd = typeof request?.cwd === 'string' ? request.cwd : undefined
     if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
       return deniedFrame(rpcId, '该工作区不属于你：请在左侧点击你自己的工作区（家目录）新建会话')
     }
@@ -1286,6 +1308,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   ]
   for (const [endpoint, method, hasPayload] of MEMORY_USER_ENDPOINTS) {
     register(`/api/eternaMemory/${endpoint}`, async (rpcId, args, ctx) => {
+      const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+      if (rejected !== undefined) return rejected
       const gateway = serviceAs(deps, 'eternaMemory', ctx.userId)
       if (gateway === undefined || typeof gateway[method] !== 'function') {
         return failureFrame(rpcId, new Error('记忆网关未挂载(eterna-memory 插件未启用)'))
@@ -1296,6 +1320,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   }
   for (const endpoint of ['domains', 'sessionDomain', 'selectDomain'] as const) {
     register(`/api/eternaMemory/${endpoint}`, async (rpcId, args, ctx) => {
+      const rejected = rejectInvalidMemoryAccount(rpcId, ctx.account)
+      if (rejected !== undefined) return rejected
       const payload = payloadOf(args)
       const sessionId = sessionIdInPayload(payload)
       if (endpoint !== 'domains' && sessionId === '') {

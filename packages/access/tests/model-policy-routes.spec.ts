@@ -283,17 +283,21 @@ describe('模型策略端点(access)', () => {
     expect(typeof (receivedCatalog as { capabilitiesOf?: unknown }).capabilitiesOf).toBe('function')
   })
 
-  it('存量 .. 账号登录可验但策略读写 503 + 日志 + 审计,不触达数据面且不影响合规账号', async () => {
+  it('存量 .. 账号(有效会话)策略读写 503 + 日志 + 审计,不触达数据面且不影响合规账号', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const raw = new DatabaseSync(join(dir, 'users.db'))
+      let legacyId = 0
       try {
         raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
           .run('..', 'legacy', hashPassword('Test-only-pass-11'), 'user')
+        legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
       } finally {
         raw.close()
       }
-      const legacyCookie = login('..', 'Test-only-pass-11')
+      // M-2:登录现在明确拒绝非法账号名,故此处直接签发有效会话验证后续数据面仍 fail-closed。
+      const legacy = store.getUserById(legacyId)!
+      const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
       const readEventsBefore = auditEvents.length
       const read = await post('read', {}, legacyCookie)
       expect(read.status).toBe(503)

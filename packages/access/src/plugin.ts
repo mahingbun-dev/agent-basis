@@ -52,6 +52,7 @@ import { installThinkingAuto, type ThinkingAutoLlm } from './thinking-auto.ts'
 import { ensureFirstSession, ensureTenantWorkspace, registerTenantGuards, WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { createAccountDirectory } from './account-directory.ts'
 import { validatedUserRoot, WorkspaceRootError } from './account-root.ts'
+import { withinRoot } from './within-root.ts'
 import { installMcpPersonalFetchRoutes, loadMcpMasterKey, MCP_PERSONAL_PROBE_TIMEOUT_MS, resolveMcpPersonalConfig } from './mcp-personal.ts'
 import { createMcpClientProbe, mountPersonalMcp } from './mcp-personal-runtime.ts'
 import { installSkillsFetchRoutes } from './skills-routes.ts'
@@ -789,7 +790,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // (逐请求 reflect 机会读,卸载即 503)。语义与失败兜底见 channels-webhook.ts 头注。
       disposers.push(registerChannelsWebhook(ctx.webServer, ctx.reflect))
       // Phase 2 租户面(T2.2/T2.5):存量 workspace 划归首个 admin
-      adoptLegacyWorkspaces(store)
+      adoptLegacyWorkspaces(store, tenantRoot)
       // P1-T2(2026-11-11):mux 流租户隔离——principal 换血 + registerPolicy。
       // 连接服务经 ctx.connection 属性直取(inject 面,apply 时即得);remoteAccess 只经
       // reflect 可得且可能晚挂载。T6.1(2026-11-19)后 admit 包装(含市场面 admin 门)
@@ -1184,15 +1185,25 @@ export async function provisionTenantWorkspace(
 }
 
 /** T2.5:存量 workspace(dsh storages/workspace.json)一次性划归首个 admin。 */
-function adoptLegacyWorkspaces(store: UserStore): void {
+function adoptLegacyWorkspaces(store: UserStore, tenantRoot: string): void {
   try {
     const admin = store.listUsers().find(user => user.role === 'admin')
     if (admin === undefined) return
+    let adminRoot: string
+    try {
+      adminRoot = validatedUserRoot(tenantRoot, admin.account)
+    } catch (error) {
+      if (!(error instanceof WorkspaceRootError)) throw error
+      console.error(`[eterna-access] 存量工作区划归跳过非法管理员账号: account=${JSON.stringify(admin.account)} reason=${error.message}`)
+      return
+    }
     const file = join(process.env.DSH_HOME ?? process.cwd(), 'storages', 'workspace.json')
     const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
     const tables = (parsed as { tables?: { workspaces?: Record<string, { path?: string }> } }).tables
+    // m-9:只有落在 admin 本人账号根内的存量路径才登记,避免把他人账号目录原样
+    // 入账后经 /api/file 读取。
     const rows = Object.entries(tables?.workspaces ?? {})
-      .filter(([, row]) => typeof row.path === 'string')
+      .filter(([, row]) => typeof row.path === 'string' && withinRoot(row.path, adminRoot))
       .map(([workspaceId, row]) => ({ workspaceId, path: row.path as string }))
     if (rows.length > 0) store.adoptOrphanWorkspaces(admin.id, rows)
   } catch {

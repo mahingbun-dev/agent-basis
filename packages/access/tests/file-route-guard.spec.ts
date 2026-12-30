@@ -40,6 +40,8 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
   let legacyBobFile: string
   let symlinkEscape: string
   let outsideFile: string
+  let linkDirEscape: string
+  let sslLink: string
 
   const cookieOf = (userId: number): string =>
     `eterna_session=${session.issue({ userId, passwordVersion: store.getUserById(userId)?.passwordVersion ?? 1 })}`
@@ -66,6 +68,15 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     writeFileSync(outsideFile, 'outside\n')
     symlinkEscape = join(aliceRoot, 'escape-link.txt')
     symlinkSync('/etc/hosts', symlinkEscape)
+    // B-1:物理路径守卫必须按段解析 symlink 后再处理 `..`,不能先词法折叠。
+    const outsideTree = join(dir, 'outside-tree')
+    mkdirSync(join(outsideTree, 'sub'), { recursive: true })
+    writeFileSync(join(outsideTree, 'x'), 'outside-x\n')
+    writeFileSync(join(outsideTree, 'sub', 'y'), 'outside-y\n')
+    linkDirEscape = join(aliceRoot, 'link')
+    symlinkSync(join(outsideTree, 'sub'), linkDirEscape)
+    sslLink = join(aliceRoot, 's')
+    symlinkSync('/etc/ssl', sslLink)
 
     store = new UserStore(join(dir, 'users.db'))
     session = new SessionService(Buffer.from('file-guard-secret-file-guard-000'))
@@ -239,12 +250,52 @@ describe('WP3.3 /api/file 路径归属守卫', () => {
     isolation?.dispose()
   })
 
-  it('缺 tenantRoot 时 fail-closed:仅已登记工作区路径放行,租户根文件 403', () => {
+  it('缺 tenantRoot 时 fail-closed:租户根与登记工作区路径一律 403(m-9 必须归属本人账号根)', () => {
     const connection = fakeConnection()
     const isolation = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
     expect(admitOf(connection)(fileReq(fileUrl(aliceFile), aliceCookie)).rejection).toBe(403)
-    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(fileReq(fileUrl(legacyAliceFile), aliceCookie)).rejection).toBe(403)
     expect(admitOf(connection)(fileReq(fileUrl(legacyBobFile), aliceCookie)).rejection).toBe(403)
+    expect(isolation?.authorize(authorizeReq(fileUrl(legacyAliceFile), aliceCookie), 'required'))
+      .toEqual({ kind: 'deny', status: 403 })
+    isolation?.dispose()
+  })
+
+  it('m-9:登记在他人账号根/租户其他位置的工作区路径不得放行(仅本人账号根内)', () => {
+    const { connection, isolation } = install()
+    // 即使被登记为 alice 的工作区,路径落在 bob 账号根内也必须 403
+    store.recordWorkspace('w-alice-sibling', aliceId, bobRoot)
+    store.recordWorkspace('w-alice-sibling-file', aliceId, join(bobRoot, 'secret.txt'))
+    expect(admitOf(connection)(fileReq(fileUrl(bobFile), aliceCookie)).rejection).toBe(403)
+    expect(isolation?.authorize(authorizeReq(fileUrl(bobFile), aliceCookie), 'required'))
+      .toEqual({ kind: 'deny', status: 403 })
+    isolation?.dispose()
+  })
+
+  it('B-1:/api/file 物理语义(link/../x、link/sub/../../x、s -> /etc/ssl)均 403', () => {
+    const { connection, isolation } = install()
+    // 原始字符串必须保留 `..`,不能先 join/resolve 词法折叠(折叠后会落回本人根假放行)。
+    const targets = [
+      ['link/../x', `${linkDirEscape}/../x`],
+      ['link/sub/../../x', `${linkDirEscape}/sub/../../x`],
+      ['s/../passwd', `${sslLink}/../passwd`],
+      ['s/../hosts', `${sslLink}/../hosts`],
+    ] as const
+    for (const [label, target] of targets) {
+      for (const cookie of [aliceCookie, adminCookie]) {
+        const before = connection.original.mock.calls.length
+        expect(admitOf(connection)(fileReq(fileUrl(target), cookie)).rejection, `${label}:${target}`).toBe(403)
+        expect(connection.original.mock.calls.length, `${label}:${target}`).toBe(before)
+        expect(isolation?.authorize(authorizeReq(fileUrl(target), cookie), 'required'), `${label}:${target}`)
+          .toEqual({ kind: 'deny', status: 403 })
+      }
+    }
+    // 链接目标存在但仍在本人根内时正常放行
+    const insideTarget = join(aliceRoot, 'inside-target')
+    mkdirSync(insideTarget)
+    writeFileSync(join(insideTarget, 'ok.md'), 'ok')
+    symlinkSync(insideTarget, join(aliceRoot, 'inside-link'))
+    expect(admitOf(connection)(fileReq(fileUrl(join(aliceRoot, 'inside-link', 'ok.md')), aliceCookie)).peer).toBe('owner-peer')
     isolation?.dispose()
   })
 

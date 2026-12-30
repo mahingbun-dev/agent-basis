@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createTasks } from '../src/plugin.ts'
+import { awaitWithin, createTasks } from '../src/plugin.ts'
 import { AccountRuntimeManager } from '../src/session/account-runtime.ts'
 import type { AccountContext } from '../src/session/account.ts'
 import type { ChannelsDelivery, Receipt, TasksRuntime } from '../src/index.ts'
@@ -143,6 +143,56 @@ describe('M-1:显式逐出等待在飞写入排空后再关库', () => {
       expect(rebuilt.effects.pending('reply', reply.id)).toBe(false)
     } finally {
       await manager.disposeAll({ includePinned: true })
+    }
+  })
+
+  it('m-8:awaitWithin 超时分支在注入上限后放行并记录 label/kind/key', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const started = Date.now()
+    await awaitWithin(new Promise<void>(() => {}), 15, 'effects drain', () => 'kind=reply key=reply-1')
+    expect(Date.now() - started).toBeLessThan(1_000)
+    const line = String(warn.mock.calls.at(-1)?.[0])
+    expect(line).toContain('关停等待超时')
+    expect(line).toContain('label=effects drain')
+    expect(line).toContain('kind=reply')
+    expect(line).toContain('key=reply-1')
+  })
+
+  it('m-8:awaitWithin 失败分支记录 label/kind/key 后继续不抛出', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await expect(awaitWithin(
+      Promise.reject(new Error('模拟关停失败')), 100, 'executor shutdown', () => 'kind=executor key=shutdown',
+    )).resolves.toBeUndefined()
+    const line = String(warn.mock.calls.at(-1)?.[0])
+    expect(line).toContain('关停步骤异常')
+    expect(line).toContain('label=executor shutdown')
+    expect(line).toContain('kind=executor')
+    expect(line).toContain('key=shutdown')
+    expect(line).toContain('模拟关停失败')
+  })
+
+  it('m-8:注入的 effects drain 超时生效,日志含在跑 effect 的 kind/key', async () => {
+    const d = deferredDelivery()
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const runtime = createTasks({
+      tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000, scope: testScope, channels: d.delivery,
+      disposeEffectsDrainTimeoutMs: 20,
+    })
+    try {
+      const reply = enqueueAnswer(runtime)
+      await d.started
+      const started = Date.now()
+      await runtime.dispose()
+      expect(Date.now() - started).toBeLessThan(1_000)
+      const line = warn.mock.calls.map(args => String(args[0])).find(text => text.includes('关停等待超时'))
+      expect(line).toBeDefined()
+      expect(line).toContain('label=effects drain')
+      expect(line).toContain('kind=reply')
+      expect(line).toContain(`key=${reply.id}`)
+    } finally {
+      d.release()
+      await runtime.dispose()
     }
   })
 

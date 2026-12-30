@@ -7,7 +7,7 @@
  * 2. **多账号形态**:`ctx.tasks.realm` 恒 `'*'`(不冒充某账号),域面按账号经 hub 取;
  *    健康键带 realm(§5.2 约束 3);工具面只注册一次(数量与账号数无关)。
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,6 +36,18 @@ type ScopedSource = {
   get(name: string, scope?: unknown): ScopedTool | undefined
   getAll(scope?: unknown): readonly ScopedTool[]
 }
+let savedMaxRealms: string | undefined
+
+beforeEach(() => {
+  savedMaxRealms = process.env.ETERNA_TASKS_MAX_REALMS
+  delete process.env.ETERNA_TASKS_MAX_REALMS
+})
+
+afterEach(() => {
+  if (savedMaxRealms === undefined) delete process.env.ETERNA_TASKS_MAX_REALMS
+  else process.env.ETERNA_TASKS_MAX_REALMS = savedMaxRealms
+})
+
 function fakeContext(): {
   ctx: never
   provided: { id: string; value: unknown }[]
@@ -269,11 +281,11 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       mkdirSync(workspaceRoot, { recursive: true })
       return { realm, ownerId, workspaceRoot }
     }
-    const a = mk('a', 1)
-    const b = mk('b', 2)
-    const c = mk('c', 3)
-    const d = mk('d', 4)
-    const e = mk('e', 5)
+    const a = mk('aa', 1)
+    const b = mk('bb', 2)
+    const c = mk('cc', 3)
+    const d = mk('dd', 4)
+    const e = mk('ee', 5)
     const list: AccountContext[] = [a, b]
     const { ctx, provided } = fakeContext()
     let now = 100
@@ -288,9 +300,9 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       })
       const dispose = plugin.apply(ctx)
       const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
-      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['a', 'b']) })
-      const rtA = service.hub.get('a')!
-      const rtB = service.hub.get('b')!
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['aa', 'bb']) })
+      const rtA = service.hub.get('aa')!
+      const rtB = service.hub.get('bb')!
       // a:开出一张 open 工单(pinned 判据 1)。
       rtA.store.saveSettings({ policy: { sources: { [SOURCE]: { allowed: [{ id: MEMBER, name: 'Alice' }] } } } })
       const trigger = humanTrigger('1', '@bot 修复登录回归')
@@ -314,22 +326,22 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
 
       // LRU:池上限 3,加入 c、d 后超限;c 最旧且空闲被逐出,a/b 活动保留。
       list.push(c)
-      await service.warmAccount('c')
+      await service.warmAccount('cc')
       list.push(d)
-      await service.warmAccount('d')
-      expect(service.hub.get('c')).toBeUndefined()
-      expect(service.hub.get('a')).toBe(rtA)
-      expect(service.hub.get('b')).toBe(rtB)
-      expect(service.hub.get('d')).toBeDefined()
+      await service.warmAccount('dd')
+      expect(service.hub.get('cc')).toBeUndefined()
+      expect(service.hub.get('aa')).toBe(rtA)
+      expect(service.hub.get('bb')).toBe(rtB)
+      expect(service.hub.get('dd')).toBeDefined()
 
       // idle:推进时钟后加入 e;空闲 d 被回收,a/b 虽闲置但活动仍保留。
       now = 1_000
       list.push(e)
-      await service.warmAccount('e')
-      expect(service.hub.get('d')).toBeUndefined()
-      expect(service.hub.get('a')).toBe(rtA)
-      expect(service.hub.get('b')).toBe(rtB)
-      expect(service.hub.get('e')).toBeDefined()
+      await service.warmAccount('ee')
+      expect(service.hub.get('dd')).toBeUndefined()
+      expect(service.hub.get('aa')).toBe(rtA)
+      expect(service.hub.get('bb')).toBe(rtB)
+      expect(service.hub.get('ee')).toBeDefined()
       await dispose()
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -392,7 +404,7 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
   })
 
   it('maxRealms/idleMs/now 与 ETERNA_TASKS_MAX_REALMS 在 hub 侧生效', async () => {
-    const { accounts, cleanup } = tenantRootOf(['a', 'b', 'c'])
+    const { accounts, cleanup } = tenantRootOf(['aa', 'bb', 'cc'])
     try {
       let now = 100
       const { ctx, provided } = fakeContext()
@@ -405,14 +417,14 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       })
       const dispose = plugin.apply(ctx)
       const service = provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
-      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['a', 'b', 'c']) })
+      await vi.waitFor(() => { expect(service.warm.warmed).toEqual(['aa', 'bb', 'cc']) })
       // 预热 c 后超过上限,最久未使用的 a 被逐出;b/c 保留。
-      expect([...service.hub.view().realms].sort()).toEqual(['b', 'c'])
+      expect([...service.hub.view().realms].sort()).toEqual(['bb', 'cc'])
       // 闲置回收:推进时钟超过 idleMs 后访问 c 触发回收 b。
       now = 1_000
-      await service.warmAccount('c')
-      await service.settingsFace.ensure?.('c')
-      expect(service.hub.get('b')).toBeUndefined()
+      await service.warmAccount('cc')
+      await service.settingsFace.ensure?.('cc')
+      expect(service.hub.get('bb')).toBeUndefined()
       await dispose()
 
       // env 优先于 options:ETERNA_TASKS_MAX_REALMS=1 时池上限为 1。
@@ -425,8 +437,8 @@ describe('defineMultiAccountTasksPlugin:冷账号按需ensure / 事件订阅仅�
       })
       const dispose2 = plugin2.apply(second.ctx)
       const service2 = second.provided.find(entry => entry.id === 'tasks')?.value as TasksHubWorld
-      await vi.waitFor(() => { expect(service2.warm.warmed).toEqual(['a', 'b', 'c']) })
-      expect(service2.hub.view().realms).toEqual(['c'])
+      await vi.waitFor(() => { expect(service2.warm.warmed).toEqual(['aa', 'bb', 'cc']) })
+      expect(service2.hub.view().realms).toEqual(['cc'])
       await dispose2()
     } finally {
       Reflect.deleteProperty(process.env, 'ETERNA_TASKS_MAX_REALMS')

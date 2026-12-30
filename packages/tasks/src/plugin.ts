@@ -107,10 +107,11 @@ export const TASKS_REALM_ENV = 'ETERNA_TASKS_REALM'
 /** realm 池上限环境变量(可选正整数;优先于 options.maxRealms,缺省 8)。 */
 export const TASKS_MAX_REALMS_ENV = 'ETERNA_TASKS_MAX_REALMS'
 /**
- * realm/账号名白名单(与 access/knowledge-admin 的 ACCOUNT_NAME 同口径,R-TASKS-4):
- * 首字符字母或数字,余下仅字母/数字/`_`/`.`/`-`——拒绝 `..`、隐藏目录、路径分隔符。
+ * realm/账号名白名单(与 access `ACCOUNT_PATTERN` 同口径,R-TASKS-4):
+ * 2-32 位 ASCII,首字符字母或数字,余下仅字母/数字/`_`/`.`/`-`——拒绝 Unicode 宽口径、
+ * `..`、隐藏目录、路径分隔符。access 侧 ACCOUNT_PATTERN 为登录账号唯一权威来源。
  */
-const REALM_NAME = /^[\p{Letter}\p{Number}][\p{Letter}\p{Number}_.-]*$/u
+const REALM_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 
 /** realm 名是否合法(账号名白名单;Store 另有路径分隔符级 assertRealmName)。 */
 export function isValidRealmName(realm: string): boolean {
@@ -121,7 +122,7 @@ export function isValidRealmName(realm: string): boolean {
 function assertValidRealmName(realm: string, origin: string): void {
   assertRealmName(realm)
   if (!REALM_NAME.test(realm)) {
-    throw new Error(`tasks.realm 配置非法(${origin}=${JSON.stringify(realm)}):必须匹配账号名白名单(字母/数字开头,仅字母数字 _ . -)`)
+    throw new Error(`tasks.realm 配置非法(${origin}=${JSON.stringify(realm)}):必须匹配账号名白名单(2-32 位,字母/数字开头,仅 ASCII 字母数字 _ . -)`)
   }
 }
 
@@ -182,25 +183,46 @@ export const DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS = 12_000
 /**
  * 有界等待一个关停 Promise:完成即返回;超时记录警告后放行(不无限阻塞关停链),
  * 失败记录警告后继续(关停不得因单个组件异常半途而废)。
+ * 日志始终带 label 与调用方提供的 kind/key 细节(effects 在跑项/executor)。
  */
-const awaitWithin = async (promise: Promise<unknown>, ms: number, label: string): Promise<void> => {
+export const awaitWithin = async (
+  promise: Promise<unknown>,
+  ms: number,
+  label: string,
+  detail?: () => string,
+): Promise<void> => {
+  const detailText = (): string => {
+    try {
+      const text = detail?.()
+      return text === undefined || text === '' ? '' : ` ${text}`
+    } catch {
+      return ''
+    }
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([
       promise,
       new Promise<void>((resolve) => {
         timer = setTimeout(() => {
-          console.warn(`[tasks] 关停等待超时(${label} > ${ms}ms),继续执行后续关停步骤`)
+          console.warn(`[tasks] 关停等待超时(label=${label} > ${ms}ms${detailText()}),继续执行后续关停步骤`)
           resolve()
         }, ms)
         timer.unref()
       }),
     ])
   } catch (error) {
-    console.warn(`[tasks] 关停步骤异常(${label}):${error instanceof Error ? error.message : String(error)}`)
+    console.warn(`[tasks] 关停步骤异常(label=${label}${detailText()}):${error instanceof Error ? error.message : String(error)}`)
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
+}
+
+/** 解析可注入的关停等待上限(缺省用模块常量;非负整数毫秒,否则 fail-closed)。 */
+function resolveDisposeTimeout(raw: number | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback
+  if (!Number.isInteger(raw) || raw < 0) throw new Error(`tasks.${name} 配置非法(${JSON.stringify(raw)}):必须是非负整数毫秒`)
+  return raw
 }
 
 /**
@@ -558,6 +580,10 @@ export interface TasksOptions {
   readonly sessionHost?: Omit<SessionsHost, 'effects' | 'lifetime' | 'masterId'> & { readonly masterId?: string }
   /** pass 周期 ms(缺省 PASS_INTERVAL_MS=2000,28 号 §8-3)。 */
   readonly passIntervalMs?: number
+  /** dispose 等待 effects drain 上限 ms(缺省 DISPOSE_EFFECTS_DRAIN_TIMEOUT_MS=10000;测试可注入小值)。 */
+  readonly disposeEffectsDrainTimeoutMs?: number
+  /** dispose 等待 executor shutdown 上限 ms(缺省 DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS=12000;测试可注入小值)。 */
+  readonly disposeExecutorShutdownTimeoutMs?: number
   /**
    * 官方 schedule 桥接开关(WP2.9/D9;缺省 `'off'`,可经 `ETERNA_TASKS_SCHEDULE_SOURCE`
    * 覆盖)。官方 schedule 无 tenant/creator 隔离 → 当前不桥接;`'isolated'` 路线预留且
@@ -948,6 +974,12 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     throw new Error('任务内核 realm 上下文缺席(fail-closed,83 号 §7):必须显式提供合法账号 realm;不落默认库,不猜租户')
   }
   const maxRealms = resolveMaxRealms(options.maxRealms)
+  const effectsDrainTimeoutMs = resolveDisposeTimeout(
+    options.disposeEffectsDrainTimeoutMs, DISPOSE_EFFECTS_DRAIN_TIMEOUT_MS, 'disposeEffectsDrainTimeoutMs',
+  )
+  const executorShutdownTimeoutMs = resolveDisposeTimeout(
+    options.disposeExecutorShutdownTimeoutMs, DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS, 'disposeExecutorShutdownTimeoutMs',
+  )
   const board = new HealthBoard()
   // 装配级健康项(34 §2.6「健康面并入装配与 effects」):starting → ready;dispose 时注销。
   const self = board.claim('tasks', { state: 'starting', detail: '任务内核装配中', at: nowIso() })
@@ -1009,7 +1041,11 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
   const effects = new Effects(store, board, nowMs)
   effects.start()
   begin('effects', async (): Promise<void> => {
-    await awaitWithin(effects.drain(), DISPOSE_EFFECTS_DRAIN_TIMEOUT_MS, 'effects drain')
+    await awaitWithin(effects.drain(), effectsDrainTimeoutMs, 'effects drain', () => {
+      const running = effects.running()
+      if (running.length === 0) return 'kind=effects key=drain'
+      return running.map(entry => `kind=${entry.kind} key=${entry.key}`).join(' ')
+    })
   })
 
   // ── ③ outbox:回执投递(channels 适配器端口注入;缺省自宿主 ctx 派生,无 channels 服务保持挂起)──
@@ -1252,7 +1288,12 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     wiredExecutor.install()
     wiredExecutor.resume()
     begin('executor', async (): Promise<void> => {
-      await awaitWithin(wiredExecutor.shutdown(), DISPOSE_EXECUTOR_SHUTDOWN_TIMEOUT_MS, 'executor shutdown')
+      await awaitWithin(
+        wiredExecutor.shutdown(),
+        executorShutdownTimeoutMs,
+        'executor shutdown',
+        () => 'kind=executor key=shutdown',
+      )
       wiredExecutor.dispose()
       wiredSessions.dispose()
       // master 引导健康项随 executor 步配逆注销(认领制:不释放则集合恒占位);未认领时为 no-op。
@@ -1367,6 +1408,11 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
     // 订阅面收口:退订全部(关停后不再有多播;订阅方持有退订闭包亦为 no-op)。
     eventListeners.clear()
     disposePromise = (async (): Promise<void> => {
+      // m-7:逆序回放里 executor 的 shutdown 可能 await 至 12s;必须在那之前先停 effects
+      // (drain 同步置 stopped=true,阻止 handler 失败后被排重试)与 engine(止住 pass)。
+      // 两者仍在下方各自步骤按逆序 await 收口,shutdownLog 顺序保持配逆不变。
+      void effects.drain()
+      passDriver.stop()
       // 关停配逆(34 §4-E):按装配登记逆序回放,每步**串行 await** 完成后记入 shutdown 序。
       // effects/executor 步等待排空有界;store 步(关 SQLite)登记在最早,故最后执行。
       for (const step of [...steps].reverse()) {
@@ -1442,8 +1488,16 @@ export function createTasks(options: TasksOptions = {}): TasksRuntime {
 
 /** tasks 插件配置(TasksOptions 全量透传给 createTasks;glue 层按部署注入 realm/dirOf/端口)。 */
 /** 宿主 logger 机会读取(sessionHostFromContext 同款结构面;缺席静默)。 */
-function loggerFor(ctx: Context): { readonly info?: (...args: unknown[]) => void } | undefined {
-  return (ctx as unknown as { readonly logger?: { readonly info?: (...args: unknown[]) => void } }).logger
+function loggerFor(ctx: Context): {
+  readonly info?: (...args: unknown[]) => void
+  readonly warn?: (...args: unknown[]) => void
+} | undefined {
+  return (ctx as unknown as {
+    readonly logger?: {
+      readonly info?: (...args: unknown[]) => void
+      readonly warn?: (...args: unknown[]) => void
+    }
+  }).logger
 }
 
 export type TasksPluginConfig = TasksOptions & {
@@ -1599,7 +1653,15 @@ export function defineTasksPlugin(config: TasksPluginConfig = {}) {
         const multi = defineMultiAccountTasksPlugin(multiConfig)
         disposeTasks = multi.apply(ctx, undefined)
         if (directory !== undefined) {
-          loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+          try {
+            loggerFor(ctx)?.info?.(`[tasks] 多账号形态已启用(${directory.list().length} 个已开通账号)`)
+          } catch (error) {
+            // m-11:日志读取账号数失败绝不从 apply 抛出(否则外层 disposer 丢失、runtime 泄漏);
+            // 目录不可用健康语义由 multi-plugin 自身统一上报。
+            loggerFor(ctx)?.warn?.(
+              `[tasks] 多账号形态已启用(已开通账号数读取失败:${error instanceof Error ? error.message : String(error)})`,
+            )
+          }
         }
       }
       const bootTasks = (): void => {

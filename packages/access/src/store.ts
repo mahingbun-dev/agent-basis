@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
+import { ACCOUNT_PATTERN, hashPassword, PasswordPolicyError, validateAccount, validatePassword, verifyPassword } from './password.ts'
 import { decayBias } from './thinking-score.ts'
 
 /** WS-C(37 号 M-1):审批人第三角色。中文「审批人」仅 UI 文案层(index.tsx i18n),
@@ -441,8 +441,15 @@ export class UserStore {
     throw new SuffixExhaustedError(`账号 ${input.account} 的后缀候选已耗尽`)
   }
 
-  /** 登录校验:无此号/密码错一律 null(不区分,防枚举)。 */
+  /**
+   * 登录校验:无此号/密码错一律 null(不区分,防枚举)。
+   * 账号名不符合当前 ACCOUNT_PATTERN(存量 `_ops`/`-svc`/`.bot`/`..` 等)时抛
+   * PasswordPolicyError,由登录路由返回明确中文错误并提示管理员改名。
+   */
   verifyLogin(account: string, password: string): UserRow | null {
+    if (!ACCOUNT_PATTERN.test(account)) {
+      throw new PasswordPolicyError('account', '账号名不符合当前命名规则，请联系管理员改名')
+    }
     const row = this.db.prepare(
       'SELECT id, account, nickname, role, password_hash, password_version FROM users WHERE account = ?',
     ).get(account) as StoredRow | undefined

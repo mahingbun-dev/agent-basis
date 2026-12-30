@@ -331,31 +331,27 @@ export function fileRouteRejection(
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
   const tenantRoot = deps.tenantRoot
-  const hasTenantRoot = tenantRoot !== undefined && tenantRoot !== ''
-  if (hasTenantRoot) {
-    let userRoot: string
-    try {
-      userRoot = validatedUserRoot(tenantRoot, user.account)
-    } catch (error) {
-      if (!(error instanceof WorkspaceRootError)) throw error
-      // 存量不合规账号(如 `..`)不能经 /api/file 落回 tenantRoot 或任意裸 join 路径。
-      console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${JSON.stringify(user.account)} reason=${error.message}`)
-      return 403
-    }
-    if (withinRoot(target, userRoot)) return undefined
+  if (tenantRoot === undefined || tenantRoot === '') {
+    // m-9:无 tenantRoot 无法解析本人账号根,已登记 workspace 也不再放行(fail-closed)。
+    return 403
   }
+  let userRoot: string
+  try {
+    userRoot = validatedUserRoot(tenantRoot, user.account)
+  } catch (error) {
+    if (!(error instanceof WorkspaceRootError)) throw error
+    // 存量不合规账号(如 `..`)不能经 /api/file 落回 tenantRoot 或任意裸 join 路径。
+    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${JSON.stringify(user.account)} reason=${error.message}`)
+    return 403
+  }
+  if (withinRoot(target, userRoot)) return undefined
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
     if (workspacePath === undefined || workspacePath === '') continue
     const resolved = resolve(workspacePath)
-    if (!hasTenantRoot) {
-      // 无 tenantRoot 的旧部署面:维持仅本人登记工作区可用(回归契约)。
-      if (withinRoot(target, resolved)) return undefined
-      continue
-    }
-    // 登记的 workspace 必须真实落在 tenantRoot 内且不能是 tenantRoot 本身(否则会放行
-    // 全租户共享根)。
-    if (resolved === resolve(tenantRoot) || !withinRoot(resolved, tenantRoot)) continue
+    // m-9:登记工作区只能收窄在本人账号根内(不能借 tenantRoot 内他人账号目录或
+    // 根外遗留路径扩权;登记入口同样校验,此处兜底拦截既有脏账本)。
+    if (resolved === resolve(userRoot) || !withinRoot(resolved, userRoot)) continue
     if (withinRoot(target, resolved)) return undefined
   }
   return 403
@@ -740,7 +736,8 @@ export interface MuxPolicyDeps {
   readonly store: Pick<UserStore, 'sessionsOfOwner' | 'sessionIdsAccessibleBy' | 'sessionOwner' | 'workspacesOfOwner' | 'workspacePath' | 'getUserById'>
   readonly session: SessionService
   /** 租户根(plugin.ts: ETERNA_TENANT_ROOT 或 DSH_HOME/workspaces)。`/api/file`
-   *  归属口径之一=`<tenantRoot>/<account>`;缺省时仅按本人已登记的 workspacePath 放行。 */
+   *  归属口径=`<tenantRoot>/<account>`;缺省时 fail-closed(已登记 workspace 也必须
+   *  落在本人账号根内)。 */
   readonly tenantRoot?: string
 }
 

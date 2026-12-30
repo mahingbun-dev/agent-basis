@@ -3,6 +3,7 @@
  * D11 后缀/删除护栏/审计事件。真实 store+session+可注入时钟,无网络无内核依赖。
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -11,6 +12,7 @@ import { clientIp, parseAvatarDataUrl, type AccessReply, type AccessRequest } fr
 import { handleAccessRequest, handleTenantPluginHttpRequest, RED_LINE_PLUGINS, TOGGLEABLE_PLUGINS, type AccessDeps } from '../src/routes.ts'
 import { PLUGIN_DETAILS } from '../src/client/plugin-details.ts'
 import { PLUGIN_META } from '../src/client/plugin-meta.tsx'
+import { hashPassword } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
@@ -85,6 +87,28 @@ describe('access 路由核心', () => {
     expect(typeof reply.body).toBe('string')
     return JSON.parse(reply.body as string) as Record<string, unknown>
   }
+
+  it('M-2 存量不合规账号名(_ops/-svc/.bot/..)登录明确拒绝;规范账号正常登录', () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    try {
+      const insert = raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+      for (const account of ['_ops', '-svc', '.bot', '..']) {
+        insert.run(account, 'legacy', hashPassword('password8'), 'user')
+      }
+    } finally {
+      raw.close()
+    }
+    for (const account of ['_ops', '-svc', '.bot', '..']) {
+      const reply = handleAccessRequest(deps, req({
+        method: 'POST', pathname: '/login', contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
+      }))
+      expect(reply.status, account).toBe(400)
+      expect(cookieOf(reply), account).toBeUndefined()
+      expect(bodyOf(reply)['error'], account).toBe('账号名不符合当前命名规则，请联系管理员改名')
+    }
+    expect(login('Mr.Ma', 'Test-only-pass-9')).not.toBe('')
+  })
 
   it('GET /login:匿名渲染登录页;已登录跳桥接', () => {
     const anonymous = handleAccessRequest(deps, req({ pathname: '/login' }))
@@ -282,12 +306,12 @@ describe('access 路由核心', () => {
       method: 'POST', pathname: '/access/api/users', cookie: adminCookie,
       body: Buffer.from(JSON.stringify({ account, password: 'password8' })),
     }))
-    for (const bad of ['..', '_x', '.x', '-x', '../../etc', 'a/../b']) {
+    for (const bad of ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b']) {
       const reply = create(bad)
       expect(reply.status).toBe(400)
       expect(bodyOf(reply)['error']).toContain('账号须为')
     }
-    expect(store.listUsers().some(user => ['..', '_x', '.x', '-x', '../../etc', 'a/../b'].includes(user.account))).toBe(false)
+    expect(store.listUsers().some(user => ['..', '_x', '_ops', '-svc', '.bot', '.x', '-x', '../../etc', 'a/../b'].includes(user.account))).toBe(false)
     const mrMa = create('Mr.Ma')
     expect(mrMa.status).toBe(201)
     expect(bodyOf(mrMa)['finalAccount']).toBe('Mr.Ma01')

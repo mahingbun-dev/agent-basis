@@ -19,6 +19,7 @@ import { hashPassword } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
+import { EternaMemoryGateway } from '../../memory/src/admin-plugin.ts'
 
 const LOOP_PROMPT_ENDPOINTS = [
   'snapshot', 'trace', 'prompt-get', 'prompt-save', 'prompt-versions', 'prompt-rollback',
@@ -271,6 +272,92 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
     expect(keys).toContain('bob@' + join(dir, 'workspaces', 'bob'))
     expect(new Set(keys.map(k => k.split('@')[1])).size).toBe(keys.length)
   })
+  it('M-3/M-12:/api/eternaMemory/{domains,sessionDomain,selectDomain} 挂真实网关:合法账号按会话账号库投影;未知会话不回落部署根库', async () => {
+    // 真实 EternaMemoryGateway(非桩):解析账号路由/会话域面均由网关自身实现。
+    const rootDb = join(dir, 'deploy-root', '.eterna', 'memory.sqlite3')
+    const aliceDb = join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3')
+    const accounts = {
+      accountOfUser: (id: number) => (id === userId ? 'alice' : undefined),
+      accountOfSession: (sessionId: string) => (sessionId === 's-alice-1' ? 'alice' : undefined),
+      dbPathForAccount: (account: string) => (account === 'alice' ? aliceDb : undefined),
+    }
+    const domainState: { current: string | null } = { current: 'deploy' }
+    const domainFaceCalls: string[] = []
+    const domainFace = {
+      domainOf: () => domainState.current ?? undefined,
+      sessionDomainView: () => ({ domainKey: domainState.current, overridden: false }),
+      overrideDomain: (_sessionId: string, domainKey: string | null) => {
+        domainFaceCalls.push(domainKey === null ? 'clear' : `select:${domainKey}`)
+        domainState.current = domainKey
+        return { domainKey }
+      },
+      listRegisteredDomains: () => [{ domainKey: 'deploy', label: '部署' }],
+    }
+    const gateway = Object.create(EternaMemoryGateway.prototype) as EternaMemoryGateway
+    Object.defineProperty(gateway, 'ctx', { value: { get: () => undefined } })
+    Object.defineProperty(gateway, 'deps', {
+      value: { dbPath: rootDb, accountsFace: () => accounts, sessionDomainFace: () => domainFace },
+    })
+    services['eternaMemory'] = gateway as unknown as Record<string, (...args: never[]) => unknown>
+
+    // 合法账号 + 本人会话:三个端点都经真实网关正常返回(不读部署根库)
+    const domainsOut = await call('/api/eternaMemory/domains', 'user', { payload: { sessionId: 's-alice-1' } })
+    expect(domainsOut.ok).toBe(true)
+    expect(domainsOut.value).toMatchObject({ ok: true, domains: [] })
+    const sessionOut = await call('/api/eternaMemory/sessionDomain', 'user', { payload: { sessionId: 's-alice-1' } })
+    expect(sessionOut.ok).toBe(true)
+    expect(sessionOut.value).toEqual({ ok: true, domainKey: 'deploy', overridden: false })
+    const selectOut = await call('/api/eternaMemory/selectDomain', 'user', { payload: { sessionId: 's-alice-1', domainKey: 'deploy' } })
+    expect(selectOut.ok).toBe(true)
+    expect(selectOut.value).toEqual({ ok: true, domainKey: 'deploy', overridden: false })
+    expect(domainFaceCalls).toEqual(['select:deploy'])
+
+    // 账号面存在但会话未映射账号:网关 fail-closed(不回落 rootDb)
+    store.recordSession('s-alice-unmapped', userId, null)
+    const unmapped = await call('/api/eternaMemory/domains', 'user', { payload: { sessionId: 's-alice-unmapped' } })
+    expect(unmapped.ok).toBe(true)
+    expect(unmapped.value).toMatchObject({ ok: false, code: 'unavailable' })
+
+    // m-12:同一真实网关下,存量非法账号 `..` 的 domains/sessionDomain/selectDomain
+    // 一律在守卫层 tenant/denied(零触达网关/账号面/会话域面,不读 rootDb)。
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('password8'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    store.recordSession('s-legacy-real', legacyId, null)
+    const legacyCookie = cookieFor(legacyId)
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const faceCallsBefore = [...domainFaceCalls]
+    try {
+      for (const [path, payload] of [
+        ['/api/eternaMemory/domains', { sessionId: 's-legacy-real' }],
+        ['/api/eternaMemory/domains', {}],
+        ['/api/eternaMemory/sessionDomain', { sessionId: 's-legacy-real' }],
+        ['/api/eternaMemory/selectDomain', { sessionId: 's-legacy-real', domainKey: 'deploy' }],
+      ] as const) {
+        const handler = routes.get(path)
+        if (handler === undefined) throw new Error(`route not registered: ${path}`)
+        const response = await handler.fetch(new Request(`http://app.local${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: legacyCookie },
+          body: JSON.stringify({ type: 'client-request', rpcId: 'g-legacy-real', method: path.slice(5), payload: { args: { payload } } }),
+        }))
+        const result = (JSON.parse(await response.text()) as { result: { ok?: boolean; error?: { code?: string } } }).result
+        expect(result.ok, path).toBe(false)
+        expect(result.error?.code, path).toBe('tenant/denied')
+      }
+      expect(domainFaceCalls).toEqual(faceCallsBefore)
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('/api/eternaMemory 拒绝非法账号'))).toBe(true)
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
   it('存量 .. 账号请求 /api/eternaMemory/*:全部 tenant/denied 且零触达账号面、不建越界目录', async () => {
     const raw = new DatabaseSync(join(dir, 'users.db'))
     let legacyId = 0
@@ -307,6 +394,10 @@ describe('面板/工坊账号隔离守卫(unary 通道身份在 cookie)', () => 
         ['/api/eternaMemory/review', { id: 1, decision: 'approved' }],
         ['/api/eternaMemory/reviewBatch', { ids: [1], decision: 'approved' }],
         ['/api/eternaMemory/trackCorrection', { section: 'user', keyHint: 'k' }],
+        ['/api/eternaMemory/domains', { payload: { sessionId: 's-legacy' } }],
+        ['/api/eternaMemory/domains', { payload: {} }],
+        ['/api/eternaMemory/sessionDomain', { payload: { sessionId: 's-legacy' } }],
+        ['/api/eternaMemory/selectDomain', { payload: { sessionId: 's-legacy', domainKey: 'deploy' } }],
       ] as const) {
         const out = await invoke(path, args)
         expect(out.ok, path).toBe(false)

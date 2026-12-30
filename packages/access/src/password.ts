@@ -4,8 +4,9 @@
  * 规范账号规则(是 tasks REALM_NAME 的严格子集,与账号目录路径布局对齐):
  * 首字符必须是字母或数字,后接 1-31 位字母/数字/点/下划线/连字符(总长 2-32)。
  * 兼容预置管理员 Mr.Ma(点号+大小写),同时拒绝 `..`、`_x`、`.x`、`-x` 等
- * 以标点开头的路径/白名单历史漏洞。存量不合规账号不再允许新建,登录查找不因
- * 本规则被拒(verifyLogin 按原样查表),但在工作区/任务 realm 面 fail-closed。
+ * 以标点开头的路径/白名单历史漏洞。存量不合规账号不再允许新建,登录也在
+ * verifyLogin 处以明确错误拒绝(提示联系管理员改名),不会先放行登录再在工作区/
+ * 记忆/MCP/模型策略/任务 forum 静默失效;各数据面仍保留 fail-closed 兜底。
  */
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 

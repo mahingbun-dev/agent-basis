@@ -274,7 +274,8 @@ export function registerTicketTool(
 ): () => void {
   // tasks 服务缺席(base 形态)→ 不注册(预期优雅缺席,静默)。
   // tasks 服务在场但缺 snapshot 面(多账号聚合形态尚未按账号投影)→ 工具不再注册,
-  // 但必须留下可观测告警(每宿主 ctx 一次)+ 健康项(ticketToolHealth)。
+  // 但必须留下可观测告警(每宿主 ctx 一次 console.warn;m-2 起这是唯一生产信号,
+  // ticketToolHealth 仅被 AdviserService.health() 供测试/嵌入聚合读取,无生产端点)。
   const health = ticketToolHealth(hostCtx)
   if (health.state !== 'ready') {
     if (health.state === 'warning' && !warnedHostCtx.has(hostCtx)) {

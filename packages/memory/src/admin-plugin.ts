@@ -552,22 +552,31 @@ export class EternaMemoryGateway extends TypertRemoteService {
   /**
    * 域清单(域 chip 菜单数据面)。2026-12-15 修复:分库后域注册表/记忆都在账号库,
    * 不再只读部署根库——payload.sessionId 经账号面解析该会话所属账号库;缺席时
-   * 用当前登录者账号库兜底;本地单库形态回落根库。
+   * 用当前登录者账号库兜底;本地单库形态(账号路由面缺席)才回落部署根库。
+   *
+   * M-3(2026-12-30):账号面存在即账号路由生效;解析不到账号库时 fail-closed
+   * 返回 unavailable,绝不回落 deps.dbPath(否则非法/未知会话可读全局域元数据)。
    */
   domains(payload?: unknown): MemoryDomainsView | MemoryStateError {
     const sessionId = optionalSessionArgOf(payload)
     const face = this.accountsFace()
+    if (face === undefined) {
+      return { ok: true, domains: listDomainViews(this.deps.dbPath) }
+    }
     let dbPath: string | undefined
-    if (sessionId !== null && face?.accountOfSession !== undefined) {
+    if (sessionId !== null && face.accountOfSession !== undefined) {
       try {
         const account = face.accountOfSession(sessionId)
         if (account !== undefined) dbPath = face.dbPathForAccount(account)
       } catch {
-        // 账号面异常:回落登录者账号库/根库
+        // 账号面异常:继续尝试登录者账号库;仍不可解析则下方 fail-closed
       }
     }
-    const fallback = dbPath ?? this.viewerAccountDbPath() ?? this.deps.dbPath
-    return { ok: true, domains: listDomainViews(fallback) }
+    if (dbPath === undefined) dbPath = this.viewerAccountDbPath()
+    if (dbPath === undefined) {
+      return { ok: false, code: 'unavailable', message: '账号记忆库不可解析(已启用账号路由,不回落部署根库)' }
+    }
+    return { ok: true, domains: listDomainViews(dbPath) }
   }
 
   sessionDomain(payload: unknown): MemorySessionDomainView | MemoryStateError {
