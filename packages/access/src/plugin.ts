@@ -69,6 +69,12 @@ import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost 
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
+import { forceDegradedMode, isDegradedMode, isFullAccessAllowed } from './isolation-state.ts'
+import { ensureAccountUser } from './os-identity.ts'
+import { runIsolationSelfcheck } from './isolation-selfcheck.ts'
+import { installSubprocessDrop } from './subprocess-drop.ts'
+import { installLandlockLauncherWrap } from './landlock-launcher-wrap.ts'
+import { runWithCallerSession } from './caller-context.ts'
 import { installTerminalTenant } from './terminal.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
@@ -299,6 +305,67 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         secure: process.env.ETERNA_ACCESS_SECURE === '1',
       })
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
+      // ── 隔离修复 Phase 0（开发 84 §2.1）：启动自检 + 降级态。
+      // 显式降级：不调 ensureAccountUser/useradd，强制 ETERNA_ALLOW_FULL_ACCESS=0；
+      // 非降级：补分配存量账号 OS 身份 → 自检，失败强制降级并落审计/告警。
+      const identityCache = new Map<number, { uid: number; gid: number }>()
+      const ensureOsIdentity = (userId: number): { uid: number; gid: number; osUser: string } => {
+        const ensured = ensureAccountUser(userId, {
+          tenantRoot,
+          accountOf: (id: number) => store.getUserById(id)?.account,
+        })
+        const stored = store.getOsIdentity(userId)
+        if (stored === undefined || stored.uid !== ensured.uid || stored.osUser !== ensured.osUser) {
+          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid })
+        }
+        identityCache.set(userId, { uid: ensured.uid, gid: ensured.gid })
+        return ensured
+      }
+      const bootstrapIsolation = (): void => {
+        if (isDegradedMode(process.env)) {
+          forceDegradedMode(process.env)
+          console.error(
+            '[eterna-access] 隔离降级模式（环境变量 ETERNA_DEGRADED_MODE=1）：不创建 OS 用户、不改写权限、不迁移、'
+              + '不安装降权/权限包装，且强制禁用完全访问模式。',
+          )
+          audit({ kind: 'access.isolation.selfcheck', ok: false, detail: { ok: false, degraded: true, reason: 'degraded-env', checks: [] } })
+          return
+        }
+        try {
+          const accounts: Array<{ account: string; userId: number; uid: number; gid: number; root: string }> = []
+          for (const user of store.listUsers()) {
+            try {
+              const ensured = ensureOsIdentity(user.id)
+              accounts.push({
+                account: user.account,
+                userId: user.id,
+                uid: ensured.uid,
+                gid: ensured.gid,
+                root: join(tenantRoot, user.account),
+              })
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              console.error(`[eterna-access] 账号 ${user.account} 的 OS 身份补分配失败：${message}`)
+              audit({ kind: 'access.tenant', account: user.account, ok: false, detail: { action: 'os.identity', error: message } })
+            }
+          }
+          const result = runIsolationSelfcheck({ tenantRoot, accounts })
+          if (!result.ok) {
+            forceDegradedMode(process.env)
+            const summary = result.checks.map(c => `${c.name}:${c.ok ? 'ok' : c.skipped ? 'skipped' : 'FAIL'}(${c.detail})`).join('; ')
+            console.error(`[eterna-access] 隔离基线自检未通过，进入降级模式（已强制 ETERNA_ALLOW_FULL_ACCESS=0）：${summary}`)
+          } else {
+            console.log(`[eterna-access] 隔离基线自检通过（降级模式=关闭，完全访问=${isFullAccessAllowed(process.env) ? '允许' : '禁用'}）`)
+          }
+          audit({ kind: 'access.isolation.selfcheck', ok: result.ok, detail: { ok: result.ok, degraded: result.degraded, checks: result.checks } })
+        } catch (error) {
+          forceDegradedMode(process.env)
+          const message = error instanceof Error ? error.message : String(error)
+          console.error(`[eterna-access] 隔离基线自检异常，进入降级模式：${message}`)
+          audit({ kind: 'access.isolation.selfcheck', ok: false, detail: { ok: false, degraded: true, error: message, checks: [] } })
+        }
+      }
+      bootstrapIsolation()
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
       // runtime 不挂且守卫 deny),绝不生成临时密钥或降级明文。
@@ -458,6 +525,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         provisionWorkspace: user => provisionTenantWorkspace({
           store, reflect: ctx.reflect, tenantRoot, audit,
           ensurePersonalMcp: (sessionId: string) => mcpRuntime.mountSession(sessionId),
+          ensureOsIdentity: (target) => {
+            if (isDegradedMode(process.env)) return undefined
+            const ensured = ensureOsIdentity(target.id)
+            return { uid: ensured.uid, gid: ensured.gid, osUser: ensured.osUser }
+          },
         }, user),
         relayPublicWsUrl: process.env.ETERNA_RELAY_PUBLIC_URL !== undefined && process.env.ETERNA_RELAY_PUBLIC_URL !== ''
           ? process.env.ETERNA_RELAY_PUBLIC_URL
@@ -718,9 +790,11 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // 作用域,包装层据此强制按归属集合过滤。必须 {global:true}(同 mcp-personal)。
       disposers.push(ctx.on('tools/execute', async (exec, next) => {
         const sessionId = exec.agent?.session.id
-        const ownerId = typeof sessionId === 'string' ? store.sessionOwner(sessionId) : undefined
-        if (ownerId === undefined) return next()
-        return runWithSessionSearchUser(ownerId, () => next())
+        return runWithCallerSession(typeof sessionId === 'string' ? sessionId : undefined, () => {
+          const ownerId = typeof sessionId === 'string' ? store.sessionOwner(sessionId) : undefined
+          if (ownerId === undefined) return next()
+          return runWithSessionSearchUser(ownerId, () => next())
+        })
       }, { global: true }))
       // ── T6 自研安装工具(2026-11-18):install_personal_plugin。注册走 apply 直注
       // (glue knowledge/memory 先例;inject ['tools'] 使 ctx.tools 就绪),失败只降级
@@ -906,6 +980,50 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         const dispose = installSandboxBoundary(sandboxDeps, policy)
         if (dispose !== undefined) disposers.push(dispose)
         audit({ kind: 'access.sandbox.install', detail: { boundaryWrap: dispose !== undefined } })
+        // 隔离①（开发 84 §2.1）：降权 + 环境白名单包装；降级/服务缺席时模块自行不安装并告警。
+        try {
+          const subprocessDispose = installSubprocessDrop(ctx, {
+            tenantRoot,
+            sessionOwner: sandboxDeps.sessionOwner,
+            accountOf: sandboxDeps.accountOf,
+            identityOf: (userId, account) => {
+              if (isDegradedMode(process.env)) return undefined
+              const cached = identityCache.get(userId)
+              if (cached !== undefined) return cached
+              try {
+                const ensured = ensureOsIdentity(userId)
+                return { uid: ensured.uid, gid: ensured.gid }
+              } catch (error) {
+                console.error('[eterna-access] subprocess-drop 身份解析失败：', error)
+                audit({ kind: 'access.isolation.subprocessDrop', account, ok: false, detail: { action: 'identity', error: error instanceof Error ? error.message : String(error) } })
+                return undefined
+              }
+            },
+            log: (message: string) => { console.warn(`[eterna-access] ${message}`) },
+          })
+          if (subprocessDispose !== undefined) disposers.push(subprocessDispose)
+          if (!isDegradedMode(process.env)) {
+            audit({ kind: 'access.isolation.subprocessDrop', detail: { installed: subprocessDispose !== undefined } })
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          console.error('[eterna-access] subprocess-drop 安装失败：', message)
+          audit({ kind: 'access.isolation.subprocessDrop', ok: false, detail: { action: 'install', error: message } })
+        }
+        // V-ISO-2 兜底：非降级模式下把 sandbox.confine 的 landlock-run 指向镜像期副本。
+        try {
+          if (!isDegradedMode(process.env)) {
+            const launcherDispose = installLandlockLauncherWrap(ctx, {
+              log: (message: string) => { console.warn(`[eterna-access] ${message}`) },
+            })
+            if (launcherDispose !== undefined) disposers.push(launcherDispose)
+            audit({ kind: 'access.isolation.landlockLauncher', detail: { wrapped: launcherDispose !== undefined } })
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          console.error('[eterna-access] landlock-launcher-wrap 安装失败：', message)
+          audit({ kind: 'access.isolation.landlockLauncher', ok: false, detail: { action: 'install', error: message } })
+        }
       }
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
@@ -1143,12 +1261,26 @@ export async function provisionTenantWorkspace(
     readonly tenantRoot: string
     audit(event: AccessAuditEvent): void
     readonly ensurePersonalMcp?: ((sessionId: string) => Promise<void>) | undefined
+    readonly ensureOsIdentity?: ((user: { readonly id: number; readonly account: string }) =>
+      | { uid: number; gid: number; osUser?: string }
+      | undefined) | undefined
   },
   user: { readonly id: number; readonly account: string },
 ): Promise<void> {
   try {
     if (deps.store.ownsAnyWorkspace(user.id)) return
-    const ensured = await ensureTenantWorkspace(deps, user.id, user.account)
+    let identity: { uid: number; gid: number } | undefined
+    if (deps.ensureOsIdentity !== undefined) {
+      try {
+        const ensuredIdentity = deps.ensureOsIdentity(user)
+        if (ensuredIdentity !== undefined) identity = { uid: ensuredIdentity.uid, gid: ensuredIdentity.gid }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error(`[eterna-access] provision workspace os identity failed (${user.account}):`, error)
+        deps.audit({ kind: 'access.tenant', account: user.account, ok: false, detail: { action: 'os.identity', error: message } })
+      }
+    }
+    const ensured = await ensureTenantWorkspace(deps, user.id, user.account, identity)
     if (ensured === undefined) return
     const firstSessionId = ensured.created
       ? await ensureFirstSession(deps, user.id, ensured.workspaceId)

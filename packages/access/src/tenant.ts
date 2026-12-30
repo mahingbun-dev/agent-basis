@@ -11,8 +11,9 @@
  * - 直连线格式 payload={args:{...}}(REMOTE_EVENT_STREAM_PAYLOAD 同源解谜);
  *   守卫层在 gateway 校验之前,读原始 body 自行解包
  */
-import { mkdirSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
@@ -141,10 +142,69 @@ function userRoot(ctx: GuardContext): string {
   return userRootFor(ctx.deps.tenantRoot, ctx.account)
 }
 
-/** 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。 */
-export function userRootFor(tenantRoot: string, account: string): string {
+export interface UserRootOptions {
+  uid?: number
+  gid?: number
+  env?: Record<string, string | undefined>
+  chmod?: (path: string, mode: number) => void
+  chown?: (path: string, uid: number, gid: number) => void
+  onError?: (message: string) => void
+  log?: (message: string) => void
+}
+
+/**
+ * 用户根目录:<tenantRoot>/<account>;缺目录则建(登录开通与守卫共用)。
+ *
+ * 非降级模式（隔离①/P0-1）：账号根与 `.tmp` 目录 `0700`，传入 uid/gid 时 chown；
+ * 失败记日志/回调但不阻断创建（验收要求成功）。降级模式只 mkdir，不改权限/属主。
+ */
+export function userRootFor(tenantRoot: string, account: string, opts: UserRootOptions = {}): string {
+  const env = opts.env ?? process.env
   const root = resolve(tenantRoot, account)
   mkdirSync(root, { recursive: true })
+  if (isDegradedMode(env)) return root
+
+  const report = (message: string): void => {
+    if (opts.onError) opts.onError(message)
+    if (opts.log) opts.log(message)
+    if (!opts.onError && !opts.log) console.error(message)
+  }
+  const chmod = opts.chmod ?? ((path: string, mode: number) => {
+    chmodSync(path, mode)
+  })
+  const chown = opts.chown ?? ((path: string, uid: number, gid: number) => {
+    chownSync(path, uid, gid)
+  })
+  const safeChmod = (path: string, mode: number): void => {
+    try {
+      chmod(path, mode)
+    } catch (error) {
+      report(`tenant: chmod 失败 ${path} -> ${mode.toString(8)}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  const safeChown = (path: string, uid: number, gid: number): void => {
+    try {
+      chown(path, uid, gid)
+    } catch (error) {
+      report(`tenant: chown 失败 ${path} -> ${String(uid)}:${String(gid)}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const tmpDir = join(root, '.tmp')
+  try {
+    mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+  } catch (error) {
+    report(`tenant: 创建 .tmp 失败 ${tmpDir}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  safeChmod(root, 0o700)
+  safeChmod(tmpDir, 0o700)
+  if (opts.uid !== undefined && Number.isSafeInteger(opts.uid) && opts.uid > 0) {
+    const gid = opts.gid ?? opts.uid
+    if (Number.isSafeInteger(gid) && gid > 0) {
+      safeChown(root, opts.uid, gid)
+      safeChown(tmpDir, opts.uid, gid)
+    }
+  }
   return root
 }
 
@@ -157,8 +217,9 @@ export async function ensureTenantWorkspace(
   deps: Pick<TenantDeps, 'store' | 'reflect' | 'tenantRoot'>,
   userId: number,
   account: string,
+  opts?: UserRootOptions,
 ): Promise<{ readonly workspaceId: string; readonly path: string; readonly created: boolean } | undefined> {
-  const root = userRootFor(deps.tenantRoot, account)
+  const root = userRootFor(deps.tenantRoot, account, opts)
   const recorded = deps.store.workspaceIdByOwnerPath(userId, root)
   if (recorded !== undefined) return { workspaceId: recorded, path: root, created: false }
   const wc = serviceOf(deps, 'workspaceController')

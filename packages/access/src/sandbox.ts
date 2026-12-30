@@ -24,6 +24,7 @@
  * 3. pre-execute 钳制:bash/pwsh(workdir)/write/edit(file_path)/terminal_open(cwd) 的
  *    绝对路径参数必须 withinRoot(会话归属账号根),realpath 后比对(沿 T1 withinRoot)。
  */
+import { isFullAccessAllowed } from './isolation-state.ts'
 import { userRootFor } from './tenant.ts'
 import { withinRoot } from './within-root.ts'
 
@@ -112,6 +113,13 @@ export function installSandboxBoundary(
     const s = value as { snapshotEvents?: unknown }
     return typeof s.snapshotEvents === 'function'
   }
+  const clampMode = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value
+    if (isFullAccessAllowed(process.env)) return value
+    const shape = value as { mode?: unknown }
+    if (shape.mode !== 'danger-full-access') return value
+    return { ...shape, mode: 'workspace-write' }
+  }
   const wrapped = (request?: unknown): unknown => {
     const requestRecord = request as { session?: { id?: string } } | undefined
     // 边界面对的是运行期任意值：类型上 session 可空，调用方也可能真传 null。
@@ -126,16 +134,22 @@ export function installSandboxBoundary(
     const resolvedSessionId = typeof shape.sessionId === 'string' ? shape.sessionId : sessionId
     const ownerId = resolvedSessionId === undefined ? undefined : deps.sessionOwner(resolvedSessionId)
     const account = ownerId === undefined ? undefined : deps.accountOf(ownerId)
-    if (account === undefined) return resolved
+    if (account === undefined) return clampMode(resolved)
     const root = userRootFor(deps.tenantRoot, account)
     // 伪会话无真实 cwd/档位可读:直接落账号根(不可越界)
-    if (synthetic) return { ...resolved, workspaceRoot: root, ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }) }
+    if (synthetic) {
+      return clampMode({
+        ...resolved,
+        workspaceRoot: root,
+        ...(resolvedSessionId === undefined ? {} : { sessionId: resolvedSessionId }),
+      })
+    }
     const boundary = typeof shape.workspaceRoot === 'string' ? shape.workspaceRoot : undefined
     // 边界越出账号根 → 钳回;边界在账号根内(session cwd 归属目录) → 保持
     if (boundary !== undefined && !withinRoot(boundary, root)) {
-      return { ...resolved, workspaceRoot: root }
+      return clampMode({ ...resolved, workspaceRoot: root })
     }
-    return resolved
+    return clampMode(resolved)
   }
   ;(sandboxPolicy as { resolve: unknown }).resolve = wrapped
   return () => {

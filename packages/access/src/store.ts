@@ -111,6 +111,14 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
   if (row === undefined) return
   if (allowedRoles.every(role => row.sql.includes(`'${role}'`))) return
   const fkBefore = (db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys
+  const existingColumns = new Set(
+    (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map(column => column.name),
+  )
+  const copyColumns = [
+    'id', 'account', 'nickname', 'password_hash', 'password_version', 'role', 'avatar', 'avatar_mime', 'created_at',
+    ...(existingColumns.has('os_uid') ? ['os_uid'] : []),
+    ...(existingColumns.has('os_user') ? ['os_user'] : []),
+  ]
   db.exec('PRAGMA foreign_keys = OFF')
   try {
     db.exec('BEGIN IMMEDIATE')
@@ -123,11 +131,13 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
       role TEXT NOT NULL ${roleCheckOf(allowedRoles)},
       avatar BLOB,
       avatar_mime TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      os_uid INTEGER,
+      os_user TEXT
     )`)
     db.exec(
-      'INSERT INTO users_m (id, account, nickname, password_hash, password_version, role, avatar, avatar_mime, created_at) ' +
-      'SELECT id, account, nickname, password_hash, password_version, role, avatar, avatar_mime, created_at FROM users',
+      `INSERT INTO users_m (${copyColumns.join(', ')}) ` +
+      `SELECT ${copyColumns.join(', ')} FROM users`,
     )
     db.exec('DROP TABLE users')
     db.exec('ALTER TABLE users_m RENAME TO users')
@@ -143,6 +153,19 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
     throw new Error(`users 表角色约束迁移后 foreign_key_check 非空: ${JSON.stringify(violations)}`)
   }
   db.exec(`PRAGMA foreign_keys = ${fkBefore}`)
+}
+
+/**
+ * 隔离①迁移（V-ISO-10）：users 补 `os_uid INTEGER`、`os_user TEXT` 列。
+ * 幂等（PRAGMA table_info 判定）；失败抛出（fail-loud）。
+ */
+export function migrateUsersOsIdentity(db: DatabaseSync): void {
+  const columns = new Set(
+    (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map(column => column.name),
+  )
+  if (columns.size === 0) return
+  if (!columns.has('os_uid')) db.exec('ALTER TABLE users ADD COLUMN os_uid INTEGER')
+  if (!columns.has('os_user')) db.exec('ALTER TABLE users ADD COLUMN os_user TEXT')
 }
 
 /**
@@ -311,7 +334,9 @@ export class UserStore {
       role TEXT NOT NULL ${roleCheckOf(['admin', 'approver', 'user'])},
       avatar BLOB,
       avatar_mime TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      os_uid INTEGER,
+      os_user TEXT
     )`)
     this.db.exec(`CREATE TABLE IF NOT EXISTS workspaces (
       workspace_id TEXT PRIMARY KEY,
@@ -382,6 +407,8 @@ export class UserStore {
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`)
+    // 隔离①:存量库 users 补 os_uid/os_user 列(须先于角色 CHECK 重建,重建列集按现表动态拷贝)
+    migrateUsersOsIdentity(this.db)
     // M-1:存量库 CHECK 迁移(建表语句之后;插件每次启动都走构造器——幂等,新库跳过)
     migrateRoleConstraint(this.db)
     // 思考强度自动模式(2026-11-18):存量库补列——SQLite 的 ADD COLUMN 幂等以
@@ -537,6 +564,32 @@ export class UserStore {
       | undefined
     if (row === undefined || !(row.avatar instanceof Uint8Array)) return undefined
     return { data: row.avatar, mime: row.avatar_mime ?? 'image/png' }
+  }
+
+  /** 记录账号的 OS 身份（隔离①；os_user=`eterna-u<id>`）。 */
+  setOsIdentity(userId: number, identity: { osUser: string; uid: number }): void {
+    const raw: unknown = identity
+    if (typeof raw !== 'object' || raw === null) {
+      throw new Error('setOsIdentity: 身份参数非法')
+    }
+    if (!Number.isSafeInteger(identity.uid) || identity.uid <= 0) {
+      throw new Error(`setOsIdentity: 非法 uid ${String(identity.uid)}`)
+    }
+    if (typeof identity.osUser !== 'string' || identity.osUser.length === 0) {
+      throw new Error('setOsIdentity: 非法 osUser')
+    }
+    this.requireRow(userId)
+    this.db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?').run(identity.uid, identity.osUser, userId)
+  }
+
+  getOsIdentity(userId: number): { uid: number; osUser: string } | undefined {
+    const row = this.db.prepare('SELECT os_uid, os_user FROM users WHERE id = ?').get(userId) as
+      | { os_uid: unknown; os_user: unknown }
+      | undefined
+    if (row === undefined) return undefined
+    if (typeof row.os_uid !== 'number' || !Number.isSafeInteger(row.os_uid) || row.os_uid <= 0) return undefined
+    if (typeof row.os_user !== 'string' || row.os_user.length === 0) return undefined
+    return { uid: row.os_uid, osUser: row.os_user }
   }
 
   /** 删除护栏:不能删自己;最后一个 admin 不可删。sessions/workspaces 的 owner_id
