@@ -218,6 +218,23 @@ export function isWorkspaceFilesUnaryPath(pathname: string): boolean {
   return pathname.startsWith(WORKSPACE_FILES_UNARY_PATH_PREFIX)
 }
 
+/** officeKit 一元路径前缀(B-1:render 内部经 workspaceFiles 读任意绝对路径并渲染 PDF;
+ *  通用 /api 分支回落 owner Peer 会跳过 decide,须在 mux 层按 admin-only 收口)。 */
+export const OFFICE_KIT_PATH_PREFIX = '/api/officeKit/'
+
+/** 路径是否属 officeKit 一元 RPC。 */
+export function isOfficeKitPath(pathname: string): boolean {
+  return pathname.startsWith(OFFICE_KIT_PATH_PREFIX)
+}
+
+/** desktopFiles 一元路径前缀(B-1:可对宿主任意路径探测/打开,仅 admin)。 */
+export const DESKTOP_FILES_PATH_PREFIX = '/api/desktopFiles/'
+
+/** 路径是否属 desktopFiles 一元 RPC。 */
+export function isDesktopFilesPath(pathname: string): boolean {
+  return pathname.startsWith(DESKTOP_FILES_PATH_PREFIX)
+}
+
 /** 系统层 MCP 管理面一元路径前缀(2026-11-20 W5 门禁修复 MCPS-006/SEC-005)。
  *  probe/restart 只谈全局机群(可拉起任意 command),仅 admin;普通用户走个人层。 */
 export const MCP_MANAGER_PATH_PREFIX = '/api/mcpManager/'
@@ -961,6 +978,15 @@ export function installMuxIsolation(
       if (typeof createPeerFn !== 'function') return { rejection: 503 }
       return { peer: peerOf(userId) }
     }
+    if (path !== '' && (isOfficeKitPath(path) || isDesktopFilesPath(path))) {
+      // B-1:officeKit.render / desktopFiles.* 无会话资源约束且走通用 /api 分支会回落
+      // owner Peer(网关跳过 decide,服务入口读不到 eterna-user principal);mux 层先按
+      // 产品会话 + admin-only 收口(服务入口包装仍做第二层防御)。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { rejection: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { rejection: 403 }
+      return originalAdmit(request)
+    }
     if (path !== '' && isAgentPresetsPath(path)) {
       // WP3.1:agentPresets 同终端换血——owner peer 下 preset-guard 读不到 userId,
       // 跨租户读取/切换个人预设;换血后由网关 decide(global/session 动作)与
@@ -1053,6 +1079,7 @@ export function installMuxIsolation(
     if (path === '') return undefined
     const managed = path === MUX_PATH || isProductApiPath(path) || isMarketPath(path) || isMcpManagerPath(path)
       || isTerminalUnaryPath(path) || isWorkspaceFilesUnaryPath(path) || isAgentPresetsPath(path)
+      || isOfficeKitPath(path) || isDesktopFilesPath(path)
     if (!managed) return undefined
     const base = officialAdmission(request)
     if (base.kind === 'deny') return base
@@ -1090,6 +1117,13 @@ export function installMuxIsolation(
       const userId = eternaUserOf(deps, request)
       if (userId === undefined) return { kind: 'deny', status: 401 }
       if (deps.store.getUserById(userId)?.role !== 'admin' && !marketMemberAllowed(path)) return { kind: 'deny', status: 403 }
+      return base
+    }
+    if (isOfficeKitPath(path) || isDesktopFilesPath(path)) {
+      // B-1:与 wrapped 同口径,仅产品会话 + admin。
+      const userId = eternaUserOf(deps, request)
+      if (userId === undefined) return { kind: 'deny', status: 401 }
+      if (deps.store.getUserById(userId)?.role !== 'admin') return { kind: 'deny', status: 403 }
       return base
     }
     if (isMcpManagerPath(path)) {

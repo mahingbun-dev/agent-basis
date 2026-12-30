@@ -72,14 +72,16 @@ import { registerChannelsWebhook } from './channels-webhook.ts'
 import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
 import { installTerminalTenant } from './terminal.ts'
 import {
-  installAttachmentServiceWraps,
+  createAttachmentWrapManager,
+  createSessionScopeManager,
   installAttachmentToolGuard,
-  installPromptSessionScope,
   resolveAttachmentIsolationConfig,
   type AttachmentIsolationDeps,
   type AttachmentStoreFace,
+  type DesktopFilesFace,
   type FileUploadsFace,
-  type PromptSessionServiceFace,
+  type OfficeKitFace,
+  type WorkspaceFilesFace,
 } from './attachment-guard.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
@@ -358,6 +360,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       const attachmentLogger = {
         warn: (message: string): void => { console.warn(message) },
         error: (message: string): void => { console.error(message) },
+        info: (message: string): void => { console.info(message) },
       }
       const attachmentAudit = (detail: Record<string, unknown>): void => {
         const account = typeof detail.account === 'string' ? detail.account : undefined
@@ -407,7 +410,13 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
           return undefined
         }
       }
-      const makeAttachmentDeps = (attachments?: unknown, fileUploads?: unknown): AttachmentIsolationDeps => ({
+      const makeAttachmentDeps = (services: {
+        readonly attachments?: unknown
+        readonly fileUploads?: unknown
+        readonly workspaceFiles?: unknown
+        readonly officeKit?: unknown
+        readonly desktopFiles?: unknown
+      } = {}): AttachmentIsolationDeps => ({
         store,
         sessionOwner: attachmentSessionOwner,
         accountOf: attachmentAccountOf,
@@ -421,33 +430,53 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         config: attachmentConfig,
         logger: attachmentLogger,
         accountRootOf: (account: string): string => resolve(tenantRoot, account),
-        ...(attachments !== undefined ? { attachments: attachments as AttachmentStoreFace } : {}),
-        ...(fileUploads !== undefined ? { fileUploads: fileUploads as FileUploadsFace } : {}),
+        tenantRoot,
+        workspaceRootsOfOwner: (ownerId: number): readonly string[] => store.workspacesOfOwner(ownerId)
+          .map(workspaceId => store.workspacePath(workspaceId))
+          .filter((path): path is string => typeof path === 'string' && path !== ''),
+        ...(services.attachments !== undefined && services.attachments !== null
+          ? { attachments: services.attachments as AttachmentStoreFace }
+          : {}),
+        ...(services.fileUploads !== undefined && services.fileUploads !== null
+          ? { fileUploads: services.fileUploads as FileUploadsFace }
+          : {}),
+        ...(services.workspaceFiles !== undefined && services.workspaceFiles !== null
+          ? { workspaceFiles: services.workspaceFiles as WorkspaceFilesFace }
+          : {}),
+        ...(services.officeKit !== undefined && services.officeKit !== null
+          ? { officeKit: services.officeKit as OfficeKitFace }
+          : {}),
+        ...(services.desktopFiles !== undefined && services.desktopFiles !== null
+          ? { desktopFiles: services.desktopFiles as DesktopFilesFace }
+          : {}),
       })
-      let attachmentStoreWrapped = false
-      let attachmentUploadsWrapped = false
-      const attachmentWrapDisposers: Array<() => void> = []
+      // M-1:按原始服务实例跟踪包装(旧布尔标志在 reload/启停换新实例后不再重装)。
+      const attachmentWrapManager = createAttachmentWrapManager()
+      const sessionScopeManager = createSessionScopeManager()
+      const readAttachmentService = (key: string): unknown => {
+        try { return ctx.reflect.get(key, false) } catch { return undefined }
+      }
+      // M-2/B-1:服务实例就绪或更换后在下一请求/注入回调里对齐包装。
       const ensureAttachmentWraps = (): void => {
         if (!attachmentConfig.enabled) return
-        let attachmentsSvc: unknown
-        let uploadsSvc: unknown
-        try { attachmentsSvc = ctx.reflect.get('attachments', false) } catch { attachmentsSvc = undefined }
-        try { uploadsSvc = ctx.reflect.get('fileUploads', false) } catch { uploadsSvc = undefined }
+        const attachmentsSvc = readAttachmentService('attachments')
         if (attachmentsSvc !== null && typeof attachmentsSvc === 'object') {
           const actual = attachmentsSvc as { root?: unknown; cacheRoot?: unknown }
           if (typeof actual.root === 'string' && actual.root !== '') attachmentRoots.store = actual.root
           if (typeof actual.cacheRoot === 'string' && actual.cacheRoot !== '') attachmentRoots.cache = actual.cacheRoot
         }
-        const wrapAttachments = !attachmentStoreWrapped && attachmentsSvc !== undefined && attachmentsSvc !== null
-        const wrapUploads = !attachmentUploadsWrapped && uploadsSvc !== undefined && uploadsSvc !== null
-        if (!wrapAttachments && !wrapUploads) return
-        const wraps = installAttachmentServiceWraps(
-          makeAttachmentDeps(wrapAttachments ? attachmentsSvc : undefined, wrapUploads ? uploadsSvc : undefined),
-          attachmentAudit,
-        )
-        if (wrapAttachments) attachmentStoreWrapped = true
-        if (wrapUploads) attachmentUploadsWrapped = true
-        attachmentWrapDisposers.push(wraps.dispose)
+        attachmentWrapManager.sync(makeAttachmentDeps({
+          attachments: attachmentsSvc,
+          fileUploads: readAttachmentService('fileUploads'),
+          workspaceFiles: readAttachmentService('workspaceFiles'),
+          officeKit: readAttachmentService('officeKit'),
+          desktopFiles: readAttachmentService('desktopFiles'),
+        }), attachmentAudit, attachmentLogger)
+        sessionScopeManager.sync({
+          sessionController: readAttachmentService('sessionController'),
+          commands: readAttachmentService('commands'),
+          subagents: readAttachmentService('subagents'),
+        }, attachmentLogger)
       }
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
@@ -1044,8 +1073,8 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       }
       const tenantAudit = (detail: Record<string, unknown>): void => { audit({ kind: 'access.sandbox.clamp', detail }) }
       disposers.push(() => {
-        for (const dispose of attachmentWrapDisposers) dispose()
-        attachmentWrapDisposers.length = 0
+        attachmentWrapManager.dispose()
+        sessionScopeManager.dispose()
       })
       ensureAttachmentWraps()
       // 81/82 附件隔离监听先于 installToolClamp 注册(只处理库内路径;83 的钳制由
@@ -1115,11 +1144,7 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         const controller: unknown = inner.reflect.get('sessionController', false)
         // 81/82:sessionController.prompt 包装设置 promptSession ALS(admitPromptContent
         // 内嵌 base64 的 saveFile/saveImages 归属记录;不可包装时降级跳过)。
-        if (attachmentConfig.enabled) {
-          const scope = installPromptSessionScope(controller as PromptSessionServiceFace | undefined)
-          if (scope !== undefined) disposers.push(scope.dispose)
-          else attachmentLogger.warn('[access] attachment-isolation: sessionController.prompt 不可包装，内嵌 base64 附件归属记录降级跳过')
-        }
+        ensureAttachmentWraps()
         const install = installHistoryWindowClamp(
           controller as ClampableService | undefined,
           historyPageMessages,
@@ -1159,10 +1184,16 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         disposers.push(install.dispose)
         audit({ kind: 'access.sessionQuery.scope', ok: true, detail: { wrapped: install.wrapped } })
       })
-      // 81/82:attachments / fileUploads 服务惰性就绪即包装(归属记录/句柄隐藏)。
-      // 两个服务分注入:任一缺失不阻塞另一个;apply 时已就绪则由 ensureAttachmentWraps 覆盖。
+      // 81/82:attachments / fileUploads / 宿主服务惰性就绪即包装(归属记录/句柄隐藏/B-1)。
+      // 各服务分注入:任一缺失不阻塞其余;实例更换由 manager 在下次 sync(含 onRequest)重装。
       ctx.inject(['attachments'], () => { ensureAttachmentWraps() })
       ctx.inject(['fileUploads'], () => { ensureAttachmentWraps() })
+      ctx.inject(['workspaceFiles'], () => { ensureAttachmentWraps() })
+      ctx.inject(['officeKit'], () => { ensureAttachmentWraps() })
+      ctx.inject(['desktopFiles'], () => { ensureAttachmentWraps() })
+      // M-2:commands.execute / subagents.prompt 内嵌 base64 附件归属记录(按会话 id 作用域包装)。
+      ctx.inject(['commands'], () => { ensureAttachmentWraps() })
+      ctx.inject(['subagents'], () => { ensureAttachmentWraps() })
       disposers.push(registerTenantGuards({
         store,
         session,

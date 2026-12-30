@@ -1,14 +1,16 @@
 /**
  * 81/82 O5/O7:session/attachment RPC 归属校验(tenant 守卫层)。
  * 真实 store + session,服务用记录器替身(同 tenant.spec.ts harness)。
- * 覆盖 I6/I7/I16/I22/I23 与畸形载荷/平铺参数/管理员/配置关闭。
+ * 覆盖 I6/I7/I16/I22/I23 与畸形载荷/平铺参数/管理员/配置关闭;
+ * 第二轮复核:B-1 宿主服务包装、B-3 malformed/B-4 prompt 与 subagents 附件校验。
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import { RPC_DENY_REASON } from '../src/attachment-isolation.ts'
+import { DEFAULT_ATTACHMENT_ISOLATION_CONFIG, installAttachmentServiceWraps, type AttachmentIsolationDeps } from '../src/attachment-guard.ts'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
@@ -25,6 +27,7 @@ interface RecordedCall {
 }
 
 type AttachmentIsolationOption = { guardAttachmentRpc: boolean; unknownOwner: 'deny' | 'allow' }
+type ExtraServices = Record<string, Record<string, (...args: unknown[]) => unknown>>
 
 describe('tenant session/attachment 归属校验', () => {
   let dir: string
@@ -56,10 +59,14 @@ describe('tenant session/attachment 归属校验', () => {
   })
 
   interface Mounted {
-    call: (account: 'alice' | 'bob' | 'admin' | undefined, payloadArgs: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>
+    call: (
+      account: 'alice' | 'bob' | 'admin' | undefined,
+      payloadArgs: Record<string, unknown>,
+      routePath?: string,
+    ) => Promise<Record<string, unknown> | undefined>
   }
 
-  function mount(attachmentIsolation?: AttachmentIsolationOption): Mounted {
+  function mount(attachmentIsolation?: AttachmentIsolationOption, extraServices: ExtraServices = {}): Mounted {
     const routes = new Map<string, { fetch: (request: Request) => Promise<Response> }>()
     const services: Record<string, Record<string, (...args: unknown[]) => unknown>> = {
       sessionController: {
@@ -72,7 +79,12 @@ describe('tenant session/attachment 归属校验', () => {
           }
           return { attachment: { attachmentId, name: 'a.png' }, data: 'aGVsbG8=' }
         },
+        prompt: (request: unknown) => {
+          calls.push({ service: 'sessionController', method: 'prompt', params: [request] })
+          return { accepted: true }
+        },
       },
+      ...extraServices,
     }
     const reflect = { get: (key: string): unknown => services[key] }
     const registry: TenantFetchRegistry = {
@@ -94,15 +106,17 @@ describe('tenant session/attachment 归属校验', () => {
     async function call(
       account: 'alice' | 'bob' | 'admin' | undefined,
       payloadArgs: Record<string, unknown>,
+      routePath = '/api/session/attachment',
     ): Promise<Record<string, unknown> | undefined> {
-      const handler = routes.get('/api/session/attachment')
-      if (handler === undefined) throw new Error('route not registered')
+      const handler = routes.get(routePath)
+      if (handler === undefined) throw new Error(`route not registered: ${routePath}`)
       let cookie: string | undefined
       if (account !== undefined) {
         const user = store.getUserById(ids[account] ?? 0)
         cookie = `eterna_session=${session.issue({ userId: ids[account] ?? 0, passwordVersion: user?.passwordVersion ?? 1 })}`
       }
-      const request = new Request('http://app.local/api/session/attachment', {
+      const rpcMethod = routePath.replace(/^\/api\//, '')
+      const request = new Request(`http://app.local${routePath}`, {
         method: 'POST',
         headers: cookie === undefined
           ? { 'content-type': 'application/json' }
@@ -110,7 +124,7 @@ describe('tenant session/attachment 归属校验', () => {
         body: JSON.stringify({
           type: 'client-request',
           rpcId: 't1',
-          method: 'session/attachment',
+          method: rpcMethod,
           payload: { args: payloadArgs },
         }),
       })
@@ -265,31 +279,56 @@ describe('tenant session/attachment 归属校验', () => {
     expect(audits[0]).toMatchObject({ ok: false, detail: { decision: 'deny', reason: 'other-account' } })
   })
 
-  it('I22: 畸形/缺失 attachment 保持上游 session/attachment-invalid(不写隔离审计)', async () => {
+  it('I22/B-3: attachment 缺失/null/非对象交上游 invalid;对象存在但 attachmentId 畸形(含数组/数字/大写)malformed 拒绝并审计', async () => {
     const { call } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' })
-    const badRefs: Record<string, unknown>[] = [
+    const upstreamInvalid: Record<string, unknown>[] = [
       { request: { sessionId: 's-bob' } },
       { request: { sessionId: 's-bob', attachment: null } },
-      { request: { sessionId: 's-bob', attachment: { attachmentId: 'sha256:xyz' } } },
-      { request: { sessionId: 's-bob', attachment: { attachmentId: `sha256:${'A'.repeat(64)}` } } },
-      { request: { sessionId: 's-bob', attachment: { attachmentId: 42 } } },
       { request: { sessionId: 's-bob', attachment: 'not-an-object' } },
+      { request: { sessionId: 's-bob', attachment: [ID_A] } },
     ]
-    for (const payload of badRefs) {
+    for (const payload of upstreamInvalid) {
       const res = await call('bob', payload)
-      expect(res?.result).toMatchObject({
+      expect(res?.result, JSON.stringify(payload)).toMatchObject({
         ok: false,
         error: { code: 'gateway/internal', message: 'session/attachment-invalid', details: {} },
       })
     }
     expect(audits).toHaveLength(0)
-    // 管理员 + 畸形:同样交上游
+    expect(calls).toHaveLength(upstreamInvalid.length)
+    // B-3:附件对象存在但 id 非规范 → malformed fail-closed(含数组注入/数字/大写/畸形)
+    const malformed: Record<string, unknown>[] = [
+      { request: { sessionId: 's-bob', attachment: { attachmentId: 'sha256:xyz' } } },
+      { request: { sessionId: 's-bob', attachment: { attachmentId: `sha256:${'A'.repeat(64)}` } } },
+      { request: { sessionId: 's-bob', attachment: { attachmentId: 42 } } },
+      { request: { sessionId: 's-bob', attachment: { attachmentId: [ID_A] } } },
+      { request: { sessionId: 's-bob', attachment: { attachmentId: { toString: () => ID_A } } } },
+      { request: { sessionId: 's-bob', attachment: {} } },
+    ]
+    for (const payload of malformed) {
+      const before = audits.length
+      const res = await call('bob', payload)
+      expect(res?.result, JSON.stringify(payload)).toEqual({
+        ok: false,
+        error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+      })
+      expect(audits).toHaveLength(before + 1)
+      expect(audits.at(-1)).toMatchObject({
+        account: 'bob', ok: false, detail: { decision: 'deny', surface: 'rpc', reason: 'malformed' },
+      })
+    }
+    expect(calls).toHaveLength(upstreamInvalid.length)
+    // 管理员 + attachment 缺失:仍交上游
     const adminBad = await call('admin', { request: { sessionId: 's-admin' } })
     expect(adminBad?.result).toMatchObject({
       ok: false,
       error: { code: 'gateway/internal', message: 'session/attachment-invalid', details: {} },
     })
-    expect(audits).toHaveLength(0)
+    // 管理员 + 畸形 id 同样 fail-closed(malformed 先于 admin)
+    audits = []
+    const adminMalformed = await call('admin', { request: { sessionId: 's-admin', attachment: { attachmentId: 42 } } })
+    expect(adminMalformed?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(audits.at(-1)).toMatchObject({ account: 'admin', ok: false, detail: { reason: 'malformed' } })
   })
 
   it('args 平铺载荷(无 request 包装)也校验归属', async () => {
@@ -303,5 +342,180 @@ describe('tenant session/attachment 归属校验', () => {
     })
     const ok = await call('alice', { sessionId: 's-alice', attachment: { attachmentId: ID_A } })
     expect(ok?.result).toMatchObject({ ok: true })
+  })
+
+  it('B-4:session/prompt 引用他人附件整条拒绝并审计;本人/管理员按规则放行', async () => {
+    store.recordAttachmentOwner({ attachmentId: ID_A, kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a.png' })
+    const { call } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' })
+    const foreign = { request: { sessionId: 's-bob', content: [
+      { type: 'text', text: 'hi' },
+      { type: 'image', attachment: { attachmentId: ID_A, name: 'a.png', mediaType: 'image/png' } },
+    ] } }
+    const denied = await call('bob', foreign, '/api/session/prompt')
+    expect(denied?.result).toEqual({
+      ok: false,
+      error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+    })
+    expect(calls).toHaveLength(0)
+    expect(audits).toHaveLength(1)
+    expect(audits[0]).toMatchObject({
+      account: 'bob', ok: false,
+      detail: { decision: 'deny', surface: 'rpc', objectId: ID_A, reason: 'other-account', ownerAccounts: ['alice'], sessionId: 's-bob' },
+    })
+    // file 类型同样校验
+    audits = []
+    const fileDenied = await call('bob', { request: { sessionId: 's-bob', content: [
+      { type: 'file', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/session/prompt')
+    expect(fileDenied?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    // 畸形 attachmentId(malformed)同样拒绝,数组不逃逸
+    audits = []
+    const malformed = await call('bob', { request: { sessionId: 's-bob', content: [
+      { type: 'image', attachment: { attachmentId: [ID_A] } },
+    ] } }, '/api/session/prompt')
+    expect(malformed?.result).toMatchObject({ ok: false, error: { code: 'tenant/denied' } })
+    expect(audits.at(-1)).toMatchObject({ detail: { reason: 'malformed' } })
+    // 本人引用放行到上游
+    calls = []
+    const own = await call('bob', { request: { sessionId: 's-bob', content: [
+      { type: 'text', text: 'ok' },
+    ] } }, '/api/session/prompt')
+    expect(own?.result).toMatchObject({ ok: true })
+    expect(calls).toHaveLength(1)
+    // 管理员引用他人附件放行并写 allow+admin 审计
+    audits = []
+    const admin = await call('admin', { request: { sessionId: 's-admin', content: [
+      { type: 'image', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/session/prompt')
+    expect(admin?.result).toMatchObject({ ok: true })
+    expect(audits[0]).toMatchObject({ account: 'admin', ok: true, detail: { decision: 'allow', admin: true, objectId: ID_A } })
+    // 他人会话先被会话归属拒绝(不写附件审计)
+    audits = []
+    const otherSession = await call('bob', { request: { sessionId: 's-alice', content: [
+      { type: 'image', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/session/prompt')
+    expect(JSON.stringify(otherSession?.result)).toContain('会话不存在或不属于你')
+    expect(audits).toHaveLength(0)
+  })
+
+  it('B-4:subagents/prompt 校验 childSessionId 归属与 content 附件,通过后转发 request 给 subagents.prompt', async () => {
+    store.recordAttachmentOwner({ attachmentId: ID_A, kind: 'image', account: 'alice', sessionId: 's-alice', name: 'a.png' })
+    store.recordSession('s-child-alice', aliceId, null)
+    store.recordSession('s-child-bob', bobId, null)
+    const subagents = {
+      prompt: (request: unknown) => {
+        calls.push({ service: 'subagents', method: 'prompt', params: [request] })
+        return { accepted: true }
+      },
+    }
+    const { call } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' }, { subagents })
+    // 非本人子会话拒绝
+    const foreignChild = await call('bob', { request: { childSessionId: 's-child-alice', content: [] } }, '/api/subagents/prompt')
+    expect(JSON.stringify(foreignChild?.result)).toContain('会话不存在或不属于你')
+    expect(calls).toHaveLength(0)
+    expect(audits.at(-1)).toMatchObject({ kind: 'access.tenant', account: 'bob', detail: { action: 'subagents.prompt.denied', reason: 'owner' } })
+    // 缺 childSessionId 拒绝
+    audits = []
+    const missing = await call('bob', { request: { content: [] } }, '/api/subagents/prompt')
+    expect(JSON.stringify(missing?.result)).toContain('会话不存在或不属于你')
+    // 本人子会话但引用他人附件拒绝
+    audits = []
+    const foreignAttachment = await call('bob', { request: { childSessionId: 's-child-bob', content: [
+      { type: 'image', attachment: { attachmentId: ID_A } },
+    ] } }, '/api/subagents/prompt')
+    expect(foreignAttachment?.result).toEqual({
+      ok: false,
+      error: { code: 'tenant/denied', message: RPC_DENY_REASON, details: {} },
+    })
+    expect(calls).toHaveLength(0)
+    expect(audits[0]).toMatchObject({
+      account: 'bob', ok: false, detail: { reason: 'other-account', objectId: ID_A, sessionId: 's-child-bob' },
+    })
+    // 本人子会话 + 无外部附件:转发(含平铺参数)
+    calls = []
+    audits = []
+    const ok = await call('bob', { request: { childSessionId: 's-child-bob', content: [{ type: 'text', text: 'go' }] } }, '/api/subagents/prompt')
+    expect(ok?.result).toMatchObject({ ok: true, value: { accepted: true } })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.service).toBe('subagents')
+    expect(calls[0]?.params[0]).toMatchObject({ childSessionId: 's-child-bob' })
+    // 子服务缺失拒不足(失败帧)而非放行
+    const { call: callNoSvc } = mount({ guardAttachmentRpc: true, unknownOwner: 'deny' })
+    const noSvc = await callNoSvc('bob', { request: { childSessionId: 's-child-bob', content: [] } }, '/api/subagents/prompt')
+    expect(noSvc?.result).toMatchObject({ ok: false })
+  })
+
+  it('B-1:宿主 workspaceFiles.readBytes 库路径必拒+审计,officeKit.render 非 admin 拒绝+审计', () => {
+    const storeRoot = join(dir, 'data', 'attachments', 'v1')
+    const cacheRoot = join(dir, 'data', 'cache', 'attachments')
+    const tenantRoot = join(dir, 'workspaces')
+    const bobRoot = join(tenantRoot, 'bob')
+    const bobWs = join(tenantRoot, 'bob-ws')
+    for (const path of [storeRoot, cacheRoot, bobRoot, bobWs]) mkdirSync(path, { recursive: true })
+    const objectPath = join(storeRoot, 'objects', 'aa', SHA_A)
+    mkdirSync(join(storeRoot, 'objects', 'aa'), { recursive: true })
+    writeFileSync(objectPath, 'secret')
+    const wsPath = join(bobWs, 'ok.txt')
+    writeFileSync(wsPath, 'ok')
+    const hostAudits: AccessAuditEvent[] = []
+    const workspaceFiles = {
+      readBytes(...args: unknown[]) { void args; return Buffer.from('data') },
+      read(...args: unknown[]) { void args; return 'text' },
+      stat(...args: unknown[]) { void args; return { size: 1 } },
+    }
+    const officeKit = { render(...args: unknown[]) { void args; return Buffer.from('pdf') } }
+    const deps: AttachmentIsolationDeps = {
+      store,
+      sessionOwner: id => store.sessionOwner(id),
+      accountOf: id => store.getUserById(id)?.account,
+      roots: { store: storeRoot, cache: cacheRoot },
+      cwdOf: () => bobRoot,
+      currentSessionId: () => undefined,
+      env: { DSH_HOME: join(dir, 'data'), HOME: dir },
+      config: DEFAULT_ATTACHMENT_ISOLATION_CONFIG,
+      accountRootOf: account => join(tenantRoot, account),
+      tenantRoot,
+      workspaceRootsOfOwner: userId => (userId === bobId ? [bobWs] : []),
+      workspaceFiles,
+      officeKit,
+    }
+    const wraps = installAttachmentServiceWraps(deps, (record) => {
+      hostAudits.push({
+        kind: 'access.attachment-isolation',
+        account: String(record.account),
+        ok: Boolean(record.ok),
+        detail: record,
+      })
+    })
+    const bobCtx = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: bobId } } } } }
+    const adminCtx = { ctx: { invocation: { peer: { principal: { kind: 'eterna-user', userId: adminId } } } } }
+    try {
+      // workspaceFiles.readBytes 库路径必拒 + attachment-store 审计
+      expect(() => workspaceFiles.readBytes.call(bobCtx, { workspaceRoot: bobWs }, objectPath)).toThrow(/该路径不可访问/)
+      expect(hostAudits.at(-1)).toMatchObject({
+        account: 'bob', ok: false,
+        detail: { surface: 'host', tool: 'workspaceFiles.readBytes', decision: 'deny', reason: 'attachment-store', objectId: ID_A },
+      })
+      // 租户外路径拒绝 + outside-tenant 审计
+      expect(() => workspaceFiles.read.call(bobCtx, { workspaceRoot: bobWs }, '/etc/passwd')).toThrow(/该路径不可访问/)
+      expect(hostAudits.at(-1)).toMatchObject({ detail: { tool: 'workspaceFiles.read', reason: 'outside-tenant' } })
+      // 本人工作区放行且不写审计
+      const before = hostAudits.length
+      expect(workspaceFiles.readBytes.call(bobCtx, { workspaceRoot: bobWs }, wsPath)).toEqual(Buffer.from('data'))
+      expect(hostAudits).toHaveLength(before)
+      // /api/officeKit/render 对应的服务入口:非 admin 拒绝 + admin-only 审计;admin 放行 + admin 审计
+      expect(() => officeKit.render.call(bobCtx, {}, wsPath)).toThrow(/该路径不可访问/)
+      expect(hostAudits.at(-1)).toMatchObject({
+        account: 'bob', ok: false, detail: { surface: 'host', tool: 'officeKit.render', reason: 'admin-only' },
+      })
+      expect(officeKit.render.call(adminCtx, {}, objectPath)).toEqual(Buffer.from('pdf'))
+      expect(hostAudits.at(-1)).toMatchObject({
+        account: 'admin', ok: true, detail: { surface: 'host', tool: 'officeKit.render', decision: 'allow', admin: true },
+      })
+      // 无 principal/owner 内部调用放行
+      expect(workspaceFiles.read.call({}, { workspaceRoot: bobWs }, objectPath)).toBe('text')
+    } finally {
+      wraps.dispose()
+    }
   })
 })

@@ -285,6 +285,103 @@ function tenantAudit(deps: TenantDeps, action: string, account: string, detail: 
   deps.audit({ kind: 'access.tenant', account, detail: { action, ...detail } })
 }
 
+function attachmentRpcAudit(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  ok: boolean,
+  detail: Record<string, unknown>,
+  sessionId?: string,
+): void {
+  deps.audit({
+    kind: 'access.attachment-isolation',
+    account: ctx.account,
+    ok,
+    detail: {
+      ...detail,
+      surface: 'rpc',
+      ...(sessionId === undefined ? {} : { sessionId }),
+    },
+  })
+}
+
+/**
+ * 81/82 O5 + B-3:单个附件引用归属校验(session/attachment 与 session/prompt、subagents/prompt 共用)。
+ * - attachment 对象存在但 attachmentId 非规范字符串(含数组/数字等)→ malformed 拒绝并审计
+ *   (fail-closed;上游 dsh-attachment-local 用 `String(ref.attachmentId)` 会吞掉 `['sha256:...']`,B-3);
+ * - 规范 id:admin 放行并写 allow+admin 审计;非 admin 按 accountOwnsAttachment/owners 判定,
+ *   lookup 异常按 lookup-failed 拒绝;返回拒绝帧或 undefined(放行)。
+ */
+function checkRpcAttachment(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  rpcId: string,
+  rawObjectId: unknown,
+  sessionId?: string,
+): Response | undefined {
+  if (!isAttachmentId(rawObjectId)) {
+    attachmentRpcAudit(deps, ctx, false, { decision: 'deny', reason: 'malformed' }, sessionId)
+    return deniedFrame(rpcId, RPC_DENY_REASON)
+  }
+  const objectId = rawObjectId
+  const role = deps.store.getUserById(ctx.userId)?.role
+  if (role === 'admin') {
+    attachmentRpcAudit(deps, ctx, true, { decision: 'allow', admin: true, objectId }, sessionId)
+    return undefined
+  }
+  let owns = false
+  try { owns = deps.store.accountOwnsAttachment(ctx.account, objectId) } catch { owns = false }
+  if (owns) return undefined
+  let owners: string[] = []
+  let lookupFailed = false
+  try {
+    const list = deps.store.attachmentOwners(objectId)
+    if (Array.isArray(list)) owners = list
+    else lookupFailed = true
+  } catch {
+    lookupFailed = true
+  }
+  if (lookupFailed) {
+    attachmentRpcAudit(deps, ctx, false, { decision: 'deny', objectId, reason: 'lookup-failed' }, sessionId)
+    return deniedFrame(rpcId, RPC_DENY_REASON)
+  }
+  const unknownOwner = deps.attachmentIsolation?.unknownOwner === 'allow' ? 'allow' : 'deny'
+  if (owners.length === 0 && unknownOwner === 'allow') return undefined
+  attachmentRpcAudit(deps, ctx, false, {
+    decision: 'deny',
+    objectId,
+    reason: owners.length === 0 ? 'unknown-owner' : 'other-account',
+    ...(owners.length > 0 ? { ownerAccounts: owners } : {}),
+  }, sessionId)
+  return deniedFrame(rpcId, RPC_DENY_REASON)
+}
+
+/** B-4:prompt content 中 image/file 附件的归属校验(逐项,任一不通过整条拒绝)。 */
+function checkPromptContentAttachments(
+  deps: TenantDeps,
+  ctx: GuardContext,
+  rpcId: string,
+  content: unknown,
+  sessionId?: string,
+): Response | undefined {
+  if (!Array.isArray(content)) return undefined
+  for (const part of content) {
+    if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
+    const record = part as Record<string, unknown>
+    if (record.type !== 'image' && record.type !== 'file') continue
+    const attachment = record.attachment
+    if (attachment === null || typeof attachment !== 'object' || Array.isArray(attachment)) continue
+    const denied = checkRpcAttachment(
+      deps,
+      ctx,
+      rpcId,
+      (attachment as Record<string, unknown>).attachmentId,
+      sessionId,
+    )
+    if (denied !== undefined) return denied
+  }
+  return undefined
+}
+
 /**
  * 注册全部租户守卫;返回组合 disposer。
  * slice-1 覆盖:workspace 写路径/picker 钳制/session 建与归属校验;
@@ -548,57 +645,27 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       if (sessionId === undefined && workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
         return deniedFrame(rpcId, `路径必须在你的目录 ${root} 之内`)
       }
-      // 81/82 O5:session/attachment 按账号校验归属(O7:管理员放行并写 allow+admin 审计;
-      // 畸形/缺失 attachment 保持交上游 session/attachment-invalid)。
+      // 81/82 O5 + B-3/B-4:session/attachment 按账号校验归属(O7:管理员放行并写 allow+admin 审计;
+      // 附件对象存在但 attachmentId 非规范 → malformed 拒绝;attachment 缺失/null/非对象
+      // 保持交上游 session/attachment-invalid)。
       if (name === 'attachment' && deps.attachmentIsolation?.guardAttachmentRpc !== false) {
         const payload0 = request0 ?? args
         const attachmentRaw = payload0.attachment ?? (request0 === undefined ? undefined : args.attachment)
         const attachmentObj = attachmentRaw !== null && typeof attachmentRaw === 'object' && !Array.isArray(attachmentRaw)
           ? attachmentRaw as Record<string, unknown>
           : undefined
-        const rawObjectId = attachmentObj?.attachmentId
-        const objectId = isAttachmentId(rawObjectId) ? rawObjectId : undefined
-        if (objectId !== undefined) {
-          const role = deps.store.getUserById(ctx.userId)?.role
-          if (role === 'admin') {
-            deps.audit({
-              kind: 'access.attachment-isolation',
-              account: ctx.account,
-              ok: true,
-              detail: {
-                decision: 'allow',
-                admin: true,
-                surface: 'rpc',
-                objectId,
-                ...(sessionId === undefined ? {} : { sessionId }),
-              },
-            })
-          } else {
-            let owns = false
-            try { owns = deps.store.accountOwnsAttachment(ctx.account, objectId) } catch { owns = false }
-            if (!owns) {
-              let owners: string[] = []
-              try { owners = deps.store.attachmentOwners(objectId) } catch { owners = [] }
-              const unknownOwner = deps.attachmentIsolation?.unknownOwner === 'allow' ? 'allow' : 'deny'
-              if (!(owners.length === 0 && unknownOwner === 'allow')) {
-                deps.audit({
-                  kind: 'access.attachment-isolation',
-                  account: ctx.account,
-                  ok: false,
-                  detail: {
-                    decision: 'deny',
-                    surface: 'rpc',
-                    objectId,
-                    reason: owners.length === 0 ? 'unknown-owner' : 'other-account',
-                    ...(owners.length > 0 ? { ownerAccounts: owners } : {}),
-                    ...(sessionId === undefined ? {} : { sessionId }),
-                  },
-                })
-                return deniedFrame(rpcId, RPC_DENY_REASON)
-              }
-            }
-          }
+        if (attachmentObj !== undefined) {
+          const denied = checkRpcAttachment(deps, ctx, rpcId, attachmentObj.attachmentId, sessionId)
+          if (denied !== undefined) return denied
         }
+      }
+      // B-4:session/prompt 携带 image/file 附件引用时按归属校验(防止引用他人已存储附件入库/入模型)。
+      if (name === 'prompt' && deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+        const content = request0 !== undefined && Object.prototype.hasOwnProperty.call(request0, 'content')
+          ? request0.content
+          : args.content
+        const denied = checkPromptContentAttachments(deps, ctx, rpcId, content, sessionId)
+        if (denied !== undefined) return denied
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
@@ -646,6 +713,30 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       return okFrame(rpcId, value)
     })
   }
+
+  // ── B-4:subagents/prompt 子会话归属 + content 附件归属校验(上游仅按 childSessionId
+  //    资源查会话,不校验附件归属;这里按账本收口后进程内直调)。──
+  register('/api/subagents/prompt', async (rpcId, args, ctx, signal) => {
+    const request0 = args.request !== null && typeof args.request === 'object' && !Array.isArray(args.request)
+      ? args.request as Record<string, unknown>
+      : undefined
+    const childSessionId = firstString(request0, 'childSessionId') ?? firstString(args, 'childSessionId')
+    if (childSessionId === undefined || deps.store.sessionOwner(childSessionId) !== ctx.userId) {
+      tenantAudit(deps, 'subagents.prompt.denied', ctx.account, { reason: 'owner' })
+      return deniedFrame(rpcId, '会话不存在或不属于你')
+    }
+    if (deps.attachmentIsolation?.guardAttachmentRpc !== false) {
+      const content = request0 !== undefined && Object.prototype.hasOwnProperty.call(request0, 'content')
+        ? request0.content
+        : args.content
+      const denied = checkPromptContentAttachments(deps, ctx, rpcId, content, childSessionId)
+      if (denied !== undefined) return denied
+    }
+    const subagents = serviceAs(deps, 'subagents', ctx.userId)
+    if (subagents === undefined) return failureFrame(rpcId, new Error('subagents not ready'))
+    const value = await callService(subagents, 'prompt', request0 ?? args, signal)
+    return okFrame(rpcId, value)
+  })
 
   // ── skills/list(冷会话斜杠菜单):上游 SessionSkillCatalog 只按 sessionId 读投影,
   //    不校验归属。这里按会话账本补同一把锁,他人会话一律拒;数据面仍委派上游

@@ -326,6 +326,40 @@ describe('T2 换血:admit 包装', () => {
     install?.dispose()
   })
 
+  it('B-1 officeKit/desktopFiles 一元路径:非 admin 403、无 cookie 401、admin 放行 owner Peer、近形路径不倒', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    for (const path of ['/api/officeKit/render', '/api/desktopFiles/canOpen', '/api/desktopFiles/open', '/api/desktopFiles/applications']) {
+      expect(admitOf(connection)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
+      expect(admitOf(connection)(marketReq(path)).rejection, path).toBe(401)
+      expect(admitOf(connection)(marketReq(path, 'eterna_session=garbage')).rejection, path).toBe(401)
+      const allowed = admitOf(connection)(marketReq(path, adminCookie))
+      expect(allowed.peer, path).toBe('owner-peer')
+      // rc.2 authorize 桥同口径
+      expect(install?.authorize({ headers: { cookie: aliceCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
+        .toEqual({ kind: 'deny', status: 403 })
+      expect(install?.authorize({ headers: {}, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
+        .toEqual({ kind: 'deny', status: 401 })
+      const bridged = install?.authorize({ headers: { cookie: adminCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required')
+      expect(bridged, path).toEqual({ kind: 'allow', peer: 'owner-peer' })
+    }
+    for (const path of ['/api/officeKitX/render', '/api/officekit/render', '/api/desktopFilesX/open', '/api/desktopfiles/open']) {
+      expect(admitOf(connection)(marketReq(path, aliceCookie)).peer, path).toBe('owner-peer')
+    }
+    install?.dispose()
+
+    // 策略面未就绪也不影响该门(只依赖产品会话与角色,非 admin 仍 403)
+    const c2 = fakeConnection()
+    const i2 = installMuxIsolation({ store, session }, c2, () => undefined)
+    for (const path of ['/api/officeKit/render', '/api/desktopFiles/open']) {
+      expect(admitOf(c2)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
+      expect(admitOf(c2)(marketReq(path, adminCookie)).peer, path).toBe('owner-peer')
+      expect(i2?.authorize({ headers: { cookie: aliceCookie }, method: 'POST', url: new URL(`http://app.local${path}`), transport: 'http' }, 'required'), path)
+        .toEqual({ kind: 'deny', status: 403 })
+    }
+    i2?.dispose()
+  })
+
   it('MCPS-006 策略面未就绪 → 系统 MCP 一元 503(fail-closed)', () => {
     const connection = fakeConnection()
     const install = installMuxIsolation({ store, session }, connection, () => undefined)
