@@ -1,0 +1,499 @@
+/**
+ * 隔离① + P0-1 上线迁移脚本单测（开发 84 §2.1/§2.4/§5.3/§7.1）与
+ * `users.os_uid/os_user` 存储迁移（V-ISO-10）。使用临时目录 + 注入 lookup，无需 root/docker/网络。
+ */
+import { spawnSync } from 'node:child_process'
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { UserStore } from '../src/store.ts'
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const migrateScriptPath = join(repoRoot, 'scripts/migrate-isolation.mjs')
+
+interface ChownStats {
+  visited: number
+  changed: number
+  skipped: number
+  errors: string[]
+}
+
+interface PermissionStats {
+  skippedByEnv?: boolean
+  scanned?: number
+  changed?: number
+  skipped?: number
+  missingRoot?: boolean
+}
+
+interface ModeStats {
+  desired: string
+  changed: boolean
+  error?: string
+}
+
+interface AccountStats {
+  account: string
+  userId: number
+  osUser?: string
+  uid?: number
+  gid?: number
+  osUserAction: string
+  osUidUpdated: boolean
+  createdRoot: boolean
+  createdTmp: boolean
+  chown?: ChownStats
+  permissions?: PermissionStats
+  rootMode?: ModeStats
+  tmpMode?: ModeStats
+  errors: string[]
+}
+
+interface MigrationStats {
+  ok: boolean
+  degraded: boolean
+  skipped: boolean
+  dryRun: boolean
+  permNormalize: boolean
+  accounts: AccountStats[]
+  errors: string[]
+  reason?: string
+  accountFilter?: string
+}
+
+interface LookupResult {
+  uid: number
+  gid: number
+  user: string
+}
+
+interface MigrateModule {
+  runMigration: (
+    env: Record<string, string | undefined>,
+    options?: { dryRun?: boolean; account?: string; lookup?: (name: string) => LookupResult | undefined },
+  ) => Promise<MigrationStats>
+  parseArgs: (argv: string[]) => { help: boolean; dryRun: boolean; account: string | undefined }
+}
+
+async function loadMigrateModule(): Promise<MigrateModule> {
+  const url = pathToFileURL(migrateScriptPath).href
+  const loaded: unknown = await import(url)
+  return loaded as MigrateModule
+}
+
+const tmpUid = (() => {
+  const uid = process.getuid?.() ?? 1001
+  return uid > 0 ? uid : 1001
+})()
+const tmpGid = (() => {
+  const gid = process.getgid?.() ?? 1001
+  return gid > 0 ? gid : 1001
+})()
+
+function existingIdentity(): (name: string) => LookupResult {
+  return (name: string): LookupResult => ({ uid: tmpUid, gid: tmpGid, user: name })
+}
+
+function createUsersDb(dbPath: string, rows: Array<{ id: number; account: string }>, withOsColumns = false): void {
+  mkdirSync(dirname(dbPath), { recursive: true })
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account TEXT NOT NULL UNIQUE,
+      nickname TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_version INTEGER NOT NULL DEFAULT 1,
+      role TEXT NOT NULL CHECK(role IN ('admin','approver','user')),
+      avatar BLOB,
+      avatar_mime TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))${withOsColumns ? ',\n      os_uid INTEGER,\n      os_user TEXT' : ''}
+    )`)
+    const insert = db.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+    for (const row of rows) insert.run(row.id, row.account, row.account, 'hash', 'user')
+  } finally {
+    db.close()
+  }
+}
+
+function dbColumns(dbPath: string): string[] {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    return db.prepare('PRAGMA table_info(users)').all().map(row => String((row as { name: unknown }).name))
+  } finally {
+    db.close()
+  }
+}
+
+function dbOsRows(dbPath: string): Array<{ id: number; account: string; os_uid: unknown; os_user: unknown }> {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    return db.prepare('SELECT id, account, os_uid, os_user FROM users ORDER BY id').all() as Array<
+      { id: number; account: string; os_uid: unknown; os_user: unknown }
+    >
+  } finally {
+    db.close()
+  }
+}
+
+function makeTree(root: string): void {
+  mkdirSync(join(root, 'sub'), { recursive: true })
+  chmodSync(root, 0o755)
+  writeFileSync(join(root, 'notes.txt'), 'hello\n')
+  chmodSync(join(root, 'notes.txt'), 0o666)
+  writeFileSync(join(root, 'script.sh'), '#!/bin/sh\necho ok\n')
+  chmodSync(join(root, 'script.sh'), 0o700)
+  writeFileSync(join(root, 'sub', 'nested.txt'), 'nested\n')
+  chmodSync(join(root, 'sub', 'nested.txt'), 0o600)
+  chmodSync(join(root, 'sub'), 0o777)
+}
+
+describe('migrate-isolation 脚本', () => {
+  let mod: MigrateModule
+  let dir: string
+  let dshHome: string
+  let tenantRoot: string
+  let dbPath: string
+
+  beforeEach(async () => {
+    mod = await loadMigrateModule()
+    dir = mkdtempSync(join(tmpdir(), 'eterna-migrate-'))
+    dshHome = join(dir, 'dsh')
+    tenantRoot = join(dshHome, 'workspaces')
+    dbPath = join(dshHome, 'access', 'users.db')
+    mkdirSync(join(dshHome, 'access'), { recursive: true })
+    mkdirSync(tenantRoot, { recursive: true })
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('parseArgs：默认/--dry-run/--account 两种写法/--help/非法参数', () => {
+    expect(mod.parseArgs([])).toEqual({ help: false, dryRun: false, account: undefined })
+    expect(mod.parseArgs(['--dry-run', '--account', 'alice'])).toEqual({ help: false, dryRun: true, account: 'alice' })
+    expect(mod.parseArgs(['--account=bob'])).toEqual({ help: false, dryRun: false, account: 'bob' })
+    expect(mod.parseArgs(['--help'])).toEqual({ help: true, dryRun: false, account: undefined })
+    expect(() => mod.parseArgs(['--account'])).toThrow(/缺少账号名/u)
+    expect(() => mod.parseArgs(['--bogus'])).toThrow(/未知参数/u)
+    expect(() => mod.parseArgs(['--account', '../x'])).toThrow(/非法账号名/u)
+    expect(() => mod.parseArgs(['--account', 'a'])).toThrow(/非法账号名/u)
+  })
+
+  it('降级模式/缺少 users.db：跳过且不触碰 DB 与文件系统', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+
+    const degraded = await mod.runMigration({ ETERNA_DEGRADED_MODE: '1', DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(degraded).toMatchObject({ ok: true, degraded: true, skipped: true, reason: 'ETERNA_DEGRADED_MODE=1' })
+    expect(dbColumns(dbPath)).not.toContain('os_uid')
+    expect(existsSync(join(aliceRoot, '.tmp'))).toBe(false)
+    expect(statSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+    expect(statSync(aliceRoot).mode & 0o777).toBe(0o755)
+
+    const missingHome = join(dir, 'empty-home')
+    mkdirSync(missingHome, { recursive: true })
+    const missing = await mod.runMigration({ DSH_HOME: missingHome }, { lookup: existingIdentity() })
+    expect(missing).toMatchObject({ ok: true, degraded: false, skipped: true, reason: 'users.db 不存在' })
+  })
+
+  it('--dry-run：统计 would-create 但不建目录/不改权限/不改 DB 列', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { dryRun: true, lookup: () => undefined })
+    expect(stats).toMatchObject({ ok: true, dryRun: true, permNormalize: true, errors: [] })
+    expect(stats.accounts).toHaveLength(2)
+    const alice = stats.accounts.find(a => a.account === 'alice')
+    const bob = stats.accounts.find(a => a.account === 'bob')
+    expect(alice).toMatchObject({ osUserAction: 'would-create', osUidUpdated: false, createdRoot: false, createdTmp: true })
+    expect(bob).toMatchObject({ osUserAction: 'would-create', createdRoot: true, createdTmp: true })
+    expect(alice?.osUser).toBeUndefined()
+
+    expect(dbColumns(dbPath)).not.toContain('os_uid')
+    expect(existsSync(join(aliceRoot, '.tmp'))).toBe(false)
+    expect(existsSync(join(tenantRoot, 'bob'))).toBe(false)
+    expect(statSync(aliceRoot).mode & 0o777).toBe(0o755)
+    expect(statSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+  })
+
+  it('非降级全量迁移：补列写身份、建根/.tmp 0700、chown 跳过符号链接、P0-1 归一且幂等', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    makeTree(aliceRoot)
+    const outsideFile = join(dir, 'outside.txt')
+    writeFileSync(outsideFile, 'outside')
+    chmodSync(outsideFile, 0o666)
+    const linkPath = join(aliceRoot, 'link')
+    symlinkSync(outsideFile, linkPath)
+
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(stats.ok).toBe(true)
+    expect(stats.errors).toEqual([])
+    expect(stats.permNormalize).toBe(true)
+    expect(stats.accounts).toHaveLength(2)
+    const alice = stats.accounts.find(a => a.account === 'alice') as AccountStats
+    const bob = stats.accounts.find(a => a.account === 'bob') as AccountStats
+
+    expect(alice).toMatchObject({
+      osUser: 'eterna-u1',
+      uid: tmpUid,
+      gid: tmpGid,
+      osUserAction: 'existing',
+      osUidUpdated: true,
+      createdRoot: false,
+      createdTmp: true,
+      errors: [],
+    })
+    expect(alice.chown).toMatchObject({ visited: 7, changed: 0, skipped: 1, errors: [] })
+    expect(alice.permissions).toMatchObject({ skippedByEnv: false, scanned: 7, changed: 5, skipped: 1 })
+    expect(bob).toMatchObject({
+      osUser: 'eterna-u2',
+      uid: tmpUid,
+      osUserAction: 'existing',
+      osUidUpdated: true,
+      createdRoot: true,
+      createdTmp: true,
+      errors: [],
+    })
+
+    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
+    const rows = dbOsRows(dbPath)
+    expect(rows).toEqual([
+      { id: 1, account: 'alice', os_uid: tmpUid, os_user: 'eterna-u1' },
+      { id: 2, account: 'bob', os_uid: tmpUid, os_user: 'eterna-u2' },
+    ])
+
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o644)
+    expect(lstatSync(join(aliceRoot, 'script.sh')).mode & 0o777).toBe(0o755)
+    expect(lstatSync(join(aliceRoot, 'sub')).mode & 0o777).toBe(0o755)
+    expect(lstatSync(join(aliceRoot, 'sub', 'nested.txt')).mode & 0o777).toBe(0o644)
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true)
+    expect(lstatSync(outsideFile).mode & 0o777).toBe(0o666)
+    expect(lstatSync(join(tenantRoot, 'bob')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(tenantRoot, 'bob', '.tmp')).mode & 0o777).toBe(0o700)
+
+    // 二次运行幂等：无新增 chown/权限变更/写回，符号链接仍跳过
+    const second = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(second.ok).toBe(true)
+    expect(second.errors).toEqual([])
+    const alice2 = second.accounts.find(a => a.account === 'alice') as AccountStats
+    const bob2 = second.accounts.find(a => a.account === 'bob') as AccountStats
+    expect(alice2).toMatchObject({
+      osUserAction: 'existing',
+      osUidUpdated: false,
+      createdRoot: false,
+      createdTmp: false,
+      errors: [],
+    })
+    expect(alice2.chown).toMatchObject({ changed: 0, skipped: 1, errors: [] })
+    expect(alice2.permissions).toMatchObject({ changed: 0, skipped: 1 })
+    expect(bob2).toMatchObject({ osUidUpdated: false, createdRoot: false, createdTmp: false })
+  })
+
+  it('ETERNA_MIGRATE_WORKSPACE_PERMS=0：跳过 P0-1 归一只保账号根/.tmp 0700，文件权限不动', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'x')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+
+    const stats = await mod.runMigration(
+      { DSH_HOME: dshHome, ETERNA_MIGRATE_WORKSPACE_PERMS: '0' },
+      { lookup: existingIdentity() },
+    )
+    expect(stats.ok).toBe(true)
+    expect(stats.permNormalize).toBe(false)
+    const alice = stats.accounts[0] as AccountStats
+    expect(alice.permissions).toEqual({ skippedByEnv: true })
+    expect(alice.rootMode).toEqual({ desired: '0700', changed: true })
+    expect(alice.tmpMode).toEqual({ desired: '0700', changed: false })
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, '.tmp')).mode & 0o777).toBe(0o700)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+
+    const second = await mod.runMigration(
+      { DSH_HOME: dshHome, ETERNA_MIGRATE_WORKSPACE_PERMS: '0' },
+      { lookup: existingIdentity() },
+    )
+    const alice2 = second.accounts[0] as AccountStats
+    expect(alice2.rootMode).toMatchObject({ desired: '0700', changed: false })
+    expect(alice2.tmpMode).toMatchObject({ desired: '0700', changed: false })
+  })
+
+  it('--account 过滤只处理指定账号；未找到/非法账号名/非法用户编号记错误', async () => {
+    createUsersDb(dbPath, [
+      { id: 1, account: 'alice' },
+      { id: 2, account: 'bob' },
+      { id: 3, account: 'bad!name' },
+    ])
+    const filtered = await mod.runMigration(
+      { DSH_HOME: dshHome },
+      { account: 'bob', lookup: existingIdentity() },
+    )
+    expect(filtered.ok).toBe(true)
+    expect(filtered.accountFilter).toBe('bob')
+    expect(filtered.accounts.map(a => a.account)).toEqual(['bob'])
+    expect(existsSync(join(tenantRoot, 'bob', '.tmp'))).toBe(true)
+    expect(existsSync(join(tenantRoot, 'alice'))).toBe(false)
+    const rowsAfterFilter = dbOsRows(dbPath)
+    expect(rowsAfterFilter.find(r => r.account === 'alice')?.os_uid).toBeNull()
+    expect(rowsAfterFilter.find(r => r.account === 'bob')?.os_uid).toBe(tmpUid)
+
+    const unknown = await mod.runMigration(
+      { DSH_HOME: dshHome },
+      { account: 'ghost', lookup: existingIdentity() },
+    )
+    expect(unknown.ok).toBe(false)
+    expect(unknown.errors.join('\n')).toContain('未找到账号：ghost')
+
+    const all = await mod.runMigration({ DSH_HOME: dshHome }, { lookup: existingIdentity() })
+    expect(all.ok).toBe(false)
+    const bad = all.accounts.find(a => a.account === 'bad!name')
+    expect(bad?.errors.join('\n')).toContain('非法账号名')
+    expect(all.errors.join('\n')).toContain('非法账号名')
+
+    const legacyWithZero = join(dir, 'zero.db')
+    createUsersDb(legacyWithZero, [])
+    const raw = new DatabaseSync(legacyWithZero)
+    raw.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)').run(0, 'zero', 'zero', 'h', 'user')
+    raw.close()
+    // 将零号库放入 access 目录后实际运行
+    mkdirSync(join(dir, 'zero-access'), { recursive: true })
+    writeFileSync(join(dir, 'zero-access', 'users.db'), readFileSync(legacyWithZero))
+    const zeroRun = await mod.runMigration(
+      { DSH_HOME: dshHome, ETERNA_ACCESS_DIR: join(dir, 'zero-access') },
+      { lookup: existingIdentity() },
+    )
+    expect(zeroRun.ok).toBe(false)
+    expect(zeroRun.errors.join('\n')).toContain('非法用户编号')
+  })
+
+  it('CLI：--dry-run 输出 JSON 并退出 0；未知参数退出 2', () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    const env = { ...process.env, DSH_HOME: dshHome }
+    Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
+    const ok = spawnSync(process.execPath, [migrateScriptPath, '--dry-run'], { encoding: 'utf8', env })
+    expect(ok.status).toBe(0)
+    const parsed = JSON.parse(ok.stdout) as MigrationStats
+    expect(parsed).toMatchObject({ ok: true, dryRun: true })
+    const bad = spawnSync(process.execPath, [migrateScriptPath, '--bogus'], { encoding: 'utf8', env })
+    expect(bad.status).toBe(2)
+    expect(bad.stderr).toContain('未知参数')
+  })
+})
+
+describe('UserStore OS 身份列（V-ISO-10）', () => {
+  let dir: string
+  let dbPath: string
+  let store: UserStore | undefined
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'eterna-store-os-'))
+    dbPath = join(dir, 'users.db')
+    store = undefined
+  })
+
+  afterEach(() => {
+    store?.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('users.id AUTOINCREMENT：删除后编号不复用', () => {
+    store = new UserStore(dbPath)
+    const admin = store.createUserWithSuffix({ account: 'root', password: 'password8', role: 'admin' }).user
+    const user = store.createUserWithSuffix({ account: 'carol', password: 'password8' }).user
+    expect(user.id).toBeGreaterThan(admin.id)
+    store.deleteUser(user.id, admin.id)
+    const next = store.createUserWithSuffix({ account: 'dave', password: 'password8' }).user
+    expect(next.id).toBeGreaterThan(user.id)
+    expect(next.id).not.toBe(user.id)
+  })
+
+  it('setOsIdentity/getOsIdentity：校验、幂等写回、跨重启保留、坏行返回 undefined', () => {
+    store = new UserStore(dbPath)
+    const user = store.createUserWithSuffix({ account: 'alice', password: 'password8' }).user
+    expect(store.getOsIdentity(user.id)).toBeUndefined()
+    expect(store.getOsIdentity(99999)).toBeUndefined()
+    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
+    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
+    store.setOsIdentity(user.id, { osUser: 'eterna-u2', uid: 1002 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, osUser: 'eterna-u2' })
+
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 0 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: -3 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1.5 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: '', uid: 1001 }) }).toThrow(/非法 osUser/u)
+    expect(() => { store?.setOsIdentity(99999, { osUser: 'eterna-u99999', uid: 1001 }) }).toThrow()
+    expect(() => { store?.setOsIdentity(user.id, null as unknown as { osUser: string; uid: number }) }).toThrow(/参数非法/u)
+
+    store.close()
+    store = new UserStore(dbPath)
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, osUser: 'eterna-u2' })
+    store.close()
+    store = undefined
+
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?').run(0, '', user.id)
+    raw.close()
+    store = new UserStore(dbPath)
+    expect(store.getOsIdentity(user.id)).toBeUndefined()
+  })
+
+  it('存量库迁移：无 os 列旧表补列且既有行可写回身份', () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
+    expect(dbColumns(dbPath)).not.toContain('os_uid')
+    store = new UserStore(dbPath)
+    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
+    expect(store.getOsIdentity(1)).toBeUndefined()
+    store.setOsIdentity(1, { osUser: 'eterna-u1', uid: 1001 })
+    expect(store.getOsIdentity(1)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
+    expect(store.getUserById(1)?.account).toBe('alice')
+  })
+
+  it('角色 CHECK 重建保留 os_uid/os_user 列与既有取值', () => {
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account TEXT NOT NULL UNIQUE,
+      nickname TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_version INTEGER NOT NULL DEFAULT 1,
+      role TEXT NOT NULL CHECK(role IN ('admin','user')),
+      avatar BLOB,
+      avatar_mime TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      os_uid INTEGER,
+      os_user TEXT
+    )`)
+    raw.prepare(
+      'INSERT INTO users (id, account, nickname, password_hash, role, os_uid, os_user) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(1, 'root', 'root', 'hash', 'admin', 1234, 'eterna-u1')
+    raw.close()
+
+    store = new UserStore(dbPath)
+    expect(store.getOsIdentity(1)).toEqual({ uid: 1234, osUser: 'eterna-u1' })
+    const approver = store.createUserWithSuffix({ account: 'approver1', password: 'password8', role: 'approver' }).user
+    expect(approver.id).toBe(2)
+    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
+  })
+})
