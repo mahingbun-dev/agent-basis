@@ -142,6 +142,9 @@ const CSS = `
 /* 表单内联反馈 = 说明行(caption 13);11px 在设置面板里已不可读 */
 [data-eterna-access-root] .ea-ok { color: var(--et-success); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; }
 [data-eterna-access-root] .ea-warn { color: var(--et-warn); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; white-space: pre-wrap; }
+/* 用户管理的浅色设置底上，原始警示、成功色对比度不足 4.5。 */
+[data-eterna-settings-section="users"] .ea-warn { color: color-mix(in srgb, var(--et-warn) 88%, var(--et-fg)); }
+[data-eterna-settings-section="users"] .ea-ok { color: color-mix(in srgb, var(--et-success) 88%, var(--et-fg)); }
 [data-eterna-access-root] .ea-err, [data-eterna-access-root] .ea-error { color: var(--et-danger); font-size: var(--et-text-caption); min-height: 20px; margin: var(--et-space-2) 0 0; white-space: pre-wrap; }
 [data-eterna-access-root] .ea-hint { color: var(--et-muted); font-size: var(--et-text-meta); line-height: var(--et-leading-body); }
 [data-eterna-access-root] .ea-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--et-accent-fill); color: var(--et-accent-on);
@@ -156,7 +159,8 @@ const CSS = `
 [data-eterna-access-root] .ea-tag.brand { color: var(--et-accent); background: var(--et-accent-soft); }
 [data-eterna-access-root] .ea-tag.red { color: var(--et-danger); background: var(--et-danger-soft); }
 [data-eterna-access-root] .ea-dangerclick { color: var(--et-danger); cursor: pointer; background: none; border: 0; padding: 4px 8px; margin-left: -8px; font-size: var(--et-text-caption); min-height: 40px; }
-@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-dangerclick:hover { text-decoration: underline; text-underline-offset: 3px; } }
+@media (hover: hover) and (pointer: fine) { [data-eterna-access-root] .ea-dangerclick:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; } }
+[data-eterna-access-root] .ea-dangerclick:disabled { color: var(--et-muted); cursor: wait; }
 [data-eterna-access-root] .ea-dangerclick:focus-visible { outline: none; box-shadow: var(--et-focus-ring); }
 
 /* —— 设置分区列表(我的插件/消息与审批/审批队列) —— */

@@ -2,7 +2,7 @@
  * 设置弹窗分区(React):账号(资料合并保存+密码独立)/用户管理/插件启停。
  * 官方语义令牌渲染,弹窗内与产品风格天然统一。
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Icon } from '@eterna/ui/icons'
 import { api, cleanupIssueReason, fileToAvatarDataUrl, type CompanionView, type DeleteUserResult, type Me, type UserRowView } from './api.ts'
 import { ArmedDelete, DeleteButton, TwoClickButton } from './confirm-button.tsx'
@@ -426,7 +426,18 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
     })
   }, [account, password, role, t])
 
+  // 行内删除和两种重试共享反馈区，ref 同步拦截渲染前的重复提交。
+  const deleting = useRef(false)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const finishDelete = useCallback(() => {
+    deleting.current = false
+    setDeleteBusy(false)
+  }, [])
+
   const remove = useCallback((target: { id: number; account: string }) => {
+    if (deleting.current) return
+    deleting.current = true
+    setDeleteBusy(true)
     api.deleteUser(target.id).then((result) => {
       setUsers(previous => previous.filter(user => user.id !== target.id))
       const reason = cleanupReason(result)
@@ -442,8 +453,8 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
       // 整体失败(非 2xx/抛错):不显示成功,保留重试入口。
       setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.deleteFailed') })
       setPendingRetry({ kind: 'delete', id: target.id, account: target.account })
-    })
-  }, [cleanupReason, t])
+    }).finally(finishDelete)
+  }, [cleanupReason, finishDelete, t])
 
   const retry = useCallback(() => {
     if (pendingRetry === null) return
@@ -452,6 +463,9 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
       return
     }
     const target = pendingRetry
+    if (deleting.current) return
+    deleting.current = true
+    setDeleteBusy(true)
     api.retryUserCleanup(target.id, target.account).then((result) => {
       const reason = cleanupReason(result)
       if (reason !== '') {
@@ -464,8 +478,8 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
     }).catch((error: unknown) => {
       setMsg({ tone: 'err', text: error instanceof Error ? error.message : t('users.deleteFailed') })
       setPendingRetry(target)
-    })
-  }, [cleanupReason, pendingRetry, remove, t])
+    }).finally(finishDelete)
+  }, [cleanupReason, finishDelete, pendingRetry, remove, t])
 
   const changeRole = useCallback((user: UserRowView, nextRole: 'approver' | 'user') => {
     if (nextRole === user.role) return
@@ -511,14 +525,21 @@ export function UsersSection(props: { readonly t: Translate }): React.JSX.Elemen
             <td className="ea-hint">{user.createdAt}</td>
             <td>{user.id === selfId
               ? <span className="ea-hint">{t('users.current')}</span>
-              : <DeleteButton onConfirm={() => { remove({ id: user.id, account: user.account }) }} label={t('users.delete')} confirmLabel={t('users.deleteConfirm')} />}</td>
+              : <DeleteButton disabled={deleteBusy} onConfirm={() => { remove({ id: user.id, account: user.account }) }} label={t('users.delete')} confirmLabel={t('users.deleteConfirm')} />}</td>
           </tr>)}
         </tbody>
       </table>
     </div>
     <p className={msg.tone === 'ok' ? 'ea-ok' : msg.tone === 'warn' ? 'ea-warn' : 'ea-err'}>{msg.text}</p>
-    {pendingRetry !== null && <button className="ea-btn" onClick={retry}>
-      {pendingRetry.kind === 'delete' ? t('users.deleteRetry') : t('users.cleanupRetry')}
+    {pendingRetry?.kind === 'delete' && <DeleteButton
+      key={pendingRetry.id}
+      disabled={deleteBusy}
+      label={t('users.deleteRetry')}
+      confirmLabel={t('users.deleteConfirm')}
+      onConfirm={retry}
+    />}
+    {pendingRetry?.kind === 'cleanup' && <button type="button" className="ea-btn" disabled={deleteBusy} onClick={retry}>
+      {t('users.cleanupRetry')}
     </button>}
   </div>
 }
