@@ -335,6 +335,51 @@ describe('T2 换血:admit 包装', () => {
     install?.dispose()
   })
 
+  it('B-2/M-3 officeKit/desktopFiles 一元 RPC:无 cookie 401;officeKit 全员换血 per-user Peer,desktopFiles 非 admin 403', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+    const officePaths = ['/api/officeKit/render', '/api/officeKit/generation']
+    const desktopPaths = ['/api/desktopFiles/open', '/api/desktopFiles/applications', '/api/desktopFiles/canOpen']
+    for (const path of [...officePaths, ...desktopPaths]) {
+      expect(admitOf(connection)(marketReq(path)).rejection, path).toBe(401)
+      const forAdmin = admitOf(connection)(marketReq(path, adminCookie))
+      expect((forAdmin.peer as { principal: unknown }).principal, path).toEqual({ kind: 'eterna-user', userId: adminId })
+    }
+    for (const path of officePaths) {
+      const forAlice = admitOf(connection)(marketReq(path, aliceCookie))
+      expect((forAlice.peer as { principal: unknown }).principal, path).toEqual({ kind: 'eterna-user', userId: aliceId })
+    }
+    for (const path of desktopPaths) {
+      expect(admitOf(connection)(marketReq(path, aliceCookie)).rejection, path).toBe(403)
+    }
+    // 同用户复用 per-user Peer(仅 alice/admin 两个)
+    expect(connection.created).toHaveLength(2)
+    // desktopFiles 角色逐请求现查:同一包装提升 admin 后即刻换血,降级后恢复 403
+    store.setUserRole(aliceId, 'admin')
+    const promoted = admitOf(connection)(marketReq('/api/desktopFiles/open', aliceCookie))
+    expect((promoted.peer as { principal: unknown }).principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+    store.setUserRole(aliceId, 'user')
+    expect(admitOf(connection)(marketReq('/api/desktopFiles/open', aliceCookie)).rejection).toBe(403)
+    // officeKit 不随角色变化:普通用户仍换血 per-user Peer(路径由 guard 钳制)
+    const demotedOffice = admitOf(connection)(marketReq('/api/officeKit/render', aliceCookie))
+    expect((demotedOffice.peer as { principal: unknown }).principal).toEqual({ kind: 'eterna-user', userId: aliceId })
+    // 近形路径不受本门影响(仍走通用 /api 产品会话门后 owner Peer)
+    expect(admitOf(connection)(marketReq('/api/officeKitX/render', aliceCookie)).peer).toBe('owner-peer')
+    expect(admitOf(connection)(marketReq('/api/desktopFilesX/open', aliceCookie)).peer).toBe('owner-peer')
+    install?.dispose()
+  })
+
+  it('B-2 策略面未就绪 → officeKit/desktopFiles 503(fail-closed,绝不退回 owner Peer)', () => {
+    const connection = fakeConnection()
+    const install = installMuxIsolation({ store, session }, connection, () => undefined)
+    for (const path of ['/api/officeKit/render', '/api/desktopFiles/open']) {
+      expect(admitOf(connection)(marketReq(path, adminCookie)).rejection, path).toBe(503)
+    }
+    expect(connection.original).not.toHaveBeenCalled()
+    expect(connection.created).toHaveLength(0)
+    install?.dispose()
+  })
+
   it('dispose 还原 admit 并 dispose per-user Peer;策略注销', () => {
     const connection = fakeConnection()
     const disposePolicy = vi.fn()
@@ -477,6 +522,36 @@ describe('T2 换血:admit 包装', () => {
       expect((adminMcp as { peer: { principal: unknown } }).peer.principal).toEqual({ kind: 'eterna-user', userId: adminId })
       expect(install?.authorize(authorizeReq('/api/mcpManager/probe'), 'required')).toEqual({ kind: 'deny', status: 401 })
       install?.dispose()
+    })
+
+    it('B-2/M-3 officeKit/desktopFiles:无产品会话 401;officeKit 全员换血,desktopFiles 非 admin 403', () => {
+      const connection = fakeConnection()
+      const install = installMuxIsolation({ store, session }, connection, { registerPolicy: vi.fn() })
+      for (const path of ['/api/officeKit/render', '/api/desktopFiles/open', '/api/desktopFiles/applications']) {
+        expect(install?.authorize(authorizeReq(path), 'required'), path).toEqual({ kind: 'deny', status: 401 })
+        const allowed = install?.authorize(authorizeReq(path, adminCookie), 'required')
+        expect(allowed, path).toMatchObject({ kind: 'allow' })
+        expect((allowed as { peer: { principal: unknown } }).peer.principal, path)
+          .toEqual({ kind: 'eterna-user', userId: adminId })
+      }
+      for (const path of ['/api/officeKit/render', '/api/officeKit/generation']) {
+        const allowed = install?.authorize(authorizeReq(path, aliceCookie), 'required')
+        expect(allowed, path).toMatchObject({ kind: 'allow' })
+        expect((allowed as { peer: { principal: unknown } }).peer.principal, path)
+          .toEqual({ kind: 'eterna-user', userId: aliceId })
+      }
+      for (const path of ['/api/desktopFiles/open', '/api/desktopFiles/applications', '/api/desktopFiles/canOpen']) {
+        expect(install?.authorize(authorizeReq(path, aliceCookie), 'required'), path).toEqual({ kind: 'deny', status: 403 })
+      }
+      expect(install?.authorize(authorizeReq('/api/officeKitX/render', aliceCookie), 'required'))
+        .toEqual({ kind: 'allow', peer: 'owner-peer' })
+      install?.dispose()
+      const c2 = fakeConnection()
+      const i2 = installMuxIsolation({ store, session }, c2, () => undefined)
+      for (const path of ['/api/officeKit/render', '/api/desktopFiles/open']) {
+        expect(i2?.authorize(authorizeReq(path, adminCookie), 'required'), path).toEqual({ kind: 'deny', status: 503 })
+      }
+      i2?.dispose()
     })
 
     it('策略面未就绪:terminal/workspaceFiles/mcpManager fail-closed 503(不退回 owner)', () => {

@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { reportAccessAudit, type AccessAuditEvent, type AuditReflect } from './audit.ts'
-import { companionTokenOf } from './companion.ts'
+import { companionTokenOf, revokeCompanionTokensOfUser } from './companion.ts'
 import { installCompanionHostWrap, readToolsService, routeCompanion } from './companion-inject.ts'
 import { ApprovalBridge, toolApprovalTimeoutMs } from './approval-bridge.ts'
 import { QuestionBridge, userQuestionTimeoutMs } from './question-bridge.ts'
@@ -69,8 +69,10 @@ import { installSessionQueryScope, runWithSessionSearchUser, type ScopedSessionQ
 import { installChatImportGate, workspaceSessionIdsOf, type ChatImportEventHost } from './chat-import.ts'
 import { installLoginGate, type LoginGateListener } from './login-gate.ts'
 import { registerChannelsWebhook } from './channels-webhook.ts'
-import { installToolClamp, installSandboxBoundary } from './sandbox.ts'
-import { installTerminalTenant } from './terminal.ts'
+import { installToolClamp, installSandboxBoundary, type ToolExecLike } from './sandbox.ts'
+import { installTerminalTenant, installTerminalToolPause, rawServiceOf } from './terminal.ts'
+import { createHostReadGuardRegistry, HOST_GUARD_SERVICE_KEYS, type HostReadAuditEntry } from './host-read-guard.ts'
+import { parseLockdownEnv, resolveLockdown, type ActiveLockdown } from './lockdown.ts'
 import { BADGE_SCRIPT } from './pages.ts'
 
 export const ACCESS_PLUGIN_NAME = 'eterna-access'
@@ -279,26 +281,145 @@ export function writeReplyHeaders(
   if (setCookies.length > 0) res.setHeader('set-cookie', setCookies)
 }
 
+export interface TerminalGuardRegistryOptions {
+  /** 实际包装器(生产为 installTerminalTenant;测试可替身)。 */
+  readonly installTenant: (
+    terminalSvc: unknown,
+    options: { readonly paused: boolean },
+  ) => (() => void) | undefined
+  readonly audit: (event: AccessAuditEvent) => void
+  /** 插件级 disposers:安装时登记,清理时移除(避免卸载循环二次/跳项)。 */
+  readonly disposers: Array<() => void>
+  readonly paused: boolean
+}
+
+/**
+ * 终端守卫生命周期(B5):按服务实例幂等包装(WeakMap<instance, cleanup>),同一实例
+ * 重复 installOn 跳过,服务重载/替换为新实例后重新包装,旧实例由调用方(注入 fiber
+ * 的清理函数)dispose。cleanup 幂等:恢复原方法、从 WeakMap/disposers 移除、审计
+ * `access.terminal.uninstall`。ensureTerminal 与 ctx.inject 共用本实现。
+ */
+export function createTerminalGuardRegistry(options: TerminalGuardRegistryOptions): {
+  installOn(terminalSvc: unknown): (() => void) | undefined
+} {
+  const { installTenant, audit, disposers, paused } = options
+  const guards = new WeakMap<object, () => void>()
+  const installOn = (terminalSvc: unknown): (() => void) | undefined => {
+    // M-1:调用方可能传入 Cordis traceable Proxy(`ctx.reflect.get` 返回值);
+    // WeakMap 键、installTenant 写入与清理必须针对原始实例(解包
+    // `Symbol.for('cordis.original')`),否则代理读取的函数身份飘移、重复
+    // installOn 幂等与 dispose 还原均不可靠。raw 只记一次 install/uninstall 审计。
+    const instance = rawServiceOf(terminalSvc)
+    if (instance === undefined) return undefined
+    const existing = guards.get(instance)
+    if (existing !== undefined) return existing
+    const disposeTenant = installTenant(instance, { paused })
+    if (disposeTenant === undefined) return undefined
+    let disposed = false
+    const cleanup = (): void => {
+      if (disposed) return
+      disposed = true
+      if (guards.get(instance) === cleanup) guards.delete(instance)
+      const index = disposers.indexOf(cleanup)
+      if (index >= 0) disposers.splice(index, 1)
+      disposeTenant()
+      audit({ kind: 'access.terminal.uninstall', detail: { tenant: true, paused } })
+    }
+    guards.set(instance, cleanup)
+    disposers.push(cleanup)
+    audit({
+      kind: 'access.terminal.install',
+      detail: { tenant: true, ptySandbox: 'upstream', paused },
+    })
+    return cleanup
+  }
+  return { installOn }
+}
+
 export function defineAccessPlugin(config: AccessPluginConfig = {}) {
   return {
     name: ACCESS_PLUGIN_NAME,
     inject: ['webServer', 'connection', 'connection.authentication', 'tools', 'llm'],
     apply(ctx: AccessContext & Context): () => void {
-      const dir = config.dir
-        ?? (process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
-          ? process.env.ETERNA_ACCESS_DIR
-          : join(process.env.DSH_HOME ?? process.cwd(), 'access'))
-      const store = new UserStore(join(dir, 'users.db'))
-      store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
-      store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
-      const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
-      const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
-      if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
-        audit({ kind: 'access.user.seed', account: seededAccount })
-      }
-      const session = new SessionService(loadOrCreateSecret(process.env.ETERNA_ACCESS_SECRET, dir), {
-        secure: process.env.ETERNA_ACCESS_SECURE === '1',
-      })
+      // ── m-2/B2 fail-closed 初始化(m-2:PR #261 第二轮评审)─────────────────
+      // cordis 会吞掉 apply 内异常并继续启动,导致 access 静默缺席(路由/守卫全无
+      // 却看似正常)。整段初始化(路径解析、new UserStore + 启停/删除清单加载、
+      // seedAdmin、resolveLockdown、loadOrCreateSecret/ SessionService)统一包
+      // try/catch:显式校验失败保留各自 FATAL 文案;其余任何异常一律
+      // `[eterna-access] FATAL 初始化失败` + exit(1),绝不让插件半初始化运行。
+      const initialized = ((): {
+        readonly dir: string
+        readonly store: UserStore
+        readonly audit: (event: AccessAuditEvent) => void
+        readonly activeLockdown: ActiveLockdown | undefined
+        readonly session: SessionService
+      } => {
+        const fatalState = { handled: false }
+        const fatal: (message: string) => never = (message) => {
+          fatalState.handled = true
+          console.error(`[eterna-access] FATAL ${message}`)
+          process.exit(1)
+          throw new Error(`FATAL ${message}`)
+        }
+        try {
+          const dir = config.dir
+            ?? (process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
+              ? process.env.ETERNA_ACCESS_DIR
+              : join(process.env.DSH_HOME ?? process.cwd(), 'access'))
+          // ── 临时止血(2026-12-30 负责人临时处置;设计文档 85):配置严格校验 ──────
+          // 非法配置不能只 throw(entrypoint 侧另有同规则预检
+          // check-lockdown-config.mjs 双保险)。
+          const lockdownParsed = parseLockdownEnv(process.env)
+          if (!lockdownParsed.ok) {
+            fatal(`临时限制配置非法,拒绝启动: ${lockdownParsed.error}`)
+          }
+          if (!lockdownParsed.enabled && lockdownParsed.warning !== undefined) {
+            console.warn(`[eterna-access] WARNING ${lockdownParsed.warning}`)
+          }
+          const store = new UserStore(join(dir, 'users.db'))
+          store.loadDisabledPlugins(join(dir, 'disabled-plugins.json'))
+          store.loadRemovedPlugins(join(dir, 'removed-plugins.json'))
+          const audit = (event: AccessAuditEvent): void => { reportAccessAudit(ctx, event) }
+          const seededAccount = process.env.ETERNA_ACCESS_ADMIN_USER
+          try {
+            if (store.seedAdmin(seededAccount, process.env.ETERNA_ACCESS_ADMIN_PASSWORD) && seededAccount !== undefined) {
+              audit({ kind: 'access.user.seed', account: seededAccount })
+            }
+          } catch (error) {
+            // seedAdmin 抛 PasswordPolicyError 等异常不能被吞:
+            // 预检 check-lockdown-config.mjs 已提前同规则拦截,双保险。
+            fatal(`首启播种管理员失败,拒绝启动: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          // 名单账号须在 users.db 存在(首启空库时上面刚播种的管理员算存在),否则拒启
+          // ——防「名单没配好把所有人锁在外面」;措施关闭时 activeLockdown=undefined。
+          const lockdownResolved = resolveLockdown(lockdownParsed, account => store.userIdByAccount(account))
+          if (!lockdownResolved.ok) {
+            fatal(`临时限制配置非法,拒绝启动: ${lockdownResolved.error}`)
+          }
+          const activeLockdown = lockdownResolved.lockdown
+          audit({
+            kind: 'access.lockdown',
+            detail: {
+              enabled: activeLockdown !== undefined,
+              trustedCount: activeLockdown === undefined ? 0 : activeLockdown.trustedAccounts.size,
+              terminalPaused: activeLockdown !== undefined,
+            },
+          })
+          const session = new SessionService(loadOrCreateSecret(process.env.ETERNA_ACCESS_SECRET, dir), {
+            secure: process.env.ETERNA_ACCESS_SECURE === '1',
+            ...(activeLockdown === undefined
+              ? {}
+              : { isUserIdAllowed: (userId: number) => activeLockdown.isTrustedUserId(userId) }),
+          })
+          return { dir, store, audit, activeLockdown, session }
+        } catch (error) {
+          if (fatalState.handled) throw error
+          console.error(`[eterna-access] FATAL 初始化失败,拒绝启动: ${error instanceof Error ? error.message : String(error)}`)
+          process.exit(1)
+          throw error instanceof Error ? error : new Error(String(error))
+        }
+      })()
+      const { dir, store, audit, activeLockdown, session } = initialized
       const tenantRoot = process.env.ETERNA_TENANT_ROOT ?? join(process.env.DSH_HOME ?? process.cwd(), 'workspaces')
       // ── B14(2026-11-20):个人 MCP 装配——配置/主密钥/runtime 在 deps 之前就绪,
       // 路由与登出钩子共用同一 runtime。主密钥缺席 = fail-closed(路由 503 帧、
@@ -454,6 +575,7 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         },
         publicOrigin: process.env.ETERNA_PUBLIC_URL !== undefined && process.env.ETERNA_PUBLIC_URL !== '' ? process.env.ETERNA_PUBLIC_URL : undefined,
         dataDir: dir,
+        lockdown: activeLockdown,
         tenantRoot,
         reflect: ctx.reflect,
         provisionWorkspace: user => provisionTenantWorkspace({
@@ -575,7 +697,25 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // routes 侧 try/catch 吃掉,不影响登出)。
         onLogout: (user): void => { void mcpRuntime.disposeUser(user.id) },
         // Skill:删除用户时清掉其个人技能与共享资源缓存(避免同账号重建继承旧技能)。
-        onUserDeleted: (user): void => { skillStore.removeUserRoots(user.account) },
+        // C1:同时吊销该用户全部 companion 设备令牌(relay 每次重读令牌簿,即刻失效)。
+        onUserDeleted: (user): void => {
+          // m-4:两项清理互相独立——个人技能清理失败不得跳过 companion 令牌吊销;
+          // 任一失败都汇总抛回 routes(落 cleanup-failed 审计并在删除响应显式告警)。
+          const failures: string[] = []
+          try {
+            for (const message of skillStore.removeUserRoots(user.account)) {
+              failures.push(`技能目录清理失败: ${message}`)
+            }
+          } catch (error) {
+            failures.push(`技能目录清理失败: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          try {
+            revokeCompanionTokensOfUser(dir, user.id)
+          } catch (error) {
+            failures.push(`companion 令牌吊销失败: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          if (failures.length > 0) throw new Error(failures.join('; '))
+        },
       }
       // 答者随插件卸载解除;disposers 数组在下方 createNodeHandler 后才初始化(TDZ),
       // 故先留柄、落数组时统一收编。on 注册面走结构面 cast(cordis on 具体重载不进桥)。
@@ -707,6 +847,16 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         ctx.webServer.register({ kind: 'exact', path: '/access/api/workspace-files/upload', auth: 'required', handler: createWorkspaceFileUploadHandler(deps) }),
         ctx.webServer.tapIndex(html => injectBadge(html)),
       ]
+      // 临时止血(设计文档 85):暂停网页终端——终端相关工具一律在 pre-execute 拒绝
+      // (先于 installToolClamp 安装,保证 terminal_open 也返回「终端暂时停用」)。
+      if (activeLockdown !== undefined) {
+        const onPauseFn = (ctx as unknown as {
+          on: (event: string, listener: unknown) => () => void
+        }).on
+        disposers.push(installTerminalToolPause(onPauseFn, (tool: string) => {
+          audit({ kind: 'access.terminal.paused', ok: false, detail: { tool } })
+        }))
+      }
       disposers.push(offCompanionIdentity)
       ensureCompanionWrap()
       disposers.push(offApprovalAnswerer)
@@ -892,6 +1042,26 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         sessionOwner: (id: string) => store.sessionOwner(id),
         accountOf: (id: number) => store.getUserById(id)?.account,
         tenantRoot,
+        // 相对路径基准(设计文档 85 / 83 §10.11.3):优先 workingDirectory 服务的 projection
+        // (工具自身用 ensure 解析同源),服务缺席时退回 session.header.cwd;都取不到 →
+        // sandbox.ts 拒绝相对路径。
+        sessionCwd: (exec: ToolExecLike): string | undefined => {
+          const session = exec.agent?.session
+          if (session === undefined) return undefined
+          try {
+            const wd = ctx.reflect.get('workingDirectory', false) as
+              | { get?: (target: unknown) => unknown }
+              | undefined
+            if (typeof wd?.get === 'function') {
+              const dir = wd.get(session)
+              if (typeof dir === 'string' && dir !== '') return dir
+            }
+          } catch {
+            // 服务未就绪/会话形态不匹配:回退 header.cwd
+          }
+          const cwd = session.header?.cwd
+          return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+        },
       }
       // 会话附件落盘工作区(79/80 号):上传成功后把文件/图片副本保存到会话工作目录
       // <cwd>/attachments/<内容哈希前 12 位>/<原文件名>,并注册 systemPrompt 说明段。
@@ -924,19 +1094,70 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
       // P1-T4(2026-11-11):终端租户隔离(入口校验,实例级 wrap)。
       // rc.5(2026-11-20 TERM-006):PTY 沙箱不再本地包装——上游 terminal-bash
       // 已用真实 session 解析策略并在 spawnArgv 内 confine(见 terminal.ts 末注)。
-      let terminalDone = false
+      // 2026-12-30(设计文档 85 / PR #261 评审 B5):临时止血措施开启时 paused=true 让
+      // 10 个终端方法统一抛「终端暂时停用」。守卫按服务实例幂等(WeakMap:同一实例
+      // 跳过,新实例重新包装),inject 回调返回清理函数(恢复原方法、从 disposers 移除、
+      // 复位记录、审计 uninstall);ensureTerminal 与 inject 共用同一实现。
+      const terminalGuards = createTerminalGuardRegistry({
+        installTenant: (terminalSvc, options) =>
+          installTerminalTenant(sandboxDeps, terminalSvc as never, options),
+        audit,
+        disposers,
+        paused: activeLockdown !== undefined,
+      })
       const ensureTerminal = (): void => {
-        if (terminalDone) return
-        terminalDone = true
-        const terminalSvc = ctx.reflect.get('terminalController', false) as never
-        const tenantDispose = installTerminalTenant(sandboxDeps, terminalSvc)
-        if (tenantDispose !== undefined) disposers.push(tenantDispose)
+        terminalGuards.installOn(rawServiceOf(ctx.reflect.get('terminalController', false)))
+      }
+      ensureTerminal()
+      ctx.inject(['terminalController'], (inner: Context) => {
+        const cleanup = terminalGuards.installOn(rawServiceOf(inner.reflect.get('terminalController', false)))
+        return cleanup === undefined ? undefined : () => { cleanup() }
+      })
+      // ── B-3/B-4(PR #261 第二轮评审):宿主读面守卫 ─────────────────────────
+      // workspaceFiles.read/readBytes/stat/changes(含 baseFile 派生路径)与
+      // officeKit.render 按调用者账号根做物理 withinRoot 钳制(M-3:officeKit 对
+      // 全部产品用户按账号根放行);desktopFiles.* 仍 admin-only + 账号根钳制。
+      // 服务晚于本插件挂载时经 inject 惰性安装,实例级幂等。
+      const hostReadAudit = (entry: HostReadAuditEntry): void => {
+        const { ok, account, ...detail } = entry
         audit({
-          kind: 'access.terminal.install',
-          detail: {
-            tenant: tenantDispose !== undefined,
-            ptySandbox: 'upstream',
+          kind: 'access.host.read.guard',
+          ...(account === undefined ? {} : { account }),
+          ok,
+          detail,
+        })
+      }
+      const hostReadGuards = createHostReadGuardRegistry({
+        deps: {
+          store: {
+            getUserById: (userId: number) => store.getUserById(userId),
+            sessionOwner: (sessionId: string) => store.sessionOwner(sessionId),
           },
+          tenantRoot,
+          audit: hostReadAudit,
+          logger: {
+            warn: (message: string) => { console.warn(message) },
+            info: (message: string) => { console.info(message) },
+          },
+        },
+        disposers,
+        onInstall: ({ service, wrapped, skipped }) => {
+          audit({ kind: 'access.host.read.install', detail: { service, wrapped, skipped } })
+        },
+        onUninstall: ({ service }) => {
+          audit({ kind: 'access.host.read.uninstall', detail: { service } })
+        },
+      })
+      const ensureHostReadGuards = (): void => {
+        hostReadGuards.installOn('workspaceFiles', ctx.reflect.get('workspaceFiles', false))
+        hostReadGuards.installOn('officeKit', ctx.reflect.get('officeKit', false))
+        hostReadGuards.installOn('desktopFiles', ctx.reflect.get('desktopFiles', false))
+      }
+      ensureHostReadGuards()
+      for (const key of HOST_GUARD_SERVICE_KEYS) {
+        ctx.inject([key], (inner: Context) => {
+          const cleanup = hostReadGuards.installOn(key, inner.reflect.get(key, false))
+          return cleanup === undefined ? undefined : () => { cleanup() }
         })
       }
       if (typeof storeProvide === 'function') {
@@ -1131,7 +1352,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         onRequest: () => { ensureMux(); ensureSandbox(); ensureTerminal() },
       }))
       return () => {
-        for (const dispose of disposers) dispose()
+        // 拷贝后迭代:terminal 守卫 cleanup 会把自己的条目从 disposers 移除(B5),
+        // 直接迭代原数组会跳项。
+        for (const dispose of [...disposers]) dispose()
         store.close()
       }
     },

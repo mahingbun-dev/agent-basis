@@ -16,7 +16,7 @@ import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
-import { ADMIN_ONLY_STREAM_ACTIONS, ADMIN_ONLY_UNARY_ACTIONS, bindingsFor, visibilityScopeOf } from '../src/mux.ts'
+import { ADMIN_ONLY_SESSION_UNARY_ACTIONS, ADMIN_ONLY_STREAM_ACTIONS, ADMIN_ONLY_UNARY_ACTIONS, bindingsFor, visibilityScopeOf } from '../src/mux.ts'
 import { registerTenantGuards, type TenantFetchRegistry } from '../src/tenant.ts'
 
 describe('P2-T1.7a:网关配置角色门(实例 wrap)', () => {
@@ -499,7 +499,9 @@ describe('WS-C 审批人角色门(M-4 M1 段)', () => {
         // 内容面,与 mux-policy 的 contentView 同口径。T6.2 起插件页门已全员下发,
         // 剔除集合里不再含它(对该动作是空操作)。
         contentActions: bindings.map(b => b.role.actions
-          .filter(a => !ADMIN_ONLY_UNARY_ACTIONS.includes(a) && !ADMIN_ONLY_STREAM_ACTIONS.includes(a))
+          .filter(a => !ADMIN_ONLY_UNARY_ACTIONS.includes(a)
+            && !ADMIN_ONLY_STREAM_ACTIONS.includes(a)
+            && !ADMIN_ONLY_SESSION_UNARY_ACTIONS.includes(a))
           .sort()),
         sessionIds: bindings.filter(b => b.resource.kind === 'session').map(b => (b.resource as { id: string }).id),
         workspaceIds: bindings.filter(b => b.resource.kind === 'workspace').map(b => (b.resource as { id: string }).id),

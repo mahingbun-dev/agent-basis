@@ -16,6 +16,7 @@ import {
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
+import type { ActiveLockdown } from './lockdown.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
@@ -49,6 +50,11 @@ export interface AccessDeps {
   readonly provisionWorkspace: (user: { readonly id: number; readonly account: string }) => Promise<void>
   /** companion 中继公网 ws 地址(ETERNA_RELAY_PUBLIC_URL;缺省=指引页按本机端口展示)。 */
   readonly relayPublicWsUrl?: string | undefined
+  /**
+   * 临时止血(设计文档 85):只允许可信账号使用 + 暂停网页终端。undefined/缺席 = 措施
+   * 关闭,所有行为与历史一致。
+   */
+  readonly lockdown?: ActiveLockdown | undefined
   /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
   readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
@@ -408,6 +414,7 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname.startsWith('/access/api/users/') && req.pathname.endsWith('/role') && method === 'POST') {
     return handleUserRoleSet(deps, req, ip)
   }
+  if (req.pathname === '/access/api/users/cleanup-retry' && method === 'POST') return handleUserCleanupRetry(deps, req, ip)
   if (req.pathname.startsWith('/access/api/users/') && method === 'DELETE') return handleUserDelete(deps, req, ip)
   if (req.pathname === '/access/api/companion' && method === 'GET') return handleCompanionView(deps, req)
   if (req.pathname === '/access/api/companion/reset' && method === 'POST') return handleCompanionReset(deps, req, ip)
@@ -1557,6 +1564,11 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
     deps.audit({ kind: 'access.login', account, ip, ok: false })
     return errorReply(401, '账号或密码不正确')
   }
+  // 临时止血(设计文档 85):措施开启时非可信账号不能登录(不签发 cookie、不开通工作区)
+  if (deps.lockdown !== undefined && !deps.lockdown.isTrustedAccount(user.account)) {
+    deps.audit({ kind: 'access.login', account: user.account, ip, ok: false, detail: { reason: 'lockdown-untrusted' } })
+    return errorReply(403, '当前仅允许可信账号登录，请联系管理员')
+  }
   const token = deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
   deps.audit({ kind: 'access.login', account: user.account, ip, ok: true })
   // 登录即开通(问题4):零工作区用户自动建根工作区;异步不阻断登录应答
@@ -1707,6 +1719,17 @@ function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   const admin = requireUser(deps, req)
   if (admin === undefined) return errorReply(401, '未登录')
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
+  // 临时止血(设计文档 85):措施开启时关闭新账号注册(保持 admin 鉴权在前)
+  if (deps.lockdown !== undefined) {
+    deps.audit({
+      kind: 'access.user.add',
+      account: admin.account,
+      ip,
+      ok: false,
+      detail: { reason: 'lockdown-registration-closed' },
+    })
+    return errorReply(403, '当前已暂停新账号注册，请联系管理员')
+  }
   const body = parseJsonBody(req.body)
   const account = typeof body?.account === 'string' ? body.account : ''
   const password = typeof body?.password === 'string' ? body.password : ''
@@ -1743,23 +1766,107 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
   const target = deps.store.getUserById(id)
   if (target === undefined) return errorReply(404, '用户不存在')
+  // n-1(PR #261 第二轮):自删守卫必须先于可信名单拦截——否则可信管理员删自己会得到
+  //「先从名单移除并重启后再删除」的无效指引(重启后仍被 SelfDeleteError 拒绝,且名单
+  // 因此变空还会触发启动预检 FATAL)。文案与 store.deleteUser 的 SelfDeleteError 一致。
+  if (target.id === admin.id) return errorReply(400, '不能删除自己的账号')
+  // 临时止血(设计文档 85 / PR #261 评审 B1):开启期间删除任何可信名单内账号都会
+  // 让启动预检与 users.db 脱节(删掉非最后一位后,下次重启预检按名单校验会 FATAL 锁死:
+  //「名单账号不存在于 users.db」)。故一律拒绝,须先从名单移除并重启再删。
+  if (deps.lockdown !== undefined && deps.lockdown.isTrustedAccount(target.account)) {
+    deps.audit({
+      kind: 'access.user.delete',
+      account: target.account,
+      ip,
+      ok: false,
+      detail: { reason: 'lockdown-trusted-account' },
+    })
+    return errorReply(400, '该账号在可信名单中，请先从 ETERNA_TRUSTED_ACCOUNTS 移除并重启后再删除')
+  }
   try {
     deps.store.deleteUser(id, admin.id)
   } catch (error) {
     return storeErrorToReply(error)
   }
+  // m-4:清理回调(个人技能目录 + companion 设备令牌吊销)失败不能当干净成功——
+  // 用户行已删除,但若静默返回 {ok:true},旧 companion 令牌仍会被 relay 接受。
+  // 这里落 ok:false 审计(不写成功审计)并在响应中显式标记 cleanupFailed。
+  // 评审一般级:用布尔标志而非 cleanupError !== undefined——throw undefined 时
+  // catch 到 undefined,旧判定会误当清理成功。清理失败附带 cleanupError 原因与
+  // 可重试端点(POST /access/api/users/cleanup-retry),客户端显式警示并可重试。
+  let cleanupFailed = false
+  let cleanupMessage = ''
   try {
     deps.onUserDeleted?.({ id: target.id, account: target.account })
   } catch (error) {
+    cleanupFailed = true
+    cleanupMessage = cleanupErrorText(error)
+  }
+  if (cleanupFailed) {
     deps.audit({
       kind: 'access.user.delete',
       account: target.account,
-      ok: false,
       ip,
-      detail: { cleanup: error instanceof Error ? error.message : String(error) },
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: cleanupMessage },
+    })
+    return jsonResponse(200, {
+      ok: true,
+      cleanupFailed: true,
+      cleanupError: cleanupMessage,
+      warning: '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请重试清理',
     })
   }
   deps.audit({ kind: 'access.user.delete', account: target.account, ip })
+  return jsonResponse(200, { ok: true })
+}
+
+function cleanupErrorText(error: unknown): string {
+  if (error instanceof Error) return error.message === '' ? '未知错误' : error.message
+  if (typeof error === 'string') return error === '' ? '未知错误' : error
+  return '非 Error 异常'
+}
+
+/** 删除主体已成功但关联清理失败后的重试入口(admin-only)。幂等:
+ *  按账号清个人技能根、按 id 吊销 companion 设备令牌(清不到/不存在都算成功)。 */
+function handleUserCleanupRetry(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+  const admin = requireUser(deps, req)
+  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
+  const body = parseJsonBody(req.body)
+  const id = typeof body?.id === 'number' ? body.id : Number.NaN
+  const account = typeof body?.account === 'string' ? body.account : ''
+  if (!Number.isInteger(id) || id <= 0 || account === '') return errorReply(400, '参数无效')
+  let failed = false
+  let message = ''
+  try {
+    deps.onUserDeleted?.({ id, account })
+  } catch (error) {
+    failed = true
+    message = cleanupErrorText(error)
+  }
+  if (failed) {
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    return jsonResponse(200, {
+      ok: true,
+      cleanupFailed: true,
+      cleanupError: message,
+      warning: '关联数据清理仍未完成，请检查日志后重试',
+    })
+  }
+  deps.audit({
+    kind: 'access.user.delete',
+    account,
+    ip,
+    ok: true,
+    detail: { retry: true, cleanup: 'ok', targetId: id },
+  })
   return jsonResponse(200, { ok: true })
 }
 

@@ -123,6 +123,21 @@ case "$DSH_AGENTS_HOME" in
   *) log "[entrypoint] WARNING DSH_AGENTS_HOME=$DSH_AGENTS_HOME 不在 $DSH_HOME 下——用户级 AGENTS/skills 可能落容器层" ;;
 esac
 
+# ── 0.3 临时止血配置预检(2026-12-30 负责人临时处置;设计文档 85)──────────────
+# 与 access 插件内 parseLockdownEnv/resolveLockdown 同规则:开关只认 1/0/留空;
+# 开启时名单必填、格式合法、且账号须存在于 users.db(首启空库按 seedAdmin 规则
+# 模拟播种判断)。任何不满足 → FATAL 拒启——防「开关没打开却以为打开」与
+# 「名单没配好把所有人锁在外面」。ACP 形态不挂 access 插件,跳过。
+LOCKDOWN_SWITCH=""
+if [ "$ETERNA_FORM" = "acp" ]; then
+  log "[entrypoint] form=acp:跳过临时限制配置预检(ACP 形态不挂 access 插件)"
+else
+  ACCESS_DIR="${ETERNA_ACCESS_DIR:-$DSH_HOME/access}"
+  node /repo/docker/profile/check-lockdown-config.mjs --access-dir "$ACCESS_DIR" \
+    || { printf '%s\n' "[entrypoint] FATAL 临时限制配置预检失败——拒启(原因见上一行;设计文档 85)" >&2; exit 1; }
+  LOCKDOWN_SWITCH="$(node -e 'process.stdout.write(String(process.env.ETERNA_LOCKDOWN_TRUSTED_ONLY ?? "").trim())')"
+fi
+
 # ── 1. profile 渲染公共件(在 render_profile 内使用)─────────────────────
 # 插件启停清单(T2.3,2026-11-19 修正):停用/删除清单必须参与渲染哈希——否则
 # 「停用 → 2.5 步裁掉 patch 行 → 重启启用」时模板哈希未变走 keep 路径,
@@ -166,6 +181,14 @@ ensure_rendered() {
 render_profile() {
   # ── 1. profile 骨架(不覆盖既有会话数据) ───────────────────────────────
   mkdir -p "$PROFILE_DIR/node_modules/@eterna" "$PROFILE_DIR/node_modules/@deepseek-ai"
+
+  # 临时止血(设计文档 85):先剥离上次注入的「隐藏网页终端 UI」marker 块。必须在
+  # PREV_PATCH 复制与 ensure_rendered(哈希/移植)之前——否则 marker 会被当用户行
+  # 移植或被 explicitDisabled 当用户显式停用保留,关闭措施后无法无痕恢复。
+  if [ "$ETERNA_FORM" != "acp" ] && [ -f "$PROFILE_DIR/cordis.patch.yml" ]; then
+    node /repo/docker/profile/apply-lockdown-patch.mjs strip "$PROFILE_DIR/cordis.patch.yml" \
+      || { printf '%s\n' "[entrypoint] FATAL 临时限制 patch strip 失败——拒启(设计文档 85)" >&2; exit 1; }
+  fi
 
   # ── 2. 模板哈希门控渲染(2026-11-12 重构,修复「插件启停/模型设置重启即丢」)──
   # 过去每启裸 cp 模板覆盖卷上 cordis.patch.yml 与 package.json——dsh 插件页启停
@@ -396,9 +419,12 @@ try {
     if (match) { skipIndent = match[1].length; continue }
     if (skipIndent >= 0) {
       const trimmed = line.trim()
+      if (trimmed === '') continue
       const indent = /^\s*/.exec(line)[0].length
-      // 行块内续行(更深缩进或同缩进的 key)一并删除;同缩进的 `- ` 是新行,停止跳过
-      if (trimmed === '' || indent > skipIndent || (indent === skipIndent && !trimmed.startsWith('- '))) continue
+      // 只跳过该条目的更深缩进续行;同/更浅缩进的任何非空行(下一个 `- ` 条目、
+      // 顶层注释或 lockdown marker)都结束跳过并保留——旧逻辑会把同缩进注释/
+      // marker 当续行吞掉(B-2)。
+      if (indent > skipIndent) continue
       skipIndent = -1
     }
     out.push(line)
@@ -412,6 +438,16 @@ try {
   console.log('[entrypoint] 警告: patch 迁移失败 ' + error.message)
 }
 KBADMIN_LEGACY_PATCH
+
+  # 临时止血(设计文档 85):措施开启时向渲染后 patch 追加「隐藏网页终端 UI」覆盖行
+  # (id=ui-sidebar-terminal disabled:true)。放在 3.5 KBADMIN 迁移之后(迁移不得
+  # 吞 marker/注释,且 enable 必须晚于所有会重写/裁剪 patch 的步骤)、第 4 步及
+  # 4.5 relay sed 之前:后续步骤只读它。lockdown=0 时此处不执行;上次注入的
+  # marker 已由 render_profile 开头的 strip 清除,关闭措施按语义级还原(不保证逐字节,见设计 85 §10 第 17 条)。
+  if [ "$ETERNA_FORM" != "acp" ] && [ "$LOCKDOWN_SWITCH" = "1" ]; then
+    node /repo/docker/profile/apply-lockdown-patch.mjs enable "$PROFILE_DIR/cordis.patch.yml" \
+      || { printf '%s\n' "[entrypoint] FATAL 临时限制 patch enable 失败——拒启(设计文档 85)" >&2; exit 1; }
+  fi
 
   # ── 4. @deepseek-ai 家族 → dsh 自带同版拷贝 ─────────────────────────────
   # preset 必须指 dsh 自带拷贝（版本与运行内核严格一致——指向别处会静默 disable）；

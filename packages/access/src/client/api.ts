@@ -40,6 +40,25 @@ export interface CompanionView {
   readonly devices: CompanionDeviceView[]
 }
 
+/** 删除用户响应:主体删除成功时 ok=true;关联清理(技能根/companion 令牌)失败时
+ *  cleanupFailed=true 并带 cleanupError 原因与 warning 文案。字段可能缺失或为空串，
+ *  客户端只在 cleanupFailed===true 或非空字符串时视为清理异常(不把空串误判为失败)。 */
+export interface DeleteUserResult {
+  readonly ok: true
+  readonly cleanupFailed?: boolean
+  readonly cleanupError?: string
+  readonly warning?: string
+}
+
+/** 判定删除/重试响应的清理异常:cleanupFailed===true 或非空 warning/cleanupError 才算；
+ *  空字符串与缺省字段一律视为干净成功(避免 warning:'' 被误判成失败)。 */
+export function cleanupIssueReason(result: DeleteUserResult): { failed: boolean; reason: string } {
+  const errorText = typeof result.cleanupError === 'string' ? result.cleanupError.trim() : ''
+  const warningText = typeof result.warning === 'string' ? result.warning.trim() : ''
+  const failed = result.cleanupFailed === true || errorText !== '' || warningText !== ''
+  return { failed, reason: errorText !== '' ? errorText : warningText }
+}
+
 export interface PluginRowView {
   readonly id: string
   readonly label: string
@@ -81,7 +100,12 @@ export const api = {
   /** M-3(37 号 §3):分配/收回审批人角色(端点值域仅 approver/user,admin 在线变更未开放)。 */
   setUserRole: (id: number, role: 'approver' | 'user'): Promise<{ ok: true; user: UserRowView }> =>
     call(`/access/api/users/${id}/role`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ role }) }),
-  deleteUser: (id: number): Promise<{ ok: true }> => call(`/access/api/users/${id}`, { method: 'DELETE' }),
+  deleteUser: (id: number): Promise<DeleteUserResult> => call(`/access/api/users/${id}`, { method: 'DELETE' }),
+  /** 主体已删除但关联清理失败后的重试入口(admin-only,幂等)。 */
+  retryUserCleanup: (id: number, account: string): Promise<DeleteUserResult> =>
+    call('/access/api/users/cleanup-retry', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, account }),
+    }),
   companion: (): Promise<CompanionView> => call('/access/api/companion'),
   resetCompanionToken: (): Promise<{ ok: true; token: string; createdAt: string; guideUrl: string }> =>
     call('/access/api/companion/reset', { method: 'POST' }),

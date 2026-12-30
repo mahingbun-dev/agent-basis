@@ -3,7 +3,7 @@
 // 多连接 status 汇总、按令牌探测的设备视图。
 // 起真实 http server（随机端口），ws 用 ws 库客户端。
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
@@ -40,6 +40,7 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
   const tokensFile = join(dir, 'companion-tokens.json')
   let server: RelayServer
   let port = 0
+  const logs: string[] = []
 
   beforeAll(async () => {
     // 混合形态：v2 用户（两台设备，同账号两条令牌）+ v1 遗留用户（单条令牌）——
@@ -61,7 +62,7 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
       port: 0,
       token: 'tok-primary',
       tokensFile,
-      log: () => {},
+      log: (line: string) => { logs.push(line) },
     })
     await server.start()
     // listen(0) 后取实际端口
@@ -261,6 +262,157 @@ describe('RelayServer（E4 鉴权与多连接）', () => {
         },
         '8': { token: 'tok-legacy-8', createdAt: '2026-11-11T00:00:00Z' },
       }))
+    }
+  })
+
+  it('m-4:令牌簿结构损坏(users 字符串/数组/null)与顶层非对象同样 corrupt fail-closed', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    const brokenPayloads = [
+      JSON.stringify({ version: 2, users: 'oops' }),
+      JSON.stringify({ version: 2, users: ['not', 'a', 'map'] }),
+      JSON.stringify({ version: 2, users: null }),
+      JSON.stringify(['not', 'a', 'book']),
+    ]
+    try {
+      for (const payload of brokenPayloads) {
+        logs.length = 0
+        writeFileSync(tokensFile, payload)
+        const res = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(res.status).toBe(401)
+        const warnings = logs.filter(line => line.includes('fail-closed'))
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0]).toContain('顶层结构非法')
+        // 损坏标记在恢复合法簿后清除
+        writeFileSync(tokensFile, validBook)
+        const restored = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(restored.status).toBe(200)
+      }
+    } finally {
+      writeFileSync(tokensFile, validBook)
+    }
+  })
+
+  it('m-4:无主 token 时损坏/读取失败/有令牌但无 presented 均 fail-closed(401);缺省空目录才放行', async () => {
+    const noPrimaryDir = mkdtempSync(join(tmpdir(), 'relay-no-primary-'))
+    const noPrimaryTokens = join(noPrimaryDir, 'companion-tokens.json')
+    const localLogs: string[] = []
+    const noPrimary = new RelayServer({
+      port: 0,
+      tokensFile: noPrimaryTokens,
+      log: (line: string) => { localLogs.push(line) },
+    })
+    await noPrimary.start()
+    try {
+      const addr = (noPrimary as unknown as { httpServer: { address(): { port: number } } }).httpServer.address()
+      const url = `http://127.0.0.1:${String(addr.port)}/api/tools`
+      const call = (token?: string) => fetch(url, {
+        method: 'POST',
+        headers: token === undefined ? { 'content-type': 'application/json' } : { 'content-type': 'application/json', 'x-relay-token': token },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      // 文件不存在(ENOENT) + 无主 token + 无 presented = 开发形态放行
+      expect((await call()).status).toBe(200)
+      // 有主(token)用户但未提供 presented → 拒绝
+      writeFileSync(noPrimaryTokens, JSON.stringify({
+        version: 2,
+        users: { '7': { selected: 'd1', devices: [{ id: 'd1', name: 'Mac', token: 'tok-np-1', createdAt: '2026-01-01T00:00:00Z' }] } },
+      }))
+      expect((await call()).status).toBe(401)
+      // 结构损坏 → 无 presented 也 fail-closed
+      writeFileSync(noPrimaryTokens, JSON.stringify({ version: 2, users: ['broken'] }))
+      expect((await call()).status).toBe(401)
+      // 先恢复合法簿(重置一次性告警标记),再测读取失败(路径成目录 → EISDIR) → fail-closed
+      writeFileSync(noPrimaryTokens, JSON.stringify({ version: 2, users: {} }))
+      expect((await call('invalid')).status).toBe(401)
+      rmSync(noPrimaryTokens)
+      mkdirSync(noPrimaryTokens)
+      expect((await call()).status).toBe(401)
+      const warnings = localLogs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(2)
+      expect(warnings[0]).toContain('顶层结构非法')
+      expect(warnings[1]).toContain('读取失败')
+    } finally {
+      void noPrimary.stop()
+      rmSync(noPrimaryDir, { recursive: true, force: true })
+    }
+  })
+
+  it('m-4:令牌簿损坏 → 用户令牌 fail-closed(401)且告警一次;恢复后可重新鉴权', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    logs.length = 0
+    writeFileSync(tokensFile, '{ broken json')
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const res = await fetch(`${base()}/api/tools`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+          body: '{"name":"browser_snapshot","args":{}}',
+        })
+        expect(res.status).toBe(401)
+      }
+      // 主 token 仍可用(不依赖令牌簿)
+      const primary = await fetch(`${base()}/api/tools`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-primary' },
+        body: '{"name":"browser_snapshot","args":{}}',
+      })
+      expect(primary.status).toBe(200)
+      const warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('JSON 解析失败')
+      // 告警不落令牌值
+      expect(logs.join('\n')).not.toContain('tok-user-7-a')
+    } finally {
+      writeFileSync(tokensFile, validBook)
+    }
+    const restored = await fetch(`${base()}/api/tools`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+      body: '{"name":"browser_snapshot","args":{}}',
+    })
+    expect(restored.status).toBe(200)
+  })
+
+  it('m-4:持续结构异常只告警一次,恢复合法后重置,再次异常重新告警', async () => {
+    const validBook = readFileSync(tokensFile, 'utf8')
+    const callUser = () => fetch(`${base()}/api/tools`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-relay-token': 'tok-user-7-a' },
+      body: '{"name":"browser_snapshot","args":{}}',
+    })
+    try {
+      logs.length = 0
+      // v2 users 结构非法（非 null 非数组对象要求）：连续请求持续 fail-closed，告警只打一次
+      writeFileSync(tokensFile, JSON.stringify({ version: 2, users: 'oops' }))
+      for (let i = 0; i < 3; i += 1) {
+        expect((await callUser()).status).toBe(401)
+      }
+      let warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('顶层结构非法')
+
+      // 恢复合法簿（完整结构校验成功后重置告警标志）→ 用户令牌恢复可用
+      writeFileSync(tokensFile, validBook)
+      expect((await callUser()).status).toBe(200)
+
+      // 再次同类结构异常 → 重新告警一次（不是永久静默）
+      writeFileSync(tokensFile, JSON.stringify({ version: 2, users: ['broken'] }))
+      for (let i = 0; i < 2; i += 1) {
+        expect((await callUser()).status).toBe(401)
+      }
+      warnings = logs.filter(line => line.includes('fail-closed'))
+      expect(warnings).toHaveLength(2)
+      expect(warnings[1]).toContain('顶层结构非法')
+    } finally {
+      writeFileSync(tokensFile, validBook)
     }
   })
 })

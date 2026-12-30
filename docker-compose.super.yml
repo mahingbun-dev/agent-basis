@@ -64,6 +64,12 @@ services:
       ETERNA_ACCESS_ADMIN_PASSWORD: ${ETERNA_ACCESS_ADMIN_PASSWORD:-}
       ETERNA_ACCESS_SECRET: ${ETERNA_ACCESS_SECRET:-}
       ETERNA_ACCESS_SECURE: ${ETERNA_ACCESS_SECURE:-}
+      # 临时止血(2026-12-30 负责人临时处置;设计文档 85):可信账号限制+暂停网页终端。
+      # SWITCH 只认 1(开启)/0 或留空(关闭,行为与历史一致);开启时 TRUSTED_ACCOUNTS
+      # 必填(逗号分隔账号名,须已存在于 users.db;首启空库时为播种管理员账号)。
+      # 配置非法/名单为空/账号不存在 → 启动预检 FATAL 拒启。回滚:SWITCH 置 0 或删两行。
+      ETERNA_LOCKDOWN_TRUSTED_ONLY: ${ETERNA_LOCKDOWN_TRUSTED_ONLY:-}
+      ETERNA_TRUSTED_ACCOUNTS: ${ETERNA_TRUSTED_ACCOUNTS:-}
       # 历史首屏分页预算(2026-11-24):每次历史请求的消息条数,缺省 30。
       # 上游客户端写死 500 条/至少 2 turn,长会话首屏一次取回近乎整份日志
       # (生产实测最坏 14.22 MB,前端长时间停在「载入历史…」);access 插件在

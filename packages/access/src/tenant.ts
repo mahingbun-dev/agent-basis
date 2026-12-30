@@ -12,7 +12,7 @@
  *   守卫层在 gateway 校验之前,读原始 body 自行解包
  */
 import { mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { withinRoot } from './within-root.ts'
 import { containsForeignPersonalPreset, personalPresetOwner } from './pack-presets.ts'
 import { managedPresetUnavailable } from './preset-guard.ts'
@@ -444,12 +444,16 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
     }
     const root = userRoot(ctx)
     const workspaceId = typeof request?.workspaceId === 'string' ? request.workspaceId : undefined
-    const cwd = typeof request?.cwd === 'string' ? resolve(request.cwd) : undefined
+    // B-1'/B-1(2026-12-30):守卫必须校验**将要转发的同一个原始字符串**,不能先 resolve。
+    // Node resolve 会词法折叠 `..`(`<根>/link/../etc` 折成 `<根>/etc` 放行),而上游按
+    // 原串做真实路径遍历,物理上落到根外。withinRoot 自身按物理语义逐段解析(不折叠),
+    // 且此处要求 cwd 必须是绝对路径(相对 cwd 的含义取决于服务端 cwd,不接受到会话载荷)。
+    const cwd = typeof request?.cwd === 'string' ? request.cwd : undefined
     if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
       return deniedFrame(rpcId, '该工作区不属于你：请在左侧点击你自己的工作区（家目录）新建会话')
     }
-    if (workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
-      return deniedFrame(rpcId, `会话目录必须在你的目录 ${root} 之内`)
+    if (workspaceId === undefined && cwd !== undefined && (!isAbsolute(cwd) || !withinRoot(cwd, root))) {
+      return deniedFrame(rpcId, `会话目录必须是你目录 ${root} 之内的绝对路径`)
     }
     // G5 修复(2026-11-11):不带 workspaceId 且不带 cwd 的缺省分支——上游落宿主 defaultCwd
     // (session-controller lib/index.js:673 附近),多用户下即落共享宿主目录;钳制为强制 cwd=用户根。
@@ -536,8 +540,9 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
       if (workspaceId !== undefined && deps.store.workspaceOwner(workspaceId) !== ctx.userId) {
         return deniedFrame(rpcId, '工作区不存在或不属于你')
       }
-      if (sessionId === undefined && workspaceId === undefined && cwd !== undefined && !withinRoot(cwd, root)) {
-        return deniedFrame(rpcId, `路径必须在你的目录 ${root} 之内`)
+      if (sessionId === undefined && workspaceId === undefined && cwd !== undefined
+        && (!isAbsolute(cwd) || !withinRoot(cwd, root))) {
+        return deniedFrame(rpcId, `路径必须是你目录 ${root} 之内的绝对路径`)
       }
       const sc = serviceOf(deps, 'sessionController')
       if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
@@ -817,8 +822,8 @@ export function registerTenantGuards(deps: TenantDeps, connection: { fetch: Tena
   register('/api/session/workspacePathApplications', async (rpcId, args, ctx, signal) => {
     const request0 = args.request as { path?: string } | undefined
     const path = typeof request0?.path === 'string' ? request0.path : firstString(args, 'path')
-    if (path !== undefined && !withinRoot(path, userRoot(ctx))) {
-      return deniedFrame(rpcId, `路径必须在你的目录 ${userRoot(ctx)} 之内`)
+    if (path !== undefined && (!isAbsolute(path) || !withinRoot(path, userRoot(ctx)))) {
+      return deniedFrame(rpcId, `路径必须是你目录 ${userRoot(ctx)} 之内的绝对路径`)
     }
     const sc = serviceOf(deps, 'sessionController')
     if (sc === undefined) return failureFrame(rpcId, new Error('sessionController not ready'))
