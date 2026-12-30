@@ -213,8 +213,8 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 ### 7.1 隔离基线、降级模式与升级前置（隔离 Phase 0）
 
 容器启动时 entrypoint 在 `flock $DSH_HOME/.profile-render.lock` 内依次执行：
-`prepare_runtime`（目录准备 → landlock launcher 校验 → 幂等迁移 → 启动自检 → 收紧管理面权限）→
-profile 渲染。**升级到含隔离修复的镜像前**：
+`prepare_runtime`（目录准备 → landlock launcher 校验 → 自检前 `migrate-isolation.mjs --prepare` 最小账号目录修复 → 启动自检 → 自检通过后全量迁移 → 收紧管理面权限）→
+profile 渲染（`ETERNA_DEGRADED_MODE=1` 等前置判定命中时整段跳过并进入降级）。**升级到含隔离修复的镜像前**：
 
 ```bash
 # 1) 确认数据根与实例根权限满足 B-1（/data 与 /data/workspaces 需 0711 仅穿越）
@@ -239,6 +239,8 @@ bash deploy/pre-restart-check.sh && bash deploy/backup-data.sh
 docker compose up -d && docker logs --tail 100 eterna-agent
 ```
 
+**启动迁移为两阶段（m-6）**：自检前仅执行 `scripts/migrate-isolation.mjs --prepare` 最小账号目录修复（校验/重建账号根与 `.tmp`、补 OS 身份并写回 `os_uid`/`os_user`、账号根/`.tmp` 顶层属主 0700；不遍历子树、不做 P0-1 归一、不写完成标记、不清历史隔离记录）；**自检通过后**才执行全量迁移（全树 chown + P0-1 归一 + 写完成标记 + 清历史隔离记录）。完成标记 `access/isolation-migrate-state.json` 仅在非 `--dry-run`/非 `--prepare`、全量迁移成功、OS 身份确定、`ETERNA_MIGRATE_WORKSPACE_PERMS` 未关闭且账号未隔离时写入；`--force` 成功同样受此条件约束。**失败口径**：单账号异常写入隔离名单 `access/isolation-quarantine.json`（exit 0，不触发全局降级）；**写完成标记失败为非致命 WARNING**（stderr/JSON `warnings`，exit 0，已提交的权限/属主/`os_uid` 修改保留，下次启动全量重跑）；全局致命错误（DB/表/事务/隔离名单写失败等）才 exit 1（entrypoint 重试 1 次后仍失败按 fail-closed 降级）；参数错误 exit 2。完成标记已存在但账号根/`.tmp` 权限/属主漂移或 OS 身份不匹配 → fail-closed 单账号隔离、不自动修复；人工修复属主/权限（或恢复 OS 身份）后重启（entrypoint 先跑 `--prepare`）会确认健康并清除该隔离记录。
+
 **自检（`scripts/isolation-selfcheck.mjs --json`）**：五项检查——降权探针（`setpriv` + landlock
 读写账号工作区随机探针）、账号根可写且属主=账号 uid、Landlock 只读路径（默认 `/dev/shm`）写入被拒
 且必须有 EACCES/EPERM 证据、降权真实性（`id -u` 为账号 uid 且 root 0700 目录不可读）、跨账号读/写
@@ -259,13 +261,14 @@ JSON `warnings` 会逐条打印；`/data` 或 `/data/workspaces` 不可穿越时
 | `ETERNA_SKIP_ISOLATION_SELFCHECK` | 空 | **仅限独立测试实例调试；生产禁止设置**；`1` 视为降级并告警 |
 | `ETERNA_LANDLOCK_LAUNCHER` | 空 | 覆盖默认 launcher `/usr/local/libexec/eterna/landlock-run`；显式指定缺失直接失败；默认副本缺失时回退上游 `launcherPath()` 并告警 |
 | `ETERNA_TENANT_ROOT` | `$DSH_HOME/workspaces` | 租户工作区根 |
-| `ETERNA_SKIP_ISOLATION_MIGRATE` | 空 | `1` 跳过启动迁移（调试/回滚） |
-| `ETERNA_MIGRATE_WORKSPACE_PERMS` | `1` | `0` 时迁移跳过 0644/0755 归一（仍做 OS 用户/属主/目录与 `.tmp` 0700）；降级模式忽略 |
+| `ETERNA_SKIP_ISOLATION_MIGRATE` | 空 | `1` 跳过启动迁移（`--prepare` 与全量两阶段都跳过；调试/回滚） |
+| `ETERNA_MIGRATE_WORKSPACE_PERMS` | `1` | `0` 时迁移跳过 0644/0755 归一（仍做 OS 用户/属主/账号根与 `.tmp` 0700）且不写新完成标记（下次启动仍全量重跑）；降级模式忽略 |
 
 **降级模式行为**（环境级自检/迁移失败、缺 `setpriv`/`useradd`、显式 `ETERNA_DEGRADED_MODE=1` 或
 `ETERNA_SKIP_ISOLATION_SELFCHECK=1`）：保留启动早期已完成的目录权限收紧（`DSH_HOME`/`TENANT_ROOT`
-0711、`access` 0700）与迁移先于自检时已成功迁移账号的 OS 用户/属主；降级分支不再做进一步
-`useradd`/chmod/chown、不收紧 `/repo` `/app` 与管理面目录、不安装子进程降权与工作区权限归一；强制
+0711、`access` 0700）、自检前 `--prepare` 已提交的账号根/`.tmp` 顶层最小修复与 OS 身份/账号属主，
+以及全量迁移失败前已提交的部分修改（显式降级不执行 `--prepare`）；降级分支不再做进一步
+`useradd`/chmod/chown、不收紧 `/repo` `/app` 与管理面目录、不执行全量迁移/P0-1 归一、不写完成标记、不安装子进程降权；强制
 `ETERNA_ALLOW_FULL_ACCESS=0`；输出醒目告警与审计 `access.isolation.selfcheck`。**单账号异常不降级**：
 账号根异常/`.tmp` 非目录可安全修复则修复，否则（或迁移/自检发现不健康账号）写入
 `$DSH_HOME/access/isolation-quarantine.json` 并拒绝该账号登录/会话/终端/子进程，其他账号继续非降级
@@ -299,7 +302,7 @@ bootstrap token 视为敏感；公网入口建议反代层再加 basic auth 双�
 ## 9. 已知边界
 
 - **数据根约束**（48 §3.1/§9）：宿主根 `0700`；实例根（容器 `/data`）与 `workspaces` 为 `0711`
-  （仅穿越，供账号 uid 进入工作区；不得改回 0700，否则启动自检因父目录不可穿越而降级）；
+  （仅穿越，供账号 uid 进入工作区；旧版 `init-data-dirs.sh` 的 `0700` 会由 entrypoint 在自检前自动纠正为 `0711`，仅当前置纠正失败或运行时父目录仍缺 x 权限时，启动自检才会因父目录不可穿越而降级；勿手动改回 `0700`）；
   `access`/`.eterna`/`agents`/`sessions`/`storages`/`attachments`/`plugins-promoted` 等管理面子目录
   `0700`；账号根与 `.tmp` `0700`、子目录 `0755`、文件 `0644`（x 保留 0755）；`profiles` + `.pnpm-store` + `market` 必须同
   文件系统（硬链接）；**禁止网络文件系统**（SQLite WAL/flock 不可靠）；macOS Docker Desktop
