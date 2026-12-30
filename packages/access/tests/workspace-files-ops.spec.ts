@@ -493,7 +493,7 @@ describe('ops(copy/move/delete/upload)', () => {
     expect(await deleteEntry(root, 'withlink', { ...opts, maxEntries: 5 })).toMatchObject({ ok: true, path: 'withlink', entries: 5 })
   })
 
-  it('U46 目录树内部深度上限:128 层合法、129 层 → 413 too-large;copy/move 无目标残留、delete 不改动任何内容', async () => {
+  it('U46 目录树内部深度上限:128 层合法、129 层 → 413 too-large;move 注入 EXDEV 走回退路径同样无目标残留、不改动源', async () => {
     expect(MAX_TREE_DEPTH).toBe(128)
     const buildTree = (top: string, childDirs: number): void => {
       mkdirSync(join(root, top))
@@ -509,35 +509,66 @@ describe('ops(copy/move/delete/upload)', () => {
         process.chdir(old)
       }
     }
-    // ok128:顶层 gen(深度 0)+ 128 层嵌套 d(d#127 深度 128)+ leaf.txt(继承深度 128)
-    buildTree('gen', MAX_TREE_DEPTH)
-    mkdirSync(join(root, 'dest'))
-    // gen 含 1 个顶层目录 + 128 个嵌套目录 + 1 个 leaf = 130 条目
-    expect(await copyEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
-    expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: false, code: 'already-exists', httpStatus: 409 })
-    expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
-    expect(existsSync(join(root, 'dest/gen'))).toBe(false)
-    // 128 层目录 move 成功(EXDEV 回退路径同样走 copy+删源)
-    expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
-    expect(existsSync(join(root, 'gen'))).toBe(false)
-    expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
-
-    // over129:顶层 gen2(深度 0)+ 129 层嵌套 d(d#128 深度 129)+ leaf.txt
-    buildTree('gen2', MAX_TREE_DEPTH + 1)
-    expect(await copyEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
-    expect(existsSync(join(root, 'dest/gen2'))).toBe(false)
-    expect(await moveEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
-    expect(existsSync(join(root, 'dest/gen2'))).toBe(false)
-    expect(existsSync(join(root, 'gen2'))).toBe(true)
-    expect(await deleteEntry(root, 'gen2', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
-    // 深度超限时删除不改动任何内容:顶层目录、逐层目录与 leaf 全部保留
-    expect(existsSync(join(root, 'gen2'))).toBe(true)
-    let probe = join(root, 'gen2')
-    for (let i = 0; i < MAX_TREE_DEPTH + 1; i += 1) {
-      probe = join(probe, 'd')
-      expect(existsSync(probe)).toBe(true)
+    const treeRoot = (top: string, dirs: number): string => {
+      let p = join(root, top)
+      for (let i = 0; i < dirs; i += 1) p = join(p, 'd')
+      return p
     }
-    expect(readFileSync(join(probe, 'leaf.txt'), 'utf8')).toBe('leaf')
+    // 注入 rename 跨设备失败(EXDEV),强制 move 走 copy+删源回退路径;用例结束在 finally 恢复 mock
+    let exdevCalls = 0
+    const exdevRename = (): Promise<void> => {
+      exdevCalls += 1
+      return Promise.reject(Object.assign(new Error('EXDEV'), { code: 'EXDEV' }))
+    }
+    const originalOpts = opts
+    opts = { ...opts, rename: exdevRename }
+    try {
+      // ok128:顶层 gen(深度 0)+ 128 层嵌套 d(d#127 深度 128)+ leaf.txt(继承深度 128)
+      buildTree('gen', MAX_TREE_DEPTH)
+      mkdirSync(join(root, 'dest'))
+      // gen 含 1 个顶层目录 + 128 个嵌套目录 + 1 个 leaf = 130 条目
+      expect(await copyEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+      expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: false, code: 'already-exists', httpStatus: 409 })
+      expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+      expect(existsSync(join(root, 'dest/gen'))).toBe(false)
+      // 128 层目录 move:rename 注入 EXDEV → 经回退 copy+删源移动成功,源消失,目标 128 层结构与内容完整一致
+      expect(await moveEntry(root, 'gen', 'dest', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+      expect(exdevCalls).toBe(1)
+      expect(existsSync(join(root, 'gen'))).toBe(false)
+      const movedLeafDir = treeRoot('dest/gen', MAX_TREE_DEPTH)
+      expect(statSync(movedLeafDir).isDirectory()).toBe(true)
+      expect(readdirSync(movedLeafDir)).toEqual(['leaf.txt'])
+      expect(readFileSync(join(movedLeafDir, 'leaf.txt'), 'utf8')).toBe('leaf')
+      expect(await deleteEntry(root, 'dest/gen', opts)).toMatchObject({ ok: true, path: 'dest/gen', entries: 2 + MAX_TREE_DEPTH })
+      expect(existsSync(join(root, 'dest/gen'))).toBe(false)
+
+      // over129:顶层 gen2(深度 0)+ 129 层嵌套 d(d#128 深度 129)+ leaf.txt
+      buildTree('gen2', MAX_TREE_DEPTH + 1)
+      expect(await copyEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+      expect(existsSync(join(root, 'dest/gen2'))).toBe(false)
+      // 129 层目录 move:计数预检先于 rename 拒绝(未触发 EXDEV 注入),源完整保留、目标无残留
+      expect(await moveEntry(root, 'gen2', 'dest', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+      expect(exdevCalls).toBe(1)
+      expect(readdirSync(join(root, 'dest'))).toEqual([])
+      expect(existsSync(join(root, 'gen2'))).toBe(true)
+      const preservedLeafDir = treeRoot('gen2', MAX_TREE_DEPTH + 1)
+      expect(statSync(preservedLeafDir).isDirectory()).toBe(true)
+      expect(readFileSync(join(preservedLeafDir, 'leaf.txt'), 'utf8')).toBe('leaf')
+      expect(await deleteEntry(root, 'gen2', opts)).toMatchObject({ ok: false, code: 'too-large', httpStatus: 413 })
+      // 深度超限时删除不改动任何内容:顶层目录、逐层目录与 leaf 全部保留
+      expect(existsSync(join(root, 'gen2'))).toBe(true)
+      let probe = join(root, 'gen2')
+      for (let i = 0; i < MAX_TREE_DEPTH + 1; i += 1) {
+        probe = join(probe, 'd')
+        expect(existsSync(probe)).toBe(true)
+      }
+      expect(readFileSync(join(probe, 'leaf.txt'), 'utf8')).toBe('leaf')
+    } finally {
+      opts = originalOpts
+    }
+    // mock 已恢复:opts 回到注入前的对象,rename 注入字段为 undefined
+    expect(opts).toBe(originalOpts)
+    expect(opts.rename).toBeUndefined()
   }, 30_000)
 
   it('U47 清理递归深度上限:removeEntryLenient 对超过 128 层的深层树停止下探且不抛错', async () => {

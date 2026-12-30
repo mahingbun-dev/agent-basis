@@ -14,8 +14,9 @@
  * - 源路径本身是符号链接时 copy/move/delete 一律 403 outside-workspace(§7.2;删除目录时目录内
  *   符号链接只 unlink 链接本身,不跟随);
  * - 目录树内部深度上限 128 层(被操作条目自身为第 0 层,其下每嵌套一层目录 +1;覆盖复制/移动/删除/
- *   条目计数与清理递归),超限 413 too-large;copy/move/delete 均在写入/改动前因预检或计数拒绝,
- *   不留目标残留、不改动源。
+ *   条目计数与清理递归),超限 413 too-large:move/delete 在改动前经计数预检(深度/条目数)直接拒绝,
+ *   不留目标残留、不改动源;copy 不做树预检,递归复制到超限层时返回 413 并清理已创建的目标树,
+ *   最终同样无目标残留、不改动源。
  */
 import { randomBytes } from 'node:crypto'
 import type { Stats } from 'node:fs'
@@ -634,7 +635,9 @@ interface CopyCounters {
  * - 目录:mkdirChild 独占 → 用 openDirNoFollow 打开源/目标句柄逐项递归;内部符号链接跳过并计 skippedLinks;
  *   特殊文件明确报 io-error;结束后 chmod 目录为源 mode;
  * - 目录内部深度超过 MAX_TREE_DEPTH(被操作条目自身为第 0 层,每嵌套一层目录 +1;文件/符号链接继承
- *   所在目录层级) → 413 too-large,在任何创建前拒绝;递归下探超限时清理已建目标树后返回;
+ *   所在目录层级) → 413 too-large:上层预检能提前判断的(如 move 先经 countDirTree 计数)在创建前
+ *   拒绝;递归下探阶段发现超限时(如 copyEntry 直接复制超深目录,下探到超限层时抛错),清理已建
+ *   目标树后返回 413,最终无目标残留、不改动源;
  * - 失败:清理已创建的目标树(经目录句柄,不跟随符号链接),源保持不变。
  */
 async function copyItemLocked(
