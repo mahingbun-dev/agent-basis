@@ -147,7 +147,11 @@ export interface AttachmentGuardLogger {
 }
 
 export interface AttachmentIsolationDeps {
-  readonly workspaceMirror?: { readonly env: MirrorEnv; readonly audit: (event: AccessAuditEvent) => void }
+  readonly workspaceMirror?: {
+    readonly env: MirrorEnv
+    readonly identityOf?: (userId: number, account: string) => { uid: number; gid: number } | undefined
+    readonly audit: (event: AccessAuditEvent) => void
+  }
   readonly store: UserStore
   readonly sessionOwner: (sessionId: string) => number | undefined
   readonly accountOf: (userId: number) => string | undefined
@@ -1150,6 +1154,7 @@ function wrapFileUploads(
           const { mediaType, bytes, width, height, name } = ref.item
           await mirrorToWorkspace(mirror.env, {
             tenantRoot: deps.tenantRoot ?? '', sessionOwner: deps.sessionOwner, accountOf: deps.accountOf, audit: mirror.audit,
+            ...(mirror.identityOf && { identityOf: mirror.identityOf }),
           }, sessionId, kind, {
             attachmentId: ref.info.attachmentId,
             ...(typeof name === 'string' ? { name } : {}),

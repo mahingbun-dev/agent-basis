@@ -630,7 +630,11 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       } = {}): AttachmentIsolationDeps => ({
         store,
         sessionOwner: attachmentSessionOwner,
-        workspaceMirror: { env: { reflect: { get: (name, strict) => ctx.reflect.get(name, strict) } }, audit },
+        workspaceMirror: {
+          env: { reflect: { get: (name, strict) => ctx.reflect.get(name, strict) } },
+          audit,
+          identityOf: (userId, account) => identityForSubprocess(userId, account),
+        },
         accountOf: attachmentAccountOf,
         roots: attachmentRoots,
         cwdOf: attachmentCwdOf,

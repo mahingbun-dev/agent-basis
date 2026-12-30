@@ -1704,6 +1704,21 @@ describe('归属登记与副本共用包装栈', () => {
       send: () => deps.fileUploads.upload({}, { sessionId: 's1' }), path: resolveCopyPath(w.cwd, file) }
   }
 
+  it('P0-1 身份缺失仍返回上传原值并保留登记', async () => {
+    const f = fixture()
+    Object.assign(f.deps.workspaceMirror, { identityOf: () => undefined })
+    f.sync()
+    try {
+      expect(await f.send()).toBe(f.result)
+      expect(f.record).toHaveBeenCalledBefore(f.mirror)
+      expect(readFileSync(f.path, 'utf8')).toBe('payload')
+      expect(f.w.audits).toMatchObject([
+        { ok: true, detail: { outcome: 'written', permNormalize: 'identity-unresolved' } },
+        { ok: false, detail: { action: 'perm-normalize', reason: 'identity-unresolved' } },
+      ])
+    } finally { f.manager.dispose() }
+  })
+
   for (const mode of ['成功', '失败', '异常']) {
     it('登记' + mode + '后等待镜像，原值与审计通道不变', async () => {
       const f = fixture()
@@ -1838,4 +1853,102 @@ describe('归属登记与副本共用包装栈', () => {
     expect(f.audit).toHaveBeenCalledWith(expect.objectContaining({ reason: 'lookup-failed' }))
     f.manager.dispose()
   })
+})
+
+describe('P0-1 附件副本句柄归一', () => {
+  const ref = { name: 'sample.txt', attachmentId: 'sha256:' + sha256('payload') }
+  const identityOf = () => ({ uid: 1234, gid: 1234 })
+  for (const mode of ['handle', 'fallback'] as const) {
+    it.skipIf(mode === 'handle' && !HANDLE_SUPPORTED)(mode + ' 新建与复用只归一两个目录和副本', async () => {
+      const w = makeWorld()
+      const bob = makeOtherAccount(w.tenantRoot)
+      const path = resolveCopyPath(w.cwd, ref)
+      const targets = [join(w.cwd, 'attachments'), attachmentCopyDir(w.cwd, sha256('payload').slice(0, 12)), path]
+      const snapshot = () => [bob.snapshot(), ...[w.tenantRoot, w.accountRoot, w.cwd].map((p) => {
+        const { mode, uid, gid } = statSync(p)
+        return [mode, uid, gid]
+      })]
+      const before = snapshot()
+      const permFchown = vi.fn()
+      const permFchmod = vi.fn()
+      const deps = { ...w.deps, identityOf, permFchown, permFchmod }
+      const run = () => mirror({ ...w, deps }, 'file', ref, undefined, mode)
+      const mask = process.umask(0o077)
+      try {
+        expect(await run()).toMatchObject({ ok: true, mode, outcome: 'written', permNormalize: 'ok' })
+      } finally { process.umask(mask) }
+      expect(permFchmod.mock.calls).toEqual(targets.map((p, i) => [expect.any(Number) as unknown, i === 2 ? 0o644 : 0o755, p]))
+      const calls = targets.map(p => [expect.any(Number) as unknown, 1234, 1234, p])
+      expect(permFchown.mock.calls).toEqual(calls)
+      const { ino, mtimeMs } = statSync(path)
+      permFchown.mockClear()
+      expect(await run()).toMatchObject({ ok: true, mode, outcome: 'reused', permNormalize: 'ok' })
+      expect(permFchown.mock.calls).toEqual(calls)
+      expect(statSync(path)).toMatchObject({ ino, mtimeMs })
+      expect(readFileSync(path, 'utf8')).toBe('payload')
+      expect(snapshot()).toEqual(before)
+      expect(w.audits.map(a => a.detail)).toMatchObject(['written', 'reused'].map(outcome => ({
+        action: 'mirror', outcome, permNormalize: 'ok',
+      })))
+    })
+  }
+
+  it('EPERM 只增加一条伴随审计', async () => {
+    const w = makeWorld()
+    const permFchown = () => { throw Object.assign(new Error('denied'), { code: 'EPERM' }) }
+    const deps = { ...w.deps, identityOf, permFchown }
+    expect(await mirror({ ...w, deps }, 'file', ref)).toMatchObject({ ok: true, outcome: 'written', permNormalize: 'failed' })
+    expect(w.audits).toMatchObject([
+      { ok: true, detail: { action: 'mirror', outcome: 'written', permNormalize: 'failed' } },
+      { ok: false, detail: { action: 'perm-normalize', reason: 'perm-normalize-failed', errorCode: 'EPERM' } },
+    ])
+    expect(readFileSync(resolveCopyPath(w.cwd, ref), 'utf8')).toBe('payload')
+  })
+
+  it.each(['降级', '身份无效', '未接线'])('%s 不调用权限操作', async (scenario) => {
+    const w = makeWorld()
+    const op = vi.fn()
+    const resolve = vi.fn(() => scenario === '身份无效' ? undefined : identityOf())
+    const deps = { ...w.deps, permFchmod: op, permFchown: op, ...(scenario === '未接线' ? {} : { identityOf: resolve }) }
+    vi.stubEnv('ETERNA_DEGRADED_MODE', scenario === '降级' ? '1' : '0')
+    try {
+      const result = await mirror({ ...w, deps }, 'file', ref)
+      expect(result.ok).toBe(true)
+      expect(op).not.toHaveBeenCalled()
+      if (scenario === '身份无效') {
+        expect(result.permNormalize).toBe('identity-unresolved')
+        expect(w.audits).toHaveLength(2)
+      } else {
+        expect(resolve).not.toHaveBeenCalled()
+        expect(result).not.toHaveProperty('permNormalize')
+        expect(w.audits).toHaveLength(1)
+        expect(w.audits[0]?.detail).not.toHaveProperty('permNormalize')
+      }
+    } finally { vi.unstubAllEnvs() }
+  })
+})
+
+it.skipIf(!HANDLE_SUPPORTED || process.getuid?.() !== 0)('E14 Linux 正常上传与存量复用的实际权限', async () => {
+  const w = makeWorld()
+  const ref = { name: 'sample.txt', attachmentId: 'sha256:' + sha256('payload') }
+  const path = resolveCopyPath(w.cwd, ref)
+  const hashDir = attachmentCopyDir(w.cwd, sha256('payload').slice(0, 12))
+  const deps = { ...w.deps, identityOf: () => ({ uid: 1234, gid: 1234 }) }
+  for (const name of ['legacy.txt', ref.name]) {
+    const item = { ...ref, name }
+    if (name === 'legacy.txt') {
+      await mirror(w, 'file', item)
+      expect(statSync(join(hashDir, name)).uid).toBe(0)
+    }
+    const result = await mirror({ ...w, deps }, 'file', item)
+    expect(result).toMatchObject({ mode: 'handle', outcome: name === ref.name ? 'written' : 'reused', permNormalize: 'ok' })
+    for (const p of [join(w.cwd, 'attachments'), hashDir, join(hashDir, name)]) {
+      const stat = statSync(p)
+      expect([stat.uid, stat.gid, stat.mode & 0o777]).toEqual([1234, 1234, stat.isDirectory() ? 0o755 : 0o644])
+    }
+  }
+  expect(readFileSync(path, 'utf8')).toBe('payload')
+  expect(w.audits).toHaveLength(3)
+  expect(w.audits.every(event => event.ok && event.detail?.['action'] === 'mirror')).toBe(true)
+  expect(findTmpResidue(w.cwd)).toEqual([])
 })

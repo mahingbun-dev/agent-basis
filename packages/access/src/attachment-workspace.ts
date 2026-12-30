@@ -26,6 +26,8 @@ import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccessAuditEvent } from './audit.ts'
 import { validatedUserRoot } from './account-root.ts'
+import { normalizeWorkspaceFd, type WorkspaceFdNormalizeResult } from './workspace-permissions.ts'
+import { isDegradedMode } from './isolation-state.ts'
 import { withinRoot } from './within-root.ts'
 
 // ───────────────────────── 常量 ─────────────────────────
@@ -758,6 +760,9 @@ export function createAttachmentWorkspaceSection(): AttachmentWorkspaceSection {
 // ───────────────────────── 镜像保存 ─────────────────────────
 
 export interface AttachmentWorkspaceDeps {
+  readonly identityOf?: (userId: number, account: string) => { uid: number; gid: number } | undefined
+  readonly permFchmod?: (fd: number, mode: number, path: string) => void
+  readonly permFchown?: (fd: number, uid: number, gid: number, path: string) => void
   readonly tenantRoot: string
   readonly sessionOwner: (sessionId: string) => number | undefined
   readonly accountOf: (userId: number) => string | undefined
@@ -806,6 +811,7 @@ export interface MirrorOptions {
 export type MirrorOutcome = 'written' | 'reused' | 'skipped' | 'failed'
 
 export interface MirrorResult {
+  readonly permNormalize?: 'ok' | 'failed' | 'identity-unresolved'
   readonly ok: boolean
   readonly outcome: MirrorOutcome
   readonly reason?: string
@@ -926,6 +932,8 @@ export async function mirrorToWorkspace(
     : options.mode === 'handle'
       ? 'handle'
       : (process.platform === 'linux' ? 'handle' : 'fallback')
+  let permNormalize: MirrorResult['permNormalize']
+  let errorCode: string | undefined
   const auditEvent = (
     ok: boolean,
     outcome: MirrorOutcome,
@@ -934,6 +942,7 @@ export async function mirrorToWorkspace(
   ): void => {
     const detail: Record<string, unknown> = { action: 'mirror', outcome }
     if (reason !== undefined) detail.reason = reason
+    if (ok && permNormalize) detail.permNormalize = permNormalize
     detail.sessionId = sessionId
     if (extra?.name !== undefined) detail.name = extra.name
     if (extra?.errorCode !== undefined) detail.errorCode = extra.errorCode
@@ -1068,6 +1077,72 @@ export async function mirrorToWorkspace(
       return warn('skipped', 'realpath-outside', { name: finalName })
     }
 
+    const tenant = account
+    let identity: { uid: number; gid: number } | undefined
+    const beginPermissions = (): boolean => {
+      if (!deps.identityOf || isDegradedMode(process.env)) return false
+      try {
+        const ids = deps.identityOf(ownerId, tenant)
+        if (ids && [ids.uid, ids.gid].every(id => Number.isSafeInteger(id) && id > 0)) {
+          identity = ids
+          permNormalize = 'ok'
+          return true
+        }
+      } catch (error) { errorCode = errorCodeOf(error) }
+      permNormalize = 'identity-unresolved'
+      return false
+    }
+    const failed = (code?: string): void => {
+      permNormalize = 'failed'
+      errorCode ??= code
+    }
+    const normalize = (handle: FileHandle, segments: string[]): void => {
+      if (!identity) return
+      const result: WorkspaceFdNormalizeResult = normalizeWorkspaceFd(
+        handle.fd, join(accountRoot, ...segments), [tenant, ...segments], {
+          tenantRoot: deps.tenantRoot, ...identity,
+          ...(deps.permFchmod && { fchmod: deps.permFchmod }),
+          ...(deps.permFchown && { fchown: deps.permFchown }),
+        },
+      )
+      if (!result.ok) failed(result.errorCode)
+    }
+    const fileSegments = [...chainSegments, finalName]
+    // 复用文件和 fallback 目录只对重开后身份相符的句柄操作。
+    const reopen = async (kind: 'file' | 'directory', segments: string[], prior: Stats | DirIdentity, leaf?: FileHandle): Promise<void> => {
+      const file = kind === 'file'
+      const flags = file ? O_RDONLY | O_NOFOLLOW | fsConstants.O_NONBLOCK : OPEN_DIR_FLAGS
+      try {
+        const handle = leaf ? await openAt(leaf, finalName, flags, 0) : await open(join(accountRoot, ...segments), flags)
+        try {
+          const current = await handle.stat({ bigint: true })
+          if (current.dev !== BigInt(prior.dev) || current.ino !== BigInt(prior.ino)
+            || !(file ? current.isFile() : current.isDirectory())) {
+            failed('IDENTITY_MISMATCH')
+            return
+          }
+          normalize(handle, segments)
+        } finally { await handle.close() }
+      } catch (error) { failed(errorCodeOf(error)) }
+    }
+    const finish = async (outcome: 'written' | 'reused', prior?: Stats, leaf?: FileHandle): Promise<MirrorResult> => {
+      if (identity && prior) await reopen('file', fileSegments, prior, leaf)
+      auditEvent(true, outcome, undefined, { name: finalName })
+      if (permNormalize === 'failed' || permNormalize === 'identity-unresolved') {
+        try {
+          deps.audit({
+            kind: 'access.attachment-workspace', account: tenant, ok: false,
+            detail: {
+              action: 'perm-normalize', outcome, sessionId, name: finalName, mode,
+              reason: permNormalize === 'failed' ? 'perm-normalize-failed' : permNormalize,
+              ...(errorCode === undefined ? {} : { errorCode }),
+            },
+          })
+        } catch { /* 伴随审计失败不影响上传 */ }
+      }
+      return { ok: true, outcome, name: finalName, mode, ...(permNormalize && { permNormalize }) }
+    }
+
     // 8) 打开完整目录句柄链(仅 handle 模式);failed 不降级,仅 unsupported 转降级。
     let chain: DirHandleChain | undefined
     if (mode === 'handle') {
@@ -1101,6 +1176,14 @@ export async function mirrorToWorkspace(
         if (!(await activeChain.matchesCheckedPaths())) {
           return warn('failed', 'race-detected', { name: finalName })
         }
+        if (beginPermissions()) {
+          const parent = activeChain.handles?.at(-2)
+          if (!parent) failed('HANDLES_UNAVAILABLE')
+          else {
+            normalize(parent, chainSegments.slice(0, -1))
+            normalize(leaf, chainSegments)
+          }
+        }
         // 应改 1:同名目标检查在目录句柄链打开后经已打开目录句柄 lstatAt 进行(不再在检查前
         // 用字符串路径 lstat(target);不跟随 symlink;普通文件沿用、symlink/非常规不覆盖)。
         const existing = await lstatAtOutcome(leaf, finalName)
@@ -1116,8 +1199,7 @@ export async function mirrorToWorkspace(
           const cls = classifyExistingTarget(existing.stats)
           if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
           if (cls.ok) {
-            auditEvent(true, 'reused', undefined, { name: finalName })
-            return { ok: true, outcome: 'reused', name: finalName, mode }
+            return await finish('reused', existing.stats, leaf)
           }
           return warn('skipped', cls.reason, { name: finalName })
         }
@@ -1165,6 +1247,7 @@ export async function mirrorToWorkspace(
             await unlinkAt(leaf, tmpName).catch(() => undefined)
             return warn('failed', 'digest-mismatch', { name: finalName })
           }
+          normalize(tmpHandle, fileSegments)
         } finally {
           await tmpHandle.close().catch(() => undefined)
         }
@@ -1178,19 +1261,18 @@ export async function mirrorToWorkspace(
           try {
             await linkAt(leaf, tmpName, finalName)
             await unlinkAt(leaf, tmpName).catch(() => undefined)
-            auditEvent(true, 'written', undefined, { name: finalName })
-            return { ok: true, outcome: 'written', name: finalName, mode }
+            return await finish('written')
           } catch (error) {
             const code = errorCodeOf(error)
             if (code === 'EEXIST') {
               await unlinkAt(leaf, tmpName).catch(() => undefined)
-              return classifyRaced(await lstatAt(leaf, finalName))
+              return await classifyRaced(await lstatAt(leaf, finalName))
             }
             if (code === 'EPERM' || code === 'ENOSYS' || code === 'EOPNOTSUPP' || code === 'ENOTSUP' || code === 'EXDEV') {
               const existing = await lstatAt(leaf, finalName)
               if (existing !== undefined) {
                 await unlinkAt(leaf, tmpName).catch(() => undefined)
-                return classifyRaced(existing)
+                return await classifyRaced(existing)
               }
               if (!(await activeChain.matchesCheckedPaths())) {
                 await unlinkAt(leaf, tmpName).catch(() => undefined)
@@ -1198,13 +1280,12 @@ export async function mirrorToWorkspace(
               }
               try {
                 await renameAt(leaf, tmpName, finalName)
-                auditEvent(true, 'written', undefined, { name: finalName })
-                return { ok: true, outcome: 'written', name: finalName, mode }
+                return await finish('written')
               } catch (renameError) {
                 const renameCode = errorCodeOf(renameError)
                 if (renameCode === 'EEXIST') {
                   await unlinkAt(leaf, tmpName).catch(() => undefined)
-                  return classifyRaced(await lstatAt(leaf, finalName))
+                  return await classifyRaced(await lstatAt(leaf, finalName))
                 }
                 await unlinkAt(leaf, tmpName).catch(() => undefined)
                 return warn('failed', 'write-failed', { name: finalName, ...(renameCode === undefined ? {} : { errorCode: renameCode }) })
@@ -1214,12 +1295,11 @@ export async function mirrorToWorkspace(
             return warn('failed', 'write-failed', { name: finalName, ...(code === undefined ? {} : { errorCode: code }) })
           }
         }
-        const classifyRaced = (st: Stats | undefined): MirrorResult => {
+        const classifyRaced = async (st: Stats | undefined): Promise<MirrorResult> => {
           const cls = classifyExistingTarget(st)
           if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
           if (cls.ok) {
-            auditEvent(true, 'reused', undefined, { name: finalName })
-            return { ok: true, outcome: 'reused', name: finalName, mode }
+            return await finish('reused', st, leaf)
           }
           return warn('skipped', cls.reason, { name: finalName })
         }
@@ -1253,12 +1333,15 @@ export async function mirrorToWorkspace(
     // 不跟随最终 symlink(中间目录 symlink 已被身份复验拒绝),普通文件沿用、symlink/非常规不覆盖。
     const initialTarget = await lstatTargetSafe('lstat-target')
     if (initialTarget === 'race') return warn('failed', 'race-detected', { name: finalName })
+    if (beginPermissions()) {
+      await reopen('directory', chainSegments.slice(0, -1), expected.at(-2) as DirIdentity)
+      await reopen('directory', chainSegments, expected.at(-1) as DirIdentity)
+    }
     if (initialTarget !== undefined) {
       const cls = classifyExistingTarget(initialTarget)
       if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
       if (cls.ok) {
-        auditEvent(true, 'reused', undefined, { name: finalName })
-        return { ok: true, outcome: 'reused', name: finalName, mode }
+        return await finish('reused', initialTarget)
       }
       return warn('skipped', cls.reason, { name: finalName })
     }
@@ -1323,6 +1406,7 @@ export async function mirrorToWorkspace(
         await safeUnlinkTmp()
         return warn('failed', 'digest-mismatch', { name: finalName })
       }
+      normalize(tmpHandle, fileSegments)
       await closeTmp()
       await hooks.beforePlace?.()
       // re-check 失败时绝不经字符串路径无条件 unlink(tmpPath):此时 tmpPath 的父目录路径可能已被替换为
@@ -1333,47 +1417,44 @@ export async function mirrorToWorkspace(
         await safeUnlinkTmp()
         return warn('failed', 'race-detected', { name: finalName })
       }
-      const classifyExisting = (st: Stats | undefined): MirrorResult => {
+      const classifyExisting = async (st: Stats | undefined): Promise<MirrorResult> => {
         const cls = classifyExistingTarget(st)
         if (cls === 'missing') return warn('failed', 'write-failed', { name: finalName })
         if (cls.ok) {
-          auditEvent(true, 'reused', undefined, { name: finalName })
-          return { ok: true, outcome: 'reused', name: finalName, mode }
+          return await finish('reused', st)
         }
         return warn('skipped', cls.reason, { name: finalName })
       }
       try {
         await link(tmpPath, targetPath)
         await safeUnlinkTmp()
-        auditEvent(true, 'written', undefined, { name: finalName })
-        return { ok: true, outcome: 'written', name: finalName, mode }
+        return await finish('written')
       } catch (error) {
         const code = errorCodeOf(error)
         if (code === 'EEXIST') {
           await safeUnlinkTmp()
           const st = await lstatTargetSafe('lstat-target')
           if (st === 'race') return warn('failed', 'race-detected', { name: finalName })
-          return classifyExisting(st)
+          return await classifyExisting(st)
         }
         if (code === 'EPERM' || code === 'ENOSYS' || code === 'EOPNOTSUPP' || code === 'ENOTSUP' || code === 'EXDEV') {
           const st = await lstatTargetSafe('lstat-target')
           if (st === 'race') return warn('failed', 'race-detected', { name: finalName })
           if (st !== undefined) {
             await safeUnlinkTmp()
-            return classifyExisting(st)
+            return await classifyExisting(st)
           }
           if (!(await safeCheck('rename'))) return warn('failed', 'race-detected', { name: finalName })
           try {
             await rename(tmpPath, targetPath)
-            auditEvent(true, 'written', undefined, { name: finalName })
-            return { ok: true, outcome: 'written', name: finalName, mode }
+            return await finish('written')
           } catch (renameError) {
             const renameCode = errorCodeOf(renameError)
             if (renameCode === 'EEXIST') {
               await safeUnlinkTmp()
               const raced = await lstatTargetSafe('lstat-target')
               if (raced === 'race') return warn('failed', 'race-detected', { name: finalName })
-              return classifyExisting(raced)
+              return await classifyExisting(raced)
             }
             await safeUnlinkTmp()
             return warn('failed', 'write-failed', { name: finalName, ...(renameCode === undefined ? {} : { errorCode: renameCode }) })

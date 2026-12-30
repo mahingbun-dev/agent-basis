@@ -483,13 +483,14 @@ function validId(value: number | undefined): value is number {
  * `applyMode=false` 时（`.tmp` 子树）只做属主归一。
  */
 function normalizeHandle(
-  handle: FsHandle,
+  handle: Pick<FsHandle, 'fd' | 'stats'>,
   logicalPath: string,
   relativeSegments: readonly string[],
   opts: NormalizeWorkspaceOptions,
   log: (message: string) => void,
   applyMode: boolean,
   accountTmp: string,
+  onError?: (error: unknown) => void,
 ): EntryOutcome {
   const stats = handle.stats
   if (stats.isSymbolicLink()) return { changed: false, chownChanged: false, modeChanged: false }
@@ -519,6 +520,7 @@ function normalizeHandle(
           changed = true
           modeChanged = true
         } catch (error) {
+          onError?.(error)
           modeError = `workspace-permissions: chmod 失败 ${logicalPath}: ${errorMessage(error)}`
           log(modeError)
         }
@@ -541,6 +543,7 @@ function normalizeHandle(
           changed = true
           chownChanged = true
         } catch (error) {
+          onError?.(error)
           chownError = `workspace-permissions: chown 失败 ${logicalPath}: ${errorMessage(error)}`
           log(chownError)
         }
@@ -866,4 +869,42 @@ export function normalizeWorkspaceTree(
   } finally {
     for (let index = pathHandles.length - 1; index >= 0; index -= 1) pathHandles[index]?.close()
   }
+}
+
+export interface WorkspaceFdNormalizeResult {
+  changed: boolean
+  ok: boolean
+  errorCode?: string
+  errors: string[]
+}
+
+/** 调用者已验证 inode 并持有句柄。路径只用于诊断和账号临时目录判定。 */
+export function normalizeWorkspaceFd(
+  fd: number, logicalPath: string, relativeSegments: readonly string[], opts: NormalizeWorkspaceOptions = {},
+): WorkspaceFdNormalizeResult {
+  const result: WorkspaceFdNormalizeResult = { changed: false, ok: true, errors: [] }
+  if (isDegraded(opts.env ?? process.env)) return result
+  if (!relativeSegments.length || relativeSegments.some(s => !s || s === '.' || s === '..' || /[\\/\0]/u.test(s))) {
+    return { changed: false, ok: false, errorCode: 'EINVAL', errors: ['工作区路径段无效'] }
+  }
+  const remember = (error: unknown): void => {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code) result.errorCode ??= code
+  }
+  const report = (message: string): void => {
+    result.ok = false
+    result.errors.push(message)
+    try { opts.log?.(message) } catch { /* 日志失败不影响上传 */ }
+  }
+  try {
+    const accountTmp = join(tenantRootOf(opts), relativeSegments[0] as string, '.tmp')
+    result.changed = normalizeHandle(
+      { fd, stats: fstatSync(fd) }, logicalPath, relativeSegments, { ...opts, dryRun: false },
+      report, true, accountTmp, remember,
+    ).changed
+  } catch (error) {
+    remember(error)
+    report(`workspace-permissions: fstat 失败 ${logicalPath}: ${errorMessage(error)}`)
+  }
+  return result
 }
