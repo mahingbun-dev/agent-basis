@@ -12,44 +12,52 @@
 
 生产形态容器 `node:24-bookworm-slim`（同 `Dockerfile`，Node v24.24.0 自带 TypeScript 类型擦除，
 可直接运行 `.ts` 源码）。脚本依赖仓库 `node_modules`（`@deepseek-ai/cordis`、`@eterna/access`
-的已安装依赖），因此先在宿主机安装依赖后挂载整个工作区运行：
+的已安装依赖）。若宿主机是 macOS，直接挂载宿主 `node_modules` 会因平台二进制不匹配失败，
+因此先在临时目录复制源码并用 Linux 容器安装 Linux 平台依赖（安装步骤需网络；运行步骤只起本机
+HTTP 回环，可加 `--network none`）：
 
 ```bash
-# 宿主机（仓库根）安装依赖（若尚未安装）
-pnpm install --filter @eterna/access... --frozen-lockfile
+# 1) 复制源码到临时目录（排除宿主依赖与无关目录；不要把临时副本提交入库）
+rm -rf /tmp/pr257-linux
+mkdir -p /tmp/pr257-linux
+rsync -a --exclude node_modules --exclude .git --exclude .secrets --exclude .env --exclude .env.local \
+  --exclude docs --exclude artifacts --exclude releases --exclude gui-test-screenshots --exclude tmp \
+  --exclude market --exclude deploy --exclude docker --exclude acceptance ./ /tmp/pr257-linux/
 
+# 2) 在 Linux 容器内安装 pnpm 与 Linux 平台依赖
+docker run --rm -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim bash -lc \
+  'corepack enable && corepack prepare pnpm@11.7.0 --activate >/dev/null 2>&1; pnpm install --frozen-lockfile --filter @eterna/access...'
+```
+
+> 后续只改了源码/测试/脚本时，把对应文件 `rsync` 同步到 `/tmp/pr257-linux/` 即可（保留已安装的
+> Linux `node_modules`），无需重新安装。以下命令均挂载 `/tmp/pr257-linux`，可原样复跑。
+
+```bash
 # E14（Linux 句柄路径端到端）
-docker run --rm --network none \
-  -v "$PWD":/work -w /work \
-  node:24-bookworm-slim \
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim \
   node packages/access/tests/e2e/attachment-workspace-e14-linux.mjs
 ```
 
-> 若宿主机 `node_modules` 是 macOS 平台安装（含 Darwin 二进制依赖），在 Linux 容器内运行前需
-> 用 Linux 平台的依赖副本（本任务在临时目录用 `pnpm install --filter @eterna/access...` 重新安装后
-> 复制/挂载该副本；不要把临时副本提交入库）。`--network none` 不需要（脚本只起本机 HTTP 回环），
-> 可按内网环境需要保留或去掉。
-
 ```bash
 # 对抗探针（逐例）
-docker run --rm -v "$PWD":/work -w /work node:24-bookworm-slim \
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim \
   node packages/access/tests/e2e/probes/attachment-workspace-linux-probe.mjs --case normal
 
-docker run --rm -v "$PWD":/work -w /work node:24-bookworm-slim \
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim \
   node packages/access/tests/e2e/probes/attachment-workspace-linux-probe.mjs --case mkdir-swap
 
-docker run --rm -v "$PWD":/work -w /work node:24-bookworm-slim \
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim \
   node packages/access/tests/e2e/probes/attachment-workspace-linux-probe.mjs --case swap-loop
 
 # 评审原场景：fd 耗尽（ulimit -n 20），必须 failed/write-failed 且不降级、不写副本
-docker run --rm -v "$PWD":/work -w /work node:24-bookworm-slim \
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work node:24-bookworm-slim \
   bash -c 'ulimit -n 20; node packages/access/tests/e2e/probes/attachment-workspace-linux-probe.mjs --case lowfd'
 ```
 
 ```bash
-# Linux 容器内跑完整单测（63 个用例全跑，含全部句柄路径用例）
-docker run --rm -v "$PWD":/work -w /work node:24-bookworm-slim \
-  pnpm --filter @eterna/access exec vitest run tests/attachment-workspace.spec.ts --reporter=verbose
+# Linux 容器内跑完整单测（63 个用例全跑，含全部句柄路径用例；容器内无需 pnpm）
+docker run --rm --network none -v /tmp/pr257-linux:/work -w /work/packages/access node:24-bookworm-slim \
+  ./node_modules/.bin/vitest run tests/attachment-workspace.spec.ts --reporter=verbose
 ```
 
 ## 预期输出（2026-12-30 实测）
