@@ -15,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { ETERNA_MEMORY_SESSION_SERVICE_ID } from '@eterna/memory'
+import { DomainRegistryStore, EternaMemoryGateway, ETERNA_MEMORY_SESSION_SERVICE_ID } from '@eterna/memory'
 import { defineMemoryPlugin } from '../src/plugins/memory-plugin.ts'
 import { makePluginHarness } from './memory-plugin-harness.ts'
 
@@ -185,7 +185,8 @@ describe('memory 插件多租户路由(config.routing per-account)', () => {
     }
   })
 
-  it('auto 模式身份源缺席(本地 TUI):回落全局单库,行为与无路由一致', async () => {    const harness = makePluginHarness()
+  it('auto 模式身份源缺席(本地 TUI):回落全局单库,行为与无路由一致', async () => {
+    const harness = makePluginHarness()
     // 不 seedAccess 且 mode 缺省 auto:users.db 永久缺席 = 单库形态。
     const plugin = defineMemoryPlugin({
       notesDir: join(dir, 'NOTES'),
@@ -208,6 +209,147 @@ describe('memory 插件多租户路由(config.routing per-account)', () => {
     }
   })
 
+  /** 真实网关(仅 deps 面注入):用于验证 glue 账号 face 与写入路径的一致性。 */
+  function gatewayWithFace(rootDbPath: string, face: unknown): EternaMemoryGateway {
+    const gateway = Object.create(EternaMemoryGateway.prototype) as EternaMemoryGateway
+    Object.defineProperty(gateway, 'ctx', { value: { get: () => undefined } })
+    Object.defineProperty(gateway, 'deps', {
+      value: { dbPath: rootDbPath, accountsFace: () => face },
+    })
+    return gateway
+  }
+
+  function seedRootDomain(rootDbPath: string): void {
+    mkdirSync(join(rootDbPath, '..'), { recursive: true })
+    const registry = new DomainRegistryStore(rootDbPath)
+    registry.ensureWorkspaceDomain('root-only', '根域')
+    registry.close()
+  }
+
+  it('m-B:auto 模式 + ETERNA_ACCESS_DIR 自定义目录:身份库优先自定义目录(不被 DSH_HOME/access 覆盖),face 状态与写入一致', async () => {
+    const customAccess = join(dir, 'custom-access')
+    const decoyHome = join(dir, 'decoy-home')
+    mkdirSync(customAccess, { recursive: true })
+    mkdirSync(join(decoyHome, 'access'), { recursive: true })
+    mkdirSync(join(dir, 'workspaces', 'alice', '.eterna'), { recursive: true })
+    const custom = new DatabaseSync(join(customAccess, 'users.db'))
+    custom.exec('CREATE TABLE users (id INTEGER PRIMARY KEY, account TEXT); CREATE TABLE sessions (session_id TEXT, owner_id INTEGER)')
+    custom.prepare('INSERT INTO users VALUES (1, ?)').run('alice')
+    custom.prepare('INSERT INTO sessions VALUES (?, 1)').run('sess-alice')
+    custom.close()
+    // 诱饵:若忽略 ETERNA_ACCESS_DIR 会读到 DSH_HOME/access 的 decoy(9)
+    const decoy = new DatabaseSync(join(decoyHome, 'access', 'users.db'))
+    decoy.exec('CREATE TABLE users (id INTEGER PRIMARY KEY, account TEXT); CREATE TABLE sessions (session_id TEXT, owner_id INTEGER)')
+    decoy.prepare('INSERT INTO users VALUES (9, ?)').run('decoy')
+    decoy.prepare('INSERT INTO sessions VALUES (?, 9)').run('sess-decoy')
+    decoy.close()
+    const rootDb = join(dir, 'deploy-root', '.eterna', 'memory.sqlite3')
+    seedRootDomain(rootDb)
+    const previousAccess = process.env.ETERNA_ACCESS_DIR
+    const previousHome = process.env.DSH_HOME
+    process.env.ETERNA_ACCESS_DIR = customAccess
+    process.env.DSH_HOME = decoyHome
+    const harness = makePluginHarness()
+    const plugin = defineMemoryPlugin({
+      notesDir: join(dir, 'NOTES'),
+      dbPath: join(dir, 'global.sqlite3'),
+      consolidation: { enabled: false },
+      routing: { tenantRoot: join(dir, 'workspaces') },
+    })
+    const dispose = plugin.apply(harness.fake as unknown as Context)
+    try {
+      type FaceProbe = {
+        accountOfUser(id: number): string | undefined
+        routingActive?: () => boolean
+        identityDbAvailable?: () => boolean
+      }
+      const face = harness.service('eterna-memory-accounts') as FaceProbe | undefined
+      expect(face).toBeDefined()
+      expect(face?.identityDbAvailable?.()).toBe(true)
+      expect(face?.routingActive?.()).toBe(true)
+      expect(face?.accountOfUser(1)).toBe('alice')
+      expect(face?.accountOfUser(9)).toBeUndefined()
+      const outcome = await writeTool(harness).execute(
+        { subject: 'user', key: 'custom-key', content: '自定义身份库路由', kind: 'semantic', explicit: true },
+        execOf('sess-alice'),
+      )
+      expect(outcome).toMatchObject({ ok: true })
+      expect(rowCount(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))).toBe(1)
+      expect(rowCount(join(dir, 'global.sqlite3'))).toBeLessThanOrEqual(0)
+      const view = gatewayWithFace(rootDb, face).domains({ sessionId: 'sess-alice' })
+      expect(view.ok).toBe(true)
+      if (view.ok) expect(view.domains.map(domain => domain.domainKey)).not.toContain('root-only')
+    } finally {
+      dispose()
+      if (previousAccess === undefined) delete process.env.ETERNA_ACCESS_DIR
+      else process.env.ETERNA_ACCESS_DIR = previousAccess
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+    }
+  })
+
+  it('m-B:auto 模式身份库缺席时 face routingActive()=false 且 domains 回落根库(与写入一致);库出现后动态切回账号路由', async () => {
+    const missingAccess = join(dir, 'missing-access')
+    mkdirSync(missingAccess, { recursive: true })
+    mkdirSync(join(dir, 'workspaces', 'alice', '.eterna'), { recursive: true })
+    const rootDb = join(dir, 'deploy-root', '.eterna', 'memory.sqlite3')
+    seedRootDomain(rootDb)
+    const previousAccess = process.env.ETERNA_ACCESS_DIR
+    process.env.ETERNA_ACCESS_DIR = missingAccess
+    const harness = makePluginHarness()
+    const plugin = defineMemoryPlugin({
+      notesDir: join(dir, 'NOTES'),
+      dbPath: join(dir, 'global.sqlite3'),
+      consolidation: { enabled: false },
+      routing: { tenantRoot: join(dir, 'workspaces') },
+    })
+    const dispose = plugin.apply(harness.fake as unknown as Context)
+    try {
+      type FaceProbe = {
+        accountOfUser(id: number): string | undefined
+        routingActive?: () => boolean
+        identityDbAvailable?: () => boolean
+      }
+      const face = harness.service('eterna-memory-accounts') as FaceProbe | undefined
+      expect(face).toBeDefined()
+      expect(face?.identityDbAvailable?.()).toBe(false)
+      expect(face?.routingActive?.()).toBe(false)
+      const outcome = await writeTool(harness).execute(
+        { subject: 'user', key: 'single-key', content: '单库回落', kind: 'semantic', explicit: true },
+        execOf('sess-local'),
+      )
+      expect(outcome).toMatchObject({ ok: true })
+      expect(rowCount(join(dir, 'global.sqlite3'))).toBe(1)
+      expect(existsSync(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))).toBe(false)
+      const fallback = gatewayWithFace(rootDb, face).domains({ sessionId: 'sess-local' })
+      expect(fallback.ok).toBe(true)
+      if (fallback.ok) expect(fallback.domains.map(domain => domain.domainKey)).toEqual(['root-only'])
+
+      // 注册后身份库出现:无需重启即动态切回账号路由(与写入同口径)
+      const access = new DatabaseSync(join(missingAccess, 'users.db'))
+      access.exec('CREATE TABLE users (id INTEGER PRIMARY KEY, account TEXT); CREATE TABLE sessions (session_id TEXT, owner_id INTEGER)')
+      access.prepare('INSERT INTO users VALUES (1, ?)').run('alice')
+      access.prepare('INSERT INTO sessions VALUES (?, 1)').run('sess-alice')
+      access.close()
+      expect(face?.identityDbAvailable?.()).toBe(true)
+      expect(face?.routingActive?.()).toBe(true)
+      expect(face?.accountOfUser(1)).toBe('alice')
+      const view = gatewayWithFace(rootDb, face).domains({ sessionId: 'sess-alice' })
+      expect(view.ok).toBe(true)
+      if (view.ok) expect(view.domains.map(domain => domain.domainKey)).not.toContain('root-only')
+      const routed = await writeTool(harness).execute(
+        { subject: 'user', key: 'routed-key', content: '切换后落账号库', kind: 'semantic', explicit: true },
+        execOf('sess-alice'),
+      )
+      expect(routed).toMatchObject({ ok: true })
+      expect(rowCount(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))).toBe(1)
+    } finally {
+      dispose()
+      if (previousAccess === undefined) delete process.env.ETERNA_ACCESS_DIR
+      else process.env.ETERNA_ACCESS_DIR = previousAccess
+    }
+  })
+
   it('账号路由面在provide:principal 账号可取、库路径与 memory 面可用', () => {
     const harness = makePluginHarness()
     seedAccess()
@@ -225,6 +367,44 @@ describe('memory 插件多租户路由(config.routing per-account)', () => {
       expect(face?.memoryForAccount('alice')).not.toBeNull()
     } finally {
       dispose()
+    }
+  })
+
+  it('存量非法账号(..):账号路由面 fail-closed,写入拒绝且不在 tenantRoot 父目录建 .eterna/NOTES', async () => {
+    const harness = makePluginHarness()
+    seedAccess()
+    const access = new DatabaseSync(join(dir, 'access', 'users.db'))
+    try {
+      access.prepare('INSERT INTO users VALUES (3, ?)').run('..')
+      access.prepare('INSERT INTO sessions VALUES (?, 3)').run('sess-evil')
+    } finally {
+      access.close()
+    }
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const dispose = applyPlugin(harness)
+    try {
+      type AccountsFaceProbe = {
+        accountOfUser(id: number): string | undefined
+        memoryForAccount(account: string): unknown
+        dbPathForAccount(account: string): string | undefined
+      }
+      const face = harness.service('eterna-memory-accounts') as AccountsFaceProbe | undefined
+      expect(face?.accountOfUser(3)).toBe('..')
+      expect(face?.dbPathForAccount('..')).toBeUndefined()
+      expect(face?.memoryForAccount('..')).toBeUndefined()
+      const outcome = await writeTool(harness).execute(
+        { subject: 'user', key: 'evil-key', content: '越界内容', kind: 'semantic', explicit: true },
+        execOf('sess-evil'),
+      )
+      expect(outcome).toMatchObject({ ok: false, blocked: 'account' })
+      // tenantRoot=dir/workspaces;.. 的父目录=dir:不得出现 .eterna / NOTES
+      expect(existsSync(join(dir, '.eterna'))).toBe(false)
+      expect(existsSync(join(dir, 'NOTES'))).toBe(false)
+      expect(existsSync(join(dir, 'workspaces', 'alice', '.eterna', 'memory.sqlite3'))).toBe(false)
+      expect(errorSpy.mock.calls.some(args => String(args[0]).includes('[eterna-memory] 拒绝非法账号工作区根'))).toBe(true)
+    } finally {
+      dispose()
+      errorSpy.mockRestore()
     }
   })
 

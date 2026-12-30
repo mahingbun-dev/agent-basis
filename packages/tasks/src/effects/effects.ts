@@ -153,6 +153,10 @@ export class Effects {
     this.store.afterCommit(() => { this.report(kind) })
   }
   start(): void { this.started = true; this.kick() }
+  /** 当前在跑的 effect 清单(kind/key;关停超时日志的可观测细节)。 */
+  running(): readonly { readonly kind: EffectKind; readonly key: string }[] {
+    return [...this.tasks].map(task => ({ kind: task.kind, key: task.key }))
+  }
   kick(): void {
     if (this.scheduled) return
     this.scheduled = true

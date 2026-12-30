@@ -13,8 +13,11 @@ import { dirname, resolve, sep } from 'node:path'
 import { EMPTY_BUSINESS_FILE, serializeBusinessMetrics, validateBusinessMetric, type BusinessMetric, type BusinessMetricsFile } from './business-metrics.ts'
 import { parseBusinessMetrics } from './business-yaml.ts'
 
-/** 账号规则(与 access 账号口令规则同源:[A-Za-z0-9_.-]{2,32}). */
-const ACCOUNT_PATTERN = /^[A-Za-z0-9_.-]{2,32}$/
+/**
+ * 账号规则(与 access `ACCOUNT_PATTERN` 同口径,m-5):2-32 位 ASCII,首字符字母/数字,
+ * 余下仅字母/数字/`_`/`.`/`-`——拒绝 `_ops`/`-svc`/`.bot`/`..` 等非规范存量账号。
+ */
+const ACCOUNT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,31}$/
 
 /** 保存结果(冲突/校验失败都是业务失败,不抛). */
 export type BusinessSaveReply =
@@ -29,7 +32,7 @@ export type BusinessSaveReply =
 
 /** 校验并返回安全的账号段(不合法直接抛,调用方应已在入口拒绝). */
 function safeAccount(account: string): string {
-  if (!ACCOUNT_PATTERN.test(account) || account === '..' || account === '.') {
+  if (!ACCOUNT_PATTERN.test(account)) {
     throw new Error('账号不合法')
   }
   return account

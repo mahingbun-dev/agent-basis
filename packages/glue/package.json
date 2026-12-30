@@ -21,14 +21,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/dsh-tools": "catalog:",
+    "@eterna/access": "workspace:*",
     "@eterna/audit": "workspace:*",
     "@eterna/channels": "workspace:*",
     "@eterna/extra": "workspace:*",
     "@eterna/governance": "workspace:*",
     "@eterna/interact": "workspace:*",
     "@eterna/memory": "workspace:*",
-    "@deepseek-ai/cordis": "catalog:",
-    "@deepseek-ai/dsh-tools": "catalog:",
     "yaml": "catalog:"
   },
   "devDependencies": {

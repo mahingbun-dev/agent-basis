@@ -6,11 +6,13 @@
  * - 未登记会话返回 undefined(不猜、不退默认账号);
  * - pinned 缺省恒 false(access 不跨域猜测任务活动)。
  */
-import { afterEach, describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { createAccountDirectory } from '../src/account-directory.ts'
+import { hashPassword } from '../src/password.ts'
 import { UserStore } from '../src/store.ts'
 
 const roots: string[] = []
@@ -90,5 +92,46 @@ describe('createAccountDirectory.pinned', () => {
     const directory = createAccountDirectory({ store, tenantRoot: root, pinned: realm => realm === 'alice' })
     expect(directory.pinned('alice')).toBe(true)
     expect(directory.pinned('bob')).toBe(false)
+  })
+})
+
+describe('createAccountDirectory 账号白名单与根钳制(A3)', () => {
+  /** 模拟存量库里的非规范账号(绕过创建校验,直接写 users 表)。 */
+  function insertLegacy(tenantRoot: string, account: string): void {
+    const db = new DatabaseSync(join(dirname(tenantRoot), 'users.db'))
+    try {
+      db.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run(account, account, hashPassword('Passw0rd-2026'), 'user')
+    } finally {
+      db.close()
+    }
+  }
+
+  it('存量非法账号(.. / _x / .x / -x)与越界符号链接目录 fail-closed 跳过并只记一次日志,不影响合规账号', () => {
+    const { store, root } = storeWith(['alice'])
+    mkdirSync(join(root, 'alice'), { recursive: true })
+    for (const account of ['..', '_x', '.x', '-x']) {
+      insertLegacy(root, account)
+      if (account !== '..') mkdirSync(join(root, account), { recursive: true })
+    }
+    insertLegacy(root, 'evil')
+    const outside = join(dirname(root), 'outside-evil')
+    mkdirSync(outside, { recursive: true })
+    symlinkSync(outside, join(root, 'evil'))
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const directory = createAccountDirectory({ store, tenantRoot: root })
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      // 再次枚举不重复刷日志
+      expect(directory.list().map(item => item.realm)).toEqual(['alice'])
+      const logs = spy.mock.calls.map(args => args.map(String).join(' '))
+      for (const account of ['..', '_x', '.x', '-x', 'evil']) {
+        const matched = logs.filter(line => line.includes('账号目录忽略非法账号') && line.includes(JSON.stringify(account)))
+        expect(matched, `应记录一次 ${account} 的拒绝日志`).toHaveLength(1)
+      }
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

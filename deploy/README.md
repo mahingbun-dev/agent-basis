@@ -210,6 +210,53 @@ rc.5 升级额外步骤（首启一次性）：entrypoint 的 rc.5 存量迁移�
 把旧 patch 的 `mcp-manager.config.servers` 合并进新渲染（H9），失败只告警不阻塞启动，留痕在
 `profiles/<name>/.upgrade-*-backup.json`（0600）。
 
+### 7.1 隔离②：任务 realm 路由（多账号默认 / 单租户回退）
+
+`packages/tasks` 的 `eterna-tasks.config.realm` 已从模板移除。默认（`.env` 中
+`ETERNA_TASKS_REALM=` 留空）为**多账号路由**：每个登录账号经 `eternaAccounts` 账号目录
+映射到独立 realm，任务库落在各自账号目录下（`<tenantRoot>/<账号>/.eterna/tasks.sqlite3`），
+互不可见；新账号首登开通后由归属桥自动登记并按需预热（设置/角色接口遇冷账号亦会异步按需装配）。`docker-compose.yml` 与
+`docker-compose.super.yml` 均已透传 `ETERNA_TASKS_REALM`（及可选
+`ETERNA_TASKS_MAX_REALMS`），空字符串视同未设置（多账号路由）。
+
+**升级前置（遗留非法账号，依赖 #262）**：#260 本身不提供遗留账号改名/迁移能力，
+须先合入 #262（其 `3079a884` 提交包含 `deploy/check-accounts.mjs` 改名检查与
+`scripts/migrate-isolation.mjs` 迁移脚本），并在升级前按 `deploy/check-accounts.mjs`
+输出完成手工改名：
+
+1. 更新 `users` 表：`UPDATE users SET account='<新名>' WHERE id=<id>;`；
+2. 迁移账号工作区目录：`mv <实例目录>/workspaces/<旧名> <实例目录>/workspaces/<新名>`
+   （目录不存在可跳过）；
+3. OS 用户名 `eterna-u<id>` 不随账号名变化，按脚本指引
+   `chown -R eterna-u<id>:eterna-u<id> <实例目录>/workspaces/<新名>`；
+4. 重跑 `node deploy/check-accounts.mjs <实例目录>` 与迁移，确认无非法账号。
+
+未改名的遗留非法账号（`_ops`/`_admin`/`-svc`/`.bot`/`..` 等）升级后：旧会话一律吊销
+（递增 `password_version`，旧 cookie 访问管理/个人面返回 401/403 并清除 cookie），
+登录返回 403「账号名不符合当前规范，请联系管理员改名后再登录」（提示管理员按上述
+步骤改名），不会触发全局降级。
+
+**单租户兼容回退**（仅单账号部署；设计 84 §8.1「隔离② 回退」）：
+
+1. 在 `.env` 设 `ETERNA_TASKS_REALM=<主账号>`（如 `Mr.Ma`；**须与该登录账号名一致**），确认账号名合法；
+2. `bash deploy/pre-restart-check.sh`（活动会话会中断）并 `bash deploy/backup-data.sh`；
+3. `docker compose up -d` 重启容器，`bash deploy/verify.sh`；
+4. 验证固定账号登录时接口按角色与归属裁定，且只落一个 realm 库：
+   - **任务设置**（`/access/api/tasks/settings*`）：要求 admin **且**登录账号即固定 realm；仅当固定账号为 admin 时返回 200。另一 admin 账号（登录账号≠固定 realm）同样 403，非 admin 的固定账号也 403。
+   - **会话角色**（`/access/api/tasks/session-roles*`）：无 admin 门禁，但同样要求登录账号即固定 realm，固定账号（不论是否 admin）返回 200；其他账号 403。
+   - **其他账号**的任务设置/会话角色预期 403（无 Webchat 入口）。
+
+> ⚠️ 固定 realm 是临时单租户回退，**仅限单账号部署**：多账号部署下其他账号的任务设置/角色
+> 会被 403 且无 Webchat 入口，但 `adviser` 工单工具（任意登录用户的参谋会话都读固定 realm
+> 的 `snapshot()`）与 admin 工作台仍可读固定 realm 数据，工单读面仍会**串号**（共用同一任务库）。
+> 恢复多账号路由时把 `ETERNA_TASKS_REALM=` 清空并重启；不要在已生成多账号独立库后又
+> 改回固定 realm 长期运行。
+
+`ETERNA_TASKS_MAX_REALMS`（可选正整数，缺省 8）：账号 runtime 池上限；超出按 LRU
+（`lastUsedAt`）回收非活动账号，超过 `idleMs`（缺省 600000ms）闲置且非活动（有未决
+ticket/运行中执行器/活动 effect 则跳过）的 runtime 惰性回收；被回收账号下次访问/预热
+时自动重建。
+
 ## 8. 故障排查
 
 | 症状 | 排查 |

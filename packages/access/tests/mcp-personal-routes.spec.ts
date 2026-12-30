@@ -7,7 +7,7 @@
  * 数据面真件(users.db 临时目录);probe 用假件(不拉起上游 MCP 运行时)。
  */
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -23,6 +23,7 @@ import { SlidingWindow } from '../src/ratelimit.ts'
 import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
 import { SessionService } from '../src/session.ts'
 import { UserStore } from '../src/store.ts'
+import { validatedUserRoot } from '../src/account-root.ts'
 
 const MASTER_KEY = Buffer.alloc(32, 7)
 const CATALOG: McpPersonalConfig['catalog'] = [{
@@ -57,6 +58,7 @@ describe('B14 个人 MCP:存储/路由', () => {
   let config: McpPersonalConfig
   let masterKey: Buffer | undefined
   let runtimeDisposed: number[]
+  let cwdOfOverride: ((userId: number) => string | undefined) | undefined
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'eterna-mcp-personal-'))
@@ -98,7 +100,16 @@ describe('B14 个人 MCP:存储/路由', () => {
       masterKey,
       runtime: { disposeUser: async (userId) => { runtimeDisposed.push(userId) } },
       probe: (...args) => probe(...args),
-      cwdOf: userId => join(dir, 'workspaces', String(userId)),
+      cwdOf: (userId) => {
+        if (cwdOfOverride !== undefined) return cwdOfOverride(userId)
+        const user = store.getUserById(userId)
+        if (user === undefined) return undefined
+        try {
+          return validatedUserRoot(join(dir, 'workspaces'), user.account)
+        } catch {
+          return undefined
+        }
+      },
     }
     return installMcpPersonalFetchRoutes(deps, {
       fetch: {
@@ -200,6 +211,94 @@ describe('B14 个人 MCP:存储/路由', () => {
       })
       expect(result.ok).toBe(false)
       expect(result.error?.message).toContain('只能来自管理员目录')
+    }
+  })
+
+  it('M-2 存量非法账号(..)旧 cookie:个人 MCP 入口统一拒绝且不调用 probe(spawn),留审计', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', 'x', 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    const legacyCookie = `eterna_session=${session.issue({
+      userId: legacyId,
+      passwordVersion: store.getUserById(legacyId)?.passwordVersion ?? 1,
+    })}`
+    let probeCalls = 0
+    probe = async () => {
+      probeCalls += 1
+      return { ok: true, toolCount: 1 }
+    }
+    auditEvents.length = 0
+    const upsert = await call('/api/mcp-personal/upsert', legacyCookie, {
+      request: { name: 'evil-fs', transport: 'stdio', catalogId: 'fs' },
+    })
+    expect(upsert.ok).toBe(false)
+    expect(upsert.error?.code).toBe('tenant/unauthenticated')
+    expect(upsert.error?.message).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
+    expect(store.listMcpServers(legacyId)).toEqual([])
+    expect(probeCalls).toBe(0)
+
+    // 存量行(直接落库模拟历史数据)probe 同样被守卫拒绝
+    store.upsertMcpServer(legacyId, {
+      name: 'legacy-fs',
+      serverName: `p${legacyId}_legacyfs`,
+      transport: 'stdio',
+      catalogId: 'fs',
+      enabled: true,
+    })
+    const row = store.listMcpServers(legacyId)[0]
+    expect(row).toBeDefined()
+    auditEvents.length = 0
+    const probeOutcome = await call('/api/mcp-personal/probe', legacyCookie, { request: { id: row?.id } })
+    expect(probeOutcome.ok).toBe(false)
+    expect(probeOutcome.error?.code).toBe('tenant/unauthenticated')
+    expect(probeOutcome.error?.message).toBe('账号名不符合当前规范，请联系管理员改名后再登录')
+    expect(probeCalls).toBe(0)
+    expect(auditEvents.some(event => event.ok === false
+      && event.kind === 'access.session.rejected'
+      && event.detail?.['reason'] === 'invalid-account-name')).toBe(true)
+    expect(existsSync(join(dir, 'workspaces'))).toBe(false)
+    expect(existsSync(join(dir, '.eterna'))).toBe(false)
+  })
+
+  it('合规账号但 cwdOf 缺失:stdio upsert/probe 仍 fail-closed(不调用 probe/spawn)', async () => {
+    cwdOfOverride = () => undefined
+    try {
+      let probeCalls = 0
+      probe = async () => {
+        probeCalls += 1
+        return { ok: true, toolCount: 1 }
+      }
+      auditEvents.length = 0
+      const upsert = await call('/api/mcp-personal/upsert', aliceCookie, {
+        request: { name: 'no-cwd-fs', transport: 'stdio', catalogId: 'fs' },
+      })
+      expect(upsert.ok).toBe(false)
+      expect(upsert.error?.message).toBe('账号工作区根不可用,禁止配置 stdio MCP')
+      expect(probeCalls).toBe(0)
+      store.upsertMcpServer(aliceId, {
+        name: 'legacy-no-cwd',
+        serverName: `p${aliceId}_legacynocwd`,
+        transport: 'stdio',
+        catalogId: 'fs',
+        enabled: true,
+      })
+      const row = store.listMcpServers(aliceId)[0]
+      const probeOutcome = await call('/api/mcp-personal/probe', aliceCookie, { request: { id: row?.id } })
+      expect(probeOutcome.ok).toBe(false)
+      expect(probeOutcome.error?.message).toBe('账号工作区根不可用,拒绝探测 stdio MCP')
+      expect(probeCalls).toBe(0)
+      expect(auditEvents.some(event => event.ok === false
+        && event.detail?.['action'] === 'mcp.personal.upsert.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
+      expect(auditEvents.some(event => event.ok === false
+        && event.detail?.['action'] === 'mcp.personal.probe.denied' && event.detail?.['reason'] === 'cwd')).toBe(true)
+    } finally {
+      cwdOfOverride = undefined
     }
   })
 

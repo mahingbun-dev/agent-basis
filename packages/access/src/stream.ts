@@ -15,6 +15,8 @@ import type { AccessAuditEvent } from './audit.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore } from './store.ts'
 import { WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
+import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { cookieAccountRejection } from './account-http.ts'
 
 /** 服务反射面(tenant.ts AuditReflect 同款结构子集;缺席返回 undefined)。 */
 export interface StreamReflect {
@@ -50,6 +52,8 @@ export interface StreamBridgeDeps {
   readonly session: SessionService
   readonly reflect: StreamReflect
   audit(event: AccessAuditEvent): void
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 interface StreamUser {
@@ -60,11 +64,10 @@ interface StreamUser {
 
 /** 会话 → 用户(routes.ts currentUser 同一身份面:cookie→pwv 比对→用户)。 */
 function currentUser(deps: StreamBridgeDeps, req: IncomingMessage): StreamUser | undefined {
-  const claims = deps.session.resolveUser(req.headers.cookie)
-  if (claims === undefined) return undefined
-  const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(
+    deps.session, deps.store, typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+    quarantineCheckerOf(deps),
+  )
   if (user === undefined) return undefined
   return { id: user.id, account: user.account, role: user.role }
 }
@@ -78,10 +81,11 @@ function tasksRealmOf(deps: StreamBridgeDeps): string | undefined {
 }
 
 /** JSON 错误应答(中文文案,AGENTS.md「UI 面向用户文字一律中文」)。 */
-function errorJson(res: ServerResponse, status: number, message: string): void {
+function errorJson(res: ServerResponse, status: number, message: string, setCookie?: string): void {
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
+  if (setCookie !== undefined) res.setHeader('set-cookie', setCookie)
   res.end(JSON.stringify({ error: message }))
 }
 
@@ -103,6 +107,18 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
         errorJson(res, 405, '仅支持 GET')
         return
       }
+      const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+      const rejection = cookieAccountRejection(deps, cookie)
+      if (rejection !== undefined) {
+        deps.audit({
+          kind: 'access.session.rejected',
+          account: rejection.account,
+          ok: false,
+          detail: { reason: rejection.reason, surface: 'workbench-stream' },
+        })
+        errorJson(res, 403, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader())
+        return
+      }
       const user = currentUser(deps, req)
       if (user === undefined) {
         errorJson(res, 401, '未登录')
@@ -112,12 +128,18 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       // 增量覆盖整个部署 realm(工单/冲突/日志/评测等无按用户字段),不能对其它登录
       // 账号开放。admin 全量(与 tasks/settings 管理门同口径),或账号名等于 tasks.realm
       // 的域主;其余 403 fail-closed(逐账号任务分栈/事件过滤交 WP3.1/WP3.4)。
+      const realm = tasksRealmOf(deps)
       if (user.role !== 'admin') {
-        const realm = tasksRealmOf(deps)
         if (realm === undefined || realm !== user.account) {
           errorJson(res, 403, '无权访问工作台实时流')
           return
         }
+      }
+      // 多账号路由形态(realm='*')下工作台 SSE 尚无按账号事件投影/隔离,admin 也
+      // fail-closed 503,避免把全员工单/日志流推给单个连接(隔离③/后续 WP)。
+      if (realm === '*') {
+        errorJson(res, 503, '多账号任务内核的工作台实时流尚未就绪')
+        return
       }
       // 反射服务收敛(fail-closed):缺席/形态不符/未就绪一律 503,不给假流
       const raw = deps.reflect.get(WORKBENCH_STREAM_SERVICE_KEY, false)

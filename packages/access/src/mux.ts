@@ -57,10 +57,12 @@
  *   事件面两条互斥断言:会话事件必须带 resources={session}(逐租户过滤);
  *   全局事件必须不带 resources(不携带任何资源身份),且仅在 ACTION 清单内。
  */
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
+import { accountPolicyRejection, quarantineCheckerOf } from './account-auth.ts'
 import { CHAT_IMPORT_ACCOUNT_PATH, CHAT_IMPORT_ARCHIVE_PATH } from './chat-import.ts'
 import type { SessionService } from './session.ts'
 import type { UserStore, UserRole } from './store.ts'
+import { validatedUserRoot, WorkspaceRootError } from './tenant.ts'
 import { withinRoot } from './within-root.ts'
 
 /** 换血后的 principal 形态(Typert PrincipalMap 合并声明;类型面,无运行时注册)。 */
@@ -322,18 +324,36 @@ export function fileRoutePathOf(rawUrl: unknown): string | undefined {
  *  实测 `/etc/hosts` 302→200)。此处把读面限制在登录用户自己的租户根与本人登记的
  *  工作区根内(`withinRoot` 双侧 realpath,防 `..`/symlink 逃逸),其余 403。
  *  返回 undefined=放行;400=缺/非法 path;403=越界或用户缺席(fail-closed)。 */
-export function fileRouteRejection(deps: MuxPolicyDeps, userId: number, rawUrl: unknown): 400 | 403 | undefined {
+export function fileRouteRejection(
+  deps: Pick<MuxPolicyDeps, 'store' | 'tenantRoot'>, userId: number, rawUrl: unknown,
+): 400 | 403 | undefined {
   const target = fileRoutePathOf(rawUrl)
   if (target === undefined || target.includes('\0') || !isAbsolute(target)) return 400
   const user = deps.store.getUserById(userId)
   if (user === undefined) return 403
-  if (deps.tenantRoot !== undefined && deps.tenantRoot !== ''
-    && withinRoot(target, join(deps.tenantRoot, user.account))) return undefined
+  const tenantRoot = deps.tenantRoot
+  if (tenantRoot === undefined || tenantRoot === '') {
+    // m-9:无 tenantRoot 无法解析本人账号根,已登记 workspace 也不再放行(fail-closed)。
+    return 403
+  }
+  let userRoot: string
+  try {
+    userRoot = validatedUserRoot(tenantRoot, user.account)
+  } catch (error) {
+    if (!(error instanceof WorkspaceRootError)) throw error
+    // 存量不合规账号(如 `..`)不能经 /api/file 落回 tenantRoot 或任意裸 join 路径。
+    console.error(`[eterna-access] /api/file 拒绝非法账号工作区根: account=${JSON.stringify(user.account)} reason=${error.message}`)
+    return 403
+  }
+  if (withinRoot(target, userRoot)) return undefined
   for (const workspaceId of deps.store.workspacesOfOwner(userId)) {
     const workspacePath = deps.store.workspacePath(workspaceId)
-    if (workspacePath !== undefined && workspacePath !== '' && withinRoot(target, workspacePath)) {
-      return undefined
-    }
+    if (workspacePath === undefined || workspacePath === '') continue
+    const resolved = resolve(workspacePath)
+    // m-9:登记工作区只能收窄在本人账号根内(不能借 tenantRoot 内他人账号目录或
+    // 根外遗留路径扩权;登记入口同样校验,此处兜底拦截既有脏账本)。
+    if (resolved === resolve(userRoot) || !withinRoot(resolved, userRoot)) continue
+    if (withinRoot(target, resolved)) return undefined
   }
   return 403
 }
@@ -717,8 +737,12 @@ export interface MuxPolicyDeps {
   readonly store: Pick<UserStore, 'sessionsOfOwner' | 'sessionIdsAccessibleBy' | 'sessionOwner' | 'workspacesOfOwner' | 'workspacePath' | 'getUserById'>
   readonly session: SessionService
   /** 租户根(plugin.ts: ETERNA_TENANT_ROOT 或 DSH_HOME/workspaces)。`/api/file`
-   *  归属口径之一=`<tenantRoot>/<account>`;缺省时仅按本人已登记的 workspacePath 放行。 */
+   *  归属口径=`<tenantRoot>/<account>`;缺省时 fail-closed(已登记 workspace 也必须
+   *  落在本人账号根内)。 */
   readonly tenantRoot?: string
+  /** 账号隔离名单查询（M-2；缺省按 accessDir 下 isolation-quarantine.json）。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 /** 30 号 §4.5:工作台数据可见性档位——普通用户仅自己;审批人全租户待人项;管理员全量。
@@ -776,6 +800,7 @@ function eternaUserOf(deps: MuxPolicyDeps, request: unknown): number | undefined
   // 或用户删除后旧 cookie 即刻失效;不能只看签名有效。
   const user = deps.store.getUserById(claims.userId)
   if (user === undefined || user.passwordVersion !== claims.passwordVersion) return undefined
+  if (accountPolicyRejection(user.account, quarantineCheckerOf(deps)) !== undefined) return undefined
   return claims.userId
 }
 

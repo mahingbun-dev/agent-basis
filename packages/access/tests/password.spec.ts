@@ -29,6 +29,17 @@ describe('password 密码服务', () => {
     expect(() => { validateAccount(''.padEnd(33, 'a')) }).toThrow(PasswordPolicyError)
   })
 
+  it('账号规则收紧(A3):首字符必须字母/数字;拒绝 .. / _x / .x / -x;合法点号连字符下划线通过', () => {
+    for (const bad of ['..', '_x', '.x', '-x', 'a/../b', 'a b', '../x']) {
+      expect(ACCOUNT_PATTERN.test(bad)).toBe(false)
+      expect(() => { validateAccount(bad) }).toThrow(PasswordPolicyError)
+    }
+    for (const good of ['Mr.Ma', 'a.b-c_1', 'A1', 'zhangsan01']) {
+      expect(ACCOUNT_PATTERN.test(good)).toBe(true)
+      expect(() => { validateAccount(good) }).not.toThrow()
+    }
+  })
+
   it('密码策略:8 位下限', () => {
     expect(() => { validatePassword('short') }).toThrow(PasswordPolicyError)
     expect(() => { validatePassword('longenough8') }).not.toThrow()

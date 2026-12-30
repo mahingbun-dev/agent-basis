@@ -258,9 +258,10 @@ export {
 // 反射派生(sessionHostFromContext;缺席回落 stub,联合类型保持)、缺省 scope 真实现与
 // webchat 入口安装——裸挂载行即可走通 Trigger→Eval→出票→worker。
 export {
-  assertSupportedScheduleSource, createTasks, defaultTasksDirOf, defineTasksPlugin, sessionHostFromContext,
+  assertSupportedScheduleSource, createTasks, defaultTasksDirOf, defineTasksPlugin, isValidRealmName,
+  resolveFixedRealm, resolveMaxRealms, sessionHostFromContext,
   DEFAULT_TASKS_REALM, OFFICIAL_SCHEDULE_BOUNDARY_REASON, PASS_INTERVAL_MS, resolveScheduleSource,
-  SCHEDULE_SOURCE_ENV, StubExecutor, TASKS_PLUGIN_NAME, TASKS_SERVICE_ID,
+  SCHEDULE_SOURCE_ENV, StubExecutor, TASKS_MAX_REALMS_ENV, TASKS_PLUGIN_NAME, TASKS_REALM_ENV, TASKS_SERVICE_ID,
 } from './plugin.ts'
 export type {
   ExecutorCall, ScheduleSource, TasksHealth, TasksOptions, TasksPluginConfig, TasksRuntime,

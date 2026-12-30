@@ -186,5 +186,5 @@ it('裸挂载全链:master 引导 → webchat 入口安装 → 缺省 scope expl
     // ★派发渠道纪律(2026-11-23 线上修复):主会话线程是派发渠道而非话题线程,工单不订阅它——
     // 否则同一窗口的下一条新话题会被扇出成这张单的 Input,候选卡不生成(旧断言即被推翻的语义)。
     expect(runtime.store.threads.get(`${WEBSCHAT_SOURCE}:${host.master}`)?.subscriptions).toEqual([])
-  } finally { dispose() }
+  } finally { await dispose() }
 })

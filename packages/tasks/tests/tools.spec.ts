@@ -100,7 +100,7 @@ describe('角色分面(34 §4-D;24 §8.3-4)', () => {
       get(name: string, scope?: unknown): { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> } | undefined
       getAll(scope?: unknown): readonly { name: string }[]
     }
-    const boot = (masterId?: string): { source: Scoped; cleanup: () => void } => {
+    const boot = (masterId?: string): { source: Scoped; cleanup: () => Promise<void> } => {
       const root = mkdtempSync(join(tmpdir(), 'tasks-scope-'))
       const ctx = new Context()
       const plugin = defineTasksPlugin({ tenantRoot: root, realm: 'alice', passIntervalMs: 3_600_000,
@@ -114,7 +114,7 @@ describe('角色分面(34 §4-D;24 §8.3-4)', () => {
       if (registry === undefined) throw new Error('include 未调用')
       return {
         source: registry,
-        cleanup: () => { dispose(); rmSync(root, { recursive: true, force: true }) },
+        cleanup: async () => { await dispose(); rmSync(root, { recursive: true, force: true }) },
       }
     }
     // 主会话白名单:orchestrator 13 个工具面只在主会话可见;orchestrator_read 双模共享
@@ -143,7 +143,7 @@ describe('角色分面(34 §4-D;24 §8.3-4)', () => {
         .rejects.toThrow('当前会话不可用')
       expect(scoped.get('orchestrator_read', { session: { id: 'worker-t1' } })).toBe(read)
     } finally {
-      mainBoot.cleanup()
+      await mainBoot.cleanup()
     }
     // 主会话 id 缺席:orchestrator 13 面退回既有基线「非 worker 会话」;双模 read 全放行
     // (execute 按 agent 现分窄:worker 只读其工单子树)。
@@ -162,7 +162,7 @@ describe('角色分面(34 §4-D;24 §8.3-4)', () => {
         expect(scopedU.get(definition.name, { id: 'worker-t1' })).toBeUndefined()
       }
     } finally {
-      fallbackBoot.cleanup()
+      await fallbackBoot.cleanup()
     }
   })
 })

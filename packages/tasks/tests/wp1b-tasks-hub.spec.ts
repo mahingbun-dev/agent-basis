@@ -4,7 +4,7 @@
  * 覆盖:
  * - 会话 → 账号 → runtime 的分派(两个账号各得自己的实例,主会话判定按实例);
  * - 启动恢复 warm:有活动工作的账号先建、失败逐个隔离不阻断其他账号;
- * - 显式回收可重建、进程关闭逆序且跳过 pinned;
+ * - 显式回收可重建、进程关闭逆序全量回收(pinned 仅约束闲置/容量回收);
  * - 观测面每账号带 realm(不认领同名全局项)。
  */
 import { describe, expect, it } from 'vitest'
@@ -108,15 +108,15 @@ describe('生命周期', () => {
     expect(second.ok && second.runtime).not.toBe(first.ok && first.runtime)
   })
 
-  it('进程关闭逆序回收、跳过 pinned(活动账号不被拆)', async () => {
+  it('进程关闭逆序全量回收:pinned 只约束闲置/容量回收,关停时活动账号一并回收(关停必须关库)', async () => {
     const hub = hubWith([], { pinned: (_account, runtime) => runtime.realm === 'bob' })
     const alice = await hub.forSession('orchestrator-alice')
     const bob = await hub.forSession('orchestrator-bob')
     const result = await hub.dispose()
-    expect(result.pinned).toEqual(['bob'])
-    expect(result.disposed).toEqual(['alice'])
+    expect(result).toEqual({ disposed: ['bob', 'alice'], pinned: [] })
     expect(alice.ok && alice.runtime.disposed).toBe(true)
-    expect(bob.ok && bob.runtime.disposed).toBe(false)
+    expect(bob.ok && bob.runtime.disposed).toBe(true)
+    expect(hub.view().realms).toEqual([])
   })
 
   it('观测面每账号一项且带 realm;关闭后 forSession 拒绝', async () => {
@@ -126,5 +126,64 @@ describe('生命周期', () => {
     await hub.dispose()
     const late = await hub.forSession('orchestrator-alice')
     expect(late.ok ? undefined : late.failure).toMatchObject({ code: 'runtimeUnavailable', realm: 'alice' })
+  })
+})
+
+describe('池配置与 onCreate 生命周期(透传管理器语义)', () => {
+  it('onCreate 仅新建时一次,disposeAccount 回收返回 bool 并触发清理', async () => {
+    const events: string[] = []
+    const hub = new TasksHub<FakeRuntime>({
+      create: account => new FakeRuntime(account.realm, masterSessionId(account.realm)),
+      directory,
+      onCreate: (account) => {
+        events.push(`open:${account.realm}`)
+        return () => { events.push(`close:${account.realm}`) }
+      },
+    })
+    const first = await hub.forSession('orchestrator-alice')
+    const second = await hub.forSession('orchestrator-alice')
+    expect(first.ok && second.ok && first.runtime === second.runtime).toBe(true)
+    expect(events).toEqual(['open:alice'])
+    await expect(hub.disposeAccount('alice')).resolves.toBe(true)
+    expect(events).toEqual(['open:alice', 'close:alice'])
+    await expect(hub.disposeAccount('alice')).resolves.toBe(false)
+    await expect(hub.disposeAccount('ghost')).resolves.toBe(false)
+    const again = await hub.forSession('orchestrator-alice')
+    expect(again.ok).toBe(true)
+    expect(events).toEqual(['open:alice', 'close:alice', 'open:alice'])
+  })
+
+  it('maxRealms 与 idleMs/now 透传:LRU 上限与时钟驱动闲置回收生效', async () => {
+    const dir = {
+      accountOfSession: (sessionId: string): AccountContext | undefined =>
+        ['a', 'b', 'c'].includes(sessionId) ? ctx(sessionId) : undefined,
+    }
+    let now = 100
+    const disposed: string[] = []
+    const hub = new TasksHub<FakeRuntime>({
+      create: (account) => {
+        const runtime = new FakeRuntime(account.realm, masterSessionId(account.realm))
+        runtime.dispose = () => { disposed.push(account.realm); runtime.disposed = true }
+        return runtime
+      },
+      directory: { accountOfSession: (sessionId: string) => dir.accountOfSession(sessionId.replace('orchestrator-', '')) },
+      maxRealms: 2,
+      idleMs: 50,
+      now: () => now,
+    })
+    await hub.forAccount(ctx('a'))
+    now = 110
+    await hub.forAccount(ctx('b'))
+    now = 120
+    await hub.forAccount(ctx('a'))
+    now = 130
+    await hub.forAccount(ctx('c'))
+    expect([...hub.view().realms].sort()).toEqual(['a', 'c'])
+    expect(disposed).toEqual(['b'])
+    // 闲置回收:推进时钟后 c 超过 idleMs,访问 a 触发回收 c。
+    now = 300
+    await hub.forAccount(ctx('a'))
+    expect(hub.get('c')).toBeUndefined()
+    expect(disposed).toContain('c')
   })
 })

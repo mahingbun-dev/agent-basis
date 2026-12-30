@@ -24,6 +24,8 @@
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, parseJsonBody } from './http.ts'
+import { accountRejectionReply } from './account-http.ts'
+import { sessionAccountUser, quarantineCheckerOf } from './account-auth.ts'
 
 /** 端点前缀(plugin.ts 据此走异步入口;唯一事实源)。 */
 export const PRESENCE_ROUTE_PREFIX = '/access/api/presence/'
@@ -141,7 +143,7 @@ export async function handlePresenceRequest(deps: AccessDeps, req: AccessRequest
 
   const action = req.pathname.slice(PRESENCE_ROUTE_PREFIX.length)
   const user = requireUserSafe(deps, req)
-  if (user === undefined) return reject(401, '未登录')
+  if (user === undefined) return accountRejectionReply(deps, req) ?? reject(401, '未登录')
 
   const face = deps.presence?.()
   // 服务面缺席(插件未装载/未就绪)与「服务面在场但这次动作出错」是两件事:
@@ -328,11 +330,7 @@ interface PresenceUser {
  * 表现为「登录了但端点 401」。故必须走 resolveUser 那层拆分。
  */
 function requireUserSafe(deps: AccessDeps, req: AccessRequest): PresenceUser | undefined {
-  const claims = deps.session.resolveUser(req.cookie)
-  if (claims === undefined) return undefined
-  const passwordVersion = deps.store.getPasswordVersion(claims.userId)
-  if (passwordVersion === undefined || passwordVersion !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(deps.session, deps.store, req.cookie, quarantineCheckerOf(deps))
   return user === undefined ? undefined : { id: user.id, account: user.account }
 }
 

@@ -12,9 +12,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DatabaseSync } from 'node:sqlite'
 import type { AccessAuditEvent } from '../src/audit.ts'
 import type { AccessReply, AccessRequest } from '../src/http.ts'
+import { hashPassword } from '../src/password.ts'
 import { handleAccessRequest, type AccessDeps } from '../src/routes.ts'
 import { handleModelPolicyRequest, MODEL_POLICY_ROUTE_PREFIX, type ModelPolicyFaceShape } from '../src/model-policy-routes.ts'
 import { SessionService } from '../src/session.ts'
@@ -130,6 +132,74 @@ describe('模型策略端点(access)', () => {
     expect(saved.at(-1)?.workspaceRoot).toBe(join(dir, 'worker1'))
   })
 
+  it('请求带 realm 参数必须等于登录账号(否则 403,不触达数据面);跨账号 403 留结构化日志+审计', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const okRead = await post('read', { realm: 'worker1' }, userCookie)
+      expect(okRead.status).toBe(200)
+      expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
+      const readsBefore = readRoots.length
+      const eventsBefore = auditEvents.length
+      const crossRead = await post('read', { realm: 'Mr.Ma' }, userCookie)
+      expect(crossRead.status).toBe(403)
+      expect(bodyOf(crossRead)['ok']).toBe(false)
+      expect(bodyOf(crossRead)['error']).toBe('无权访问其他账号的模型策略')
+      expect(crossRead.headers.find(([name]) => name === 'cache-control')?.[1]).toBe('no-store')
+      expect(readRoots).toHaveLength(readsBefore)
+      const bodyDenied = auditEvents.slice(eventsBefore).at(-1)
+      expect(bodyDenied).toMatchObject({
+        kind: 'access.model-policy.denied', account: 'worker1', ok: false,
+        detail: { action: 'realm', reason: 'cross-account', source: 'body', requestedRealm: 'Mr.Ma' },
+      })
+      const bodyLogs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
+      expect(bodyLogs.some(line => line.includes('[eterna-access] model-policy cross-account denied')
+        && line.includes('"account":"worker1"') && line.includes('"realm":"Mr.Ma"')
+        && line.includes('"reason":"cross-account"') && line.includes('"source":"body"'))).toBe(true)
+
+      const before = saved.length
+      const crossSave = await post('save', { realm: 'Mr.Ma', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+      expect(crossSave.status).toBe(403)
+      expect(saved.length).toBe(before)
+      const okSave = await post('save', { realm: 'worker1', revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
+      expect(okSave.status).toBe(200)
+
+      // 查询串 realm 同样 403 + 日志/审计(source=query),不触达数据面也不透露目标是否存在。
+      const queryEventsBefore = auditEvents.length
+      const queryCross = await handleModelPolicyRequest(deps, req({
+        method: 'POST', pathname: `${MODEL_POLICY_ROUTE_PREFIX}read`, cookie: userCookie, query: 'realm=other-ghost',
+        origin: 'http://localhost:3210', contentType: 'application/json', body: Buffer.from('{}'),
+      }))
+      expect(queryCross.status).toBe(403)
+      expect(readRoots).toHaveLength(readsBefore)
+      expect(auditEvents.slice(queryEventsBefore).at(-1)).toMatchObject({
+        kind: 'access.model-policy.denied', account: 'worker1', ok: false,
+        detail: { action: 'realm', reason: 'cross-account', source: 'query', requestedRealm: 'other-ghost' },
+      })
+      const queryLogs = errorSpy.mock.calls.map(args => args.map(String).join(' '))
+      expect(queryLogs.some(line => line.includes('[eterna-access] model-policy cross-account denied')
+        && line.includes('"source":"query"') && line.includes('other-ghost'))).toBe(true)
+
+      // 超长 realm 截断后再落日志/审计(不把超长串写进去)。
+      const longRealm = 'x'.repeat(100)
+      const longEventsBefore = auditEvents.length
+      const longCross = await post('read', { realm: longRealm }, userCookie)
+      expect(longCross.status).toBe(403)
+      const truncated = `${longRealm.slice(0, 64)}…`
+      const longDenied = auditEvents.slice(longEventsBefore).at(-1)
+      expect(longDenied).toMatchObject({
+        kind: 'access.model-policy.denied', detail: { requestedRealm: truncated },
+      })
+      expect(JSON.stringify(longDenied)).not.toContain(longRealm)
+
+      const adminCross = await post('read', { realm: 'worker1' }, adminCookie)
+      expect(adminCross.status).toBe(403)
+      const adminOk = await post('read', { realm: 'Mr.Ma' }, adminCookie)
+      expect(adminOk.status).toBe(200)
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
   it('A/B 各自工作区(互不可见)', async () => {
     await post('read', {}, adminCookie)
     await post('read', {}, userCookie)
@@ -211,5 +281,41 @@ describe('模型策略端点(access)', () => {
     await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, userCookie)
     expect(receivedCatalog).toBeDefined()
     expect(typeof (receivedCatalog as { capabilitiesOf?: unknown }).capabilitiesOf).toBe('function')
+  })
+
+  it('存量 .. 账号(旧有效会话)策略读写 403 + 清 cookie + 审计,不触达数据面且不影响合规账号', async () => {
+    const raw = new DatabaseSync(join(dir, 'users.db'))
+    let legacyId = 0
+    try {
+      raw.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
+        .run('..', 'legacy', hashPassword('Test-only-pass-11'), 'user')
+      legacyId = (raw.prepare("SELECT id FROM users WHERE account = '..'").get() as { id: number }).id
+    } finally {
+      raw.close()
+    }
+    // M-2:升级前签发的旧 cookie，路由面即按账号策略 403 拒绝并清 cookie。
+    const legacy = store.getUserById(legacyId)!
+    const legacyCookie = `eterna_session=${deps.session.issue({ userId: legacy.id, passwordVersion: legacy.passwordVersion })}`
+    const readEventsBefore = auditEvents.length
+    const read = await post('read', {}, legacyCookie)
+    expect(read.status).toBe(403)
+    expect(read.headers.find(([name]) => name === 'set-cookie')?.[1]).toContain('Max-Age=0')
+    expect(bodyOf(read)).toMatchObject({ error: '账号名不符合当前规范，请联系管理员改名后再登录' })
+    expect(readRoots).toHaveLength(0)
+    const denied = auditEvents.slice(readEventsBefore).at(-1)
+    expect(denied).toMatchObject({
+      kind: 'access.session.rejected',
+      account: '..',
+      ok: false,
+      detail: { reason: 'invalid-account-name' },
+    })
+
+    const save = await post('save', { revision: 0, changes: { simple: { primary: null, fallbacks: [] } } }, legacyCookie)
+    expect(save.status).toBe(403)
+    expect(saved).toHaveLength(0)
+    // 合规账号不受影响
+    const ok = await post('read', {}, userCookie)
+    expect(ok.status).toBe(200)
+    expect(readRoots.at(-1)).toBe(join(dir, 'worker1'))
   })
 })

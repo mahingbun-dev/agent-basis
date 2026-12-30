@@ -26,7 +26,7 @@ import {
   type AdviserModelSelection,
   type AdviserPorts,
 } from './service.ts'
-import { registerTicketTool } from './ticket-tools.ts'
+import { registerTicketTool, ticketToolHealth } from './ticket-tools.ts'
 
 /** 服务 id:`ctx.eternaAdviser` 与 access 的 reflect 键(唯一事实源)。 */
 export const ADVISER_SERVICE_ID = 'eternaAdviser'
@@ -307,6 +307,7 @@ export function createHostPorts(ctx: Context): AdviserPorts {
   }
 
   return {
+    ticketToolHealth: () => ticketToolHealth(ctx),
     getAgent: sessionId => asHostAgent(agentsNow()?.get(sessionId)),
     ensureAgent: sessionId => resolveAgent(sessionId),
     async startActivation(spec) {

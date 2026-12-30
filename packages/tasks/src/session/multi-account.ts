@@ -39,8 +39,9 @@ export interface MultiAccountOptions {
    */
   accounts?: () => readonly AccountContext[]
   /**
-   * 该账号是否仍有活动工作(open Assignment/未结算 Effects/活跃 SSE);进程关闭时
-   * 只跳过它,不强杀后台工作。
+   * 该账号是否仍有活动工作(open Assignment/未结算 Effects/活跃 SSE)的附加判据;
+   * 闲置回收与容量(LRU)回收跳过它(进程关闭为全量回收)。装配面另有按 runtime 自身
+   * 状态的生产判据(开放工单/占用槽位/未结算 effect),本端口是其补充。
    */
   readonly pinned?: (account: AccountContext, runtime: { readonly masterId: string | undefined }) => boolean
   /** 该账号的模型策略快照(真值在 `<账号工作区>/.eterna/model-policy.json`)。 */

@@ -56,6 +56,9 @@ export const ADVISER_TICKETS_TOOL_NAME = 'adviser_tickets'
 /** 返回条数上限(参谋是顾问,不需要全量工单库;翻页价值低于概览)。 */
 const MAX_TICKETS = 50
 
+/** 每个宿主 ctx 只告警一次(避免参谋多开时重复刷屏);按对象身份弱引用。 */
+const warnedHostCtx = new WeakSet<object>()
+
 /** 单条摘要长度上限(与 tasks 的 report 摘要口径一致:开头即可判断)。 */
 const SUMMARY_CHARS = 400
 
@@ -112,11 +115,66 @@ function projectTicket(ticket: TicketFace): Record<string, unknown> {
   }
 }
 
+/** 读 tasks 服务原文;reflect 缺席/抛错返回 undefined。 */
+function readTasksService(ctx: Context): unknown {
+  try {
+    const reflect = (ctx as unknown as { readonly reflect?: { get(name: string, strict?: boolean): unknown } }).reflect
+    return reflect?.get('tasks', false)
+  } catch {
+    return undefined
+  }
+}
+
+/** 工单工具可用性健康项(多账号聚合过渡期可观测面:避免工具静默不注册)。 */
+export interface TicketToolHealthItem {
+  readonly component: typeof ADVISER_TICKETS_TOOL_NAME
+  readonly state: 'ready' | 'warning' | 'disabled'
+  readonly detail: string
+  readonly at: string
+}
+
+/**
+ * 评估 `adviser_tickets` 当前可用性:
+ * - `disabled`:base 形态 tasks 服务未装配(预期缺席,不告警);
+ * - `warning`:tasks 服务在场但无 `snapshot()` 面(隔离② 多账号聚合形态尚未按账号投影
+ *   ——工具不会注册,必须可观测而非静默);
+ * - `ready`:可注册且快照可读。
+ */
+export function ticketToolHealth(ctx: Context): TicketToolHealthItem {
+  const at = new Date().toISOString()
+  const raw = readTasksService(ctx)
+  if (raw === undefined || raw === null) {
+    return {
+      component: ADVISER_TICKETS_TOOL_NAME,
+      state: 'disabled',
+      detail: 'tasks 服务未装配(base 形态):adviser_tickets 不注册',
+      at,
+    }
+  }
+  const snapshot = typeof raw === 'object' ? (raw as { snapshot?: unknown }).snapshot : undefined
+  if (typeof snapshot !== 'function') {
+    return {
+      component: ADVISER_TICKETS_TOOL_NAME,
+      state: 'warning',
+      detail: 'tasks 服务在场但无 snapshot 面(多账号聚合形态,尚未按账号投影):adviser_tickets 不注册',
+      at,
+    }
+  }
+  if (readTasksSnapshot(ctx) === undefined) {
+    return {
+      component: ADVISER_TICKETS_TOOL_NAME,
+      state: 'warning',
+      detail: 'tasks.snapshot() 当前不可用:adviser_tickets 不注册',
+      at,
+    }
+  }
+  return { component: ADVISER_TICKETS_TOOL_NAME, state: 'ready', detail: 'adviser_tickets 可用', at }
+}
+
 /** 读工单快照;tasks 服务缺席或形状不对时返回 undefined(优雅缺席)。 */
 export function readTasksSnapshot(ctx: Context): ReturnType<TasksFace['snapshot']> | undefined {
   try {
-    const reflect = (ctx as unknown as { readonly reflect?: { get(name: string, strict?: boolean): unknown } }).reflect
-    const raw = reflect?.get('tasks', false)
+    const raw = readTasksService(ctx)
     if (typeof raw !== 'object' || raw === null) return undefined
     const snapshot = (raw as { snapshot?: unknown }).snapshot
     if (typeof snapshot !== 'function') return undefined
@@ -214,9 +272,18 @@ export function registerTicketTool(
   agentCtx: Context,
   _agent?: { readonly id?: unknown; readonly ctx?: Context },
 ): () => void {
-  // tasks 服务缺席(base 形态)→ 不注册。这比「注册了但每次调用必失败」好:
-  // 模型不会反复重试一个坏工具。
-  if (readTasksSnapshot(hostCtx) === undefined) return () => {}
+  // tasks 服务缺席(base 形态)→ 不注册(预期优雅缺席,静默)。
+  // tasks 服务在场但缺 snapshot 面(多账号聚合形态尚未按账号投影)→ 工具不再注册,
+  // 但必须留下可观测告警(每宿主 ctx 一次 console.warn;m-2 起这是唯一生产信号,
+  // ticketToolHealth 仅被 AdviserService.health() 供测试/嵌入聚合读取,无生产端点)。
+  const health = ticketToolHealth(hostCtx)
+  if (health.state !== 'ready') {
+    if (health.state === 'warning' && !warnedHostCtx.has(hostCtx)) {
+      warnedHostCtx.add(hostCtx)
+      console.warn(`[adviser] ${health.detail}`)
+    }
+    return () => {}
+  }
 
   const tools = (agentCtx as unknown as {
     readonly tools?: { register(definition: unknown): () => void }

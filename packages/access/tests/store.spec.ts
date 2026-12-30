@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { hashPassword } from '../src/password.ts'
+import { hashPassword, PasswordPolicyError } from '../src/password.ts'
 import {
-  accountCandidates, LastAdminError, OldPasswordMismatchError, SelfDeleteError,
+  AccountCaseConflictError, accountCandidates, LastAdminError, OldPasswordMismatchError, SelfDeleteError,
   UserNotFoundError, UserStore,
 } from '../src/store.ts'
 
@@ -20,6 +20,14 @@ describe('UserStore 用户存储', () => {
   afterEach(() => {
     store.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('m-C:账号大小写不敏感唯一(alice 已存在时 ALICE 拒绝,不走后缀重试)', () => {
+    const alice = store.createUserWithSuffix({ account: 'alice', password: 'password8' })
+    expect(alice.finalAccount).toBe('alice')
+    expect(() => store.createUserWithSuffix({ account: 'ALICE', password: 'password8' })).toThrow(AccountCaseConflictError)
+    expect(() => store.createUserWithSuffix({ account: 'Alice', password: 'password8' })).toThrow(/仅大小写不同/)
+    expect(store.listUsers().map(user => user.account)).toEqual(['alice'])
   })
 
   it('seedAdmin:仅空表播种,幂等,无 env 不播种', () => {
@@ -39,6 +47,13 @@ describe('UserStore 用户存储', () => {
     expect(store.verifyLogin('alice', 'password8')?.nickname).toBe('Alice')
     expect(store.verifyLogin('alice', 'wrong-pass')).toBeNull()
     expect(store.verifyLogin('nobody', 'password8')).toBeNull()
+  })
+
+  it('verifyLogin:不合规账号名直接拒绝并给出改名提示(不查库放行)', () => {
+    for (const bad of ['_ops', '-svc', '.bot', '..']) {
+      expect(() => store.verifyLogin(bad, 'password8'), bad).toThrow(PasswordPolicyError)
+      expect(() => store.verifyLogin(bad, 'password8'), bad).toThrow(/账号名不符合当前命名规则，请联系管理员改名/)
+    }
   })
 
   it('D11:基名可用直用;重名后缀从 01 递增', () => {

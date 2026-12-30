@@ -16,6 +16,9 @@ import {
 import type { ToolApprovalView } from './approval-bridge.ts'
 import type { UserQuestionView } from './question-bridge.ts'
 import { PasswordPolicyError } from './password.ts'
+import { isValidAccountName } from './account-name.ts'
+import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { unauthorizedReply } from './account-http.ts'
 import { renderLoginPage } from './pages.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
@@ -25,8 +28,7 @@ import { isReleaseSeenVia, type ReleaseCatalog } from './release-notes.ts'
 import { SessionService } from './session.ts'
 import {
   LastAdminError, NicknamePolicyError, OldPasswordMismatchError, SelfDeleteError, SuffixExhaustedError,
-  UserNotFoundError, UserStore, type UserRow, type UserRole,
-} from './store.ts'
+  AccountCaseConflictError, UserNotFoundError, UserStore, type UserRow, type UserRole } from './store.ts'
 
 export interface AccessDeps {
   readonly store: UserStore
@@ -42,6 +44,8 @@ export interface AccessDeps {
   readonly publicOrigin?: string | undefined
   /** 数据目录(users.db/secret.key/disabled-plugins.json 所在;T2.3 启停清单落此)。 */
   readonly dataDir: string
+  /** 账号隔离名单查询(与 #262 quarantine 同一实现;缺省按 dataDir 下 isolation-quarantine.json)。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
   /**
    * 登录成功后的租户开通(问题4:新用户自动在 workspaces/<account> 建根工作区)。
    * 实现方自吞异常(开通失败不阻断登录;客户端引导还有 session/create 改判兜底)。
@@ -323,11 +327,19 @@ export type TasksSettingsSaveResult =
   }
   | { readonly ok: false; readonly code: 'conflict' | 'invalid'; readonly message: string }
 
-/** tasks 设置面(tasks World.settingsFace 的结构子集;三键齐备才算就绪)。 */
+/** tasks 设置面(tasks World.settingsFace 的结构子集;三键齐备才算就绪)。
+ * realm 为单 realm 固定部署的账号名或多账号路由的 '*'；read/roles/save 的 realm
+ * 参数是登录账号(由路由层传入),单 realm 面若与账号不符自身也会 fail-closed。 */
 export interface TasksSettingsFace {
-  read(): TasksSettingsView
-  roles(): TasksSessionRolesView
-  save(block: string, value: unknown, revision: number): TasksSettingsSaveResult
+  readonly realm?: string
+  read(realm?: string): TasksSettingsView
+  roles(realm?: string): TasksSessionRolesView
+  save(block: string, value: unknown, revision: number, realm?: string): TasksSettingsSaveResult
+  /**
+   * 冷账号按需装配(tasks 多账号聚合设置面实现;单账号面可不实现)。
+   * 路由在读/写前 await:失败按 realm 拒绝映射 503,不静默回落下层。
+   */
+  ensure?(realm?: string): Promise<void>
 }
 
 /** T2.3 插件启停清单:红线(治理/审计/出网/门禁本体)不可停,其余 L1 可由 admin 停用。 */
@@ -396,7 +408,7 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   }
   if (req.pathname === '/access/api/me' && method === 'GET') {
     const user = currentUser(deps, req)
-    return user === undefined ? errorReply(401, '未登录') : jsonResponse(200, meView(deps, user))
+    return user === undefined ? unauthorizedReply(deps, req) : jsonResponse(200, meView(deps, user))
   }
   if (req.pathname === '/access/api/nickname' && method === 'POST') return handleNickname(deps, req, ip)
   if (req.pathname === '/access/api/password' && method === 'POST') return handlePassword(deps, req, ip)
@@ -426,10 +438,8 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
     return handlePluginRemove(deps, req, ip)
   }
   if (req.pathname.startsWith('/access/api/plugins/') && method === 'POST') return handlePluginToggle(deps, req, ip)
-  // 任务设置分区(2026-11-19):角色面登录可见(会话头徽标);设置读写仅 admin。
-  if (req.pathname === '/access/api/tasks/session-roles' && method === 'GET') return handleTasksSessionRoles(deps, req)
-  if (req.pathname === '/access/api/tasks/settings' && method === 'GET') return handleTasksSettingsView(deps, req)
-  if (req.pathname === '/access/api/tasks/settings' && method === 'POST') return handleTasksSettingsSave(deps, req, ip)
+  // 任务设置分区(2026-11-19):异步路由(冷账号 ensure 按需装配),由 createNodeHandler
+  // 按 TASKS_SETTINGS_ROUTE_PREFIX 分流到 handleTasksSettingsRequest;不再经同步入口。
   // 版本更新介绍(55 号):登录后首屏判定 + 资产流。读面全员、写面只有「记已读」。
   if (req.pathname === '/access/api/release-notes' && method === 'GET') return handleReleaseNotesView(deps, req)
   if (req.pathname === '/access/api/release-notes/seen' && method === 'POST') return handleReleaseNotesSeen(deps, req, ip)
@@ -444,12 +454,12 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   // handler),走 handleTenantPluginHttpRequest 独立入口(createNodeHandler 分流)。
   if (req.pathname === TENANT_PLUGIN_UI_ROUTE && method === 'GET') {
     const user = requireUser(deps, req)
-    if (user === undefined) return errorReply(401, '未登录')
+    if (user === undefined) return unauthorizedReply(deps, req)
     return jsonResponse(200, { items: deps.tenantPlugins?.list(user.id) ?? [] }, [['cache-control', 'no-store']])
   }
   if (req.pathname === TENANT_PLUGIN_BUNDLE_ROUTE && method === 'GET') {
     const user = requireUser(deps, req)
-    if (user === undefined) return errorReply(401, '未登录')
+    if (user === undefined) return unauthorizedReply(deps, req)
     const pluginId = new URLSearchParams(req.query ?? '').get('plugin') ?? ''
     if (pluginId === '') return errorReply(400, '缺少 plugin 参数')
     if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
@@ -504,7 +514,7 @@ export async function handleTenantPluginHttpRequest(deps: AccessDeps, req: Acces
   if (!isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) return errorReply(403, '跨源请求被拒绝')
   if (!deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   if (deps.tenantPlugins === undefined) return errorReply(404, 'not found')
   const body = parseJsonBody(req.body)
   const pluginId = typeof body?.plugin === 'string' ? body.plugin : ''
@@ -561,7 +571,7 @@ function authorizeAdviser(deps: AccessDeps, req: AccessRequest, parent: string):
   | { readonly ok: true; readonly face: AdviserFace; readonly user: UserRow }
   | { readonly ok: false; readonly reply: AccessReply } {
   const user = requireUser(deps, req)
-  if (user === undefined) return { ok: false, reply: errorReply(401, '未登录') }
+  if (user === undefined) return { ok: false, reply: unauthorizedReply(deps, req) }
   if (parent === '') return { ok: false, reply: errorReply(400, '参数不合法：缺少主会话 id') }
   const owner = deps.store.sessionOwner(parent)
   if (owner !== user.id) return { ok: false, reply: errorReply(404, '主会话不存在或不属于你') }
@@ -705,7 +715,7 @@ function authorizeReader(deps: AccessDeps, req: AccessRequest, parent: string):
   | { readonly ok: true; readonly face: ReaderFace; readonly user: UserRow }
   | { readonly ok: false; readonly reply: AccessReply } {
   const user = requireUser(deps, req)
-  if (user === undefined) return { ok: false, reply: errorReply(401, '未登录') }
+  if (user === undefined) return { ok: false, reply: unauthorizedReply(deps, req) }
   if (parent === '') return { ok: false, reply: errorReply(400, '参数不合法：缺少主会话 id') }
   const owner = deps.store.sessionOwner(parent)
   if (owner !== user.id) return { ok: false, reply: errorReply(404, '主会话不存在或不属于你') }
@@ -874,7 +884,7 @@ export async function handleSessionEvalRequest(deps: AccessDeps, req: AccessRequ
   }
   const body = parseJsonBody(req.body)
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const face = deps.sessionEval?.()
   if (face === undefined) return errorReply(503, '评测内核未就绪')
 
@@ -1150,7 +1160,7 @@ async function runAdviser<Value>(
  */
 function handleCompanionView(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const devices = companionDevicesOf(deps.dataDir, user.id)
   const selected = selectedCompanionDevice(deps.dataDir, user.id)
   return jsonResponse(200, {
@@ -1173,13 +1183,13 @@ function handleCompanionView(deps: AccessDeps, req: AccessRequest): AccessReply 
 
 function handleToolApprovalsPending(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   return jsonResponse(200, { items: deps.approvalBridge?.listFor(user.id) ?? [] })
 }
 
 function handleToolApprovalDecide(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const body = parseJsonBody(req.body) as { id?: unknown; allow?: unknown } | undefined
   const id = typeof body?.id === 'string' ? body.id : ''
   if (id === '' || typeof body?.allow !== 'boolean') return errorReply(400, '参数不合法')
@@ -1194,13 +1204,13 @@ function handleToolApprovalDecide(deps: AccessDeps, req: AccessRequest): AccessR
 
 function handleQuestionsPending(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   return jsonResponse(200, { items: deps.questionBridge?.listFor(user.id) ?? [] })
 }
 
 function handleQuestionAnswer(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const body = parseJsonBody(req.body) as { id?: unknown; answers?: unknown; skip?: unknown } | undefined
   const id = typeof body?.id === 'string' ? body.id : ''
   if (id === '') return errorReply(400, '参数不合法')
@@ -1220,35 +1230,169 @@ function handleQuestionAnswer(deps: AccessDeps, req: AccessRequest): AccessReply
 // 本层只做身份、参数与 HTTP 映射(conflict→409、invalid→400、内核缺席→503)。
 // no-store:设置视图含实时修订与计数,缓存即误判 CAS 基准(AGENTS 交互纪律)。
 
+/** 任务设置分区异步路由前缀(plugin.ts createNodeHandler 分流;唯一事实源)。 */
+export const TASKS_SETTINGS_ROUTE_PREFIX = '/access/api/tasks/'
+
 /** tasks 设置块白名单(pause + 固定六块 + 来源实例块;与 tasks SettingsSave 同域)。 */
 const TASKS_SETTINGS_BLOCK = /^(?:pause|policy|eval|executor|budget|gates|source:[a-z][a-z0-9-]*)$/u
 
+type TasksRouteAction = 'roles' | 'read' | 'save'
+
+interface TasksRealmFailureInfo {
+  readonly code: 'invalid-realm' | 'unknown-account' | 'not-loaded' | 'directory-unavailable' | 'runtime-error' | 'realm-error'
+  readonly realm: string | undefined
+  readonly reason: string
+}
+
+/** 查询串里声明的 realm(缺省返回 undefined;有值就由调用方与登录账号比对)。 */
+function queryRealmOf(req: AccessRequest): unknown {
+  const params = new URLSearchParams(req.query ?? '')
+  return params.has('realm') ? params.get('realm') : undefined
+}
+
+/** 设置面自身声明的固定 realm 与登录账号不符 → 拒绝(多账号面声明 '*' 由参数放行)。 */
+function faceRealmMismatch(face: TasksSettingsFace, account: string): boolean {
+  const realm = face.realm
+  return typeof realm === 'string' && realm !== '' && realm !== '*' && realm !== account
+}
+
+/** 把任意请求里携带的 realm 值收敛成可安全记录的形式(不把对象/超长串写进审计)。 */
+function displayRealm(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string') return value.length > 64 ? `${value.slice(0, 64)}…` : value
+  return `(${typeof value})`
+}
+
+/**
+ * 识别 tasks 内核 realm 上下文 fail-closed 拒绝(不 import tasks,用结构化 code/name 或
+ * 既有中文消息兜底)。返回 undefined 表示非 realm 失败,调用方应按未知异常上抛(500 可观测)。
+ */
+function classifyTasksFailure(error: unknown): TasksRealmFailureInfo | undefined {
+  if (!(error instanceof Error)) return undefined
+  const shaped = error as Error & { readonly code?: unknown; readonly realm?: unknown; readonly name?: string }
+  const realm = typeof shaped.realm === 'string' ? shaped.realm : undefined
+  if (shaped.code === 'invalid-realm' || shaped.code === 'unknown-account'
+    || shaped.code === 'not-loaded' || shaped.code === 'directory-unavailable') {
+    return { code: shaped.code, realm, reason: shaped.message }
+  }
+  if (shaped.name === 'AccountRuntimeError') {
+    return { code: 'runtime-error', realm, reason: shaped.message }
+  }
+  if (/realm|跨账号|未装载|未登记/.test(shaped.message)) {
+    return { code: 'realm-error', realm, reason: shaped.message }
+  }
+  return undefined
+}
+
+/**
+ * 503 文案按失败类型区分(账号未开通 / 内核未就绪),绝不回显内部原因或他账号信息。
+ * `directory-unavailable`(账号目录读取失败)归「内核未就绪」,不能误报「账号未开通」。
+ */
+function realmFailureMessage(info: TasksRealmFailureInfo): string {
+  return info.code === 'unknown-account' || info.code === 'invalid-realm'
+    ? '账号未开通任务内核'
+    : '任务内核未就绪'
+}
+
+function recordTasksRealmFailure(
+  deps: AccessDeps, user: UserRow, ip: string, action: TasksRouteAction, info: TasksRealmFailureInfo,
+): AccessReply {
+  const realm = info.realm ?? user.account
+  // 结构化日志 + 审计:排障需要账号/realm/原因;响应只给通用文案(不泄漏内部细节)。
+  console.error('[eterna-access] tasks route realm failure', JSON.stringify({
+    account: user.account, realm, reason: info.reason, code: info.code, action,
+  }))
+  deps.audit({
+    kind: 'access.tasks.realm', account: user.account, ip, ok: false,
+    detail: { action, code: info.code, realm, reason: info.reason },
+  })
+  return errorReply(503, realmFailureMessage(info))
+}
+
+/** 跨账号/跨 realm 参数访问 → 403 + 日志 + 审计(响应不透露目标账号状态)。 */
+function denyTasksCrossAccount(
+  deps: AccessDeps, user: UserRow, ip: string, action: TasksRouteAction,
+  source: 'query' | 'body' | 'face', requestedRealm: unknown,
+): AccessReply {
+  const requested = displayRealm(requestedRealm)
+  console.error('[eterna-access] tasks route cross-account denied', JSON.stringify({
+    account: user.account, realm: requested, reason: 'cross-account', source, action,
+  }))
+  deps.audit({
+    kind: 'access.tasks.denied', account: user.account, ip, ok: false,
+    detail: { action, reason: 'cross-account', source, requestedRealm: requested },
+  })
+  return errorReply(403, '无权访问其他账号的任务设置')
+}
+
+/** 执行 realm 范围内的操作:先 await 冷账号 ensure,再调用同步读/写面;realm 失败统一映射。 */
+async function runTasksRealmOp(
+  deps: AccessDeps, user: UserRow, ip: string, action: TasksRouteAction,
+  face: TasksSettingsFace, op: () => AccessReply,
+): Promise<AccessReply> {
+  try {
+    if (typeof face.ensure === 'function') await face.ensure(user.account)
+    return op()
+  } catch (error) {
+    const info = classifyTasksFailure(error)
+    if (info === undefined) throw error
+    return recordTasksRealmFailure(deps, user, ip, action, info)
+  }
+}
+
 /** 角色面(登录即可):会话头徽标判定主控/执行;只回 id 与标题,不含设置内容。 */
-function handleTasksSessionRoles(deps: AccessDeps, req: AccessRequest): AccessReply {
+async function handleTasksSessionRoles(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
+  const queryRealm = queryRealmOf(req)
+  if (queryRealm !== undefined && queryRealm !== user.account) {
+    return denyTasksCrossAccount(deps, user, ip, 'roles', 'query', queryRealm)
+  }
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  return jsonResponse(200, { ok: true, ...face.roles() }, [['cache-control', 'no-store']])
+  if (faceRealmMismatch(face, user.account)) {
+    return denyTasksCrossAccount(deps, user, ip, 'roles', 'face', face.realm)
+  }
+  return runTasksRealmOp(deps, user, ip, 'roles', face, () => {
+    const roles: TasksSessionRolesView = face.roles(user.account)
+    return jsonResponse(200, { ok: true, ...roles }, [['cache-control', 'no-store']])
+  })
 }
 
 /** 设置视图(admin;设置分区「任务与超级智能体」读面)。 */
-function handleTasksSettingsView(deps: AccessDeps, req: AccessRequest): AccessReply {
+async function handleTasksSettingsView(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   if (user.role !== 'admin') return errorReply(403, '需要管理员权限')
+  const queryRealm = queryRealmOf(req)
+  if (queryRealm !== undefined && queryRealm !== user.account) {
+    return denyTasksCrossAccount(deps, user, ip, 'read', 'query', queryRealm)
+  }
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  return jsonResponse(200, { ok: true, ...face.read() }, [['cache-control', 'no-store']])
+  if (faceRealmMismatch(face, user.account)) {
+    return denyTasksCrossAccount(deps, user, ip, 'read', 'face', face.realm)
+  }
+  return runTasksRealmOp(deps, user, ip, 'read', face, () => {
+    const view: TasksSettingsView = face.read(user.account)
+    return jsonResponse(200, { ok: true, ...view }, [['cache-control', 'no-store']])
+  })
 }
 
 /** 分块保存(admin):参数 → face.save → 409/400 映射;审计只记块与结果(不记设置值)。 */
-function handleTasksSettingsSave(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+async function handleTasksSettingsSave(deps: AccessDeps, req: AccessRequest, ip: string): Promise<AccessReply> {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   if (user.role !== 'admin') return errorReply(403, '需要管理员权限')
+  const queryRealm = queryRealmOf(req)
+  if (queryRealm !== undefined && queryRealm !== user.account) {
+    return denyTasksCrossAccount(deps, user, ip, 'save', 'query', queryRealm)
+  }
   const body = parseJsonBody(req.body)
   if (body === undefined) return errorReply(400, '参数不合法：block/revision/value 缺一不可')
+  if (Object.prototype.hasOwnProperty.call(body, 'realm') && body.realm !== user.account) {
+    return denyTasksCrossAccount(deps, user, ip, 'save', 'body', body.realm)
+  }
   const block = typeof body.block === 'string' ? body.block : ''
   const revisionValue = body.revision
   const revision = typeof revisionValue === 'number' && Number.isInteger(revisionValue) ? revisionValue : -1
@@ -1257,21 +1401,51 @@ function handleTasksSettingsSave(deps: AccessDeps, req: AccessRequest, ip: strin
   }
   const face = deps.tasksSettings?.()
   if (face === undefined) return errorReply(503, '任务内核未就绪')
-  const result = face.save(block, body.value, revision)
-  if (!result.ok) {
-    deps.audit({ kind: 'access.tasks.settings', account: user.account, ip, ok: false, detail: { block, code: result.code } })
-    return errorReply(result.code === 'conflict' ? 409 : 400, result.message)
+  if (faceRealmMismatch(face, user.account)) {
+    return denyTasksCrossAccount(deps, user, ip, 'save', 'face', face.realm)
   }
-  deps.audit({ kind: 'access.tasks.settings', account: user.account, ip, ok: true,
-    detail: { block, saved: result.saved, changed: result.changed } })
-  return jsonResponse(200, {
-    ok: true,
-    saved: result.saved,
-    changed: result.changed,
-    revision: result.revision,
-    policyVersion: result.policyVersion,
-    settings: result.settings,
-  }, [['cache-control', 'no-store']])
+  return runTasksRealmOp(deps, user, ip, 'save', face, () => {
+    const result: TasksSettingsSaveResult = face.save(block, body.value, revision, user.account)
+    if (!result.ok) {
+      deps.audit({ kind: 'access.tasks.settings', account: user.account, ip, ok: false, detail: { block, code: result.code } })
+      return errorReply(result.code === 'conflict' ? 409 : 400, result.message)
+    }
+    deps.audit({ kind: 'access.tasks.settings', account: user.account, ip, ok: true,
+      detail: { block, saved: result.saved, changed: result.changed } })
+    return jsonResponse(200, {
+      ok: true,
+      saved: result.saved,
+      changed: result.changed,
+      revision: result.revision,
+      policyVersion: result.policyVersion,
+      settings: result.settings,
+    }, [['cache-control', 'no-store']])
+  })
+}
+
+/**
+ * 任务设置异步路由入口(createNodeHandler 按前缀分流):同源/限速闸与同步入口同口径,
+ * 冷账号经 face.ensure await 后读写(不再把「预热中/新开通」永久挡成 503);未知/非法
+ * realm 仍由 tasks 面 fail-closed 映射 503。
+ */
+export async function handleTasksSettingsRequest(deps: AccessDeps, req: AccessRequest): Promise<AccessReply> {
+  const method = req.method.toUpperCase()
+  const ip = clientIp(req.xff)
+  const mutating = method === 'POST' || method === 'DELETE'
+  if (mutating && !isSameOrigin(req.origin, req.host, deps.session.secure, deps.publicOrigin)) {
+    return errorReply(403, '跨源请求被拒绝')
+  }
+  if (mutating && !deps.globalWindow.hit(ip)) return errorReply(429, '请求过于频繁，请稍后再试')
+  if (req.pathname === '/access/api/tasks/session-roles' && method === 'GET') {
+    return handleTasksSessionRoles(deps, req, ip)
+  }
+  if (req.pathname === '/access/api/tasks/settings' && method === 'GET') {
+    return handleTasksSettingsView(deps, req, ip)
+  }
+  if (req.pathname === '/access/api/tasks/settings' && method === 'POST') {
+    return handleTasksSettingsSave(deps, req, ip)
+  }
+  return errorReply(404, 'not found')
 }
 
 const RELEASE_ASSET_PREFIX = '/access/api/release-notes/asset/'
@@ -1283,7 +1457,7 @@ const RELEASE_ASSET_PREFIX = '/access/api/release-notes/asset/'
  */
 function handleReleaseNotesView(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const catalog = deps.releaseNotes
   if (catalog === undefined) return errorReply(404, 'not found')
   const requested = new URLSearchParams(req.query ?? '').get('version')
@@ -1311,7 +1485,7 @@ function handleReleaseNotesView(deps: AccessDeps, req: AccessRequest): AccessRep
 /** 记已读(幂等;任何关闭路径都调一次,55 号 D2)。 */
 function handleReleaseNotesSeen(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const catalog = deps.releaseNotes
   if (catalog === undefined) return errorReply(404, 'not found')
   const body = parseJsonBody(req.body)
@@ -1331,7 +1505,7 @@ function handleReleaseNotesSeen(deps: AccessDeps, req: AccessRequest, ip: string
  */
 function handleReleaseNotesAsset(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const catalog = deps.releaseNotes
   if (catalog === undefined) return errorReply(404, 'not found')
   const rest = req.pathname.slice(RELEASE_ASSET_PREFIX.length)
@@ -1364,7 +1538,7 @@ function handleReleaseNotesAsset(deps: AccessDeps, req: AccessRequest): AccessRe
  *  审计只记动作与设备 id,不记令牌值。 */
 function handleCompanionReset(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const device = resetCompanionToken(deps.dataDir, user.id)
   deps.audit({
     kind: 'access.companion.token', account: user.account, ip,
@@ -1390,7 +1564,7 @@ function deviceIdOf(req: AccessRequest): string | undefined {
 /** 添加一台设备(每台电脑一条令牌,自动设为当前执行设备);超上限 409。 */
 function handleCompanionDeviceCreate(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const device = createCompanionDevice(deps.dataDir, user.id, deviceNameOf(req))
   if (device === undefined) return errorReply(409, `设备数已达上限（${String(COMPANION_MAX_DEVICES)} 台），请先移除不用的设备`)
   deps.audit({
@@ -1406,7 +1580,7 @@ function handleCompanionDeviceCreate(deps: AccessDeps, req: AccessRequest, ip: s
 /** 切换当前执行设备(严格:选定的设备离线即报错,不自动回退)。 */
 function handleCompanionDeviceSelect(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const deviceId = deviceIdOf(req)
   if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
   if (!selectCompanionDevice(deps.dataDir, user.id, deviceId)) return errorReply(404, '设备不存在')
@@ -1420,7 +1594,7 @@ function handleCompanionDeviceSelect(deps: AccessDeps, req: AccessRequest, ip: s
 /** 移除设备(令牌即刻失效);删掉选中项时自动改选最后一台。 */
 function handleCompanionDeviceRemove(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const deviceId = deviceIdOf(req)
   if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
   if (!removeCompanionDevice(deps.dataDir, user.id, deviceId)) return errorReply(404, '设备不存在')
@@ -1434,7 +1608,7 @@ function handleCompanionDeviceRemove(deps: AccessDeps, req: AccessRequest, ip: s
 /** 轮换单台设备令牌(旧令牌即刻失效,该设备需重新填写)。 */
 function handleCompanionDeviceRotate(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const deviceId = deviceIdOf(req)
   if (deviceId === undefined) return errorReply(400, '缺少 deviceId')
   const device = rotateCompanionDeviceToken(deps.dataDir, user.id, deviceId)
@@ -1452,7 +1626,7 @@ function handleCompanionDeviceRotate(deps: AccessDeps, req: AccessRequest, ip: s
  *  停用重启后生效(entrypoint 渲染管线裁剪 patch 行)。 */
 function handlePluginList(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const plugins = [
     ...[...RED_LINE_PLUGINS].map(id => ({ id, label: id, redLine: true, disabled: false, removed: false })),
     ...TOGGLEABLE_PLUGINS.map((p) => {
@@ -1465,7 +1639,7 @@ function handlePluginList(deps: AccessDeps, req: AccessRequest): AccessReply {
 
 function handlePluginToggle(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const path = req.pathname.slice('/access/api/plugins/'.length)
   const slash = path.lastIndexOf('/')
@@ -1492,7 +1666,7 @@ function handlePluginToggle(deps: AccessDeps, req: AccessRequest, ip: string): A
 /** 删除(admin,永久卸载语义):写 removed 清单;重启后 entrypoint 裁剪 patch 行。 */
 function handlePluginRemove(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const id = req.pathname.slice('/access/api/plugins/'.length).replace(/\/remove$/, '')
   if (!TOGGLEABLE_PLUGINS.some(p => p.id === id) || RED_LINE_PLUGINS.has(id)) {
@@ -1506,11 +1680,7 @@ function handlePluginRemove(deps: AccessDeps, req: AccessRequest, ip: string): A
 }
 
 export function userByCookie(deps: AccessDeps, cookie: string | undefined): UserRow | undefined {
-  const claims = deps.session.resolveUser(cookie)
-  if (claims === undefined) return undefined
-  const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  return deps.store.getUserById(claims.userId)
+  return sessionAccountUser(deps.session, deps.store, cookie, quarantineCheckerOf(deps))
 }
 
 function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined {
@@ -1552,10 +1722,26 @@ function handleLogin(deps: AccessDeps, req: AccessRequest, method: string, ip: s
   const password = typeof parsed.password === 'string' ? parsed.password : ''
   if (!deps.loginWindow.hit(`${ip}:${account}`)) return errorReply(429, '登录尝试过于频繁，请稍后再试')
   if (account === '' || password === '') return errorReply(400, '请输入账号与密码')
-  const user = deps.store.verifyLogin(account, password)
+  if (!isValidAccountName(account)) {
+    deps.audit({ kind: 'access.login', account, ip, ok: false, detail: { reason: 'invalid-account-name' } })
+    return errorReply(403, accountPolicyMessage('invalid-account-name'), [['set-cookie', deps.session.clearCookieHeader()]])
+  }
+  let user
+  try {
+    user = deps.store.verifyLogin(account, password)
+  } catch (error) {
+    if (!(error instanceof PasswordPolicyError)) throw error
+    deps.audit({ kind: 'access.login', account, ip, ok: false })
+    return errorReply(400, error.message)
+  }
   if (user === null) {
     deps.audit({ kind: 'access.login', account, ip, ok: false })
     return errorReply(401, '账号或密码不正确')
+  }
+  const rejection = accountPolicyRejection(user.account, quarantineCheckerOf(deps))
+  if (rejection !== undefined) {
+    deps.audit({ kind: 'access.login', account: user.account, ip, ok: false, detail: { reason: rejection.reason } })
+    return errorReply(403, accountPolicyMessage(rejection.reason), [['set-cookie', deps.session.clearCookieHeader()]])
   }
   const token = deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })
   deps.audit({ kind: 'access.login', account: user.account, ip, ok: true })
@@ -1626,7 +1812,7 @@ function handleLogout(deps: AccessDeps, req: AccessRequest, method: string, ip: 
 
 function handleNickname(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const nickname = parseJsonBody(req.body)?.nickname
   if (typeof nickname !== 'string' || nickname.trim() === '') return errorReply(400, '昵称不能为空')
   try {
@@ -1640,7 +1826,7 @@ function handleNickname(deps: AccessDeps, req: AccessRequest, ip: string): Acces
 
 function handlePassword(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const body = parseJsonBody(req.body)
   const oldPassword = body?.oldPassword
   const newPassword = body?.newPassword
@@ -1660,7 +1846,7 @@ function handlePassword(deps: AccessDeps, req: AccessRequest, ip: string): Acces
 
 function handleAvatarSet(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const dataUrl = parseJsonBody(req.body)?.dataUrl
   if (typeof dataUrl !== 'string') return errorReply(400, '缺少头像数据')
   const avatar = parseAvatarDataUrl(dataUrl)
@@ -1672,7 +1858,7 @@ function handleAvatarSet(deps: AccessDeps, req: AccessRequest, ip: string): Acce
 
 function handleAvatarReset(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   deps.store.setAvatar(user.id, null, null)
   deps.audit({ kind: 'access.avatar.reset', account: user.account, ip })
   return jsonResponse(200, { ok: true })
@@ -1680,7 +1866,7 @@ function handleAvatarReset(deps: AccessDeps, req: AccessRequest, ip: string): Ac
 
 function handleAvatarGet(deps: AccessDeps, req: AccessRequest): AccessReply {
   const user = requireUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const id = Number(req.pathname.slice('/access/api/avatar/'.length))
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
   const avatar = deps.store.getAvatar(id)
@@ -1698,14 +1884,14 @@ function handleAvatarGet(deps: AccessDeps, req: AccessRequest): AccessReply {
 
 function handleUserList(deps: AccessDeps, req: AccessRequest): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   return jsonResponse(200, { users: deps.store.listUsers() })
 }
 
 function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const body = parseJsonBody(req.body)
   const account = typeof body?.account === 'string' ? body.account : ''
@@ -1737,7 +1923,7 @@ function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): Acc
 
 function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const id = Number(req.pathname.slice('/access/api/users/'.length))
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
@@ -1776,7 +1962,7 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
  */
 function handleUserRoleSet(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
   const admin = requireUser(deps, req)
-  if (admin === undefined) return errorReply(401, '未登录')
+  if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
   const id = Number(req.pathname.slice('/access/api/users/'.length, req.pathname.length - '/role'.length))
   if (!Number.isInteger(id) || id <= 0) return errorReply(404, 'not found')
@@ -1806,5 +1992,6 @@ function storeErrorToReply(error: unknown): AccessReply {
   if (error instanceof LastAdminError) return errorReply(400, error.message)
   if (error instanceof SuffixExhaustedError) return errorReply(400, error.message)
   if (error instanceof UserNotFoundError) return errorReply(404, error.message)
+  if (error instanceof AccountCaseConflictError) return errorReply(400, error.message)
   throw error
 }

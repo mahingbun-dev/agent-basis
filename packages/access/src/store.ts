@@ -9,7 +9,8 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { hashPassword, validateAccount, validatePassword, verifyPassword } from './password.ts'
+import { ACCOUNT_PATTERN, hashPassword, PasswordPolicyError, validateAccount, validatePassword, verifyPassword } from './password.ts'
+import { isValidAccountName } from './account-name.ts'
 import { decayBias } from './thinking-score.ts'
 
 /** WS-C(37 号 M-1):审批人第三角色。中文「审批人」仅 UI 文案层(index.tsx i18n),
@@ -35,6 +36,8 @@ export interface UserSummary {
 }
 
 export class AccountExistsError extends Error {}
+/** m-C:账号仅大小写与已有账号不同（macOS APFS 大小写不敏感会共用同一账号根）。 */
+export class AccountCaseConflictError extends Error {}
 export class SelfDeleteError extends Error {}
 export class LastAdminError extends Error {}
 export class UserNotFoundError extends Error {}
@@ -412,6 +415,14 @@ export class UserStore {
     if (nickname.length < 1 || nickname.length > NICKNAME_MAX) {
       throw new NicknamePolicyError(`昵称长度须在 1-${NICKNAME_MAX} 位之间`)
     }
+    // m-C:账号按大小写不敏感唯一（账号名字符集仅 ASCII；macOS APFS 上 alice/ALICE
+    // 会指向同一账号根目录）。同拼写仍按 AccountExistsError 走后缀重试。
+    const clash = this.db.prepare(
+      'SELECT account FROM users WHERE lower(account) = lower(?) AND account <> ? LIMIT 1',
+    ).get(account, account) as { account: string } | undefined
+    if (clash !== undefined) {
+      throw new AccountCaseConflictError(`账号「${account}」与已有账号「${clash.account}」仅大小写不同，请更换账号名`)
+    }
     try {
       this.db.prepare('INSERT INTO users (account, nickname, password_hash, role) VALUES (?, ?, ?, ?)')
         .run(account, nickname, hashPassword(password), role)
@@ -441,8 +452,18 @@ export class UserStore {
     throw new SuffixExhaustedError(`账号 ${input.account} 的后缀候选已耗尽`)
   }
 
-  /** 登录校验:无此号/密码错一律 null(不区分,防枚举)。 */
+  /**
+   * 登录校验:无此号/密码错一律 null(不区分,防枚举)。
+   * 账号名不符合当前 ACCOUNT_PATTERN(存量 `_ops`/`-svc`/`.bot`/`..` 等)时抛
+   * PasswordPolicyError,由登录路由返回明确中文错误并提示管理员改名。
+   * #260 本身不提供遗留账号改名/迁移能力:升级前置须先合入 #262(含 `3079a884`
+   * 的 `deploy/check-accounts.mjs` 与 `scripts/migrate-isolation.mjs`),按脚本输出的
+   * 改名 SQL 与目录迁移步骤处理(详见 deploy/README.md §7.1「升级前置」)。
+   */
   verifyLogin(account: string, password: string): UserRow | null {
+    if (!ACCOUNT_PATTERN.test(account)) {
+      throw new PasswordPolicyError('account', '账号名不符合当前命名规则，请联系管理员改名')
+    }
     const row = this.db.prepare(
       'SELECT id, account, nickname, role, password_hash, password_version FROM users WHERE account = ?',
     ).get(account) as StoredRow | undefined
@@ -455,6 +476,19 @@ export class UserStore {
       role: row.role as UserRole,
       passwordVersion: row.password_version,
     }
+  }
+
+  /**
+   * M-2 升级吊销：遗留账号名不符合当前规范（如 `_ops`/`-svc`/`.bot`/`..`）的会话
+   * 一律作废（递增 password_version，旧无状态 HMAC cookie 即刻失效）。返回被吊销的账号。
+   */
+  revokeLegacyInvalidAccountSessions(): string[] {
+    const rows = this.db.prepare('SELECT id, account FROM users').all() as Array<{ id: number; account: string }>
+    const revoked = rows.filter(row => !isValidAccountName(row.account))
+    if (revoked.length === 0) return []
+    const bump = this.db.prepare('UPDATE users SET password_version = password_version + 1 WHERE id = ?')
+    for (const row of revoked) bump.run(row.id)
+    return revoked.map(row => row.account)
   }
 
   getPasswordVersion(id: number): number | undefined {
@@ -609,6 +643,10 @@ export class UserStore {
       | { path: string }
       | undefined
     return row === undefined ? undefined : row.path
+  }
+
+  deleteSession(sessionId: string): void {
+    this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId)
   }
 
   recordSession(sessionId: string, ownerId: number, workspaceId: string | null): void {

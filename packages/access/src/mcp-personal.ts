@@ -20,6 +20,8 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { AccessAuditEvent } from './audit.ts'
+import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
+import { cookieAccountRejection } from './account-http.ts'
 import type { SessionService } from './session.ts'
 import {
   McpServerNameConflictError, McpServerNotFoundError,
@@ -91,7 +93,7 @@ export type McpResolvedTransport =
     readonly command: string
     readonly args: readonly string[]
     readonly env: Readonly<Record<string, string>>
-    /** 子进程工作目录(用户根;probe 与 runtime 同口径,缺省 process.cwd())。 */
+    /** 子进程工作目录(用户根;probe 与 runtime 同口径,必填,绝不回退 process.cwd())。 */
     readonly cwd?: string
   }
   | {
@@ -146,8 +148,11 @@ export interface McpPersonalDeps {
   readonly reservedServerNames?: (() => readonly string[]) | undefined
   /** 连接测试(生产由 bootstrap 注入 dsh-mcp-client probeServer)。 */
   readonly probe?: McpProbeFn | undefined
-  /** stdio 工作目录(用户根;可缺席=process.cwd())。 */
+  /** stdio 工作目录(用户根;可缺席=stdio 一律拒绝,绝不回退 process.cwd())。 */
   readonly cwdOf?: ((userId: number) => string | undefined) | undefined
+  /** 账号隔离名单查询（M-2；缺省按 accessDir 下 isolation-quarantine.json）。 */
+  readonly isAccountQuarantined?: ((account: string) => boolean) | undefined
+  readonly accessDir?: string | undefined
 }
 
 /**
@@ -419,6 +424,8 @@ export function resolveMcpTransport(
   if (row.transport === 'stdio') {
     const catalog = catalogEntryOf(config, row.catalogId)
     if (catalog === undefined || row.command === undefined || catalog.command !== row.command) return undefined
+    // B-1:stdio 必须有经校验的账号工作区根;缺失/非法一律拒绝(调用方已有解析面不再回退 cwd)。
+    if (options.cwd === undefined || options.cwd === '') return undefined
     const env: Record<string, string> = {}
     for (const name of catalog.envSchema) {
       const value = secretOf(envSecretRef(name))
@@ -430,7 +437,7 @@ export function resolveMcpTransport(
       command: catalog.command,
       args: [...(row.args ?? catalog.args)],
       env,
-      ...(options.cwd === undefined || options.cwd === '' ? {} : { cwd: options.cwd }),
+      cwd: options.cwd,
     }
   }
   if (row.url === undefined) return undefined
@@ -542,8 +549,14 @@ function deniedFrame(rpcId: string, message: string): Response {
 }
 
 /** 401 语义:与 tenant 守卫同帧码,客户端连接层按未登录处理。 */
-function unauthenticatedFrame(rpcId: string): Response {
-  return frame(rpcId, { ok: false, error: { code: 'tenant/unauthenticated', message: '未登录', details: {} } })
+function unauthenticatedFrame(rpcId: string, message = '未登录', setCookie?: string): Response {
+  const headers: Record<string, string> = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+  if (setCookie !== undefined) headers['set-cookie'] = setCookie
+  return new Response(JSON.stringify({
+    type: 'server-response',
+    rpcId,
+    result: { ok: false, error: { code: 'tenant/unauthenticated', message, details: {} } },
+  }), { status: 200, headers })
 }
 
 function unavailableFrame(rpcId: string, message: string): Response {
@@ -692,6 +705,12 @@ export function registerMcpPersonalRoutes(deps: McpPersonalDeps, register: McpPe
     let resolvedArgs: readonly string[] | undefined
     let url: string | undefined
     if (transport === 'stdio') {
+      // B-1:账号工作区根解析失败(存量非法账号/解析器拒收)直接拒绝,不落库也不 spawn。
+      const cwd = deps.cwdOf?.(caller.userId)
+      if (cwd === undefined || cwd === '') {
+        auditDeny(caller, 'upsert', 'cwd', { name })
+        return deniedFrame(rpcId, '账号工作区根不可用,禁止配置 stdio MCP')
+      }
       catalogId = firstString(request, 'catalogId')
       const catalog = catalogEntryOf(config, catalogId)
       if (catalog === undefined) {
@@ -877,7 +896,17 @@ export function registerMcpPersonalRoutes(deps: McpPersonalDeps, register: McpPe
       const blob = store.getMcpSecret(caller.userId, ref)
       return blob === undefined ? undefined : decryptMcpSecret(deps.masterKey as Buffer, blob)
     }
-    const resolved = resolveMcpTransport(row, config, secretOf, { cwd: deps.cwdOf?.(caller.userId) })
+    if (row.transport === 'stdio') {
+      // B-1:probe 前显式校验账号工作区根;失败不进入 probe/spawn,留审计。
+      const cwd = deps.cwdOf?.(caller.userId)
+      if (cwd === undefined || cwd === '') {
+        auditDeny(caller, 'probe', 'cwd', { name: row.name, transport: row.transport })
+        return deniedFrame(rpcId, '账号工作区根不可用,拒绝探测 stdio MCP')
+      }
+    }
+    const resolved = resolveMcpTransport(row, config, secretOf, {
+      ...(row.transport === 'stdio' ? { cwd: deps.cwdOf?.(caller.userId) } : {}),
+    })
     if (resolved === undefined) {
       auditDeny(caller, 'probe', 'transport', { name: row.name, transport: row.transport })
       return deniedFrame(rpcId, '条目配置不完整(目录/密钥缺失)')
@@ -969,11 +998,9 @@ function unpackEnvelope(body: unknown): { rpcId: string; args: Record<string, un
 
 /** cookie → 会话(pwv 比对)→ 用户;与 tenant 守卫同一身份面,失败返回 undefined(401)。 */
 function callerOf(deps: McpPersonalDeps, request: Request): McpPersonalCaller | undefined {
-  const claims = deps.session.resolveUser(request.headers.get('cookie') ?? undefined)
-  if (claims === undefined) return undefined
-  const pwv = deps.store.getPasswordVersion(claims.userId)
-  if (pwv === undefined || pwv !== claims.passwordVersion) return undefined
-  const user = deps.store.getUserById(claims.userId)
+  const user = sessionAccountUser(
+    deps.session, deps.store, request.headers.get('cookie') ?? undefined, quarantineCheckerOf(deps),
+  )
   if (user === undefined) return undefined
   return { userId: user.id, account: user.account }
 }
@@ -1004,6 +1031,17 @@ export function installMcpPersonalFetchRoutes(deps: McpPersonalDeps, host: McpPe
         }
         const unpacked = unpackEnvelope(body)
         if (unpacked === undefined) return new Response('invalid client-request message', { status: 400 })
+        const cookie = request.headers.get('cookie') ?? undefined
+        const rejection = cookieAccountRejection(deps, cookie)
+        if (rejection !== undefined) {
+          deps.audit({
+            kind: 'access.session.rejected',
+            account: rejection.account,
+            ok: false,
+            detail: { reason: rejection.reason, surface: 'mcp-personal' },
+          })
+          return unauthenticatedFrame(unpacked.rpcId, accountPolicyMessage(rejection.reason), deps.session.clearCookieHeader())
+        }
         const caller = callerOf(deps, request)
         if (caller === undefined) return unauthenticatedFrame(unpacked.rpcId)
         try {

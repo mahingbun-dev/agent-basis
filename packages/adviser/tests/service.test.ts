@@ -342,3 +342,16 @@ describe('服务面不自行 provide(铁律 T2 的结构约束)', () => {
     expect(typeof dispose).toBe('function')
   })
 })
+
+describe('health:工单工具可用性聚合', () => {
+  it('端口未提供 ticketToolHealth → ready 空组件;提供 warning → 服务面 warning 带明细', () => {
+    expect(new AdviserService(makePorts()).health()).toEqual({ state: 'ready', components: {} })
+    const item = {
+      component: 'adviser_tickets', state: 'warning' as const,
+      detail: '多账号聚合形态尚未按账号投影:adviser_tickets 不注册', at: '2026-12-30T00:00:00.000Z',
+    }
+    const health = new AdviserService(makePorts({ ticketToolHealth: () => item })).health()
+    expect(health.state).toBe('warning')
+    expect(health.components['adviser_tickets']).toEqual(item)
+  })
+})

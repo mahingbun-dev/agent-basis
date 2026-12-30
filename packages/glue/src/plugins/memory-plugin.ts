@@ -105,6 +105,7 @@ import type {
 } from '@eterna/memory'
 import { dshLlmModelCaller } from '@eterna/memory'
 import type { DshLlmLike } from '@eterna/memory'
+import { validatedUserRoot, WorkspaceRootError } from '@eterna/access/account-root'
 import type { MemoryDomainConfig, MemoryPluginConfig } from '../types.ts'
 
 export const ETERNA_MEMORY_PLUGIN_NAME = 'eterna-memory'
@@ -162,7 +163,12 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // =Denied,绝不静默退回全局库)。
       const routingConfig = config.routing ?? {}
       const routingMode = routingConfig.mode ?? 'auto'
-      const accessDbPath = routingConfig.accessDbPath ?? join(process.env.DSH_HOME ?? cwd, 'access', 'users.db')
+      // m-B:身份库目录与 access 插件同口径——ETERNA_ACCESS_DIR 优先,缺省才落
+      // $DSH_HOME/access(access plugin.ts 的 dir 解析;修改须同步)。
+      const accessDir = process.env.ETERNA_ACCESS_DIR !== undefined && process.env.ETERNA_ACCESS_DIR !== ''
+        ? process.env.ETERNA_ACCESS_DIR
+        : join(process.env.DSH_HOME ?? cwd, 'access')
+      const accessDbPath = routingConfig.accessDbPath ?? join(accessDir, 'users.db')
       const accessQuery = <T>(query: (db: DatabaseSync) => T): T | undefined => {
         try {
           const db = new DatabaseSync(accessDbPath, { readOnly: true })
@@ -198,22 +204,44 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // 会话→账号解析(23 号 M-T1):路由块内赋值,块外路由面经它解析账号。
       let resolveAccount: ((sessionId: string) => string | undefined) | undefined
       const accountLedgers = new Map<string, MemoryAuditLedger>()
+      const rejectedAccounts = new Set<string>()
+      /**
+       * 统一安全解析账号工作区根(B-1):走 access 的 validatedUserRoot 白名单 +
+       * withinRoot 校验,非法存量账号(`..`/`_x` 等) fail-closed 返回 undefined,
+       * 每个非法账号只记一次日志,绝不裸 join(tenantRoot, account)。
+       */
+      const accountRoot = (account: string): string | undefined => {
+        try {
+          return validatedUserRoot(tenantRoot, account)
+        } catch (error) {
+          if (!(error instanceof WorkspaceRootError)) throw error
+          if (!rejectedAccounts.has(account)) {
+            rejectedAccounts.add(account)
+            console.error(`[eterna-memory] 拒绝非法账号工作区根: account=${JSON.stringify(account)} reason=${error.message}`)
+          }
+          return undefined
+        }
+      }
       /** 账号目录(不存在返回 undefined;不隐式建——登录开通时创建)。 */
       const accountDir = (account: string): string | undefined => {
-        const dir = join(tenantRoot, account)
-        return existsSync(dir) ? dir : undefined
+        const dir = accountRoot(account)
+        return dir !== undefined && existsSync(dir) ? dir : undefined
       }
       /** 账号审计账本(与账号库同目录;提取/Dream/域解析/纠正共用)。 */
-      const ledgerForAccount = (account: string): MemoryAuditLedger => {
+      const ledgerForAccount = (account: string): MemoryAuditLedger | undefined => {
+        const dir = accountRoot(account)
+        if (dir === undefined) return undefined
         let ledger = accountLedgers.get(account)
         if (ledger === undefined) {
-          ledger = new MemoryAuditLedger({ path: join(tenantRoot, account, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
+          ledger = new MemoryAuditLedger({ path: join(dir, '.eterna', 'memory-audit.jsonl'), logger: ctx.logger })
           accountLedgers.set(account, ledger)
         }
         return ledger
       }
+      /** 身份源(access users.db)当前是否在场(按调用判定:auto 模式注册后可即时路由)。 */
+      const identityDbAvailable = (): boolean => existsSync(accessDbPath)
       /** 路由当前是否生效(按调用判定;与 wireConsolidation 的 routing.active 同口径)。 */
-      const routingActive = (): boolean => routingMode === 'per-account' || (routingMode !== 'global' && existsSync(accessDbPath))
+      const routingActive = (): boolean => routingMode === 'per-account' || (routingMode !== 'global' && identityDbAvailable())
       if (routingMode !== 'global') {
         resolveAccount = (sessionId: string): string | undefined => {
           const userId = accessFace.sessionOwner(sessionId)
@@ -242,7 +270,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
             // auto 模式按调用判定身份源:users.db 缺席或会话上下文缺席 → 全局单库
             //(本地 TUI 永久缺席=全程单库;新部署注册后即时路由,无需重启)。
             // per-account 显式模式不回退:身份源缺席/会话不可归属一律 fail-closed(Denied)。
-            if (routingMode === 'auto' && (sessionId === undefined || !existsSync(accessDbPath))) return auditedMemory
+            if (routingMode === 'auto' && (sessionId === undefined || !identityDbAvailable())) return auditedMemory
             if (sessionId === undefined) return undefined
             const account = resolveAccount?.(sessionId)
             if (account === undefined) return undefined
@@ -256,19 +284,22 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         const provide2 = (ctx as unknown as { provide?: (id: string, value: unknown) => () => void }).provide
         if (provide2 !== undefined) {
           const memoryForAccount = (account: string): Memory | undefined => {
-            const dir = join(tenantRoot, account)
-            if (!existsSync(dir)) return undefined
+            if (accountDir(account) === undefined) return undefined
             return router?.forAccount(account) ?? createDeniedMemory()
           }
           const dbPathForAccount = (account: string): string | undefined => {
-            const dir = join(tenantRoot, account)
-            return existsSync(dir) ? join(dir, '.eterna', 'memory.sqlite3') : undefined
+            const dir = accountDir(account)
+            return dir === undefined ? undefined : join(dir, '.eterna', 'memory.sqlite3')
           }
           const accountsFace = {
             accountOfUser: (userId: number): string | undefined => accessFace.getUserById(userId)?.account,
             accountOfSession: (sessionId: string): string | undefined => resolveAccount?.(sessionId),
             memoryForAccount,
             dbPathForAccount,
+            // m-B:与写入路径同口径暴露路由状态(动态):auto+身份库缺席时
+            // routingActive()=false,memory 网关 domains() 据此回落部署根库。
+            routingActive,
+            identityDbAvailable,
             // S-6 修复(23 号 M-T2):unary 通道 principal 不带 userId——panel 的
             // 记忆三端点改走 access 守卫面(身份在守卫),守卫经本 face 的账号级
             // 原语完成组装与裁决;view 组装在 memory 包(buildMemoryAccountView)。
@@ -319,7 +350,7 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
         const account = resolveAccount?.(sessionId)
         return account === undefined ? undefined : registryForAccount(account)
       }
-      const auditForSession = (sessionId: string): MemoryAuditLedger => {
+      const auditForSession = (sessionId: string): MemoryAuditLedger | undefined => {
         if (routingActive()) {
           const account = resolveAccount?.(sessionId)
           if (account !== undefined) return ledgerForAccount(account)
@@ -392,17 +423,23 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
       // 是重 LLM 成本合并——分片会造成跨用户计数偏差,见 41 号文档)。蒸馏随
       // 整固接线挂载(consolidation 与 Dream 双关 = 蒸馏也不可用,文档化限制)。
       const distillConfig = config.distill
-      const distillAccounts = (): readonly { account: string; dir: string }[] => {
+      /** 活跃账号=租户根下已有记忆库的合规账号;逐账号走 validatedUserRoot,非法目录跳过。 */
+      const accountWorkspacesWithDb = (): readonly { account: string; dir: string }[] => {
         try {
           if (!existsSync(tenantRoot)) return []
-          return readDirNames(tenantRoot)
-            .filter(account => existsSync(join(tenantRoot, account, '.eterna', 'memory.sqlite3')))
-            .sort()
-            .map(account => ({ account, dir: join(tenantRoot, account) }))
+          const workspaces: { account: string; dir: string }[] = []
+          for (const account of readDirNames(tenantRoot)) {
+            const dir = accountRoot(account)
+            if (dir === undefined) continue
+            if (!existsSync(join(dir, '.eterna', 'memory.sqlite3'))) continue
+            workspaces.push({ account, dir })
+          }
+          return workspaces.sort((a, b) => (a.account < b.account ? -1 : a.account > b.account ? 1 : 0))
         } catch {
           return []
         }
       }
+      const distillAccounts = (): readonly { account: string; dir: string }[] => accountWorkspacesWithDb()
       const detachConsolidation = consolidationOff && dreamConfig.enabled === false
         ? null
         : wireConsolidation(ctx, dbPath, auditedMemory, audit, {
@@ -431,18 +468,11 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
               registryForAccount,
               /** Dream 遍历面(Q2:活跃账号=租户根下已有记忆库的账号;>20 按日分片)。 */
               allAccounts: (): readonly { account: string; dir: string }[] => {
-                try {
-                  const all = existsSync(tenantRoot) ? readDirNames(tenantRoot) : []
-                  const withDb = all.filter(account => existsSync(join(tenantRoot, account, '.eterna', 'memory.sqlite3'))).sort()
-                  if (withDb.length <= 20) return withDb.map(account => ({ account, dir: join(tenantRoot, account) }))
-                  const shardCount = Math.ceil(withDb.length / 20)
-                  const dayOfMonth = new Date().getUTCDate()
-                  return withDb
-                    .filter((_, index) => index % shardCount === dayOfMonth % shardCount)
-                    .map(account => ({ account, dir: join(tenantRoot, account) }))
-                } catch {
-                  return []
-                }
+                const withDb = accountWorkspacesWithDb()
+                if (withDb.length <= 20) return withDb
+                const shardCount = Math.ceil(withDb.length / 20)
+                const dayOfMonth = new Date().getUTCDate()
+                return withDb.filter((_, index) => index % shardCount === dayOfMonth % shardCount)
               },
             },
           }),
@@ -585,7 +615,8 @@ interface ConsolidationWiring {
     active(): boolean
     accountOfSession(sessionId: string): string | undefined
     memoryForAccount(account: string): Memory | undefined
-    ledgerFor(account: string): MemoryAuditLedger
+    /** 账号审计账本;非法账号返回 undefined(调用方 fail-closed,不落全局账本)。 */
+    ledgerFor(account: string): MemoryAuditLedger | undefined
     /** 账号域注册表(每账号一份;Dream 画像工作区索引节按账号投影)。 */
     registryForAccount?(account: string): DomainRegistryStore | undefined
     allAccounts(): readonly { account: string; dir: string }[]
@@ -645,12 +676,16 @@ function wireConsolidation(
       if (account === undefined) {
         return Promise.resolve({ kind: 'nothing-to-save', detail: '多租户:会话账号解析失败,fail-closed 不落库(不重试)' })
       }
+      const ledger = routing.ledgerFor(account)
+      if (ledger === undefined) {
+        return Promise.resolve({ kind: 'nothing-to-save', detail: '多租户:账号工作区根非法,fail-closed 不落库(不重试)' })
+      }
       const accountMemory = routing.memoryForAccount(account) ?? createDeniedMemory()
       return createExtractionTask({
         ctx,
         memory: accountMemory,
         logger: ctx.logger,
-        audit: routing.ledgerFor(account),
+        audit: ledger,
         ...(wiring.domainOf !== undefined && { domainOf: wiring.domainOf }),
         ...(wiring.curatorModel !== undefined && { model: wiring.curatorModel }),
       })(snapshot, signal)
@@ -676,9 +711,14 @@ function wireConsolidation(
       const details: string[] = []
       let anyConsolidated = false
       for (const { account, dir } of routing.allAccounts()) {
+        const ledger = routing.ledgerFor(account)
+        if (ledger === undefined) {
+          details.push(`${account}:error(账号工作区根非法)`)
+          continue
+        }
         const accountMemory = routing.memoryForAccount(account) ?? createDeniedMemory()
-        // allAccounts 已按「.eterna/memory.sqlite3 在场」筛选,目录恒在场——
-        // 防御性兜建(ConsolidationMetaStore 不自建父目录)
+        // allAccounts 已按「.eterna/memory.sqlite3 在场」筛选且经 validatedUserRoot 校验,
+        // 目录恒在场——防御性兜建(ConsolidationMetaStore 不自建父目录)
         mkdirSync(join(dir, '.eterna'), { recursive: true })
         const accountMeta = new ConsolidationMetaStore(join(dir, '.eterna', 'memory.sqlite3'))
         try {
@@ -691,7 +731,7 @@ function wireConsolidation(
             memory: accountMemory,
             meta: accountMeta,
             logger: ctx.logger,
-            audit: routing.ledgerFor(account),
+            audit: ledger,
             portraitPath: join(dir, '.eterna', PORTRAIT_CACHE_FILENAME),
             ...(registryForDream !== undefined ? { registry: registryForDream } : {}),
             ...(dream.agentsPath !== undefined ? { agentsPath: join(dir, 'AGENTS.md') } : {}),

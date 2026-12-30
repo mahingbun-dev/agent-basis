@@ -64,6 +64,11 @@ services:
       ETERNA_ACCESS_ADMIN_PASSWORD: ${ETERNA_ACCESS_ADMIN_PASSWORD:-}
       ETERNA_ACCESS_SECRET: ${ETERNA_ACCESS_SECRET:-}
       ETERNA_ACCESS_SECURE: ${ETERNA_ACCESS_SECURE:-}
+      # 任务内核 realm 路由(隔离②):缺省空=多账号按登录账号 realm 路由;
+      # 设固定账号名=单租户兼容回退(仅单账号部署使用;步骤见 deploy/README.md §7.1)。
+      ETERNA_TASKS_REALM: ${ETERNA_TASKS_REALM:-}
+      # 任务 realm 池上限(可选;留空=缺省 8;非法值装配期抛错(fail-closed，不回退))。
+      ETERNA_TASKS_MAX_REALMS: ${ETERNA_TASKS_MAX_REALMS:-}
       # 历史首屏分页预算(2026-11-24):每次历史请求的消息条数,缺省 30。
       # 上游客户端写死 500 条/至少 2 turn,长会话首屏一次取回近乎整份日志
       # (生产实测最坏 14.22 MB,前端长时间停在「载入历史…」);access 插件在

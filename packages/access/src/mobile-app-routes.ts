@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url'
 import type { AccessDeps } from './routes.ts'
 import type { AccessReply, AccessRequest } from './http.ts'
 import { clientIp, errorReply, jsonResponse } from './http.ts'
+import { unauthorizedReply } from './account-http.ts'
 
 /** 端点前缀(唯一事实源;routes.ts 的分发与客户端都从这里取)。 */
 export const MOBILE_APP_VIEW_PATH = '/access/api/mobile-app/view'
@@ -133,7 +134,7 @@ export type ResolveUser = (deps: AccessDeps, req: AccessRequest) => { readonly a
  */
 export function handleMobileAppView(deps: AccessDeps, req: AccessRequest, resolveUser: ResolveUser): AccessReply {
   const user = resolveUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const appDir = resolveAppDir()
   if (appDir === undefined) return errorReply(404, '安装包目录不存在')
   const manifest = readManifest(appDir)
@@ -178,7 +179,7 @@ export function handleMobileAppDownload(
   resolveUser: ResolveUser,
 ): MobileAppReply {
   const user = resolveUser(deps, req)
-  if (user === undefined) return errorReply(401, '未登录')
+  if (user === undefined) return unauthorizedReply(deps, req)
   const appDir = resolveAppDir()
   if (appDir === undefined) return errorReply(404, 'not found')
   const manifest = readManifest(appDir)

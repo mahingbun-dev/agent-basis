@@ -113,3 +113,46 @@ it('注入工厂:glue 以 create(dir, realm) 装配(report 等选项随闭包注
   expect(reports).toHaveLength(1)
   router.dispose()
 })
+
+it('显式逐出 evict/closeRealm:关库出池、幂等;逐出后再取重建新实例', () => {
+  provision('alice'); provision('bob')
+  const router = routerOf()
+  const first = router.forRealm('alice')
+  router.forRealm('bob')
+  expect(router.size).toBe(2)
+  expect(router.evict('alice')).toBe(true)
+  expect(router.size).toBe(1)
+  // 幂等:未在池内/未知 realm 返回 false,不抛。
+  expect(router.evict('alice')).toBe(false)
+  expect(router.closeRealm('ghost')).toBe(false)
+  // 再取重建新实例(旧句柄已 close,库文件可重开)。
+  const reopened = router.forRealm('alice')
+  expect(reopened).toBeInstanceOf(Store)
+  expect(reopened).not.toBe(first)
+  expect(router.closeRealm('bob')).toBe(true)
+  expect(router.size).toBe(1)
+  router.dispose()
+  expect(router.evict('alice')).toBe(false)
+})
+
+it('逐出后目录消失:再取 fail-closed 不重建库(隔离③ 删账号语义)', () => {
+  provision('alice')
+  const dir = join(directory, 'alice')
+  const router = routerOf()
+  expect(router.forRealm('alice')).toBeInstanceOf(Store)
+  expect(router.evict('alice')).toBe(true)
+  rmSync(dir, { recursive: true, force: true })
+  expect(router.forRealm('alice')).toBeUndefined()
+  expect(router.size).toBe(0)
+  router.dispose()
+})
+
+it('maxRealms 为池上限别名(优先于 maxInstances);idleMs 可配置', () => {
+  for (const account of ['a', 'b', 'c']) provision(account)
+  const router = new TasksRealmRouter({ dirOf, maxRealms: 2, maxInstances: 5, idleMs: 1_000 })
+  router.forRealm('a')
+  router.forRealm('b')
+  router.forRealm('c')
+  expect(router.size).toBe(2)
+  router.dispose()
+})
