@@ -38,6 +38,9 @@ import {
 import { handlePresenceRequest, PRESENCE_ROUTE_PREFIX, type PresenceFace } from './presence-routes.ts'
 import { handleBoardRequest, BOARD_ROUTE_PREFIX, type BoardFace } from './board-routes.ts'
 import {
+  createWorkspaceFileUploadHandler, handleWorkspaceFilesRequest, WORKSPACE_FILES_ROUTE_PREFIX,
+} from './workspace-files-routes.ts'
+import {
   handleModelPolicyRequest, MODEL_POLICY_ROUTE_PREFIX, type ModelPolicyFaceShape,
 } from './model-policy-routes.ts'
 import { loadOrCreateSecret, SessionService } from './session.ts'
@@ -83,6 +86,12 @@ export interface AccessPluginConfig {
     readonly catalog?: unknown
     readonly personalHttpHosts?: unknown
   } | undefined
+  /** 单文件上传上限(字节;77 号 §16 O2,默认 50 MiB)。 */
+  readonly workspaceFilesUploadMaxBytes?: number | undefined
+  /** 上传独立限流窗口(每 IP 每分钟次数;77 号 §16 O4,默认 60)。 */
+  readonly workspaceFilesUploadRatePerMinute?: number | undefined
+  /** 目录递归 copy/move/delete 条目数上限(默认 10000;77 号 §16 O10)。 */
+  readonly workspaceFilesMaxEntries?: number | undefined
 }
 
 /** rc.2 路由 auth 策略(与上游 WebAuthPolicy 的静态两档同构;函数选择器本插件不需要)。 */
@@ -232,7 +241,9 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
                   ? await handleTenantPluginHttpRequest(deps, request)
                   : pathname.startsWith(MODEL_POLICY_ROUTE_PREFIX)
                     ? await handleModelPolicyRequest(deps, request)
-                    : handleAccessRequest(deps, request)
+                    : pathname.startsWith(WORKSPACE_FILES_ROUTE_PREFIX)
+                      ? await handleWorkspaceFilesRequest(deps, request)
+                      : handleAccessRequest(deps, request)
       res.statusCode = reply.status
       writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
@@ -413,6 +424,18 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         session,
         loginWindow: new SlidingWindow(5, 60_000),
         globalWindow: new SlidingWindow(30, 60_000),
+        uploadWindow: new SlidingWindow(
+          typeof config.workspaceFilesUploadRatePerMinute === 'number' && config.workspaceFilesUploadRatePerMinute > 0
+            ? Math.floor(config.workspaceFilesUploadRatePerMinute)
+            : 60,
+          60_000,
+        ),
+        workspaceFilesUploadMaxBytes: typeof config.workspaceFilesUploadMaxBytes === 'number' && config.workspaceFilesUploadMaxBytes > 0
+          ? Math.floor(config.workspaceFilesUploadMaxBytes)
+          : undefined,
+        workspaceFilesMaxEntries: typeof config.workspaceFilesMaxEntries === 'number' && config.workspaceFilesMaxEntries > 0
+          ? Math.floor(config.workspaceFilesMaxEntries)
+          : undefined,
         audit,
         // rc.2 无 authenticatedUrl:现场 emit `webserver/entry-url` 收集官方入口
         // (authentication-token 返回 `/?token=<launchToken>`),再按同 origin+pathname+
@@ -678,6 +701,9 @@ export function defineAccessPlugin(config: AccessPluginConfig = {}) {
         // eterna-workbench live hub(tasks DomainEvents,反射键 eternaWorkbenchStream)。
         // 铁律 T2 路由面独占——workbench/tasks 不得自注册,登记面只在 access。
         ctx.webServer.register({ kind: 'exact', path: WORKBENCH_STREAM_ENDPOINT, auth: 'required', handler: createStreamBridgeHandler({ store, session, reflect: ctx.reflect, audit }) }),
+        // 工作区文件上传(77 号 §4.6):精确路由绕开 createNodeHandler 的 2 MiB collectBody 上限;
+        // 独立流式 multipart 解析 + 独立限流窗口,鉴权/归属/targetDir/文件名校验后锁内原子落盘。
+        ctx.webServer.register({ kind: 'exact', path: '/access/api/workspace-files/upload', auth: 'required', handler: createWorkspaceFileUploadHandler(deps) }),
         ctx.webServer.tapIndex(html => injectBadge(html)),
       ]
       disposers.push(offCompanionIdentity)
