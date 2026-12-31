@@ -218,11 +218,18 @@ test('B2 补丁工件与 pnpm patch / Dockerfile 接线一致', () => {
     /node \/usr\/local\/libexec\/eterna\/apply-dsh-attachment-local-shared-root\.mjs "\$DSH_PKG\/node_modules\/@deepseek-ai\/dsh-attachment-local\/lib\/index\.js" --check/,
     '构建探针应 --check 断言全局副本补丁已生效',
   )
-  const healthcheck = [
-    'HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \\',
-    '  CMD curl -s -o /dev/null "http://$(hostname -i | awk \'{print $1}\'):8080/" || exit 1',
-  ].join('\n')
-  assert.ok(dockerfile.includes(healthcheck), 'B2 不应改动 HEALTHCHECK')
+  // 叠加整合（R-B2-1）：B1 在 HEALTHCHECK 追加 readiness 校验；B2 不得改动原有 HTTP 探活部分。
+  const healthcheckHeader = 'HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \\'
+  const healthcheckProbe = 'CMD curl -s -o /dev/null "http://$(hostname -i | awk \'{print $1}\'):8080/"'
+  const healthcheckStart = dockerfile.indexOf('\nHEALTHCHECK ')
+  const healthcheckEnd = dockerfile.indexOf('\nENTRYPOINT', healthcheckStart)
+  assert.ok(healthcheckStart >= 0 && healthcheckEnd > healthcheckStart, '缺少 HEALTHCHECK')
+  const healthcheckBlock = dockerfile.slice(healthcheckStart, healthcheckEnd)
+  assert.ok(healthcheckBlock.includes(healthcheckHeader), 'B2 不应改动 HEALTHCHECK 的探活头')
+  assert.ok(healthcheckBlock.includes(healthcheckProbe), 'B2 不应改动 HEALTHCHECK 的 HTTP 探活命令')
+  assert.match(healthcheckBlock, /isolation-readiness\.json/, 'HEALTHCHECK 应保留 B1 readiness 校验')
+  assert.match(healthcheckBlock, /ready===true/, 'HEALTHCHECK 应保留 B1 ready===true 门禁')
+  assert.match(healthcheckBlock, /\|\| exit 1/, 'HEALTHCHECK 失败路径应保留 exit 1')
 })
 
 test('B2 行为：已存在 home(0711) 首笔/重复/别名/图片上传后仍 0711，私有目录 0700、对象 0400', async () => {
