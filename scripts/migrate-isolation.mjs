@@ -118,6 +118,7 @@ function ensureOsColumns(db) {
   const names = new Set(columns.map(col => String(col.name)))
   const additions = [
     ['os_uid', 'ALTER TABLE users ADD COLUMN os_uid INTEGER'],
+    ['os_gid', 'ALTER TABLE users ADD COLUMN os_gid INTEGER'],
     ['os_user', 'ALTER TABLE users ADD COLUMN os_user TEXT'],
   ]
   for (const [name, ddl] of additions) {
@@ -176,18 +177,45 @@ function saveMigrationState(statePath, state) {
   }
 }
 
-function lookupIdentity(osLookup, name) {
+function positiveId(value) {
+  if (typeof value !== 'number') return undefined
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+function rawPositiveId(value) {
+  if (value === null || value === undefined || value === '') return undefined
+  const num = typeof value === 'number' ? value : Number(value)
+  return positiveId(num)
+}
+
+function hasRawValue(value) {
+  return value !== null && value !== undefined && value !== ''
+}
+
+function normalizeExistingUser(osLookup, name) {
+  let found
   try {
-    const found = osLookup(name)
-    if (found !== undefined && found !== null
-      && Number.isSafeInteger(found.uid) && found.uid > 0
-      && Number.isSafeInteger(found.gid) && found.gid > 0) {
-      return found
-    }
-  } catch {
-    // 查询失败按身份未知处理（走未完成迁移路径，由 ensureAccountUser 重试/报错）。
+    found = osLookup(name)
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
   }
-  return undefined
+  if (found === undefined || found === null) return {}
+  if (typeof found !== 'object'
+    || !Number.isSafeInteger(found.uid) || found.uid <= 0
+    || !Number.isSafeInteger(found.gid) || found.gid <= 0) {
+    return { error: `查询结果非法（用户 ${name} 的 uid/gid 无效）` }
+  }
+  return { user: { uid: found.uid, gid: found.gid, user: typeof found.user === 'string' && found.user.length > 0 ? found.user : name } }
+}
+
+function finalizeStats(stats) {
+  stats.fatal = (stats.fatalErrors?.length ?? 0) > 0
+  stats.ok = stats.fatalErrors.length === 0
+  stats.ready = stats.ok === true
+    && stats.fatalErrors.length === 0
+    && (stats.errors?.length ?? 0) === 0
+    && (stats.quarantined?.length ?? 0) === 0
+  return stats
 }
 
 function modeText(mode) {
@@ -351,6 +379,7 @@ export async function runMigration(env = process.env, options = {}) {
     accounts: [],
     errors: [],
     fatalErrors: [],
+    identityErrors: [],
     warnings: [],
     quarantined: [],
     legacyAccounts: [],
@@ -361,12 +390,12 @@ export async function runMigration(env = process.env, options = {}) {
     stats.degraded = true
     stats.skipped = true
     stats.reason = 'ETERNA_DEGRADED_MODE=1'
-    return stats
+    return finalizeStats(stats)
   }
   if (!existsSync(dbPath)) {
     stats.skipped = true
     stats.reason = 'users.db 不存在'
-    return stats
+    return finalizeStats(stats)
   }
 
   const envForNormalize = { ...env, ETERNA_TENANT_ROOT: tenantRoot, ETERNA_DEGRADED_MODE: '0' }
@@ -399,12 +428,14 @@ export async function runMigration(env = process.env, options = {}) {
       stats.ok = false
       stats.fatalErrors.push('users 表不存在')
       stats.errors.push('users 表不存在')
-      return stats
+      return finalizeStats(stats)
     }
     const names = new Set(columns.map(col => String(col.name)))
-    const select = names.has('os_uid')
-      ? `SELECT id, account, os_uid${names.has('os_user') ? ', os_user' : ''} FROM users ORDER BY id`
-      : 'SELECT id, account FROM users ORDER BY id'
+    const selectParts = ['id', 'account']
+    if (names.has('os_uid')) selectParts.push('os_uid')
+    if (names.has('os_gid')) selectParts.push('os_gid')
+    if (names.has('os_user')) selectParts.push('os_user')
+    const select = `SELECT ${selectParts.join(', ')} FROM users ORDER BY id`
     const rows = db.prepare(select).all()
     const accountById = new Map()
     for (const row of rows) accountById.set(Number(row.id), String(row.account))
@@ -416,9 +447,18 @@ export async function runMigration(env = process.env, options = {}) {
       stats.ok = false
       stats.fatalErrors.push(`未找到账号：${accountFilter}`)
       stats.errors.push(`未找到账号：${accountFilter}`)
-      return stats
+      return finalizeStats(stats)
     }
     if (!dryRun) db.exec('BEGIN IMMEDIATE')
+    const identityDeps = {
+      tenantRoot,
+      accountOf: (id) => accountById.get(id),
+      lookup: (name) => osLookup(name),
+      ...(typeof options.exec === 'function' ? { exec: options.exec } : {}),
+      ...(typeof options.lookupByUid === 'function' ? { lookupByUid: options.lookupByUid } : {}),
+      ...(typeof options.lookupGroupByName === 'function' ? { lookupGroupByName: options.lookupGroupByName } : {}),
+      ...(typeof options.lookupGroupByGid === 'function' ? { lookupGroupByGid: options.lookupGroupByGid } : {}),
+    }
     let updateStatement
     try {
       for (const row of targets) {
@@ -427,6 +467,7 @@ export async function runMigration(env = process.env, options = {}) {
         const accountStats = {
           account,
           userId,
+          identity: undefined,
           osUser: undefined,
           uid: undefined,
           gid: undefined,
@@ -469,6 +510,20 @@ export async function runMigration(env = process.env, options = {}) {
           stats.quarantined.push(account)
           if (!dryRun) quarantineUpdates[account] = message
         }
+        // 持久身份冲突/漂移（§4.2）：不改号、不 chown、不自动修复；隔离该账号，且作为
+        // 环境级致命错误（identityErrors → fatal/ok=false/退出码非 0/DEGRADED）。
+        // 保留完成标记不动（人工核查修复后重启确认一致即可恢复）。
+        const quarantineIdentityAccount = (message) => {
+          const detail = `${account || String(row.id)}：${message}`
+          accountStats.errors.push(message)
+          accountStats.quarantined = true
+          accountStats.identityError = true
+          stats.errors.push(detail)
+          stats.identityErrors.push(detail)
+          stats.fatalErrors.push(detail)
+          stats.quarantined.push(account)
+          if (!dryRun) quarantineUpdates[account] = message
+        }
 
         if (!Number.isSafeInteger(userId) || userId <= 0) {
           quarantineAccount('非法用户编号')
@@ -504,21 +559,207 @@ export async function runMigration(env = process.env, options = {}) {
         }
         const tmpDir = join(root, '.tmp')
 
-        // ── 0. 已完成迁移标记识别（m-6/C-1）：标记版本/tenantRoot/账号/uid/gid 均与当前
-        // OS 身份一致 = 该账号此前已完成全量迁移。此时账号根或 .tmp 被改权限/属主/类型/缺失，
-        // 一律按账号隔离且不自动修复（no false allow）；人工修复权限/属主后再次运行 --prepare
-        // 会确认健康并清除该隔离记录（可恢复，不永久锁死）。
+        const expectOsUser = `eterna-u${String(userId)}`
         const markerEntry = migrationState.accounts[account]
         const markerCandidate = markerEntry !== null && typeof markerEntry === 'object'
           && markerEntry.version === MIGRATION_STATE_VERSION
           && markerEntry.tenantRoot === tenantRoot
           && markerEntry.account === account
-        const markerPreLookup = markerCandidate ? lookupIdentity(osLookup, `eterna-u${String(userId)}`) : undefined
-        const markerMatchesIdentity = markerPreLookup !== undefined
-          && Number(markerEntry.uid) === markerPreLookup.uid
-          && Number(markerEntry.gid) === markerPreLookup.gid
-        if (markerMatchesIdentity) {
-          const health = checkMarkerRootHealth(root, tmpDir, markerPreLookup)
+        const markerUid = markerCandidate ? rawPositiveId(markerEntry.uid) : undefined
+        const markerGid = markerCandidate ? rawPositiveId(markerEntry.gid) : undefined
+        // 只读探测账号根（不修改磁盘）：用于 os_gid 回填与属主漂移判定。
+        let rootProbe
+        try {
+          const probeStat = lstatSync(root)
+          rootProbe = probeStat.isSymbolicLink() || !probeStat.isDirectory()
+            ? { kind: 'other' }
+            : { kind: 'dir', stat: probeStat }
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+            rootProbe = { kind: 'missing' }
+          } else {
+            rootProbe = { kind: 'error', message: error instanceof Error ? error.message : String(error) }
+          }
+        }
+
+        // ── 身份重建（第三号裁定 §4.2）：持久身份 = users.db 的 (os_uid, os_gid, os_user)。
+        // 必须在既有 marker 匹配/健康检查之前完成；冲突/漂移不改号、不 chown、不自动修复，
+        // 记入 identityErrors 并隔离该账号（环境级失败）。
+        const rowUidRaw = row.os_uid
+        const rowGidRaw = row.os_gid
+        const rowOsUserRaw = row.os_user
+        const hasRowUid = hasRawValue(rowUidRaw)
+        const hasRowGid = hasRawValue(rowGidRaw)
+        const hasRowOsUser = hasRawValue(rowOsUserRaw)
+        const rowUid = hasRowUid ? rawPositiveId(rowUidRaw) : undefined
+        const rowGid = hasRowGid ? rawPositiveId(rowGidRaw) : undefined
+
+        let identityIssue
+        let persisted
+        let identitySource
+        if (hasRowUid) {
+          if (rowUid === undefined) {
+            identityIssue = `users.os_uid 非法（${JSON.stringify(rowUidRaw)}），持久身份不可信`
+          } else if (hasRowGid && rowGid === undefined) {
+            identityIssue = `users.os_gid 非法（${JSON.stringify(rowGidRaw)}），持久身份不可信`
+          } else if (hasRowOsUser && rowOsUserRaw !== expectOsUser) {
+            identityIssue = `users.os_user 与账号规则不一致（持久 ${JSON.stringify(rowOsUserRaw)}，期望 ${expectOsUser}）`
+          } else {
+            let gid = rowGid
+            let backfillSource = 'users.db'
+            if (gid === undefined) {
+              // 回填顺序：标记 gid（标记 uid == os_uid）→ 磁盘账号根 gid（属主 uid == os_uid）→ uid。
+              if (markerCandidate && markerUid === rowUid && markerGid !== undefined) {
+                gid = markerGid
+                backfillSource = 'marker'
+              } else if (rootProbe.kind === 'dir' && rootProbe.stat.uid === rowUid) {
+                gid = rootProbe.stat.gid
+                backfillSource = 'root-owner'
+              } else {
+                gid = rowUid
+                backfillSource = 'uid'
+              }
+            }
+            persisted = { uid: rowUid, gid }
+            identitySource = backfillSource
+          }
+        } else if (markerCandidate) {
+          if (hasRowGid) {
+            identityIssue = 'users.os_gid 存在但 users.os_uid 缺失，持久身份不完整'
+          } else if (hasRowOsUser && rowOsUserRaw !== expectOsUser) {
+            identityIssue = `users.os_user 与账号规则不一致（持久 ${JSON.stringify(rowOsUserRaw)}，期望 ${expectOsUser}）`
+          } else if (markerUid === undefined) {
+            identityIssue = `迁移完成标记缺少有效 uid（${JSON.stringify(markerEntry.uid)}），无法按持久身份恢复`
+          } else {
+            const gid = markerGid ?? (rootProbe.kind === 'dir' && rootProbe.stat.uid === markerUid ? rootProbe.stat.gid : markerUid)
+            persisted = { uid: markerUid, gid }
+            identitySource = 'marker'
+          }
+        } else if (hasRowGid) {
+          identityIssue = 'users.os_gid 存在但 users.os_uid 缺失，持久身份不完整'
+        } else if (hasRowOsUser) {
+          identityIssue = 'users.os_user 存在但 users.os_uid 缺失，持久身份不完整'
+        }
+        if (identityIssue === undefined && persisted !== undefined) {
+          if (markerCandidate) {
+            if (markerUid === undefined || markerGid === undefined
+              || markerUid !== persisted.uid || markerGid !== persisted.gid) {
+              identityIssue = `迁移完成标记与持久身份不一致（标记 uid=${String(markerEntry.uid)} gid=${String(markerEntry.gid)}，持久 uid=${persisted.uid} gid=${persisted.gid}）；不改号、不 chown、不自动修复`
+            }
+          }
+          if (identityIssue === undefined && rootProbe.kind === 'dir'
+            && (rootProbe.stat.uid !== persisted.uid || rootProbe.stat.gid !== persisted.gid)) {
+            identityIssue = `磁盘账号根属主与持久身份不一致（账号根 ${rootProbe.stat.uid}:${rootProbe.stat.gid}，持久 ${persisted.uid}:${persisted.gid}）；不改号、不 chown、不自动修复`
+          }
+        }
+        if (identityIssue !== undefined) {
+          if (persisted !== undefined) {
+            accountStats.osUser = expectOsUser
+            accountStats.uid = persisted.uid
+            accountStats.gid = persisted.gid
+            accountStats.identity = 'existing'
+            accountStats.osUserAction = 'existing'
+          }
+          quarantineIdentityAccount(identityIssue)
+          continue
+        }
+
+        let identity
+        let identityAction
+        if (persisted !== undefined) {
+          // 持久身份路径：已有 OS 用户必须一致；缺失则显式按持久 uid:gid 重建（禁 -o/--non-unique）
+          // 并回读校验实际 uid/gid == 持久值；任何冲突都 fail-loud。
+          const probed = normalizeExistingUser(osLookup, expectOsUser)
+          if (probed.error !== undefined) {
+            accountStats.osUser = expectOsUser
+            accountStats.uid = persisted.uid
+            accountStats.gid = persisted.gid
+            accountStats.identity = 'existing'
+            accountStats.osUserAction = 'existing'
+            quarantineIdentityAccount(`查询 OS 身份失败（持久 uid=${persisted.uid} gid=${persisted.gid}）：${probed.error}`)
+            continue
+          }
+          if (probed.user !== undefined) {
+            if (probed.user.uid !== persisted.uid || probed.user.gid !== persisted.gid) {
+              accountStats.osUser = expectOsUser
+              accountStats.uid = persisted.uid
+              accountStats.gid = persisted.gid
+              accountStats.identity = 'existing'
+              accountStats.osUserAction = 'existing'
+              quarantineIdentityAccount(
+                `OS 用户 ${expectOsUser} 与持久身份不一致（磁盘 uid=${probed.user.uid} gid=${probed.user.gid}，持久 uid=${persisted.uid} gid=${persisted.gid}）；不改号、不 chown、不自动修复`,
+              )
+              continue
+            }
+            identity = { uid: probed.user.uid, gid: probed.user.gid, user: expectOsUser }
+            identityAction = 'existing'
+          } else if (dryRun) {
+            identity = { uid: persisted.uid, gid: persisted.gid, user: expectOsUser }
+            identityAction = 'would-restore'
+          } else {
+            try {
+              const ensured = ensureAccountUser(userId, {
+                ...identityDeps,
+                expected: { uid: persisted.uid, gid: persisted.gid },
+              })
+              if (ensured.uid !== persisted.uid || ensured.gid !== persisted.gid) {
+                throw new Error(`创建后回读 uid/gid 与持久身份不一致（期望 ${persisted.uid}:${persisted.gid}，实际 ${ensured.uid}:${ensured.gid}）`)
+              }
+              identity = { uid: ensured.uid, gid: ensured.gid, user: expectOsUser }
+              identityAction = 'restored'
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              accountStats.osUser = expectOsUser
+              accountStats.uid = persisted.uid
+              accountStats.gid = persisted.gid
+              accountStats.identity = 'existing'
+              accountStats.osUserAction = 'existing'
+              quarantineIdentityAccount(
+                `无法按持久身份重建 OS 用户 ${expectOsUser}（持久 uid=${persisted.uid} gid=${persisted.gid}）：${message}；不改号、不 chown、不自动修复`,
+              )
+              continue
+            }
+          }
+        } else {
+          // 新账号（无持久身份、无完成标记）：沿用既有 ensureAccountUser 分配/复用逻辑；
+          // 成功后立即随迁移写回持久 uid/gid/osUser。
+          let lookupBefore
+          try {
+            lookupBefore = osLookup(expectOsUser)
+            if (dryRun) {
+              if (lookupBefore !== undefined) {
+                identity = lookupBefore
+                identityAction = 'existing'
+              } else {
+                identityAction = 'would-create'
+              }
+            } else {
+              identity = ensureAccountUser(userId, identityDeps)
+              identityAction = lookupBefore === undefined ? 'created' : 'existing'
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            quarantineAccount(`OS 身份处理失败：${message}`)
+            continue
+          }
+        }
+        accountStats.identity = identityAction
+        accountStats.osUserAction = identityAction
+        if (identity !== undefined) {
+          accountStats.osUser = identity.user ?? expectOsUser
+          accountStats.uid = identity.uid
+          accountStats.gid = identity.gid
+        }
+        process.stderr.write(
+          `[migrate-isolation] 账号 ${account} identity=${identityAction} osUser=${accountStats.osUser} uid=${String(accountStats.uid ?? '-')} gid=${String(accountStats.gid ?? '-')}${identitySource !== undefined ? ` source=${identitySource}` : ''}\n`,
+        )
+
+        // ── 0. 已完成迁移标记识别（m-6/C-1）：身份已按持久值校验/重建；标记版本/tenantRoot/
+        // 账号/uid/gid 均与持久身份一致 = 该账号此前已完成全量迁移。此时账号根或 .tmp 被改
+        // 权限/属主/类型/缺失，一律按账号隔离且不自动修复（no false allow）；人工修复权限/
+        // 属主后再次运行 --prepare 会确认健康并清除该隔离记录（可恢复，不永久锁死）。
+        if (markerCandidate) {
+          const health = checkMarkerRootHealth(root, tmpDir, identity)
           if (!health.healthy) {
             quarantineDriftAccount(`迁移完成标记已存在但账号根/.tmp 异常（已隔离，不自动修复；请人工修复属主/权限后重启）：${health.detail}`)
             continue
@@ -526,25 +767,23 @@ export async function runMigration(env = process.env, options = {}) {
           if (prepare) {
             accountStats.prepared = true
             accountStats.markerState = 'complete-healthy'
-            accountStats.osUserAction = 'existing'
-            accountStats.osUser = markerPreLookup.user ?? `eterna-u${String(userId)}`
-            accountStats.uid = markerPreLookup.uid
-            accountStats.gid = markerPreLookup.gid
             accountStats.chown = { visited: 0, changed: 0, skipped: 0, errors: [] }
             accountStats.permissions = { scanned: 0, changed: 0, skipped: 0, skippedByEnv: false, fastPath: true }
-            const markerChangedUid = row.os_uid !== markerPreLookup.uid || row.os_user !== accountStats.osUser
-            if (markerChangedUid) {
+            const markerChanged = row.os_uid !== identity.uid
+              || row.os_gid !== identity.gid
+              || row.os_user !== accountStats.osUser
+            if (markerChanged) {
               if (dryRun) {
                 accountStats.osUidUpdated = true
               } else {
                 try {
                   if (updateStatement === undefined) {
-                    updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                    updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = ?')
                   }
-                  updateStatement.run(markerPreLookup.uid, accountStats.osUser, userId)
+                  updateStatement.run(identity.uid, identity.gid, accountStats.osUser, userId)
                   accountStats.osUidUpdated = true
                 } catch (error) {
-                  quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+                  quarantineAccount(`写回 os_uid/os_gid 失败：${error instanceof Error ? error.message : String(error)}`)
                   continue
                 }
               }
@@ -552,10 +791,6 @@ export async function runMigration(env = process.env, options = {}) {
             if (!dryRun) quarantineClears.push(account)
             continue
           }
-        }
-        if (markerCandidate && !markerMatchesIdentity) {
-          quarantineDriftAccount('迁移完成标记已存在但 OS 身份缺失或与标记不一致（已隔离，不自动修复；请人工核查后重启）')
-          continue
         }
 
         // ── 1. 账号根 / .tmp 预先校验与可修复重建（在 OS 用户/DB 写入之前）──
@@ -632,40 +867,9 @@ export async function runMigration(env = process.env, options = {}) {
           if (!tmpExists && !tmpSymlink) accountStats.createdTmp = true
         }
 
-        // ── 2. OS 身份（失败按账号隔离，不影响其他账号）──
-        let identity
-        let lookupBefore
-        try {
-          lookupBefore = osLookup(`eterna-u${String(userId)}`)
-          if (dryRun) {
-            if (lookupBefore !== undefined) {
-              identity = lookupBefore
-              accountStats.osUserAction = 'existing'
-            } else {
-              accountStats.osUserAction = 'would-create'
-            }
-          } else {
-            identity = ensureAccountUser(userId, {
-              tenantRoot,
-              accountOf: (id) => accountById.get(id),
-              lookup: (name) => osLookup(name),
-            })
-            accountStats.osUserAction = lookupBefore === undefined ? 'created' : 'existing'
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          quarantineAccount(`OS 身份处理失败：${message}`)
-          continue
-        }
-        if (identity !== undefined) {
-          accountStats.osUser = identity.user ?? `eterna-u${String(userId)}`
-          accountStats.uid = identity.uid
-          accountStats.gid = identity.gid
-        }
-
         // ── 3a. --prepare：仅账号根/.tmp 最小修复（不做全树归一/不写完成标记）──
         const changedUid = identity !== undefined
-          && (row.os_uid !== identity.uid || row.os_user !== accountStats.osUser)
+          && (row.os_uid !== identity.uid || row.os_gid !== identity.gid || row.os_user !== accountStats.osUser)
         if (prepare) {
           accountStats.prepared = true
           if (identity === undefined) {
@@ -702,12 +906,12 @@ export async function runMigration(env = process.env, options = {}) {
             } else {
               try {
                 if (updateStatement === undefined) {
-                  updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                  updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = ?')
                 }
-                updateStatement.run(identity.uid, accountStats.osUser, userId)
+                updateStatement.run(identity.uid, identity.gid, accountStats.osUser, userId)
                 accountStats.osUidUpdated = true
               } catch (error) {
-                quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+                quarantineAccount(`写回 os_uid/os_gid 失败：${error instanceof Error ? error.message : String(error)}`)
                 continue
               }
             }
@@ -727,12 +931,12 @@ export async function runMigration(env = process.env, options = {}) {
           if (changedUid) {
             try {
               if (updateStatement === undefined) {
-                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = ?')
               }
-              updateStatement.run(identity.uid, accountStats.osUser, userId)
+              updateStatement.run(identity.uid, identity.gid, accountStats.osUser, userId)
               accountStats.osUidUpdated = true
             } catch (error) {
-              quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+              quarantineAccount(`写回 os_uid/os_gid 失败：${error instanceof Error ? error.message : String(error)}`)
               continue
             }
           }
@@ -813,12 +1017,12 @@ export async function runMigration(env = process.env, options = {}) {
           if (changedUid) {
             try {
               if (updateStatement === undefined) {
-                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+                updateStatement = db.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = ?')
               }
-              updateStatement.run(identity.uid, accountStats.osUser, userId)
+              updateStatement.run(identity.uid, identity.gid, accountStats.osUser, userId)
               accountStats.osUidUpdated = true
             } catch (error) {
-              quarantineAccount(`写回 os_uid 失败：${error instanceof Error ? error.message : String(error)}`)
+              quarantineAccount(`写回 os_uid/os_gid 失败：${error instanceof Error ? error.message : String(error)}`)
               continue
             }
           }
@@ -879,8 +1083,7 @@ export async function runMigration(env = process.env, options = {}) {
         stats.errors.push(message)
       }
     }
-    stats.ok = stats.fatalErrors.length === 0
-    return stats
+    return finalizeStats(stats)
   } catch (error) {
     fatalError = true
     const message = error instanceof Error ? error.message : String(error)
@@ -888,7 +1091,7 @@ export async function runMigration(env = process.env, options = {}) {
     stats.ok = false
     stats.fatalErrors.push(message)
     stats.errors.push(message)
-    return stats
+    return finalizeStats(stats)
   } finally {
     try {
       db?.close()
@@ -947,7 +1150,13 @@ const invokedPath = process.argv[1] ? resolve(process.argv[1]) : ''
 if (invokedPath === fileURLToPath(import.meta.url)) {
   main().catch((error) => {
     process.stderr.write(`[migrate-isolation] 执行异常：${error instanceof Error ? error.message : String(error)}\n`)
-    process.stdout.write(`${JSON.stringify({ ok: false, errors: [error instanceof Error ? error.message : String(error)] })}\n`)
+    process.stdout.write(`${JSON.stringify({
+      ok: false,
+      ready: false,
+      fatal: true,
+      identityErrors: [],
+      errors: [error instanceof Error ? error.message : String(error)],
+    })}\n`)
     process.exitCode = 1
   })
 }

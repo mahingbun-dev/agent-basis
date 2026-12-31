@@ -229,5 +229,7 @@ ENV DSH_AGENTS_HOME=/data/agents
 # ETERNA_PUBLIC_URL / ETERNA_TRUSTED_HOST(反代场景) / ETERNA_FORM(base|super|acp)
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -s -o /dev/null "http://$(hostname -i | awk '{print $1}'):8080/" || exit 1
+  CMD curl -s -o /dev/null "http://$(hostname -i | awk '{print $1}'):8080/" \
+    && node -e 'const fs=require("fs");const f=(process.env.DSH_HOME||"/data")+"/access/isolation-readiness.json";let ok=false;try{ok=JSON.parse(fs.readFileSync(f,"utf8")).ready===true}catch{};process.exit(ok?0:1)' \
+    || exit 1
 ENTRYPOINT ["/app/entrypoint.sh"]

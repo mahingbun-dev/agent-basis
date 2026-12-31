@@ -42,6 +42,8 @@ interface ModeStats {
 interface AccountStats {
   account: string
   userId: number
+  identity?: string
+  identityError?: boolean
   osUser?: string
   uid?: number
   gid?: number
@@ -64,8 +66,10 @@ interface AccountStats {
 
 interface MigrationStats {
   ok: boolean
+  ready: boolean
   fatal: boolean
   fatalErrors: string[]
+  identityErrors: string[]
   quarantined: string[]
   degraded: boolean
   skipped: boolean
@@ -103,6 +107,10 @@ interface MigrateModule {
       prepare?: boolean
       account?: string
       lookup?: (name: string) => LookupResult | undefined
+      exec?: (cmd: string, args: string[]) => { status: number | null; stderr?: string }
+      lookupByUid?: (uid: number) => { uid: number; user: string } | undefined
+      lookupGroupByName?: (name: string) => { gid: number; group: string } | undefined
+      lookupGroupByGid?: (gid: number) => { gid: number; group: string } | undefined
       beforeOpen?: (event: 'open-root' | 'open-child', path: string) => void
       fchown?: (fd: number, uid: number, gid: number, path: string) => void
       fchmod?: (fd: number, mode: number, path: string) => void
@@ -143,7 +151,7 @@ function createUsersDb(dbPath: string, rows: Array<{ id: number; account: string
       role TEXT NOT NULL CHECK(role IN ('admin','approver','user')),
       avatar BLOB,
       avatar_mime TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))${withOsColumns ? ',\n      os_uid INTEGER,\n      os_user TEXT' : ''}
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))${withOsColumns ? ',\n      os_uid INTEGER,\n      os_gid INTEGER,\n      os_user TEXT' : ''}
     )`)
     const insert = db.prepare('INSERT INTO users (id, account, nickname, password_hash, role) VALUES (?, ?, ?, ?, ?)')
     for (const row of rows) insert.run(row.id, row.account, row.account, 'hash', 'user')
@@ -161,11 +169,11 @@ function dbColumns(dbPath: string): string[] {
   }
 }
 
-function dbOsRows(dbPath: string): Array<{ id: number; account: string; os_uid: unknown; os_user: unknown }> {
+function dbOsRows(dbPath: string): Array<{ id: number; account: string; os_uid: unknown; os_gid: unknown; os_user: unknown }> {
   const db = new DatabaseSync(dbPath, { readOnly: true })
   try {
-    return db.prepare('SELECT id, account, os_uid, os_user FROM users ORDER BY id').all() as Array<
-      { id: number; account: string; os_uid: unknown; os_user: unknown }
+    return db.prepare('SELECT id, account, os_uid, os_gid, os_user FROM users ORDER BY id').all() as Array<
+      { id: number; account: string; os_uid: unknown; os_gid: unknown; os_user: unknown }
     >
   } finally {
     db.close()
@@ -307,8 +315,8 @@ describe('migrate-isolation 脚本', () => {
     expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
     const rows = dbOsRows(dbPath)
     expect(rows).toEqual([
-      { id: 1, account: 'alice', os_uid: tmpUid, os_user: 'eterna-u1' },
-      { id: 2, account: 'bob', os_uid: tmpUid, os_user: 'eterna-u2' },
+      { id: 1, account: 'alice', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u1' },
+      { id: 2, account: 'bob', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u2' },
     ])
 
     expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o700)
@@ -1090,6 +1098,465 @@ describe('migrate-isolation 脚本', () => {
     expect(dbColumns(dbPath)).not.toContain('os_uid')
   })
 
+  // ── B1：持久卷身份重建与就绪（第三号裁定 §4） ──
+  const captureStderr = async <T>(fn: () => Promise<T>): Promise<{ value: T; output: string }> => {
+    const chunks: string[] = []
+    const original = process.stderr.write.bind(process.stderr)
+    process.stderr.write = (chunk: string | Uint8Array, ..._rest: unknown[]): boolean => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }
+    try {
+      const value = await fn()
+      return { value, output: chunks.join('') }
+    } finally {
+      process.stderr.write = original
+    }
+  }
+
+  it('B1 身份重建 restored：OS 用户缺失时按持久 uid:gid 显式创建（禁 -o）、回读校验、写回标记并记录日志', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8801, 8801, 'eterna-u1')
+    raw.close()
+    let groupCreated = false
+    let userCreated = false
+    const calls: Array<{ file: string; args: string[] }> = []
+    const chowns: Array<{ uid: number; gid: number; path: string }> = []
+    const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: (name: string): LookupResult | undefined =>
+        userCreated && name === 'eterna-u1' ? { uid: 8801, gid: 8801, user: name } : undefined,
+      lookupByUid: () => undefined,
+      lookupGroupByName: (name: string) => (groupCreated ? { gid: 8801, group: name } : undefined),
+      lookupGroupByGid: () => undefined,
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        if (file === 'groupadd') groupCreated = true
+        if (file === 'useradd') userCreated = true
+        return { status: 0 }
+      },
+      fchown: (_fd: number, uid: number, gid: number, path: string) => { chowns.push({ uid, gid, path }) },
+    }))
+    const home = join(tenantRoot, 'alice')
+    expect(calls).toEqual([
+      { file: 'groupadd', args: ['-g', '8801', 'eterna-u1'] },
+      { file: 'useradd', args: ['-r', '-M', '-u', '8801', '-g', '8801', '-d', home, '-s', '/bin/bash', 'eterna-u1'] },
+    ])
+    for (const call of calls) {
+      expect(call.args).not.toContain('-o')
+      expect(call.args).not.toContain('--non-unique')
+    }
+    expect(chowns.some(item => item.uid === 8801 && item.gid === 8801)).toBe(true)
+    expect(stats).toMatchObject({ ok: true, ready: true, fatal: false, fatalErrors: [], identityErrors: [], errors: [], quarantined: [] })
+    const alice = stats.accounts[0] as AccountStats
+    expect(alice).toMatchObject({
+      account: 'alice',
+      identity: 'restored',
+      osUserAction: 'restored',
+      osUser: 'eterna-u1',
+      uid: 8801,
+      gid: 8801,
+      osUidUpdated: false,
+      errors: [],
+    })
+    expect(alice.quarantined).toBeUndefined()
+    expect(dbOsRows(dbPath)).toEqual([
+      { id: 1, account: 'alice', os_uid: 8801, os_gid: 8801, os_user: 'eterna-u1' },
+    ])
+    const marker = JSON.parse(readFileSync(join(dshHome, 'access', 'isolation-migrate-state.json'), 'utf8')) as {
+      accounts: Record<string, { uid: number; gid: number }>
+    }
+    expect(marker.accounts.alice).toMatchObject({ uid: 8801, gid: 8801 })
+    expect(lstatSync(home).mode & 0o777).toBe(0o700)
+    expect(output).toMatch(/\[migrate-isolation\] 账号 alice identity=restored osUser=eterna-u1 uid=8801 gid=8801/u)
+    expect(output).not.toMatch(/password|secret|token/iu)
+  })
+
+  it('B1 新账号 created：分配后立即写回 os_uid/os_gid/os_user，日志记录 identity=created', async () => {
+    createUsersDb(dbPath, [{ id: 4, account: 'dave' }], true)
+    let created = false
+    const calls: Array<{ file: string; args: string[] }> = []
+    const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: (name: string): LookupResult | undefined =>
+        created && name === 'eterna-u4' ? { uid: tmpUid, gid: tmpGid, user: name } : undefined,
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        if (file === 'useradd') created = true
+        return { status: 0 }
+      },
+      fchown: () => {},
+    }))
+    expect(calls).toEqual([
+      { file: 'useradd', args: ['-r', '-M', '-d', join(tenantRoot, 'dave'), '-s', '/bin/bash', 'eterna-u4'] },
+    ])
+    expect(stats.ready).toBe(true)
+    expect(stats.accounts[0]).toMatchObject({
+      identity: 'created',
+      osUserAction: 'created',
+      osUser: 'eterna-u4',
+      uid: tmpUid,
+      gid: tmpGid,
+      osUidUpdated: true,
+    })
+    expect(dbOsRows(dbPath)).toEqual([
+      { id: 4, account: 'dave', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u4' },
+    ])
+    expect(output).toMatch(new RegExp(`账号 dave identity=created osUser=eterna-u4 uid=${tmpUid} gid=${tmpGid}`, 'u'))
+  })
+
+  it('B1 os_gid 回填：标记 gid（标记 uid==os_uid）→ 磁盘账号根 gid（属主 uid==os_uid）→ uid，并写回 DB', async () => {
+    // ① 标记 gid：已有 marker 且健康，os_gid 为空；prepare 走 marker 快速路径并回填 os_gid。
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    {
+      const raw = new DatabaseSync(dbPath)
+      raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = 1').run(tmpUid, 'eterna-u1')
+      raw.close()
+      const aliceRoot = join(tenantRoot, 'alice')
+      mkdirSync(join(aliceRoot, '.tmp'), { recursive: true, mode: 0o700 })
+      chmodSync(aliceRoot, 0o700)
+      chmodSync(join(aliceRoot, '.tmp'), 0o700)
+      writeFileSync(join(dshHome, 'access', 'isolation-migrate-state.json'), JSON.stringify({
+        version: 1,
+        tenantRoot,
+        permNormalize: true,
+        accounts: { alice: { version: 1, tenantRoot, account: 'alice', uid: tmpUid, gid: tmpGid } },
+      }))
+      const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+        prepare: true,
+        lookup: existingIdentity(),
+      }))
+      expect(stats).toMatchObject({ ok: true, ready: true, identityErrors: [] })
+      expect(stats.accounts[0]).toMatchObject({
+        identity: 'existing',
+        osUser: 'eterna-u1',
+        uid: tmpUid,
+        gid: tmpGid,
+        osUidUpdated: true,
+        prepared: true,
+        markerState: 'complete-healthy',
+      })
+      expect(dbOsRows(dbPath)).toEqual([
+        { id: 1, account: 'alice', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u1' },
+      ])
+      expect(output).toContain('source=marker')
+    }
+
+    // ② 磁盘账号根 gid：无 marker，属主 uid == os_uid；prepare 回填 root-owner。
+    rmSync(dshHome, { recursive: true, force: true })
+    mkdirSync(join(dshHome, 'access'), { recursive: true })
+    mkdirSync(tenantRoot, { recursive: true })
+    createUsersDb(dbPath, [{ id: 2, account: 'bob' }], true)
+    {
+      const raw = new DatabaseSync(dbPath)
+      raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = 2').run(tmpUid, 'eterna-u2')
+      raw.close()
+      const bobRoot = join(tenantRoot, 'bob')
+      mkdirSync(bobRoot, { recursive: true, mode: 0o700 })
+      chmodSync(bobRoot, 0o700)
+      const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+        prepare: true,
+        lookup: existingIdentity(),
+      }))
+      expect(stats).toMatchObject({ ok: true, ready: true, identityErrors: [] })
+      expect(stats.accounts[0]).toMatchObject({
+        identity: 'existing',
+        uid: tmpUid,
+        gid: tmpGid,
+        osUidUpdated: true,
+      })
+      expect(dbOsRows(dbPath)).toEqual([
+        { id: 2, account: 'bob', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u2' },
+      ])
+      expect(output).toContain('source=root-owner')
+    }
+
+    // ③ uid 回退：无 marker、账号根缺失；os_gid 回填为 uid。
+    rmSync(dshHome, { recursive: true, force: true })
+    mkdirSync(join(dshHome, 'access'), { recursive: true })
+    mkdirSync(tenantRoot, { recursive: true })
+    createUsersDb(dbPath, [{ id: 3, account: 'carol' }], true)
+    {
+      const raw = new DatabaseSync(dbPath)
+      raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = 3').run(tmpUid, 'eterna-u3')
+      raw.close()
+      const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+        prepare: true,
+        lookup: (name: string): LookupResult => ({ uid: tmpUid, gid: tmpUid, user: name }),
+        fchown: () => {},
+      }))
+      expect(stats).toMatchObject({ ok: true, ready: true, identityErrors: [] })
+      expect(stats.accounts[0]).toMatchObject({
+        identity: 'existing',
+        uid: tmpUid,
+        gid: tmpUid,
+        osUidUpdated: true,
+      })
+      expect(dbOsRows(dbPath)).toEqual([
+        { id: 3, account: 'carol', os_uid: tmpUid, os_gid: tmpUid, os_user: 'eterna-u3' },
+      ])
+      expect(output).toContain('source=uid')
+    }
+  })
+
+  it('B1 遗留 DB（os_uid 为空）存在完成标记：从标记恢复持久身份并写回三列', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(join(aliceRoot, '.tmp'), { recursive: true, mode: 0o700 })
+    chmodSync(aliceRoot, 0o700)
+    chmodSync(join(aliceRoot, '.tmp'), 0o700)
+    writeFileSync(join(dshHome, 'access', 'isolation-migrate-state.json'), JSON.stringify({
+      version: 1,
+      tenantRoot,
+      permNormalize: true,
+      accounts: { alice: { version: 1, tenantRoot, account: 'alice', uid: tmpUid, gid: tmpGid } },
+    }))
+    const { value: stats } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+      prepare: true,
+      lookup: existingIdentity(),
+    }))
+    expect(stats).toMatchObject({ ok: true, ready: true, identityErrors: [] })
+    expect(stats.accounts[0]).toMatchObject({
+      identity: 'existing',
+      osUser: 'eterna-u1',
+      uid: tmpUid,
+      gid: tmpGid,
+      osUidUpdated: true,
+    })
+    expect(dbOsRows(dbPath)).toEqual([
+      { id: 1, account: 'alice', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u1' },
+    ])
+  })
+
+  it('B1 --dry-run：持久身份存在但 OS 用户缺失只报告 would-restore，不调用 exec/不改 DB/不建目录', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8810, 8810, 'eterna-u1')
+    raw.close()
+    const calls: Array<{ file: string; args: string[] }> = []
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, {
+      dryRun: true,
+      lookup: () => undefined,
+      lookupByUid: () => undefined,
+      lookupGroupByName: () => undefined,
+      lookupGroupByGid: () => undefined,
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        return { status: 0 }
+      },
+      fchown: () => {},
+    })
+    expect(calls).toEqual([])
+    expect(stats.ok).toBe(true)
+    expect(stats.accounts[0]).toMatchObject({ identity: 'would-restore', osUser: 'eterna-u1', uid: 8810, gid: 8810 })
+    expect(dbOsRows(dbPath)).toEqual([
+      { id: 1, account: 'alice', os_uid: 8810, os_gid: 8810, os_user: 'eterna-u1' },
+    ])
+    expect(existsSync(join(tenantRoot, 'alice'))).toBe(false)
+    expect(existsSync(join(dshHome, 'access', 'isolation-migrate-state.json'))).toBe(false)
+  })
+
+  it('B1 冲突 fail-loud：同名用户 uid/gid 与持久身份不一致 → identityErrors/fatal/ready=false，不改号不 chown，其他账号不受影响', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }, { id: 2, account: 'bob' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8810, 8810, 'eterna-u1')
+    raw.close()
+    const chowns: Array<{ uid: number; gid: number; path: string }> = []
+    const calls: Array<{ file: string; args: string[] }> = []
+    const { value: stats, output } = await captureStderr(() => mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: (name: string): LookupResult | undefined => {
+        if (name === 'eterna-u1') return { uid: 1000, gid: 8810, user: name }
+        if (name === 'eterna-u2') return { uid: tmpUid, gid: tmpGid, user: name }
+        return undefined
+      },
+      lookupByUid: () => undefined,
+      lookupGroupByName: () => undefined,
+      lookupGroupByGid: () => undefined,
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        return { status: 0 }
+      },
+      fchown: (_fd: number, uid: number, gid: number, path: string) => { chowns.push({ uid, gid, path }) },
+    }))
+    expect(calls).toEqual([])
+    expect(chowns.filter(item => item.path.startsWith(join(tenantRoot, 'alice')))).toEqual([])
+    expect(stats).toMatchObject({ ok: false, ready: false, fatal: true })
+    expect(stats.identityErrors).toHaveLength(1)
+    expect(stats.identityErrors[0]).toContain('alice：')
+    expect(stats.identityErrors[0]).toContain('OS 用户 eterna-u1 与持久身份不一致（磁盘 uid=1000 gid=8810，持久 uid=8810 gid=8810）')
+    expect(stats.identityErrors[0]).toContain('不改号、不 chown、不自动修复')
+    expect(stats.fatalErrors).toEqual(stats.identityErrors)
+    expect(stats.quarantined).toEqual(['alice'])
+    // 未被冲突影响的 bob 照常处理并写回新身份，alice 的持久行保持原值不被改写。
+    expect(stats.accounts.find(a => a.account === 'alice')).toMatchObject({
+      identityError: true,
+      quarantined: true,
+      uid: 8810,
+      gid: 8810,
+    })
+    expect(stats.accounts.find(a => a.account === 'bob')).toMatchObject({
+      identity: 'existing',
+      osUserAction: 'existing',
+      uid: tmpUid,
+      gid: tmpGid,
+    })
+    expect(stats.accounts.find(a => a.account === 'bob')?.quarantined).toBeUndefined()
+    expect(dbOsRows(dbPath)).toEqual([
+      { id: 1, account: 'alice', os_uid: 8810, os_gid: 8810, os_user: 'eterna-u1' },
+      { id: 2, account: 'bob', os_uid: tmpUid, os_gid: tmpGid, os_user: 'eterna-u2' },
+    ])
+    expect(output).toMatch(/\[migrate-isolation\] 账号 bob identity=existing/u)
+    expect(output).not.toMatch(/账号 alice identity=/u)
+  })
+
+  it('B1 重建冲突 fail-loud：持久 uid 被其他用户占用 / 持久 gid 被其他组占用 → 不调用 groupadd/useradd、不 chown', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8811, 8811, 'eterna-u1')
+    raw.close()
+    const calls: Array<{ file: string; args: string[] }> = []
+    const chowns: unknown[] = []
+    const uidOccupied = await mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: () => undefined,
+      lookupByUid: () => ({ uid: 8811, gid: 8811, user: 'gateone' }),
+      lookupGroupByName: () => undefined,
+      lookupGroupByGid: () => undefined,
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        return { status: 0 }
+      },
+      fchown: () => { chowns.push(1) },
+    })
+    expect(calls).toEqual([])
+    expect(chowns).toEqual([])
+    expect(uidOccupied).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+    expect(uidOccupied.identityErrors[0]).toContain('持久 uid 8811 已被用户 gateone 占用')
+    expect(uidOccupied.identityErrors[0]).toContain('不改号、不 chown、不自动修复')
+    expect(dbOsRows(dbPath)[0]).toEqual({ id: 1, account: 'alice', os_uid: 8811, os_gid: 8811, os_user: 'eterna-u1' })
+
+    const gidOccupied = await mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: () => undefined,
+      lookupByUid: () => undefined,
+      lookupGroupByName: () => undefined,
+      lookupGroupByGid: () => ({ gid: 8811, group: 'gateone' }),
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        return { status: 0 }
+      },
+      fchown: () => { chowns.push(1) },
+    })
+    expect(calls).toEqual([])
+    expect(chowns).toEqual([])
+    expect(gidOccupied).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+    expect(gidOccupied.identityErrors[0]).toContain('持久 gid 8811 已被组 gateone 占用')
+    expect(gidOccupied.identityErrors[0]).toContain('不改号、不 chown、不自动修复')
+  })
+
+  it('B1 漂移 fail-loud：磁盘账号根属主 uid/gid 与持久身份不一致 → 不改权限/不 chown/不改号，DB 与标记保持', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8812, 8812, 'eterna-u1')
+    raw.close()
+    const aliceRoot = join(tenantRoot, 'alice')
+    mkdirSync(aliceRoot, { recursive: true })
+    chmodSync(aliceRoot, 0o755)
+    writeFileSync(join(aliceRoot, 'notes.txt'), 'keep')
+    chmodSync(join(aliceRoot, 'notes.txt'), 0o666)
+    const chowns: unknown[] = []
+    const calls: Array<{ file: string; args: string[] }> = []
+    const stats = await mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: () => ({ uid: 8812, gid: 8812, user: 'eterna-u1' }),
+      exec: (file: string, args: string[]) => {
+        calls.push({ file, args })
+        return { status: 0 }
+      },
+      fchown: () => { chowns.push(1) },
+    })
+    expect(calls).toEqual([])
+    expect(chowns).toEqual([])
+    expect(stats).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+    expect(stats.identityErrors[0]).toContain('磁盘账号根属主与持久身份不一致')
+    expect(stats.identityErrors[0]).toContain('不改号、不 chown、不自动修复')
+    expect(lstatSync(aliceRoot).mode & 0o777).toBe(0o755)
+    expect(lstatSync(join(aliceRoot, 'notes.txt')).mode & 0o777).toBe(0o666)
+    expect(existsSync(join(aliceRoot, '.tmp'))).toBe(false)
+    expect(dbOsRows(dbPath)[0]).toEqual({ id: 1, account: 'alice', os_uid: 8812, os_gid: 8812, os_user: 'eterna-u1' })
+  })
+
+  it('B1 标记与持久身份不一致 / 持久身份字段非法或不完整 → identityErrors/fatal', async () => {
+    // 标记 uid/gid 与 users.db 持久身份不一致
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8813, 8813, 'eterna-u1')
+    raw.close()
+    const markerPath = join(dshHome, 'access', 'isolation-migrate-state.json')
+    writeFileSync(markerPath, JSON.stringify({
+      version: 1,
+      tenantRoot,
+      permNormalize: true,
+      accounts: { alice: { version: 1, tenantRoot, account: 'alice', uid: 1111, gid: 1111 } },
+    }))
+    const markerMismatch = await mod.runMigration({ DSH_HOME: dshHome }, {
+      lookup: () => ({ uid: 8813, gid: 8813, user: 'eterna-u1' }),
+      fchown: () => {},
+    })
+    expect(markerMismatch).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+    expect(markerMismatch.identityErrors[0]).toContain('迁移完成标记与持久身份不一致')
+    expect(markerMismatch.identityErrors[0]).toContain('不改号、不 chown、不自动修复')
+    expect((JSON.parse(readFileSync(markerPath, 'utf8')) as { accounts: { alice: { uid: number } } }).accounts.alice.uid).toBe(1111)
+
+    // 非法 os_uid / 非法 os_gid / os_user 规则不符 / os_gid 存在但 os_uid 缺失
+    const cases: Array<{ set: string; expect: RegExp }> = [
+      { set: "os_uid = 0, os_gid = 8814, os_user = 'eterna-u1'", expect: /users\.os_uid 非法/u },
+      { set: "os_uid = 8814, os_gid = 0, os_user = 'eterna-u1'", expect: /users\.os_gid 非法/u },
+      { set: "os_uid = 8814, os_gid = 8814, os_user = 'eterna-u9'", expect: /users\.os_user 与账号规则不一致/u },
+      { set: "os_uid = NULL, os_gid = 8814, os_user = 'eterna-u1'", expect: /users\.os_gid 存在但 users\.os_uid 缺失/u },
+    ]
+    for (const item of cases) {
+      rmSync(dshHome, { recursive: true, force: true })
+      mkdirSync(join(dshHome, 'access'), { recursive: true })
+      mkdirSync(tenantRoot, { recursive: true })
+      createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+      const db = new DatabaseSync(dbPath)
+      db.exec(`UPDATE users SET ${item.set} WHERE id = 1`)
+      db.close()
+      const result = await mod.runMigration({ DSH_HOME: dshHome }, {
+        lookup: () => undefined,
+        fchown: () => {},
+      })
+      expect(result, item.set).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+      expect(result.identityErrors[0], item.set).toMatch(item.expect)
+      const row = dbOsRows(dbPath)[0]
+      expect(row?.os_user, item.set).toBe(item.set.includes("'eterna-u9'") ? 'eterna-u9' : 'eterna-u1')
+    }
+  })
+
+  it('B1 CLI：身份冲突退出码非 0（ok/fatal/ready 与 stderr ERROR），--prepare 同样 fail-loud', async () => {
+    createUsersDb(dbPath, [{ id: 1, account: 'alice' }], true)
+    const raw = new DatabaseSync(dbPath)
+    raw.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = 1').run(8815, 8815, 'eterna-u1')
+    raw.close()
+    const fakeBin = join(dir, 'fake-bin-b1')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(
+      join(fakeBin, 'getent'),
+      '#!/bin/sh\nif [ "$1" = "passwd" ] && [ "$2" = "eterna-u1" ]; then printf \'eterna-u1:x:1000:8815::/nonexistent:/bin/sh\\n\'; exit 0; fi\nit 2\n',
+      { mode: 0o755 },
+    )
+    chmodSync(join(fakeBin, 'getent'), 0o755)
+    const env = { ...process.env, DSH_HOME: dshHome, PATH: `${fakeBin}:${process.env.PATH ?? ''}` }
+    Reflect.deleteProperty(env, 'ETERNA_DEGRADED_MODE')
+    for (const flag of ['--dry-run', '--prepare']) {
+      const cli = spawnSync(process.execPath, [migrateScriptPath, flag], { encoding: 'utf8', env })
+      expect(cli.status, `${flag}: ${cli.stderr}${cli.stdout}`).toBe(1)
+      const parsed = JSON.parse(cli.stdout) as MigrationStats
+      expect(parsed).toMatchObject({ ok: false, ready: false, fatal: true, quarantined: ['alice'] })
+      expect(parsed.identityErrors.length).toBeGreaterThan(0)
+      expect(parsed.identityErrors[0]).toContain('OS 用户 eterna-u1 与持久身份不一致')
+      expect(cli.stderr).toContain('[migrate-isolation] ERROR')
+      expect(cli.stderr).toContain('不改号、不 chown、不自动修复')
+    }
+  })
+
 })
 
 describe('UserStore OS 身份列（V-ISO-10）', () => {
@@ -1124,23 +1591,26 @@ describe('UserStore OS 身份列（V-ISO-10）', () => {
     const user = store.createUserWithSuffix({ account: 'alice', password: 'password8' }).user
     expect(store.getOsIdentity(user.id)).toBeUndefined()
     expect(store.getOsIdentity(99999)).toBeUndefined()
-    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001 })
-    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
-    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001 })
-    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
-    store.setOsIdentity(user.id, { osUser: 'eterna-u2', uid: 1002 })
-    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, osUser: 'eterna-u2' })
+    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001, gid: 1001 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, gid: 1001, osUser: 'eterna-u1' })
+    store.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001, gid: 1001 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1001, gid: 1001, osUser: 'eterna-u1' })
+    store.setOsIdentity(user.id, { osUser: 'eterna-u2', uid: 1002, gid: 2002 })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, gid: 2002, osUser: 'eterna-u2' })
 
-    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 0 }) }).toThrow(/非法 uid/u)
-    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: -3 }) }).toThrow(/非法 uid/u)
-    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1.5 }) }).toThrow(/非法 uid/u)
-    expect(() => { store?.setOsIdentity(user.id, { osUser: '', uid: 1001 }) }).toThrow(/非法 osUser/u)
-    expect(() => { store?.setOsIdentity(99999, { osUser: 'eterna-u99999', uid: 1001 }) }).toThrow()
-    expect(() => { store?.setOsIdentity(user.id, null as unknown as { osUser: string; uid: number }) }).toThrow(/参数非法/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 0, gid: 1001 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: -3, gid: 1001 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1.5, gid: 1001 }) }).toThrow(/非法 uid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001, gid: 0 }) }).toThrow(/非法 gid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001, gid: -2 }) }).toThrow(/非法 gid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: 'eterna-u1', uid: 1001, gid: undefined as unknown as number }) }).toThrow(/非法 gid/u)
+    expect(() => { store?.setOsIdentity(user.id, { osUser: '', uid: 1001, gid: 1001 }) }).toThrow(/非法 osUser/u)
+    expect(() => { store?.setOsIdentity(99999, { osUser: 'eterna-u99999', uid: 1001, gid: 1001 }) }).toThrow()
+    expect(() => { store?.setOsIdentity(user.id, null as unknown as { osUser: string; uid: number; gid: number }) }).toThrow(/参数非法/u)
 
     store.close()
     store = new UserStore(dbPath)
-    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, osUser: 'eterna-u2' })
+    expect(store.getOsIdentity(user.id)).toEqual({ uid: 1002, gid: 2002, osUser: 'eterna-u2' })
     store.close()
     store = undefined
 
@@ -1155,10 +1625,10 @@ describe('UserStore OS 身份列（V-ISO-10）', () => {
     createUsersDb(dbPath, [{ id: 1, account: 'alice' }])
     expect(dbColumns(dbPath)).not.toContain('os_uid')
     store = new UserStore(dbPath)
-    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
+    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_gid', 'os_user']))
     expect(store.getOsIdentity(1)).toBeUndefined()
-    store.setOsIdentity(1, { osUser: 'eterna-u1', uid: 1001 })
-    expect(store.getOsIdentity(1)).toEqual({ uid: 1001, osUser: 'eterna-u1' })
+    store.setOsIdentity(1, { osUser: 'eterna-u1', uid: 1001, gid: 1001 })
+    expect(store.getOsIdentity(1)).toEqual({ uid: 1001, gid: 1001, osUser: 'eterna-u1' })
     expect(store.getUserById(1)?.account).toBe('alice')
   })
 
@@ -1186,6 +1656,6 @@ describe('UserStore OS 身份列（V-ISO-10）', () => {
     expect(store.getOsIdentity(1)).toEqual({ uid: 1234, osUser: 'eterna-u1' })
     const approver = store.createUserWithSuffix({ account: 'approver1', password: 'password8', role: 'approver' }).user
     expect(approver.id).toBe(2)
-    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_user']))
+    expect(dbColumns(dbPath)).toEqual(expect.arrayContaining(['os_uid', 'os_gid', 'os_user']))
   })
 })

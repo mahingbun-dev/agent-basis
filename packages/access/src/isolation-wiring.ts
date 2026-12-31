@@ -84,6 +84,8 @@ export interface BootstrapIsolationDeps {
   hasProvisionedWorkspace?: (userId: number) => boolean
   /** 账号根是否存在（默认真实 lstat）；仅当 `hasProvisionedWorkspace` 明确返回 false 且根不存在时才判为待开通。 */
   rootExists?: (root: string) => boolean
+  /** B1：users.db 已持久化 OS uid/gid 集合（自检专用账号避让，不得占用持久 uid）。 */
+  reservedOsIds?: () => { uids: readonly number[]; gids: readonly number[] }
   audit: (event: AccessAuditEvent) => void
   log?: { error: (message: string) => void; log: (message: string) => void }
 }
@@ -193,11 +195,19 @@ export function bootstrapIsolation(deps: BootstrapIsolationDeps): BootstrapIsola
   }
 
   try {
+    const reserved = deps.reservedOsIds?.()
     const result = runSelfcheck({
       ...deps.selfcheckDeps,
       tenantRoot: deps.tenantRoot,
       accounts,
+      ...(reserved !== undefined ? { reservedUids: reserved.uids, reservedGids: reserved.gids } : {}),
+      ...(quarantinedAccounts.length > 0 ? { skippedQuarantinedAccounts: quarantinedAccounts } : {}),
     })
+    if (result.ready === undefined) {
+      result.ready = result.ok && (result.isolatedAccounts?.length ?? 0) === 0 && quarantinedAccounts.length === 0
+    } else if (quarantinedAccounts.length > 0) {
+      result.ready = false
+    }
     // 自检识别出的账号根异常账号同样按账号隔离（不拉全实例失败）。
     for (const isolated of result.isolatedAccounts ?? []) {
       if (deps.isQuarantined?.(isolated) !== true) {

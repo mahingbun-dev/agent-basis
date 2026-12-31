@@ -225,6 +225,7 @@ run_isolation_migration() {
   MIGRATE_RC=1
   MIGRATE_JSON=""
   MIGRATE_SUMMARY=""
+  MIGRATE_READY="false"
   MIGRATE_ATTEMPT=1
   while [ "$MIGRATE_ATTEMPT" -le 2 ]; do
     set +e
@@ -240,10 +241,17 @@ run_isolation_migration() {
       process.stdin.on("data", (d) => { s += d; }).on("end", () => {
         try {
           const j = JSON.parse(s);
-          process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " warnings=" + (j.warnings || []).length + " quarantined=" + (j.quarantined || []).length + " fatal=" + ((j.fatalErrors || []).length) + " permNormalize=" + (j.permNormalize ? "1" : "0"));
+          process.stdout.write(" accounts=" + (j.accounts || []).length + " errors=" + (j.errors || []).length + " warnings=" + (j.warnings || []).length + " quarantined=" + (j.quarantined || []).length + " fatal=" + ((j.fatalErrors || []).length) + " identityErrors=" + ((j.identityErrors || []).length) + " ready=" + (j.ready === true ? "true" : "false") + " permNormalize=" + (j.permNormalize ? "1" : "0"));
         } catch { process.stdout.write(""); }
       });
     ' 2>/dev/null || true)"
+    MIGRATE_READY="$(printf '%s' "$MIGRATE_JSON" | node -e '
+      let s = "";
+      process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+        try { process.stdout.write(JSON.parse(s).ready === true ? "true" : "false"); } catch { process.stdout.write("false"); }
+      });
+    ' 2>/dev/null || true)"
+    [ -n "$MIGRATE_READY" ] || MIGRATE_READY="false"
     if [ "$MIGRATE_RC" = "0" ]; then break; fi
     if [ "$MIGRATE_ATTEMPT" -lt 2 ]; then
       log "[entrypoint] WARNING migrate-isolation(${_migrate_phase}) 第 $MIGRATE_ATTEMPT 次失败（exit=${MIGRATE_RC}），1s 后重试"
@@ -251,8 +259,19 @@ run_isolation_migration() {
     fi
     MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
   done
+  if [ "$_migrate_phase" = "prepare" ]; then
+    ISOLATION_PREPARE_JSON="$MIGRATE_JSON"
+    ISOLATION_PREPARE_RC="$MIGRATE_RC"
+  else
+    ISOLATION_FULL_JSON="$MIGRATE_JSON"
+    ISOLATION_FULL_RC="$MIGRATE_RC"
+  fi
   if [ "$MIGRATE_RC" = "0" ]; then
-    log "[entrypoint] migrate-isolation(${_migrate_phase}): OK${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
+    if [ "$MIGRATE_READY" = "true" ]; then
+      log "[entrypoint] migrate-isolation(${_migrate_phase}): OK${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
+    else
+      log "[entrypoint] migrate-isolation(${_migrate_phase}): 完成但不就绪${MIGRATE_SUMMARY}（日志：${MIGRATE_LOG}）"
+    fi
     QUARANTINE_WARNINGS="$(printf '%s' "$MIGRATE_JSON" | node -e '
       let s = "";
       process.stdin.on("data", (d) => { s += d; }).on("end", () => {
@@ -288,11 +307,107 @@ run_isolation_migration() {
     fi
   fi
 }
+write_isolation_readiness() {
+  mkdir -p "$DSH_HOME/access" 2>/dev/null || true
+  chmod 700 "$DSH_HOME/access" 2>/dev/null || true
+  if ! ISOLATION_PREPARE_JSON="${ISOLATION_PREPARE_JSON:-}" \
+    ISOLATION_FULL_JSON="${ISOLATION_FULL_JSON:-}" \
+    ISOLATION_SELFCHECK_JSON="${SELFCHECK_JSON:-}" \
+    ISOLATION_SELFCHECK_RAN="${ISOLATION_SELFCHECK_RAN:-0}" \
+    ISOLATION_DEGRADED="$DEGRADED" \
+    node -e '
+      const fs = require("fs");
+      const path = require("path");
+      const parse = (s) => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
+      const prep = parse(process.env.ISOLATION_PREPARE_JSON);
+      const full = parse(process.env.ISOLATION_FULL_JSON);
+      const sc = parse(process.env.ISOLATION_SELFCHECK_JSON);
+      const degraded = process.env.ISOLATION_DEGRADED === "1";
+      const selfcheckRan = process.env.ISOLATION_SELFCHECK_RAN === "1";
+      const primary = full && typeof full === "object" ? full : prep;
+      const accountMap = new Map();
+      for (const src of [prep, full]) {
+        if (!src || !Array.isArray(src.accounts)) continue;
+        for (const a of src.accounts) {
+          if (a && typeof a.account === "string") accountMap.set(a.account, a);
+        }
+      }
+      const pickIdentity = (a) => {
+        if (a.identity === "restored" || a.identity === "existing" || a.identity === "created") return a.identity;
+        if (a.osUserAction === "restored" || a.osUserAction === "existing" || a.osUserAction === "created") return a.osUserAction;
+        return "existing";
+      };
+      const accounts = [...accountMap.values()].map((a) => ({
+        account: a.account,
+        userId: a.userId,
+        osUser: a.osUser ?? null,
+        uid: a.uid ?? null,
+        gid: a.gid ?? null,
+        identity: pickIdentity(a),
+        quarantined: a.quarantined === true,
+      }));
+      const list = (v) => (Array.isArray(v) ? v.map((x) => String(x)) : []);
+      const quarantined = [...new Set([
+        ...list(primary && primary.quarantined),
+        ...accounts.filter((a) => a.quarantined).map((a) => a.account),
+      ])];
+      const errors = list(primary && primary.errors);
+      const identityErrors = list(primary && primary.identityErrors);
+      const accountsComplete = accounts.every((a) => typeof a.osUser === "string" && a.osUser.length > 0
+        && Number.isSafeInteger(a.uid) && a.uid > 0 && Number.isSafeInteger(a.gid) && a.gid > 0);
+      const primaryReady = Boolean(primary && primary.ready === true);
+      const selfcheckReady = Boolean(sc && sc.ready === true);
+      const ready = !degraded && primaryReady && accountsComplete
+        && quarantined.length === 0 && errors.length === 0 && identityErrors.length === 0
+        && (!selfcheckRan || selfcheckReady);
+      const selfcheck = sc ? {
+        ok: sc.ok === true,
+        ready: sc.ready === true,
+        ...(Array.isArray(sc.isolatedAccounts) ? { isolatedAccounts: sc.isolatedAccounts } : {}),
+        ...(Array.isArray(sc.skippedQuarantinedAccounts) ? { skippedQuarantinedAccounts: sc.skippedQuarantinedAccounts } : {}),
+        ...(Array.isArray(sc.warnings) ? { warnings: sc.warnings } : {}),
+        ...(Array.isArray(sc.checks) ? { checks: sc.checks } : {}),
+      } : null;
+      const data = {
+        ready,
+        degraded,
+        selfcheck,
+        accounts,
+        quarantined,
+        errors,
+        identityErrors,
+      };
+      const dir = path.join(process.env.DSH_HOME, "access");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const target = path.join(dir, "isolation-readiness.json");
+      const tmp = target + ".tmp-" + String(process.pid);
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+        fs.chmodSync(tmp, 0o600);
+        if (typeof process.getuid === "function" && process.getuid() === 0) {
+          try { fs.chownSync(tmp, 0, 0); } catch {}
+        }
+        fs.renameSync(tmp, target);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
+    ' 2>/dev/null; then
+    log "[entrypoint] WARNING 写就绪文件失败：$DSH_HOME/access/isolation-readiness.json"
+  fi
+}
 prepare_runtime() {
   TENANT_ROOT="${ETERNA_TENANT_ROOT:-$DSH_HOME/workspaces}"
   DEGRADED=0
   DEGRADED_REASON=""
   REQUESTED_FULL_ACCESS="${ETERNA_ALLOW_FULL_ACCESS:-0}"
+  ISOLATION_PREPARE_JSON=""
+  ISOLATION_FULL_JSON=""
+  ISOLATION_PREPARE_RC=""
+  ISOLATION_FULL_RC=""
+  SELFCHECK_JSON=""
+  SELFCHECK_RC=""
+  ISOLATION_SELFCHECK_RAN=0
   if [ "${ETERNA_DEGRADED_MODE:-0}" = "1" ]; then
     DEGRADED=1
     DEGRADED_REASON="env ETERNA_DEGRADED_MODE=1"
@@ -329,6 +444,7 @@ prepare_runtime() {
       # ③ 启动自检（stderr 保留到日志，不丢弃；脚本读取隔离名单跳过已隔离账号）
       SELFCHECK_LOG="$DSH_HOME/access/isolation-selfcheck.log"
       log "[entrypoint] isolation selfcheck: 开始（降权探针 / 账号根可写 / 只读写拒绝 / 降权真实性 / 跨账号；stderr=${SELFCHECK_LOG}）"
+      ISOLATION_SELFCHECK_RAN=1
       set +e
       SELFCHECK_JSON="$(node /repo/scripts/isolation-selfcheck.mjs --json 2>>"$SELFCHECK_LOG")"
       SELFCHECK_RC=$?
@@ -358,8 +474,19 @@ prepare_runtime() {
           if [ -n "$wline" ]; then log "[entrypoint] isolation selfcheck WARNING: $wline"; fi
         done
       fi
+      SELFCHECK_READY="$(printf '%s' "$SELFCHECK_JSON" | node -e '
+        let s = "";
+        process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+          try { process.stdout.write(JSON.parse(s).ready === true ? "true" : "false"); } catch { process.stdout.write("false"); }
+        });
+      ' 2>/dev/null || true)"
+      [ -n "$SELFCHECK_READY" ] || SELFCHECK_READY="false"
       if [ "$SELFCHECK_RC" = "0" ]; then
-        log "[entrypoint] isolation selfcheck: PASS${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）"
+        if [ "$SELFCHECK_READY" = "true" ]; then
+          log "[entrypoint] isolation selfcheck: PASS${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）"
+        else
+          log "[entrypoint] isolation selfcheck: PASS(部分账号隔离)${SELFCHECK_SUMMARY}（日志：${SELFCHECK_LOG}）"
+        fi
       else
         DEGRADED=1
         DEGRADED_REASON="selfcheck failed (exit=$SELFCHECK_RC)"
@@ -374,6 +501,7 @@ prepare_runtime() {
     fi
   fi
 
+  write_isolation_readiness
   if [ "$DEGRADED" = "1" ]; then
     ETERNA_DEGRADED_MODE=1
     ETERNA_ALLOW_FULL_ACCESS=0

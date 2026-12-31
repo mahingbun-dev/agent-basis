@@ -499,13 +499,27 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       // 非降级：补分配存量账号 OS 身份 → 自检，失败强制降级并落审计/告警。
       const identityCache = new Map<number, { uid: number; gid: number }>()
       const ensureOsIdentity = (userId: number): { uid: number; gid: number; osUser: string } => {
+        // B1：已持久化的 OS 身份是唯一来源，绝不用新分配值覆盖；stored 与 ensured 不一致必须抛错
+        // （由 bootstrapIsolation 隔离该账号并审计 access.tenant），只允许 stored === undefined 时写入。
+        const stored = store.getOsIdentity(userId)
+        const expected = stored === undefined
+          ? undefined
+          : { uid: stored.uid, ...(stored.gid !== undefined ? { gid: stored.gid } : {}) }
         const ensured = ensureAccountUser(userId, {
           tenantRoot,
           accountOf: (id: number) => store.getUserById(id)?.account,
+          ...(expected !== undefined ? { expected } : {}),
         })
-        const stored = store.getOsIdentity(userId)
-        if (stored === undefined || stored.uid !== ensured.uid || stored.osUser !== ensured.osUser) {
-          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid })
+        if (stored !== undefined) {
+          const gidMismatch = stored.gid !== undefined && stored.gid !== ensured.gid
+          if (stored.uid !== ensured.uid || stored.osUser !== ensured.osUser || gidMismatch) {
+            const storedGid = stored.gid === undefined ? '-' : String(stored.gid)
+            throw new Error(
+              `ensureOsIdentity: 用户 ${userId} 的已持久化 OS 身份与系统不一致（stored uid=${stored.uid} gid=${storedGid} osUser=${stored.osUser}，ensured uid=${ensured.uid} gid=${ensured.gid} osUser=${ensured.osUser}），拒绝覆盖`,
+            )
+          }
+        } else {
+          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid, gid: ensured.gid })
         }
         identityCache.set(userId, { uid: ensured.uid, gid: ensured.gid })
         return ensured
@@ -521,6 +535,17 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
           hasProvisionedWorkspace: userId => store.ownsAnyWorkspace(userId),
           isQuarantined,
           quarantineAccount,
+          reservedOsIds: () => {
+            const uids: number[] = []
+            const gids: number[] = []
+            for (const user of store.listUsers()) {
+              const identity = store.getOsIdentity(user.id)
+              if (identity === undefined) continue
+              uids.push(identity.uid)
+              if (identity.gid !== undefined) gids.push(identity.gid)
+            }
+            return { uids, gids }
+          },
           audit,
         })
         for (const warning of boot.selfcheck?.warnings ?? []) {
