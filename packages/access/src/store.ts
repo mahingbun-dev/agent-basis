@@ -35,6 +35,49 @@ export interface UserSummary {
   readonly hasAvatar: boolean
 }
 
+/**
+ * 删除时清理绑定（隔离③）：同一删除请求内由 `deleteUser` 返回，`cleanupUser`
+ * 以此校验目录/系统用户；OS 身份只由 `id` 派生 `eterna-u<id>`，账号名只作目录名。
+ */
+export interface UserCleanupBinding {
+  readonly id: number
+  readonly account: string
+  readonly osUser: string
+  readonly osUid?: number
+}
+
+/** 清理前 users 表核对结果（BEGIN IMMEDIATE 串行化写事务内判定）。 */
+export type CleanupTargetCheck =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'account-still-exists' }
+  | { readonly ok: false; readonly reason: 'account-name-reused'; readonly accountId: number }
+
+/**
+ * 清理前核对：确认 `users` 表既无被删 `id`，也无同名活动账号（`account` 唯一）。
+ * 用 `BEGIN IMMEDIATE` 取得写锁，防止与并发建号（同名重注册）交错；调用方
+ * 不得在未提交事务内调用（DatabaseSync 单连接）。命名冲突时必须拒绝清理。
+ */
+export function checkCleanupTargetInDb(db: DatabaseSync, id: number, account: string): CleanupTargetCheck {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const byId = db.prepare('SELECT id FROM users WHERE id = ?').get(id)
+    if (byId !== undefined) {
+      db.exec('COMMIT')
+      return { ok: false, reason: 'account-still-exists' }
+    }
+    const byAccount = db.prepare('SELECT id FROM users WHERE account = ?').get(account) as { id: number } | undefined
+    if (byAccount !== undefined) {
+      db.exec('COMMIT')
+      return { ok: false, reason: 'account-name-reused', accountId: byAccount.id }
+    }
+    db.exec('COMMIT')
+    return { ok: true }
+  } catch (error) {
+    try { db.exec('ROLLBACK') } catch { /* 事务可能已因错误回滚 */ }
+    throw error
+  }
+}
+
 export class AccountExistsError extends Error {}
 /** m-C:账号仅大小写与已有账号不同（macOS APFS 大小写不敏感会共用同一账号根）。 */
 export class AccountCaseConflictError extends Error {}
@@ -317,6 +360,8 @@ export type LedgerListener = (change: LedgerChange) => void
 export class UserStore {
   private readonly db: DatabaseSync
   private readonly ledgerListeners: LedgerListener[] = []
+  /** 会话内清理绑定（仅内存；重启/新进程后由 users 表核对 + 持久 os_uid 标记兜底）。 */
+  private readonly cleanupBindings = new Map<number, UserCleanupBinding>()
 
   /**
    * 订阅归属账本变更(会话/工作区/子会话边写入)。
@@ -651,15 +696,25 @@ export class UserStore {
 
   /** 删除护栏:不能删自己;最后一个 admin 不可删。sessions/workspaces 的 owner_id
    * 外键引用 users(node:sqlite 默认开 FK 强制),须先级联清理登记行再删人,否则
-   * FOREIGN KEY constraint failed → 500。 */
-  deleteUser(id: number, actorId: number): void {
+   * FOREIGN KEY constraint failed → 500。
+   * 隔离③:同一删除请求内返回清理绑定 `{id, account, osUser:'eterna-u<id>', osUid?}`
+   * （osUid 仅取被删行持久 os_uid 且 os_user 为空或与派生名一致时）。 */
+  deleteUser(id: number, actorId: number): UserCleanupBinding {
     if (id === actorId) throw new SelfDeleteError('不能删除自己的账号')
-    const row = this.db.prepare('SELECT role, account FROM users WHERE id = ?').get(id) as { role: string; account: string } | undefined
+    const row = this.db.prepare('SELECT role, account, os_uid, os_user FROM users WHERE id = ?').get(id) as
+      | { role: string; account: string; os_uid: unknown; os_user: unknown }
+      | undefined
     if (row === undefined) throw new UserNotFoundError(`用户 ${id} 不存在`)
     if (row.role === 'admin') {
       const admins = this.db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get() as { n: number }
       if (admins.n <= 1) throw new LastAdminError('最后一个管理员不可删除')
     }
+    const osUser = `eterna-u${String(id)}`
+    const storedOsUser = typeof row.os_user === 'string' && row.os_user.length > 0 ? row.os_user : undefined
+    const osUid = typeof row.os_uid === 'number' && Number.isSafeInteger(row.os_uid) && row.os_uid > 0
+      && (storedOsUser === undefined || storedOsUser === osUser)
+      ? row.os_uid
+      : undefined
     this.db.prepare('DELETE FROM sessions WHERE owner_id = ?').run(id)
     // 81/82 O11:删账号只删归属记录,不删附件库对象(与 83 O-ISO-3 一致)
     this.db.prepare('DELETE FROM attachment_owners WHERE account = ?').run(row.account)
@@ -672,6 +727,38 @@ export class UserStore {
     this.db.prepare('DELETE FROM mcp_personal_secret WHERE user_id = ?').run(id)
     this.db.prepare('DELETE FROM mcp_personal_server WHERE user_id = ?').run(id)
     this.db.prepare('DELETE FROM users WHERE id = ?').run(id)
+    const binding: UserCleanupBinding = {
+      id,
+      account: row.account,
+      osUser,
+      ...(osUid === undefined ? {} : { osUid }),
+    }
+    this.cleanupBindings.set(id, binding)
+    return binding
+  }
+
+  /** 清理前核对（BEGIN IMMEDIATE；见 checkCleanupTargetInDb）。 */
+  verifyCleanupTarget(id: number, account: string): CleanupTargetCheck {
+    return checkCleanupTargetInDb(this.db, id, account)
+  }
+
+  /** 取本进程内删除请求留下的清理绑定（仅匹配同一 id+account）。 */
+  cleanupBindingOf(id: number, account: string): UserCleanupBinding | undefined {
+    const binding = this.cleanupBindings.get(id)
+    if (binding === undefined || binding.account !== account) return undefined
+    return binding
+  }
+
+  /** 清理全部成功后移除会话内绑定（失败时保留以便重试）。 */
+  clearCleanupBinding(id: number): void {
+    this.cleanupBindings.delete(id)
+  }
+
+  /** 是否仍有其他账号行引用该 os_user 或 os_uid（userdel 前置校验）。 */
+  osIdentityReferenced(id: number, osUser: string, uid: number): boolean {
+    const row = this.db.prepare('SELECT id FROM users WHERE id != ? AND (os_user = ? OR os_uid = ?) LIMIT 1')
+      .get(id, osUser, uid)
+    return row !== undefined
   }
 
   private requireRow(id: number): void {

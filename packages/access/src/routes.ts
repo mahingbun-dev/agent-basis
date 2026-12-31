@@ -21,6 +21,7 @@ import { isValidAccountName } from './account-name.ts'
 import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { unauthorizedReply } from './account-http.ts'
 import { renderLoginPage } from './pages.ts'
+import type { CleanupFailedItem, CleanupReport } from './account-cleanup.ts'
 import { SlidingWindow } from './ratelimit.ts'
 import {
   MOBILE_APP_DOWNLOAD_PREFIX, MOBILE_APP_VIEW_PATH, handleMobileAppDownload, handleMobileAppView,
@@ -59,8 +60,14 @@ export interface AccessDeps {
    * 关闭,所有行为与历史一致。
    */
   readonly lockdown?: ActiveLockdown | undefined
-  /** 用户删除后的磁盘清账(个人技能/共享资源缓存);失败不阻断删除。 */
-  readonly onUserDeleted?: ((user: { readonly id: number; readonly account: string }) => void) | undefined
+  /**
+   * 用户删除后的清账(个人技能/共享资源缓存 + 隔离③账号目录/OS 身份)。
+   * 可同步返回（旧测试替身）或异步返回 CleanupReport；失败不阻断用户行删除，
+   * 由路由汇总为 cleanupFailed 并落 access.user.cleanup 审计供 cleanup-retry 重试。
+   */
+  readonly onUserDeleted?: ((
+    user: { readonly id: number; readonly account: string },
+  ) => void | CleanupReport | Promise<void | CleanupReport>) | undefined
   /** 工具审批桥(2026-11-13):治理 ask 的 web 可见面;未装配=端点返回空表。 */
   readonly approvalBridge?: {
     listFor(ownerId: number): ToolApprovalView[]
@@ -426,8 +433,14 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   if (req.pathname.startsWith('/access/api/users/') && req.pathname.endsWith('/role') && method === 'POST') {
     return handleUserRoleSet(deps, req, ip)
   }
-  if (req.pathname === '/access/api/users/cleanup-retry' && method === 'POST') return handleUserCleanupRetry(deps, req, ip)
-  if (req.pathname.startsWith('/access/api/users/') && method === 'DELETE') return handleUserDelete(deps, req, ip)
+  // 隔离③：删除/清理重试可能是异步（等待 cleanupUser 完成全部清理后再落审计/响应）；
+  // 回调同步返回时保持原同步 AccessReply 形态（既有单测直接读 reply.status）。
+  if (req.pathname === '/access/api/users/cleanup-retry' && method === 'POST') {
+    return handleUserCleanupRetry(deps, req, ip) as AccessReply
+  }
+  if (req.pathname.startsWith('/access/api/users/') && method === 'DELETE') {
+    return handleUserDelete(deps, req, ip) as AccessReply
+  }
   if (req.pathname === '/access/api/companion' && method === 'GET') return handleCompanionView(deps, req)
   if (req.pathname === '/access/api/companion/reset' && method === 'POST') return handleCompanionReset(deps, req, ip)
   // 每设备令牌（2026-12-02）：一台电脑一条令牌，relay 以令牌作命名空间天然隔离；
@@ -1944,7 +1957,177 @@ function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): Acc
   return jsonResponse(201, { user: publicView(created), finalAccount })
 }
 
-function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
+type MaybeAsyncReply = AccessReply | Promise<AccessReply>
+
+interface CleanupOutcome {
+  readonly failed: boolean
+  readonly message: string
+  readonly report: CleanupReport
+  readonly reason?: string
+}
+
+const EMPTY_CLEANUP_REPORT: CleanupReport = {
+  removed: [],
+  failed: [],
+  keptSharedPool: true,
+  keptGlobalAttachments: true,
+}
+
+const DELETE_CLEANUP_WARNING = '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请重试清理'
+const RETRY_CLEANUP_WARNING = '关联数据清理仍未完成，请检查日志后重试'
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as { then?: unknown }).then === 'function'
+}
+
+function cleanupFailureText(items: readonly CleanupFailedItem[]): string {
+  if (items.length === 0) return '未知错误'
+  return items.map((item) => {
+    const detail = item.error !== undefined && item.error !== ''
+      ? item.error
+      : `${item.path}: ${item.reason}`
+    return item.reason !== '' ? `${item.reason}: ${detail}` : detail
+  }).join('; ')
+}
+
+function thrownCleanupOutcome(error: unknown): CleanupOutcome {
+  const message = cleanupErrorText(error)
+  return {
+    failed: true,
+    message,
+    reason: 'cleanup-failed',
+    report: {
+      removed: [],
+      failed: [{ path: 'cleanup', reason: 'cleanup-failed', error: message }],
+      keptSharedPool: true,
+      keptGlobalAttachments: true,
+    },
+  }
+}
+
+function normalizeCleanupOutcome(result: unknown): CleanupOutcome {
+  if (result === undefined) {
+    return { failed: false, message: '', report: EMPTY_CLEANUP_REPORT }
+  }
+  if (result !== null && typeof result === 'object') {
+    const raw = result as Record<string, unknown>
+    if (Array.isArray(raw['failed'])) {
+      const failedItems = raw['failed'] as CleanupFailedItem[]
+      const removedRaw = Array.isArray(raw['removed']) ? raw['removed'] : []
+      const removed = removedRaw.filter((name): name is string => typeof name === 'string')
+      const osUserDeleted = typeof raw['osUserDeleted'] === 'boolean' ? raw['osUserDeleted'] : undefined
+      const report: CleanupReport = {
+        removed,
+        failed: failedItems,
+        ...(osUserDeleted === undefined ? {} : { osUserDeleted }),
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      }
+      if (failedItems.length === 0) return { failed: false, message: '', report }
+      return {
+        failed: true,
+        message: cleanupFailureText(failedItems),
+        reason: failedItems[0]?.reason ?? 'cleanup-failed',
+        report,
+      }
+    }
+  }
+  const message = '清理回调返回无效结果'
+  return {
+    failed: true,
+    message,
+    reason: 'invalid-cleanup-result',
+    report: {
+      removed: [],
+      failed: [{ path: 'cleanup', reason: 'invalid-cleanup-result', error: message }],
+      keptSharedPool: true,
+      keptGlobalAttachments: true,
+    },
+  }
+}
+
+function invokeUserCleanup(
+  deps: AccessDeps,
+  user: { readonly id: number; readonly account: string },
+): CleanupOutcome | Promise<CleanupOutcome> {
+  const callback = deps.onUserDeleted
+  if (callback === undefined) {
+    return { failed: false, message: '', report: EMPTY_CLEANUP_REPORT }
+  }
+  let result: void | CleanupReport | Promise<void | CleanupReport>
+  try {
+    result = callback({ id: user.id, account: user.account })
+  } catch (error) {
+    return thrownCleanupOutcome(error)
+  }
+  if (isThenable(result)) {
+    return Promise.resolve(result).then(normalizeCleanupOutcome, thrownCleanupOutcome)
+  }
+  return normalizeCleanupOutcome(result)
+}
+
+function auditCleanupFailureEvent(
+  deps: AccessDeps,
+  account: string,
+  ip: string,
+  outcome: CleanupOutcome,
+  targetId: number | undefined,
+): void {
+  deps.audit({
+    kind: 'access.user.cleanup',
+    account,
+    ip,
+    ok: false,
+    detail: {
+      reason: outcome.reason ?? 'cleanup-failed',
+      retry: true,
+      ...(targetId === undefined ? {} : { targetId }),
+      ...(outcome.message === '' ? {} : { error: outcome.message }),
+      cleanup: outcome.report,
+    },
+  })
+}
+
+function settleDeleteOutcome(
+  deps: AccessDeps,
+  target: { readonly id: number; readonly account: string },
+  ip: string,
+  outcome: CleanupOutcome,
+): AccessReply {
+  if (outcome.failed) {
+    // 兼容既有失败审计结构：access.user.delete detail.cleanup 保持字符串；
+    // 结构化报告与失败原因落 access.user.cleanup 事件（ok:false，可重试）。
+    deps.audit({
+      kind: 'access.user.delete',
+      account: target.account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: outcome.message },
+    })
+    auditCleanupFailureEvent(deps, target.account, ip, outcome, target.id)
+    return jsonResponse(200, {
+      ok: true,
+      cleanupFailed: true,
+      cleanupError: outcome.message,
+      warning: DELETE_CLEANUP_WARNING,
+    })
+  }
+  deps.audit({
+    kind: 'access.user.delete',
+    account: target.account,
+    ip,
+    detail: { cleanup: outcome.report },
+  })
+  return jsonResponse(200, { ok: true })
+}
+
+function handleUserDelete(
+  deps: AccessDeps,
+  req: AccessRequest,
+  ip: string,
+): MaybeAsyncReply {
   const admin = requireUser(deps, req)
   if (admin === undefined) return unauthorizedReply(deps, req)
   if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
@@ -1970,41 +2153,18 @@ function handleUserDelete(deps: AccessDeps, req: AccessRequest, ip: string): Acc
     return errorReply(400, '该账号在可信名单中，请先从 ETERNA_TRUSTED_ACCOUNTS 移除并重启后再删除')
   }
   try {
+    // 隔离③：同一删除请求内返回清理绑定（同时由 store 暂存，供 onUserDeleted /
+    // cleanupUser 与 users 表核对、持久 os_uid 标记共同绑定被删账号身份）。
     deps.store.deleteUser(id, admin.id)
   } catch (error) {
     return storeErrorToReply(error)
   }
-  // m-4:清理回调(个人技能目录 + companion 设备令牌吊销)失败不能当干净成功——
-  // 用户行已删除,但若静默返回 {ok:true},旧 companion 令牌仍会被 relay 接受。
-  // 这里落 ok:false 审计(不写成功审计)并在响应中显式标记 cleanupFailed。
-  // 评审一般级:用布尔标志而非 cleanupError !== undefined——throw undefined 时
-  // catch 到 undefined,旧判定会误当清理成功。清理失败附带 cleanupError 原因与
-  // 可重试端点(POST /access/api/users/cleanup-retry),客户端显式警示并可重试。
-  let cleanupFailed = false
-  let cleanupMessage = ''
-  try {
-    deps.onUserDeleted?.({ id: target.id, account: target.account })
-  } catch (error) {
-    cleanupFailed = true
-    cleanupMessage = cleanupErrorText(error)
+  // m-4：清理回调失败不能当干净成功；必须等待异步清理全部完成后再落审计与响应。
+  const outcome = invokeUserCleanup(deps, { id: target.id, account: target.account })
+  if (isThenable(outcome)) {
+    return Promise.resolve(outcome).then(resolved => settleDeleteOutcome(deps, target, ip, resolved))
   }
-  if (cleanupFailed) {
-    deps.audit({
-      kind: 'access.user.delete',
-      account: target.account,
-      ip,
-      ok: false,
-      detail: { reason: 'cleanup-failed', cleanup: cleanupMessage },
-    })
-    return jsonResponse(200, {
-      ok: true,
-      cleanupFailed: true,
-      cleanupError: cleanupMessage,
-      warning: '用户已删除，但关联数据清理失败（个人技能或 companion 令牌可能残留），请重试清理',
-    })
-  }
-  deps.audit({ kind: 'access.user.delete', account: target.account, ip })
-  return jsonResponse(200, { ok: true })
+  return settleDeleteOutcome(deps, target, ip, outcome)
 }
 
 function cleanupErrorText(error: unknown): string {
@@ -2013,37 +2173,27 @@ function cleanupErrorText(error: unknown): string {
   return '非 Error 异常'
 }
 
-/** 删除主体已成功但关联清理失败后的重试入口(admin-only)。幂等:
- *  按账号清个人技能根、按 id 吊销 companion 设备令牌(清不到/不存在都算成功)。 */
-function handleUserCleanupRetry(deps: AccessDeps, req: AccessRequest, ip: string): AccessReply {
-  const admin = requireUser(deps, req)
-  if (admin === undefined) return unauthorizedReply(deps, req)
-  if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
-  const body = parseJsonBody(req.body)
-  const id = typeof body?.id === 'number' ? body.id : Number.NaN
-  const account = typeof body?.account === 'string' ? body.account : ''
-  if (!Number.isInteger(id) || id <= 0 || account === '') return errorReply(400, '参数无效')
-  let failed = false
-  let message = ''
-  try {
-    deps.onUserDeleted?.({ id, account })
-  } catch (error) {
-    failed = true
-    message = cleanupErrorText(error)
-  }
-  if (failed) {
+function settleRetryOutcome(
+  deps: AccessDeps,
+  id: number,
+  account: string,
+  ip: string,
+  outcome: CleanupOutcome,
+): AccessReply {
+  if (outcome.failed) {
     deps.audit({
       kind: 'access.user.delete',
       account,
       ip,
       ok: false,
-      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+      detail: { reason: 'cleanup-failed', cleanup: outcome.message, retry: true },
     })
+    auditCleanupFailureEvent(deps, account, ip, outcome, id)
     return jsonResponse(200, {
       ok: true,
       cleanupFailed: true,
-      cleanupError: message,
-      warning: '关联数据清理仍未完成，请检查日志后重试',
+      cleanupError: outcome.message,
+      warning: RETRY_CLEANUP_WARNING,
     })
   }
   deps.audit({
@@ -2051,9 +2201,83 @@ function handleUserCleanupRetry(deps: AccessDeps, req: AccessRequest, ip: string
     account,
     ip,
     ok: true,
-    detail: { retry: true, cleanup: 'ok', targetId: id },
+    detail: { retry: true, targetId: id, cleanup: outcome.report },
   })
   return jsonResponse(200, { ok: true })
+}
+
+/** 删除主体已成功但关联清理失败后的重试入口(admin-only)。
+ *  隔离③：先与 users 表核对（id 存在 → 账号未删；account 存在且 id 不同 → 同名重注册），
+ *  仅当 id 与 account 均查无时执行完整清理（技能/令牌/账号目录/OS 身份/隔离元数据）。 */
+function handleUserCleanupRetry(
+  deps: AccessDeps,
+  req: AccessRequest,
+  ip: string,
+): MaybeAsyncReply {
+  const admin = requireUser(deps, req)
+  if (admin === undefined) return unauthorizedReply(deps, req)
+  if (admin.role !== 'admin') return errorReply(403, '需要管理员权限')
+  const body = parseJsonBody(req.body)
+  const id = typeof body?.id === 'number' ? body.id : Number.NaN
+  const account = typeof body?.account === 'string' ? body.account : ''
+  if (!Number.isInteger(id) || id <= 0 || account === '') return errorReply(400, '参数无效')
+  let targetCheck
+  try {
+    targetCheck = deps.store.verifyCleanupTarget(id, account)
+  } catch (error) {
+    const message = cleanupErrorText(error)
+    const outcome: CleanupOutcome = {
+      failed: true,
+      message,
+      reason: 'db-check-failed',
+      report: {
+        removed: [],
+        failed: [{ path: 'account', reason: 'db-check-failed', error: message }],
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      },
+    }
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    auditCleanupFailureEvent(deps, account, ip, outcome, id)
+    return jsonResponse(500, { ok: false, error: '清理前核对失败', reason: 'db-check-failed' })
+  }
+  if (!targetCheck.ok) {
+    const reason = targetCheck.reason
+    const message = reason === 'account-name-reused'
+      ? '同名账号已重新注册，拒绝清理重试'
+      : '账号尚未删除，拒绝清理重试'
+    const outcome: CleanupOutcome = {
+      failed: true,
+      message,
+      reason,
+      report: {
+        removed: [],
+        failed: [{ path: 'account', reason, error: message }],
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      },
+    }
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    auditCleanupFailureEvent(deps, account, ip, outcome, id)
+    return jsonResponse(409, { ok: false, error: message, reason })
+  }
+  const outcome = invokeUserCleanup(deps, { id, account })
+  if (isThenable(outcome)) {
+    return Promise.resolve(outcome).then(resolved => settleRetryOutcome(deps, id, account, ip, resolved))
+  }
+  return settleRetryOutcome(deps, id, account, ip, outcome)
 }
 
 /**

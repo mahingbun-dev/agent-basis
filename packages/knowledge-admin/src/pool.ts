@@ -66,6 +66,18 @@ export class BackendPool {
     return this.#pool.has(cacheKey)
   }
 
+  /**
+   * 关闭指定 key 的后端并移出池（隔离③账号删除清理用）；不在池返回 false。
+   * dispose 失败时保留条目并向上抛出，供调用方记 failed 后重试。
+   */
+  close(cacheKey: string): boolean {
+    const entry = this.#pool.get(cacheKey)
+    if (entry === undefined) return false
+    entry.dispose()
+    this.#pool.delete(cacheKey)
+    return true
+  }
+
   /** 全关(插件配逆;幂等)。 */
   dispose(): void {
     if (this.#disposed) return
