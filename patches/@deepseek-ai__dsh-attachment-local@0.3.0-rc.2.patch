@@ -1,0 +1,32 @@
+diff --git a/lib/index.js b/lib/index.js
+index 31f44d8ba003290ba6e595d617d5d06ee81a9aac..d2f8182ff50d4e74e2335e2abb3c3cd660472ba1 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -400,10 +400,26 @@ async function ensureDurableDirectory(path, boundary) {
+ * below the filesystem root are durable. Mere existence is insufficient: a
+ * concurrent process may have created the directory but not synced its parent.
+ */
++/* ETERNA-B2-PATCH: shared-root preserve existing DSH_HOME mode; only chmod a home created by this process */
+ async function ensureDurableHome(path) {
+ 	const home = resolve(path);
+ 	if (!durableHomes.has(home)) {
+-		await ensureDurableDirectory(home, parse(home).root);
++		const created = (await mkdir(home, {
++			recursive: true,
++			mode: 448
++		})) !== void 0;
++		if (created) {
++			await chmod(home, 448);
++		}
++		const stop = parse(home).root;
++		let level = home;
++		while (level !== stop) {
++			const parent = dirname(level);
++			await syncDirectory(parent);
++			/* v8 ignore next -- filesystem-root guard: callers pass a boundary that is an ancestor of path, so the walk reaches it first. */
++			if (parent === level) break;
++			level = parent;
++		}
+ 		durableHomes.add(home);
+ 	}
+ 	return home;
