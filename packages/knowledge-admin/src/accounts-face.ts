@@ -29,6 +29,8 @@ export interface KnowledgeAccountStatus {
 export interface KnowledgeAccountsFace {
   accountOfUser(userId: number): string | undefined
   statusForAccount(account: string): KnowledgeAccountStatus | undefined
+  /** 隔离③（B3）：账号删除清理前关闭该账号后端连接（未在池/非法/全局哨兵返回 false）。 */
+  closeAccount(account: string): boolean
 }
 
 /** 只读计数(node:sqlite 打开失败/表缺席 → 0,不抛)。 */
@@ -49,6 +51,7 @@ function countRows(dbPath: string, sql: string): number {
 export function createKnowledgeAccountsFace(options: {
   readonly paths: KnowledgeAdminPathsConfig
   readonly access: AccessDirectory
+  readonly closeAccount?: ((account: string) => boolean) | undefined
 }): KnowledgeAccountsFace {
   const statusForAccount = (account: string): KnowledgeAccountStatus | undefined => {
     const target = account === GLOBAL_ACCOUNT
@@ -68,5 +71,6 @@ export function createKnowledgeAccountsFace(options: {
   return {
     accountOfUser: (userId: number): string | undefined => options.access.accountOfUser(userId),
     statusForAccount,
+    closeAccount: (account: string): boolean => options.closeAccount?.(account) ?? false,
   }
 }

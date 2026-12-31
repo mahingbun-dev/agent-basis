@@ -219,6 +219,18 @@ export class MemoryAccountRouter {
     return this.#pool.size
   }
 
+  /**
+   * 关闭指定账号实例并移出池（隔离③账号删除清理用）；未在池返回 false。
+   * close 失败时保留池条目并向上抛出，供调用方记 failed 后重试。
+   */
+  closeAccount(account: string): boolean {
+    const entry = this.#pool.get(account)
+    if (entry === undefined) return false
+    entry.memory.dispose()
+    this.#pool.delete(account)
+    return true
+  }
+
   /** 全关(插件配逆;幂等)。 */
   dispose(): void {
     if (this.#disposed) return

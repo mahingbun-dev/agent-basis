@@ -249,7 +249,11 @@ export class KnowledgeAdminService {
     this.#auditLog = new KnowledgeAuditLog(join(this.#home, 'knowledge-audit.jsonl'), () => this.#now())
     this.#permissions = new KnowledgePermissionStore(this.#ensureAccessDb())
     this.#access = createAccessDirectory(deps.config?.routing?.accessDbPath ?? resolveAccessDbPath(env, cwd))
-    this.accounts = createKnowledgeAccountsFace({ paths: this.#paths, access: this.#access })
+    this.accounts = createKnowledgeAccountsFace({
+      paths: this.#paths,
+      access: this.#access,
+      closeAccount: account => this.closeAccount(account),
+    })
     this.router = createKnowledgeCallerRouter({
       mode: deps.config?.routing?.mode ?? 'auto',
       access: this.#access,
@@ -257,6 +261,18 @@ export class KnowledgeAdminService {
   }
 
   // ── 生命周期 ────────────────────────────────────────────────────────────────
+
+  /**
+   * 隔离③（B3）：关闭指定账号的知识库后端并移出池（账号删除清理前调用）。
+   * 全局哨兵 `*` 与其他账号不触碰；未在池返回 false；dispose 失败向上抛且保留
+   * 池条目供重试；非法账号名/未知账号返回 false。
+   */
+  closeAccount(account: string): boolean {
+    if (account === GLOBAL_ACCOUNT || !isValidAccountName(account)) return false
+    const target = this.#resolveTarget(account)
+    if (target === undefined) return false
+    return this.#pool.close(this.#cacheKey(target))
+  }
 
   /** 配逆:关池 + 关权限库(幂等;审计文件留档不删)。 */
   dispose(): void {
