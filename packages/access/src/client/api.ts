@@ -80,8 +80,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     window.location.href = '/login'
     throw new ApiError(401, '未登录')
   }
-  const body = data as { error?: string }
-  if (!res.ok) throw new ApiError(res.status, body.error ?? `请求失败(${res.status})`)
+  const body = data as { error?: string; message?: string }
+  if (!res.ok) throw new ApiError(res.status, body.message ?? body.error ?? `请求失败(${res.status})`)
   return data as T
 }
 

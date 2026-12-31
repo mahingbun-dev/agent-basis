@@ -29,8 +29,9 @@ import {
 import { isReleaseSeenVia, type ReleaseCatalog } from './release-notes.ts'
 import { SessionService } from './session.ts'
 import {
-  LastAdminError, NicknamePolicyError, OldPasswordMismatchError, SelfDeleteError, SuffixExhaustedError,
-  AccountCaseConflictError, UserNotFoundError, UserStore, type UserRow, type UserRole } from './store.ts'
+  CleanupPendingError, LastAdminError, NicknamePolicyError, OldPasswordMismatchError, SelfDeleteError,
+  SuffixExhaustedError, AccountCaseConflictError, UserNotFoundError, UserStore, type UserRow, type UserRole,
+} from './store.ts'
 
 export interface AccessDeps {
   readonly store: UserStore
@@ -1946,6 +1947,21 @@ function handleUserCreate(deps: AccessDeps, req: AccessRequest, ip: string): Acc
     created = result.user
     finalAccount = result.finalAccount
   } catch (error) {
+    if (error instanceof CleanupPendingError) {
+      deps.audit({
+        kind: 'access.user.add',
+        account,
+        ip,
+        ok: false,
+        detail: { reason: 'cleanup-pending' },
+      })
+      return jsonResponse(409, {
+        ok: false,
+        error: 'cleanup-pending',
+        reason: 'cleanup-pending',
+        message: '该账号名存在未完成的清理任务，请先重试清理',
+      })
+    }
     return storeErrorToReply(error)
   }
   deps.audit({
@@ -2273,6 +2289,59 @@ function handleUserCleanupRetry(
     auditCleanupFailureEvent(deps, account, ip, outcome, id)
     return jsonResponse(409, { ok: false, error: message, reason })
   }
+  // 持久待清理记录核对：同 account 但 id 不同（或同 id 但账号名大小写不一致）→ 409
+  // 拒绝（不可错删另一删除任务的目录/OS 身份，也不允许错拼账号名绕过绑定校验）；
+  // 同 id+account 或无记录（历史孤儿）放行。
+  let pendingRecord: { readonly id: number; readonly account: string } | undefined
+  try {
+    pendingRecord = deps.store.pendingCleanupByAccount(account)
+  } catch (error) {
+    const message = cleanupErrorText(error)
+    const outcome: CleanupOutcome = {
+      failed: true,
+      message,
+      reason: 'db-check-failed',
+      report: {
+        removed: [],
+        failed: [{ path: 'account', reason: 'db-check-failed', error: message }],
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      },
+    }
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    auditCleanupFailureEvent(deps, account, ip, outcome, id)
+    return jsonResponse(500, { ok: false, error: '清理前核对失败', reason: 'db-check-failed' })
+  }
+  if (pendingRecord !== undefined && (pendingRecord.id !== id || pendingRecord.account !== account)) {
+    const reason = 'cleanup-pending-mismatch'
+    const message = '该账号存在其他待清理记录，拒绝清理重试'
+    const outcome: CleanupOutcome = {
+      failed: true,
+      message,
+      reason,
+      report: {
+        removed: [],
+        failed: [{ path: 'account', reason, error: message }],
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      },
+    }
+    deps.audit({
+      kind: 'access.user.delete',
+      account,
+      ip,
+      ok: false,
+      detail: { reason: 'cleanup-failed', cleanup: message, retry: true },
+    })
+    auditCleanupFailureEvent(deps, account, ip, outcome, id)
+    return jsonResponse(409, { ok: false, error: message, reason })
+  }
   const outcome = invokeUserCleanup(deps, { id, account })
   if (isThenable(outcome)) {
     return Promise.resolve(outcome).then(resolved => settleRetryOutcome(deps, id, account, ip, resolved))
@@ -2324,5 +2393,13 @@ function storeErrorToReply(error: unknown): AccessReply {
   if (error instanceof SuffixExhaustedError) return errorReply(400, error.message)
   if (error instanceof UserNotFoundError) return errorReply(404, error.message)
   if (error instanceof AccountCaseConflictError) return errorReply(400, error.message)
+  if (error instanceof CleanupPendingError) {
+    return jsonResponse(409, {
+      ok: false,
+      error: 'cleanup-pending',
+      reason: 'cleanup-pending',
+      message: error.message,
+    })
+  }
   throw error
 }

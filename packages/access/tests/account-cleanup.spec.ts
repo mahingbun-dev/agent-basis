@@ -19,7 +19,7 @@ import {
   type CleanupStoreAdapter,
 } from '../src/account-cleanup.ts'
 import type { CleanupTargetCheck, UserCleanupBinding } from '../src/store.ts'
-import { UserStore } from '../src/store.ts'
+import { CleanupPendingError, UserStore } from '../src/store.ts'
 
 function accountsOf(path: string): Record<string, unknown> {
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as { accounts?: Record<string, unknown> }
@@ -525,6 +525,130 @@ describe('cleanupUser 隔离③核心', () => {
     expect(fixture.execCalls).toEqual([])
   })
 
+  it('pending_cleanup 持久化与注册阻断：清理失败保留并跨重开生效，成功后清除且同名重注册为新编号/干净目录', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eterna-account-pending-'))
+    fixtures.push({
+      dir,
+      tenantRoot: join(dir, 'tenant'),
+      accessDir: join(dir, 'access'),
+      accountDir: join(dir, 'tenant', ACCOUNT),
+      store: {} as CleanupStoreAdapter,
+      storeState: {
+        verify: { ok: true }, referenced: false, binding: undefined, cleared: [], verifyCalls: 0,
+      },
+      fake: { osUsers: [], activePids: [], execStatus: 0, execStderr: '' },
+      events: [],
+      execCalls: [],
+      markerPath: join(dir, 'access', 'isolation-migrate-state.json'),
+      quarantinePath: join(dir, 'access', 'isolation-quarantine.json'),
+      cleanup: () => Promise.resolve({ removed: [], failed: [], keptSharedPool: true, keptGlobalAttachments: true }),
+      deps: () => { throw new Error('unused') },
+    })
+    const tenantRoot = join(dir, 'tenant')
+    const accessDir = join(dir, 'access')
+    mkdirSync(tenantRoot, { recursive: true })
+    mkdirSync(accessDir, { recursive: true })
+    const dbPath = join(accessDir, 'users.db')
+    const accountDir = join(tenantRoot, ACCOUNT)
+    let store = new UserStore(dbPath)
+    try {
+      const admin = store.createUserWithSuffix({ account: 'admin', password: ADMIN_PASSWORD, role: 'admin' }).user
+      const oldUser = store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }).user
+      mkdirSync(accountDir, { recursive: true })
+      writeFileSync(join(accountDir, 'old.txt'), 'old')
+      const raw = new DatabaseSync(dbPath)
+      try {
+        raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+          .run(OS_UID, `eterna-u${oldUser.id}`, oldUser.id)
+      } finally {
+        raw.close()
+      }
+      const binding = store.deleteUser(oldUser.id, admin.id)
+      expect(binding).toEqual({
+        id: oldUser.id, account: ACCOUNT, osUser: `eterna-u${oldUser.id}`, osUid: OS_UID,
+      })
+      expect(store.pendingCleanupOf(oldUser.id, ACCOUNT)).toEqual(binding)
+      expect(store.pendingCleanupByAccount(ACCOUNT)).toMatchObject({ ...binding })
+      expect(typeof store.pendingCleanupByAccount(ACCOUNT)?.createdAt).toBe('number')
+      expect(store.listPendingCleanups()).toHaveLength(1)
+      expect(() => store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }))
+        .toThrow(CleanupPendingError)
+      expect(store.listUsers()).toHaveLength(1)
+
+      // 模拟进程重启：pending 记录仍在，同名注册仍被阻断。
+      store.close()
+      store = new UserStore(dbPath)
+      expect(store.pendingCleanupOf(oldUser.id, ACCOUNT)).toEqual(binding)
+      expect(store.pendingCleanupByAccount(ACCOUNT)).toMatchObject({ ...binding })
+      expect(typeof store.pendingCleanupByAccount(ACCOUNT)?.createdAt).toBe('number')
+      expect(() => store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }))
+        .toThrow(CleanupPendingError)
+
+      const osUsers: CleanupOsUser[] = [
+        { uid: OS_UID, gid: OS_UID, user: `eterna-u${oldUser.id}`, home: accountDir },
+      ]
+      const execCalls: Array<{ file: string; args: string[] }> = []
+      const deps = (overrides: Partial<CleanupDeps> = {}): CleanupDeps => ({
+        tenantRoot,
+        accessDir,
+        env: {},
+        degraded: false,
+        timeoutMs: 2000,
+        store,
+        lookup: name => osUsers.find(entry => entry.user === name),
+        listOsUsers: () => osUsers,
+        activeProcesses: () => [],
+        lstat: (path: string) => {
+          const real = lstatSync(path)
+          return { isSymbolicLink: () => real.isSymbolicLink(), isDirectory: () => real.isDirectory(), uid: OS_UID }
+        },
+        exec: (file, args) => {
+          execCalls.push({ file, args })
+          return { status: 0, stdout: '', stderr: '' }
+        },
+        ...overrides,
+      })
+
+      // 清理失败：pending 保留、目录/系统用户/内存绑定不动、同名注册仍阻断。
+      const failedReport = await cleanupUser({ id: oldUser.id, account: ACCOUNT }, deps({
+        rm: async () => { throw new Error('EACCES') },
+      }))
+      expect(failedReport.failed).toMatchObject([{ path: ACCOUNT, reason: 'fs-rm-failed' }])
+      expect(failedReport.removed).toEqual([])
+      expect(failedReport.osUserDeleted).toBe(false)
+      expect(execCalls).toEqual([])
+      expect(existsSync(join(accountDir, 'old.txt'))).toBe(true)
+      expect(store.pendingCleanupByAccount(ACCOUNT)).toMatchObject({ ...binding })
+      expect(store.pendingCleanupOf(oldUser.id, ACCOUNT)).toEqual(binding)
+      expect(() => store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }))
+        .toThrow(CleanupPendingError)
+
+      // 清理全成功：pending 清除、绑定清理、userdel 旧用户。
+      const okReport = await cleanupUser({ id: oldUser.id, account: ACCOUNT }, deps())
+      expect(okReport).toEqual({
+        removed: ['old.txt'],
+        failed: [],
+        osUserDeleted: true,
+        keptSharedPool: true,
+        keptGlobalAttachments: true,
+      })
+      expect(execCalls).toEqual([{ file: 'userdel', args: [`eterna-u${oldUser.id}`] }])
+      expect(store.pendingCleanupByAccount(ACCOUNT)).toBeUndefined()
+      expect(store.listPendingCleanups()).toEqual([])
+      expect(store.cleanupBindingOf(oldUser.id, ACCOUNT)).toBeUndefined()
+      expect(existsSync(accountDir)).toBe(false)
+
+      // 同名重注册恢复：新 id / 新 OS 用户名 / 干净目录（无旧顶层文件）。
+      const newUser = store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }).user
+      expect(newUser.id).not.toBe(oldUser.id)
+      expect(`eterna-u${newUser.id}`).not.toBe(binding.osUser)
+      expect(existsSync(accountDir)).toBe(false)
+      expect(existsSync(join(accountDir, 'old.txt'))).toBe(false)
+    } finally {
+      try { store.close() } catch { /* 已关闭 */ }
+    }
+  })
+
   it('同名重注册：users 表核对返回 account-name-reused → 拒绝删目录与 userdel，新账号目录/OS 用户/元数据完好', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'eterna-account-reuse-'))
     fixtures.push({
@@ -558,6 +682,11 @@ describe('cleanupUser 隔离③核心', () => {
       const binding = store.deleteUser(oldUser.id, admin.id)
       expect(binding).toEqual({ id: oldUser.id, account: ACCOUNT, osUser: `eterna-u${oldUser.id}` })
       expect(store.verifyCleanupTarget(oldUser.id, ACCOUNT)).toEqual({ ok: true })
+      // 新语义下 pending_cleanup 阻断同名注册；此处移除 pending 模拟 B3 前遗留的
+      // 已删同名账号（绕过注册阻断），验证 users 表核对这道最后防线。
+      expect(() => store.createUserWithSuffix({ account: ACCOUNT, password: ADMIN_PASSWORD }))
+        .toThrow(CleanupPendingError)
+      store.clearPendingCleanup(oldUser.id, ACCOUNT)
 
       // 模拟旧目录清理后同名重注册：新账号目录为干净新目录（含自己的数据）。
       rmSync(accountDir, { recursive: true, force: true })

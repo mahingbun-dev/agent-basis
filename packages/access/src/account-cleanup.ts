@@ -7,6 +7,8 @@
  *    OS 用户名只由 id 派生 `eterna-u<id>`。
  * 2. `users` 表 `BEGIN IMMEDIATE` 核对：`id` 与 `account` 均不存在才继续；同名
  *    重注册（新 id）→ 拒绝删目录、拒绝 userdel，返回 `account-name-reused`。
+ *    绑定/持久待清理记录（`pending_cleanup`）按 id+account 匹配；清理全成功才清除
+ *    记录，任一失败保留供重试/同名注册阻断（409 `cleanup-pending`）。
  * 3. 账号根必须 `lstat` 为非符号链接目录，且属主与持久/查得的 uid 一致。
  * 4. 先释放活动对象：memory/knowledge/board/tasks 的 closeAccount/disposeAccount；
  *    任一释放失败 → 记 failed，不删目录、不 userdel、不做半删。
@@ -59,7 +61,11 @@ export interface CleanupStoreAdapter {
   verifyCleanupTarget(id: number, account: string): CleanupTargetCheck
   osIdentityReferenced(id: number, osUser: string, uid: number): boolean
   cleanupBindingOf?(id: number, account: string): UserCleanupBinding | undefined
+  /** 持久待清理记录（`users.db` pending_cleanup；按 id+account 匹配）。 */
+  pendingCleanupOf?(id: number, account: string): UserCleanupBinding | undefined
   clearCleanupBinding?(id: number): void
+  /** 清理全部成功后移除持久待清理记录（失败时保留以便重试/注册阻断）。 */
+  clearPendingCleanup?(id: number, account?: string): void
 }
 
 export type CleanupCloseFn = (account: string) => boolean | void | Promise<boolean | void>
@@ -349,7 +355,11 @@ export async function cleanupUser(user: CleanupUserInput, deps: CleanupDeps): Pr
     .sort((a, b) => b.length - a.length)
   const osUser = id > 0 ? `eterna-u${String(id)}` : undefined
 
-  const binding = deps.binding ?? deps.store.cleanupBindingOf?.(id, account)
+  // 绑定来源顺序：显式 deps.binding → 进程内删除请求绑定 → 持久 pending_cleanup（按
+  // id+account 匹配；进程重启后 cleanup-retry 仍能恢复绑定）。
+  const binding = deps.binding
+    ?? deps.store.cleanupBindingOf?.(id, account)
+    ?? deps.store.pendingCleanupOf?.(id, account)
   if (binding !== undefined) {
     if (
       binding.id !== id
@@ -633,10 +643,23 @@ export async function cleanupUser(user: CleanupUserInput, deps: CleanupDeps): Pr
       failed.push({ path: MIGRATE_STATE_FILE, reason: 'metadata-cleanup-failed', error: sanitizeErrorText(error, absoluteRoots) })
     }
     if (!metadataFailed && id > 0) {
+      let pendingCleared = true
       try {
-        deps.store.clearCleanupBinding?.(id)
-      } catch {
-        // 内存绑定清理失败不影响清理结论（持久标记已移除）。
+        deps.store.clearPendingCleanup?.(id, account)
+      } catch (error) {
+        pendingCleared = false
+        failed.push({
+          path: 'pending_cleanup',
+          reason: 'pending-cleanup-failed',
+          error: sanitizeErrorText(error, absoluteRoots),
+        })
+      }
+      if (pendingCleared) {
+        try {
+          deps.store.clearCleanupBinding?.(id)
+        } catch {
+          // 内存绑定清理失败不影响清理结论（持久标记与 pending_cleanup 已清理）。
+        }
       }
     }
   }

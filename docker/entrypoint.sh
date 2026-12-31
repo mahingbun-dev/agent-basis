@@ -429,6 +429,7 @@ const tenantRoot = process.argv[2];
 const accessDir = process.argv[3];
 const accounts = new Set();
 const osUsers = new Set();
+let pendingCleanupCount = 0;
 try {
   const db = new DatabaseSync(path.join(accessDir, 'users.db'), { readOnly: true });
   try {
@@ -436,6 +437,10 @@ try {
       if (typeof row.account === 'string') accounts.add(row.account);
       if (typeof row.os_user === 'string' && row.os_user !== '') osUsers.add(row.os_user);
     }
+    try {
+      const pending = db.prepare('SELECT COUNT(*) AS n FROM pending_cleanup').get();
+      if (pending && typeof pending.n === 'number') pendingCleanupCount = pending.n;
+    } catch {}
   } finally {
     db.close();
   }
@@ -453,8 +458,8 @@ try {
     if (/^eterna-u\d+$/.test(user) && !osUsers.has(user)) residualOsUsers.push(user);
   }
 } catch {}
-if (orphanDirs.length > 0 || residualOsUsers.length > 0) {
-  process.stdout.write(JSON.stringify({ orphanDirs: orphanDirs.sort(), residualOsUsers: residualOsUsers.sort() }));
+if (orphanDirs.length > 0 || residualOsUsers.length > 0 || pendingCleanupCount > 0) {
+  process.stdout.write(JSON.stringify({ orphanDirs: orphanDirs.sort(), residualOsUsers: residualOsUsers.sort(), pendingCleanupCount }));
 }
 NODE
 )" || ORPHAN_SCAN_OUT=""

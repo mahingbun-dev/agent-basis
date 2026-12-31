@@ -6,12 +6,13 @@
  *   node scripts/cleanup-account-dir.mjs [--account <name>] [--dry-run | --apply [--yes]]
  *
  * - 不带 `--account`：只扫描并输出 JSON 行（stdout）：`<tenantRoot>` 下不在 users.db
- *   `users` 表的孤儿目录，以及 `/etc/passwd` 中不匹配任何 `users.os_user` 的残留
- *   `eterna-u*` 系统用户；不删除任何内容。
+ *   `users` 表的孤儿目录、`/etc/passwd` 中不匹配任何 `users.os_user` 的残留
+ *   `eterna-u*` 系统用户，以及 `pending_cleanup` 持久待清理记录（`pendingCleanup` /
+ *   `pendingCleanupCount`）；不删除任何内容。
  * - `--account <name>`：默认 dry-run（只输出计划 JSON，不删除）；`--apply` 复用
- *   `cleanupUser` 执行完整清理（账号目录 → userdel 前置校验 → 隔离元数据），并在
- *   `<accessDir>/cleanup-audit.log` 追加 0600 审计 JSON 行。非交互/非 TTY 下
- *   `--apply` 必须显式 `--yes`，否则拒绝执行。
+ *   `cleanupUser` 执行完整清理（账号目录 → userdel 前置校验 → 隔离元数据 → 清除
+ *   `pending_cleanup`），并在 `<accessDir>/cleanup-audit.log` 追加 0600 审计 JSON 行。
+ *   非交互/非 TTY 下 `--apply` 必须显式 `--yes`，否则拒绝执行。
  * - 账号名复用 `isValidAccountName` 白名单；路径经 `safeAccountRoot` 限定在 tenantRoot 下。
  * - 仅处理 users 表中已不存在的同名账号（同名重注册存在 → 拒绝）。
  */
@@ -28,7 +29,7 @@ import {
 import { isValidAccountName, safeAccountRoot } from '../packages/access/src/account-name.ts'
 import { loadQuarantine, resolveAccessDir } from '../packages/access/src/isolation-quarantine.ts'
 import { isDegradedMode } from '../packages/access/src/isolation-state.ts'
-import { checkCleanupTargetInDb } from '../packages/access/src/store.ts'
+import { checkCleanupTargetInDb, ensurePendingCleanupSchema } from '../packages/access/src/store.ts'
 
 const MIGRATE_STATE_FILE = 'isolation-migrate-state.json'
 const AUDIT_LOG_FILE = 'cleanup-audit.log'
@@ -103,6 +104,25 @@ function readUsersSnapshot(db) {
   return { accounts, ids, osUsers, hasOsColumns }
 }
 
+function readPendingCleanup(db) {
+  try {
+    const rows = db.prepare('SELECT id, account, os_user, os_uid, created_at FROM pending_cleanup ORDER BY id').all()
+    return rows.map((row) => {
+      const osUid = typeof row.os_uid === 'number' && Number.isSafeInteger(row.os_uid) && row.os_uid > 0 ? row.os_uid : undefined
+      return {
+        id: row.id,
+        account: row.account,
+        osUser: row.os_user,
+        ...(osUid === undefined ? {} : { osUid }),
+        createdAt: row.created_at,
+      }
+    })
+  } catch {
+    // 旧库/只读库尚未建 pending_cleanup 表时视为无待清理记录。
+    return []
+  }
+}
+
 function listOrphanDirs(tenantRoot, accounts) {
   const result = []
   let entries
@@ -173,6 +193,18 @@ function resolveOrphanId(account, rootPath, marker) {
   return 0
 }
 
+function pendingBindingOf(row) {
+  if (row === undefined) return undefined
+  return {
+    id: row.id,
+    account: row.account,
+    osUser: row.os_user,
+    ...(typeof row.os_uid === 'number' && Number.isSafeInteger(row.os_uid) && row.os_uid > 0
+      ? { osUid: row.os_uid }
+      : {}),
+  }
+}
+
 function createStoreAdapter(db) {
   return {
     verifyCleanupTarget(id, account) {
@@ -182,6 +214,22 @@ function createStoreAdapter(db) {
       const row = db.prepare('SELECT id FROM users WHERE id != ? AND (os_user = ? OR os_uid = ?) LIMIT 1')
         .get(id, osUser, uid)
       return row !== undefined
+    },
+    pendingCleanupOf(id, account) {
+      try {
+        const row = db.prepare('SELECT id, account, os_user, os_uid FROM pending_cleanup WHERE id = ? AND account = ?')
+          .get(id, account)
+        return pendingBindingOf(row)
+      } catch {
+        return undefined
+      }
+    },
+    clearPendingCleanup(id, account) {
+      if (account === undefined) {
+        db.prepare('DELETE FROM pending_cleanup WHERE id = ?').run(id)
+      } else {
+        db.prepare('DELETE FROM pending_cleanup WHERE id = ? AND account = ?').run(id, account)
+      }
     },
   }
 }
@@ -234,12 +282,15 @@ async function main() {
       const tenantRoot = resolveTenantRoot(env)
       const orphanDirs = listOrphanDirs(tenantRoot, snapshot.accounts)
       const residualOsUsers = listResidualOsUsers(snapshot)
+      const pendingCleanup = readPendingCleanup(db)
       printJson({
         kind: 'access.cleanup.scan',
         orphanDirs,
         residualOsUsers,
+        pendingCleanup,
         orphanDirCount: orphanDirs.length,
         residualOsUserCount: residualOsUsers.length,
+        pendingCleanupCount: pendingCleanup.length,
       })
     } finally {
       db.close()
@@ -278,7 +329,8 @@ async function main() {
         return
       }
       const marker = readMarker(accessDir, account)
-      const id = resolveOrphanId(account, rootPath, marker)
+      const pending = readPendingCleanup(db).find(row => row.account === account)
+      const id = pending !== undefined ? pending.id : resolveOrphanId(account, rootPath, marker)
       const osUser = id > 0 ? `eterna-u${id}` : undefined
       const osEntry = osUser === undefined ? undefined : lookupOsUser(osUser)
       let dirExists = false
@@ -311,6 +363,7 @@ async function main() {
         topLevelEntries,
         hasMigrateMarker: marker !== undefined,
         quarantined: quarantine,
+        pendingCleanup: pending ?? null,
       })
       return
     } finally {
@@ -357,8 +410,10 @@ async function main() {
       process.exitCode = 1
       return
     }
+    ensurePendingCleanupSchema(db)
     const marker = readMarker(accessDir, account)
-    const id = resolveOrphanId(account, rootPath, marker)
+    const pending = readPendingCleanup(db).find(row => row.account === account)
+    const id = pending !== undefined ? pending.id : resolveOrphanId(account, rootPath, marker)
     const adapter = createStoreAdapter(db)
     const report = await cleanupUser(
       { id, account },
@@ -385,6 +440,8 @@ async function main() {
       ...(report.osUserDeleted === undefined ? {} : { osUserDeleted: report.osUserDeleted }),
       keptSharedPool: report.keptSharedPool,
       keptGlobalAttachments: report.keptGlobalAttachments,
+      pendingCleanup: pending ?? null,
+      pendingCleanupCleared: pending !== undefined && ok,
       cleanup: report,
     })
     try {

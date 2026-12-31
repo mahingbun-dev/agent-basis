@@ -8,6 +8,7 @@
  * - CLI cleanup-account-dir.mjs：scan / dry-run / apply --yes / 审计日志 / 拒绝。
  */
 import { spawnSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { promises as fsp } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -366,6 +367,10 @@ describe('删除审计与异步清理（隔离③）', () => {
       },
     })
     expect(JSON.stringify(env.auditEvents)).not.toContain(env.tenantRoot)
+    // 失败时 pending_cleanup 保留（注册阻断/重启后重试的持久依据）。
+    expect(env.store.pendingCleanupByAccount('grace')).toMatchObject({
+      id: target.id, account: 'grace', osUser: target.osUser,
+    })
 
     // 失败后重试：完整清理（目录/OS 用户/隔离元数据），而不是只跑旧两步。
     failRm = false
@@ -394,6 +399,7 @@ describe('删除审计与异步清理（隔离③）', () => {
     expect(env.execCalls).toEqual([{ file: 'userdel', args: [target.osUser] }])
     expect(accountsOf(join(env.accessDir, 'isolation-migrate-state.json'))['grace']).toBeUndefined()
     expect(accountsOf(join(env.accessDir, 'isolation-quarantine.json'))['grace']).toBeUndefined()
+    expect(env.store.pendingCleanupByAccount('grace')).toBeUndefined()
     expect(env.auditEvents.at(-1)).toMatchObject({
       kind: 'access.user.delete', account: 'grace', ok: true,
       detail: {
@@ -446,10 +452,13 @@ describe('删除审计与异步清理（隔离③）', () => {
     expect(bodyOf(wrongAccount)).toMatchObject({ ok: false, reason: 'account-still-exists' })
     expect(callbackCalls).toBe(0)
 
-    // 同名重注册：删 alice 后以新 id 注册同名账号 → 旧 id/account 重试被拒，新目录完好
+    // 同名重注册：删 alice 后以新 id 注册同名账号 → 旧 id/account 重试被拒，新目录完好。
+    // 新语义下 pending_cleanup 会阻断同名注册；此处移除 pending 模拟 B3 前的遗留
+    // 同名重注册，验证 users 表核对这道最后防线。
     const oldAlice = addAccountFixture(env, 'alice')
     expect(handleAccessRequest(env.deps, deleteReq(env, oldAlice.id)).status).toBe(200)
     expect(env.store.getUserById(oldAlice.id)).toBeUndefined()
+    env.store.clearPendingCleanup(oldAlice.id, 'alice')
     rmSync(oldAlice.accountDir, { recursive: true, force: true })
     mkdirSync(oldAlice.accountDir, { recursive: true })
     writeFileSync(join(oldAlice.accountDir, 'new.txt'), 'new')
@@ -486,6 +495,210 @@ describe('删除审计与异步清理（隔离③）', () => {
       detail: {
         retry: true, targetId: 999999,
         cleanup: { removed: [], failed: [], keptSharedPool: true, keptGlobalAttachments: true },
+      },
+    })
+  })
+
+  it('失败清理留 pending：同名注册 409 cleanup-pending 不建号；跨重开后 retry 用持久绑定成功并清除，再注册拿新编号/干净目录', async () => {
+    const env = makeRouteEnv()
+    const target = addAccountFixture(env, 'restartee')
+    const dbPath = join(env.accessDir, 'users.db')
+    const raw = new DatabaseSync(dbPath)
+    try {
+      raw.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?')
+        .run(target.uid, target.osUser, target.id)
+    } finally {
+      raw.close()
+    }
+    let failRm = true
+    const depsFail: AccessDeps = {
+      ...env.deps,
+      onUserDeleted: async user => cleanupUser(user, {
+        ...env.cleanupDeps(),
+        rm: async (path: string, options: CleanupRmOptions) => {
+          if (failRm) throw new Error('EACCES')
+          await fsp.rm(path, {
+            recursive: options.recursive, force: options.force, maxRetries: options.maxRetries,
+          })
+        },
+      }),
+    }
+    env.auditEvents.length = 0
+    const failedReply = await handleAccessRequest(depsFail, deleteReq(env, target.id))
+    expect(failedReply.status).toBe(200)
+    expect(bodyOf(failedReply)).toMatchObject({ ok: true, cleanupFailed: true })
+    expect(env.store.getUserById(target.id)).toBeUndefined()
+    expect(env.store.pendingCleanupByAccount('restartee')).toMatchObject({
+      id: target.id, account: 'restartee', osUser: target.osUser, osUid: target.uid,
+    })
+    expect(existsSync(target.accountDir)).toBe(true)
+    expect(existsSync(join(target.accountDir, 'note.txt'))).toBe(true)
+    expect(env.execCalls).toEqual([])
+
+    // 同名注册被 409 阻断，不建行、不审计成功、旧目录不被新账号复用。
+    env.auditEvents.length = 0
+    const createReq = makeReq({
+      method: 'POST', pathname: '/access/api/users', cookie: env.adminCookie,
+      contentType: 'application/json',
+      body: Buffer.from(JSON.stringify({ account: 'restartee', password: PASSWORD })),
+    })
+    const blocked = handleAccessRequest(env.deps, createReq)
+    expect(blocked.status).toBe(409)
+    expect(bodyOf(blocked)).toEqual({
+      ok: false,
+      error: 'cleanup-pending',
+      reason: 'cleanup-pending',
+      message: '该账号名存在未完成的清理任务，请先重试清理',
+    })
+    expect(env.store.listUsers().filter(user => user.account === 'restartee')).toEqual([])
+    expect(existsSync(join(target.accountDir, 'note.txt'))).toBe(true)
+    expect(env.auditEvents.at(-1)).toMatchObject({
+      kind: 'access.user.add', account: 'restartee', ok: false,
+      detail: { reason: 'cleanup-pending' },
+    })
+
+    // 模拟进程重启：关闭旧 store 并重新打开同一 users.db；pending 记录仍在。
+    env.store.close()
+    const store2 = new UserStore(dbPath)
+    const cleanupDeps2 = (): Parameters<typeof cleanupUser>[1] => ({
+      ...env.cleanupDeps(),
+      store: store2,
+      rm: async (path: string, options: CleanupRmOptions) => {
+        if (failRm) throw new Error('EACCES')
+        await fsp.rm(path, {
+          recursive: options.recursive, force: options.force, maxRetries: options.maxRetries,
+        })
+      },
+    })
+    const retryDeps: AccessDeps = {
+      ...env.deps,
+      store: store2,
+      onUserDeleted: async user => cleanupUser(user, cleanupDeps2()),
+    }
+    try {
+      expect(store2.cleanupBindingOf(target.id, 'restartee')).toBeUndefined()
+      expect(store2.pendingCleanupByAccount('restartee')).toMatchObject({
+        id: target.id, account: 'restartee', osUser: target.osUser, osUid: target.uid,
+      })
+      env.auditEvents.length = 0
+      const stillBlocked = handleAccessRequest(retryDeps, createReq)
+      expect(stillBlocked.status).toBe(409)
+      expect(bodyOf(stillBlocked)).toMatchObject({ ok: false, reason: 'cleanup-pending' })
+      expect(store2.listUsers().filter(user => user.account === 'restartee')).toEqual([])
+      expect(env.auditEvents.at(-1)).toMatchObject({
+        kind: 'access.user.add', account: 'restartee', ok: false,
+        detail: { reason: 'cleanup-pending' },
+      })
+
+      // pending 记录 id 与请求 id 不一致 → 409 拒绝，不触发清理。
+      env.auditEvents.length = 0
+      const mismatch = await handleAccessRequest(
+        { ...retryDeps, onUserDeleted: async () => { throw new Error('不应触发清理') } },
+        retryReq(env, { id: target.id + 1000, account: 'restartee' }),
+      )
+      expect(mismatch.status).toBe(409)
+      expect(bodyOf(mismatch)).toEqual({
+        ok: false,
+        error: '该账号存在其他待清理记录，拒绝清理重试',
+        reason: 'cleanup-pending-mismatch',
+      })
+      expect(existsSync(target.accountDir)).toBe(true)
+      expect(env.auditEvents.at(-1)).toMatchObject({
+        kind: 'access.user.cleanup', account: 'restartee', ok: false,
+        detail: { reason: 'cleanup-pending-mismatch', retry: true, targetId: target.id + 1000 },
+      })
+
+      // 同 id 但账号名大小写不一致 → 同样 409 拒绝（不可绕过持久绑定错拼账号名清理）。
+      env.auditEvents.length = 0
+      const caseMismatch = await handleAccessRequest(
+        { ...retryDeps, onUserDeleted: async () => { throw new Error('不应触发清理') } },
+        retryReq(env, { id: target.id, account: 'Restartee' }),
+      )
+      expect(caseMismatch.status).toBe(409)
+      expect(bodyOf(caseMismatch)).toMatchObject({ ok: false, reason: 'cleanup-pending-mismatch' })
+      expect(existsSync(target.accountDir)).toBe(true)
+
+      // 重试成功：从持久 pending 恢复绑定（含 os_uid）→ 清理目录/userdel/元数据/清除 pending。
+      failRm = false
+      env.auditEvents.length = 0
+      const retried = await handleAccessRequest(retryDeps, retryReq(env, {
+        id: target.id, account: 'restartee',
+      }))
+      expect(retried.status).toBe(200)
+      expect(bodyOf(retried)).toEqual({ ok: true })
+      expect(existsSync(target.accountDir)).toBe(false)
+      expect(env.execCalls).toEqual([{ file: 'userdel', args: [target.osUser] }])
+      expect(store2.pendingCleanupByAccount('restartee')).toBeUndefined()
+      expect(store2.listPendingCleanups()).toEqual([])
+      expect(accountsOf(join(env.accessDir, 'isolation-migrate-state.json'))['restartee']).toBeUndefined()
+      expect(accountsOf(join(env.accessDir, 'isolation-quarantine.json'))['restartee']).toBeUndefined()
+      expect(env.auditEvents.at(-1)).toMatchObject({
+        kind: 'access.user.delete', account: 'restartee', ok: true,
+        detail: {
+          retry: true, targetId: target.id,
+          cleanup: { removed: ['.eterna', 'note.txt'], failed: [], osUserDeleted: true },
+        },
+      })
+
+      // 同名重注册恢复：新编号/新 eterna-u<id>，目录干净无旧文件。
+      env.auditEvents.length = 0
+      const recreated = handleAccessRequest(retryDeps, createReq)
+      expect(recreated.status).toBe(201)
+      const createdBody = bodyOf(recreated)
+      expect(createdBody).toMatchObject({ finalAccount: 'restartee' })
+      const newUser = (createdBody.user ?? {}) as Record<string, unknown>
+      expect(typeof newUser.id).toBe('number')
+      expect(newUser.id).not.toBe(target.id)
+      expect(newUser.account).toBe('restartee')
+      expect(`eterna-u${String(newUser.id)}`).not.toBe(target.osUser)
+      expect(store2.listUsers().filter(user => user.account === 'restartee')).toHaveLength(1)
+      expect(store2.pendingCleanupByAccount('restartee')).toBeUndefined()
+      expect(existsSync(target.accountDir)).toBe(false)
+      expect(existsSync(join(target.accountDir, 'note.txt'))).toBe(false)
+    } finally {
+      store2.close()
+    }
+  })
+
+  it('历史孤儿（无 pending 记录）cleanup-retry 仍按 marker 校验完成清理', async () => {
+    const env = makeRouteEnv()
+    const accountDir = join(env.tenantRoot, 'legacy')
+    mkdirSync(join(accountDir, '.eterna'), { recursive: true })
+    writeFileSync(join(accountDir, 'old.txt'), 'old')
+    const osUser = 'eterna-u777'
+    const uid = 2777
+    env.osUsers.push({ uid, gid: uid, user: osUser, home: accountDir })
+    writeFileSync(join(env.accessDir, 'isolation-migrate-state.json'), `${JSON.stringify({
+      version: 1,
+      tenantRoot: env.tenantRoot,
+      accounts: {
+        legacy: { account: 'legacy', uid, gid: uid, userId: 777, osUser, tenantRoot: env.tenantRoot, version: 1 },
+      },
+    }, null, 2)}\n`)
+    writeFileSync(join(env.accessDir, 'isolation-quarantine.json'), `${JSON.stringify({
+      version: 1,
+      accounts: { legacy: { reason: 'test', at: '2026-01-01T00:00:00.000Z' } },
+    }, null, 2)}\n`)
+    expect(env.store.pendingCleanupByAccount('legacy')).toBeUndefined()
+    const deps: AccessDeps = {
+      ...env.deps,
+      onUserDeleted: async user => cleanupUser(user, env.cleanupDeps()),
+    }
+    env.auditEvents.length = 0
+    const reply = await handleAccessRequest(deps, retryReq(env, { id: 777, account: 'legacy' }))
+    expect(reply.status).toBe(200)
+    expect(bodyOf(reply)).toEqual({ ok: true })
+    expect(existsSync(accountDir)).toBe(false)
+    expect(env.execCalls).toEqual([{ file: 'userdel', args: [osUser] }])
+    expect(env.store.pendingCleanupByAccount('legacy')).toBeUndefined()
+    expect(env.auditEvents.at(-1)).toMatchObject({
+      kind: 'access.user.delete', account: 'legacy', ok: true,
+      detail: {
+        retry: true, targetId: 777,
+        cleanup: {
+          removed: ['.eterna', 'old.txt'], failed: [], osUserDeleted: true,
+          keptSharedPool: true, keptGlobalAttachments: true,
+        },
       },
     })
   })
@@ -616,6 +829,61 @@ describe('孤儿清理 CLI（scripts/cleanup-account-dir.mjs）', () => {
       actor: 'cli:cleanup-account-dir', kind: 'access.user.cleanup', account: 'oldorphan', ok: true,
       detail: { reason: 'ok', retry: false, cleanup: { removed: ['data.txt'], failed: [] } },
     })
+  })
+
+  it('CLI scan 输出 pendingCleanup；dry-run 标注；apply --yes 使用持久绑定清理并清除 pending', () => {
+    const env = makeCliEnv()
+    const dbPath = join(env.accessDir, 'users.db')
+    const store = new UserStore(dbPath)
+    let pendingId = 0
+    try {
+      const admin = store.createUserWithSuffix({ account: 'admin', password: PASSWORD, role: 'admin' }).user
+      const old = store.createUserWithSuffix({ account: 'pendingorphan', password: PASSWORD }).user
+      pendingId = old.id
+      const dir = join(env.tenantRoot, 'pendingorphan')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'pending.txt'), 'p')
+      store.deleteUser(old.id, admin.id)
+    } finally {
+      store.close()
+    }
+    const scan = runCli(env, [])
+    expect(scan.status).toBe(0)
+    const scanLine = parseLines(scan.stdout)[0]
+    expect(scanLine).toMatchObject({
+      kind: 'access.cleanup.scan',
+      pendingCleanupCount: 1,
+      pendingCleanup: [{ id: pendingId, account: 'pendingorphan', osUser: `eterna-u${pendingId}` }],
+    })
+    expect(scanLine?.orphanDirs).toContain('pendingorphan')
+
+    const dry = runCli(env, ['--account', 'pendingorphan'])
+    expect(dry.status).toBe(0)
+    expect(parseLines(dry.stdout)[0]).toMatchObject({
+      kind: 'access.user.cleanup', mode: 'dry-run', ok: true, orphan: true, account: 'pendingorphan',
+      pendingCleanup: { id: pendingId, account: 'pendingorphan', osUser: `eterna-u${pendingId}` },
+    })
+    expect(existsSync(join(env.tenantRoot, 'pendingorphan', 'pending.txt'))).toBe(true)
+
+    const applied = runCli(env, ['--account', 'pendingorphan', '--apply', '--yes'])
+    expect(applied.status).toBe(0)
+    expect(parseLines(applied.stdout)[0]).toMatchObject({
+      kind: 'access.user.cleanup', mode: 'apply', ok: true, account: 'pendingorphan',
+      removed: ['pending.txt'], failed: [],
+      pendingCleanupCleared: true,
+      keptSharedPool: true, keptGlobalAttachments: true,
+    })
+    expect(existsSync(join(env.tenantRoot, 'pendingorphan'))).toBe(false)
+    const reopened = new UserStore(dbPath)
+    try {
+      expect(reopened.pendingCleanupByAccount('pendingorphan')).toBeUndefined()
+      expect(reopened.listPendingCleanups()).toEqual([])
+    } finally {
+      reopened.close()
+    }
+    const rescan = runCli(env, [])
+    expect(rescan.status).toBe(0)
+    expect(parseLines(rescan.stdout)[0]).toMatchObject({ pendingCleanup: [], pendingCleanupCount: 0 })
   })
 
   it('CLI 拒绝已存在账号/非法账号名；--apply --dry-run 互斥', () => {
