@@ -414,6 +414,58 @@ prepare_runtime() {
     chmod 700 "$DSH_AGENTS_HOME" 2>/dev/null || log "[entrypoint] WARNING chmod 700 $DSH_AGENTS_HOME 失败"
   fi
   chmod 700 "$PROFILE_DIR" 2>/dev/null || true
+  # B3（隔离③）：启动期孤儿账号扫描（只记 WARNING，绝不删除）
+  log_orphan_accounts || true
+}
+
+# B3（隔离③）：列出 <tenantRoot> 下不在 users.db 的孤儿目录与 /etc/passwd 中
+# 不匹配任何 users.os_user 的残留 eterna-u* 系统用户；只读、只告警、绝不删除。
+log_orphan_accounts() {
+  ORPHAN_SCAN_OUT="$(node - "$TENANT_ROOT" "${ETERNA_ACCESS_DIR:-$DSH_HOME/access}" 2>/dev/null <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const tenantRoot = process.argv[2];
+const accessDir = process.argv[3];
+const accounts = new Set();
+const osUsers = new Set();
+let pendingCleanupCount = 0;
+try {
+  const db = new DatabaseSync(path.join(accessDir, 'users.db'), { readOnly: true });
+  try {
+    for (const row of db.prepare('SELECT account, os_user FROM users').all()) {
+      if (typeof row.account === 'string') accounts.add(row.account);
+      if (typeof row.os_user === 'string' && row.os_user !== '') osUsers.add(row.os_user);
+    }
+    try {
+      const pending = db.prepare('SELECT COUNT(*) AS n FROM pending_cleanup').get();
+      if (pending && typeof pending.n === 'number') pendingCleanupCount = pending.n;
+    } catch {}
+  } finally {
+    db.close();
+  }
+} catch {}
+const orphanDirs = [];
+try {
+  for (const entry of fs.readdirSync(tenantRoot, { withFileTypes: true })) {
+    if ((entry.isDirectory() || entry.isSymbolicLink()) && !accounts.has(entry.name)) orphanDirs.push(entry.name);
+  }
+} catch {}
+const residualOsUsers = [];
+try {
+  for (const line of fs.readFileSync('/etc/passwd', 'utf8').split(/\r?\n/)) {
+    const user = line.split(':')[0];
+    if (/^eterna-u\d+$/.test(user) && !osUsers.has(user)) residualOsUsers.push(user);
+  }
+} catch {}
+if (orphanDirs.length > 0 || residualOsUsers.length > 0 || pendingCleanupCount > 0) {
+  process.stdout.write(JSON.stringify({ orphanDirs: orphanDirs.sort(), residualOsUsers: residualOsUsers.sort(), pendingCleanupCount }));
+}
+NODE
+)" || ORPHAN_SCAN_OUT=""
+  if [ -n "$ORPHAN_SCAN_OUT" ]; then
+    log "[entrypoint] WARNING 孤儿账号扫描（只告警不删除，历史孤儿请人工用 scripts/cleanup-account-dir.mjs 处理）: $ORPHAN_SCAN_OUT"
+  fi
 }
 
 # danger-full-access 预设块后处理（每次启动按有效 env 修正，不受模板哈希门控限制）

@@ -809,6 +809,19 @@ export class BoardService {
     return INVITE_TTL_MS
   }
 
+  /**
+   * 隔离③（B3）：关闭指定账号的个人看板库连接并移出缓存（账号删除清理前调用）。
+   * 只触及 `#personal`，绝不关闭/修改共享池 `board-shared.sqlite3`（O-ISO-3）；
+   * 未缓存返回 false；close 失败向上抛且保留条目供重试。
+   */
+  closeAccount(account: string): boolean {
+    const store = this.#personal.get(account)
+    if (store === undefined) return false
+    store.close()
+    this.#personal.delete(account)
+    return true
+  }
+
   /** 关全部连接(插件卸载)。 */
   dispose(): void {
     for (const store of this.#personal.values()) {
