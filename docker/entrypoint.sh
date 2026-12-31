@@ -326,33 +326,41 @@ write_isolation_readiness() {
       const selfcheckRan = process.env.ISOLATION_SELFCHECK_RAN === "1";
       const primary = full && typeof full === "object" ? full : prep;
       const accountMap = new Map();
-      for (const src of [prep, full]) {
-        if (!src || !Array.isArray(src.accounts)) continue;
-        for (const a of src.accounts) {
-          if (a && typeof a.account === "string") accountMap.set(a.account, a);
-        }
-      }
+      const identityRank = (v) => (v === "restored" ? 3 : v === "created" ? 2 : v === "existing" ? 1 : 0);
       const pickIdentity = (a) => {
         if (a.identity === "restored" || a.identity === "existing" || a.identity === "created") return a.identity;
         if (a.osUserAction === "restored" || a.osUserAction === "existing" || a.osUserAction === "created") return a.osUserAction;
         return "existing";
       };
+      for (const src of [prep, full]) {
+        if (!src || !Array.isArray(src.accounts)) continue;
+        for (const a of src.accounts) {
+          if (!a || typeof a.account !== "string") continue;
+          const prev = accountMap.get(a.account);
+          const nextIdentity = pickIdentity(a);
+          const prevIdentity = prev ? pickIdentity(prev) : null;
+          if (prev && prevIdentity && identityRank(prevIdentity) > identityRank(nextIdentity)) {
+            accountMap.set(a.account, { ...a, identity: prevIdentity });
+          } else {
+            accountMap.set(a.account, { ...a, identity: nextIdentity });
+          }
+        }
+      }
       const accounts = [...accountMap.values()].map((a) => ({
         account: a.account,
         userId: a.userId,
         osUser: a.osUser ?? null,
         uid: a.uid ?? null,
         gid: a.gid ?? null,
-        identity: pickIdentity(a),
+        identity: a.identity,
         quarantined: a.quarantined === true,
       }));
       const list = (v) => (Array.isArray(v) ? v.map((x) => String(x)) : []);
-      const quarantined = [...new Set([
-        ...list(primary && primary.quarantined),
-        ...accounts.filter((a) => a.quarantined).map((a) => a.account),
-      ])];
-      const errors = list(primary && primary.errors);
-      const identityErrors = list(primary && primary.identityErrors);
+      const mergeList = (...vals) => [...new Set(vals.flatMap(list))];
+      const quarantined = mergeList(prep && prep.quarantined, full && full.quarantined,
+        accounts.filter((a) => a.quarantined).map((a) => a.account));
+      const errors = mergeList(prep && prep.errors, full && full.errors);
+      const identityErrors = mergeList(prep && prep.identityErrors, full && full.identityErrors);
       const accountsComplete = accounts.every((a) => typeof a.osUser === "string" && a.osUser.length > 0
         && Number.isSafeInteger(a.uid) && a.uid > 0 && Number.isSafeInteger(a.gid) && a.gid > 0);
       const primaryReady = Boolean(primary && primary.ready === true);

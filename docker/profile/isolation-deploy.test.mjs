@@ -83,6 +83,14 @@ case "$1" in
         printf '%s\\n' '{"ok":true,"ready":false,"prepare":true,"accounts":[{"account":"bob","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":true,"errors":["孤立账号"]}],"errors":["bob：孤立账号"],"identityErrors":[],"warnings":[],"quarantined":["bob"],"fatalErrors":[],"permNormalize":false}'
         exit 0
       fi
+      if [ "\${FAKE_MIGRATE_IDENTITY_MERGE:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":true,"ready":true,"prepare":true,"accounts":[{"account":"alice","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"created","quarantined":false},{"account":"dave","userId":3,"osUser":"eterna-u3","uid":998,"gid":998,"identity":"existing","quarantined":false}],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+        exit 0
+      fi
+      if [ "\${FAKE_MIGRATE_PREP_ERROR_ONLY:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":true,"ready":false,"prepare":true,"accounts":[],"errors":["prepare err"],"identityErrors":["prepare identity err"],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+        exit 0
+      fi
       printf '%s\\n' '{"ok":true,"ready":true,"prepare":true,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
       exit 0
     fi
@@ -92,6 +100,10 @@ case "$1" in
     fi
     if [ "\${FAKE_MIGRATE_FULL_NOT_READY:-0}" = "1" ]; then
       printf '%s\\n' '{"ok":true,"ready":false,"accounts":[{"account":"bob","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":true,"errors":["孤立账号"]}],"errors":["bob：孤立账号"],"identityErrors":[],"warnings":[],"quarantined":["bob"],"fatalErrors":[],"permNormalize":false}'
+      exit 0
+    fi
+    if [ "\${FAKE_MIGRATE_IDENTITY_MERGE:-0}" = "1" ]; then
+      printf '%s\\n' '{"ok":true,"ready":true,"accounts":[{"account":"alice","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":false},{"account":"dave","userId":3,"osUser":"eterna-u3","uid":998,"gid":998,"identity":"existing","quarantined":false}],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
       exit 0
     fi
     printf '%s\\n' '{"ok":true,"ready":true,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
@@ -371,6 +383,17 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.deepEqual(notReadyFile.accounts, [
       { account: 'bob', userId: 2, osUser: 'eterna-u2', uid: 999, gid: 999, identity: 'existing', quarantined: true },
     ])
+
+    // B1：prepare created/restored 不被 full 的 existing 覆盖；prepare 的 errors/identityErrors 与 full 取并集。
+    const identityMerge = runPrepare('identity-merge', { FAKE_MIGRATE_IDENTITY_MERGE: '1' })
+    const identityMergeFile = JSON.parse(readFileSync(join(identityMerge.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(identityMergeFile.ready, true)
+    assert.deepEqual(identityMergeFile.accounts.map((a) => `${a.account}:${a.identity}`), ['alice:created', 'dave:existing'])
+    const prepErrorOnly = runPrepare('prep-error-only', { FAKE_MIGRATE_PREP_ERROR_ONLY: '1' })
+    const prepErrorFile = JSON.parse(readFileSync(join(prepErrorOnly.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(prepErrorFile.ready, false)
+    assert.deepEqual(prepErrorFile.errors, ['prepare err'])
+    assert.deepEqual(prepErrorFile.identityErrors, ['prepare identity err'])
 
     // B1：自检部分账号隔离（rc=0、ready=false）→ PASS(部分账号隔离)，就绪文件 ready:false。
     const partial = runPrepare('selfcheck-partial', { FAKE_SELFCHECK_PARTIAL: '1' })
