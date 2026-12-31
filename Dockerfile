@@ -166,6 +166,20 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     rm -f /var/log/apt/history.log /var/log/apt/term.log /var/log/apt/eipp.log.xz /var/log/dpkg.log /var/log/alternatives.log /var/log/fontconfig.log /var/cache/ldconfig/aux-cache; \
     rm -rf /tmp/node-compile-cache
 
+# 隔离 B2（开发 84「共享根模式与附件库私有边界」）：钉版补丁 @deepseek-ai/dsh-attachment-local@0.3.0-rc.2。
+# entrypoint `exec dsh` 加载的是 npm -g 安装的这份全局副本（非 /repo 内 pnpm 补丁副本），
+# 上游 ensureDurableHome() 会无条件 chmod(DSH_HOME, 0700)，首笔附件上传会把共享根 /data
+# 从 0711 收紧成 0700。脚本校验原始 sha256 8eae0130… → 应用后 383bc7ce…（已应用则幂等校验），
+# 任何不匹配/写入失败即构建失败；运行时复核由下方构建期探针与镜像内实测断言。
+COPY patches/apply-dsh-attachment-local-shared-root.mjs /usr/local/libexec/eterna/apply-dsh-attachment-local-shared-root.mjs
+RUN set -eu; \
+    chmod 0755 /usr/local/libexec/eterna/apply-dsh-attachment-local-shared-root.mjs; \
+    DSH_PKG="$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")"; \
+    TARGET="$DSH_PKG/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js"; \
+    test -f "$TARGET" || { echo "[build] FATAL dsh-attachment-local 缺失: $TARGET"; exit 1; }; \
+    node /usr/local/libexec/eterna/apply-dsh-attachment-local-shared-root.mjs "$TARGET"; \
+    node /usr/local/libexec/eterna/apply-dsh-attachment-local-shared-root.mjs "$TARGET" --check
+
 # 隔离修复 Phase 0（开发 84 §2.1）：运行时依赖 util-linux（setpriv）与 passwd（useradd/userdel）。
 RUN set -eu; \
     command -v setpriv >/dev/null || { echo "[build] FATAL setpriv 缺失（util-linux）"; exit 1; }; \
@@ -176,6 +190,8 @@ RUN set -eu; \
 # ── 构建期探针(T37/T40/T41/T48 的镜像内断言前置)────────────────────────────
 # 全部 fail-closed:任一不满足即构建失败,不让带病镜像出闸。
 # - dsh --version 必须逐字等于运行阶段 ARG DSH_VERSION;
+# - dsh-attachment-local 全局副本必须已打 B2 共享根钉版补丁（含 ETERNA-B2-PATCH 标记且
+#   sha256 = 383bc7ce…，由钉版脚本 --check 断言；失败即构建失败）；
 # - dsh-mcp-client 必须在 dsh 安装目录内且版本与内核一致(entrypoint 第 4 步按该
 #   路径建链;实测 npm -g 把依赖嵌在 `<dsh>/node_modules/@deepseek-ai/*`);
 # - dsh-acp-app 可达(ACP profile bundles=base+acp-app);
@@ -184,6 +200,8 @@ RUN set -eu; \
 RUN set -eu; \
     DSH_PKG="$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")"; \
     [ "$(dsh --version)" = "$DSH_VERSION" ] || { echo "[build] FATAL dsh --version=$(dsh --version) != $DSH_VERSION"; exit 1; }; \
+    test -f "$DSH_PKG/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js" || { echo "[build] FATAL dsh-attachment-local 缺失(共享根补丁未覆盖)"; exit 1; }; \
+    node /usr/local/libexec/eterna/apply-dsh-attachment-local-shared-root.mjs "$DSH_PKG/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js" --check || { echo "[build] FATAL dsh-attachment-local 共享根补丁未生效(标记/新 sha256 不符)"; exit 1; }; \
     test -f "$DSH_PKG/node_modules/@deepseek-ai/dsh-mcp-client/package.json" || { echo "[build] FATAL dsh-mcp-client 不在 $DSH_PKG/node_modules/@deepseek-ai/"; exit 1; }; \
     test -d "$DSH_PKG/node_modules/@deepseek-ai/dsh-acp-app" || { echo "[build] FATAL dsh-acp-app 缺失(ACP profile 不可 boot)"; exit 1; }; \
     node -e 'const root = process.argv[1]; const kernel = require(root + "/package.json").version; const mcp = require(root + "/node_modules/@deepseek-ai/dsh-mcp-client/package.json").version; if (kernel !== mcp) { console.error("[build] FATAL mcp-client " + mcp + " != dsh " + kernel); process.exit(1); } console.log("[build] mcp-client " + mcp + " == dsh " + kernel)' "$DSH_PKG"; \
