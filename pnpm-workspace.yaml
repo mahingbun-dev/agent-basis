@@ -113,3 +113,12 @@ onlyBuiltDependencies:
 # 子 install 会重解析 glue 新 peer 树,私有 optional 包公网 404 → 构建断。
 # .npmrc 与 npm_config_* ENV 均拦不住,唯此处生效(容器实测)。
 verifyDepsBeforeRun: false
+
+# 隔离 B2（开发 84「共享根模式与附件库私有边界」）：钉版补丁
+# @deepseek-ai/dsh-attachment-local@0.3.0-rc.2，只有 ensureDurableHome() 对已存在
+# DSH_HOME 不再 chmod 0700（保护共享根 /data 0711）；/data/attachments/v1 私有目录
+# 0700、对象 0400 不变。补丁文件 sha256 = abec7335…（= lockfile patch_hash）。
+# 注：pnpm 11 的 patchedDependencies 权威位置是 pnpm-workspace.yaml，根 package.json
+# 的 pnpm.patchedDependencies 字段会被忽略（patch-commit 自动写在本文件）。
+patchedDependencies:
+  '@deepseek-ai/dsh-attachment-local@0.3.0-rc.2': patches/@deepseek-ai__dsh-attachment-local@0.3.0-rc.2.patch
