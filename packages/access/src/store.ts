@@ -120,6 +120,7 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
   const copyColumns = [
     'id', 'account', 'nickname', 'password_hash', 'password_version', 'role', 'avatar', 'avatar_mime', 'created_at',
     ...(existingColumns.has('os_uid') ? ['os_uid'] : []),
+    ...(existingColumns.has('os_gid') ? ['os_gid'] : []),
     ...(existingColumns.has('os_user') ? ['os_user'] : []),
   ]
   db.exec('PRAGMA foreign_keys = OFF')
@@ -136,6 +137,7 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
       avatar_mime TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       os_uid INTEGER,
+      os_gid INTEGER,
       os_user TEXT
     )`)
     db.exec(
@@ -159,7 +161,7 @@ export function migrateRoleConstraint(db: DatabaseSync, allowedRoles: readonly s
 }
 
 /**
- * 隔离①迁移（V-ISO-10）：users 补 `os_uid INTEGER`、`os_user TEXT` 列。
+ * 隔离①迁移（V-ISO-10 + B1）：users 补 `os_uid INTEGER`、`os_gid INTEGER`、`os_user TEXT` 列。
  * 幂等（PRAGMA table_info 判定）；失败抛出（fail-loud）。
  */
 export function migrateUsersOsIdentity(db: DatabaseSync): void {
@@ -168,6 +170,7 @@ export function migrateUsersOsIdentity(db: DatabaseSync): void {
   )
   if (columns.size === 0) return
   if (!columns.has('os_uid')) db.exec('ALTER TABLE users ADD COLUMN os_uid INTEGER')
+  if (!columns.has('os_gid')) db.exec('ALTER TABLE users ADD COLUMN os_gid INTEGER')
   if (!columns.has('os_user')) db.exec('ALTER TABLE users ADD COLUMN os_user TEXT')
 }
 
@@ -369,6 +372,7 @@ export class UserStore {
       avatar_mime TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       os_uid INTEGER,
+      os_gid INTEGER,
       os_user TEXT
     )`)
     this.db.exec(`CREATE TABLE IF NOT EXISTS workspaces (
@@ -623,8 +627,8 @@ export class UserStore {
     return { data: row.avatar, mime: row.avatar_mime ?? 'image/png' }
   }
 
-  /** 记录账号的 OS 身份（隔离①；os_user=`eterna-u<id>`）。 */
-  setOsIdentity(userId: number, identity: { osUser: string; uid: number }): void {
+  /** 记录账号的 OS 身份（隔离① + B1；os_user=`eterna-u<id>`；uid/gid 持久化后不得被覆盖）。 */
+  setOsIdentity(userId: number, identity: { osUser: string; uid: number; gid: number }): void {
     const raw: unknown = identity
     if (typeof raw !== 'object' || raw === null) {
       throw new Error('setOsIdentity: 身份参数非法')
@@ -632,20 +636,27 @@ export class UserStore {
     if (!Number.isSafeInteger(identity.uid) || identity.uid <= 0) {
       throw new Error(`setOsIdentity: 非法 uid ${String(identity.uid)}`)
     }
+    if (!Number.isSafeInteger(identity.gid) || identity.gid <= 0) {
+      throw new Error(`setOsIdentity: 非法 gid ${String(identity.gid)}`)
+    }
     if (typeof identity.osUser !== 'string' || identity.osUser.length === 0) {
       throw new Error('setOsIdentity: 非法 osUser')
     }
     this.requireRow(userId)
-    this.db.prepare('UPDATE users SET os_uid = ?, os_user = ? WHERE id = ?').run(identity.uid, identity.osUser, userId)
+    this.db.prepare('UPDATE users SET os_uid = ?, os_gid = ?, os_user = ? WHERE id = ?')
+      .run(identity.uid, identity.gid, identity.osUser, userId)
   }
 
-  getOsIdentity(userId: number): { uid: number; osUser: string } | undefined {
-    const row = this.db.prepare('SELECT os_uid, os_user FROM users WHERE id = ?').get(userId) as
-      | { os_uid: unknown; os_user: unknown }
+  getOsIdentity(userId: number): { uid: number; gid?: number; osUser: string } | undefined {
+    const row = this.db.prepare('SELECT os_uid, os_gid, os_user FROM users WHERE id = ?').get(userId) as
+      | { os_uid: unknown; os_gid: unknown; os_user: unknown }
       | undefined
     if (row === undefined) return undefined
     if (typeof row.os_uid !== 'number' || !Number.isSafeInteger(row.os_uid) || row.os_uid <= 0) return undefined
     if (typeof row.os_user !== 'string' || row.os_user.length === 0) return undefined
+    if (typeof row.os_gid === 'number' && Number.isSafeInteger(row.os_gid) && row.os_gid > 0) {
+      return { uid: row.os_uid, gid: row.os_gid, osUser: row.os_user }
+    }
     return { uid: row.os_uid, osUser: row.os_user }
   }
 

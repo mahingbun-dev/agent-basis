@@ -501,33 +501,52 @@ describe('runIsolationSelfcheck', () => {
     expect(calls[0]?.args[4]).toBe('/upstream/node-addon/bin/landlock-run')
   })
 
-  it('无账号时创建专用自检账号与随机工作区，结束后 userdel + 清理目录', () => {
+  it('无账号时创建专用自检账号（显式 -u/-g 避让持久身份）与随机工作区，结束后 userdel + 清理目录', () => {
     const calls: ExecCall[] = []
-    let userCreated = false
+    let createdUid: number | undefined
+    let createdGid: number | undefined
     const result = runIsolationSelfcheck({
       ...baseDeps((file, args) => {
-        if (file === 'useradd') {
+        if (file === 'groupadd' || file === 'useradd') {
           calls.push({ file, args })
-          userCreated = true
+          const uFlag = args.indexOf('-u')
+          const gFlag = args.indexOf('-g')
+          if (file === 'useradd' && uFlag >= 0 && gFlag >= 0) {
+            createdUid = Number(args[uFlag + 1])
+            createdGid = Number(args[gFlag + 1])
+          }
+          if (file === 'groupadd' && gFlag >= 0) createdGid = Number(args[gFlag + 1])
           return { status: 0 }
         }
-        if (file === 'userdel') {
+        if (file === 'userdel' || file === 'groupdel') {
           calls.push({ file, args })
           return { status: 0 }
         }
-        return okExec(calls)(file, args)
+        return okExec(calls, { id: () => ({ status: 0, stdout: `${String(createdUid)}\n` }) })(file, args)
       }, {
-        lookup: (name: string) => (name === 'eterna-selfcheck' && userCreated ? { uid: 501, gid: 501 } : undefined),
+        lookup: (name: string) => (name === 'eterna-selfcheck' && createdUid !== undefined && createdGid !== undefined
+          ? { uid: createdUid, gid: createdGid }
+          : undefined),
+        lstat: (path: string): StatLike => (path.startsWith(join(tenantRoot, '.selfcheck-ws-'))
+          ? statLike({ uid: createdUid ?? 501, gid: createdGid ?? 501, mode: 0o700 })
+          : statLike()),
       }),
     })
     expect(result.ok).toBe(true)
     expect(result.checks.find(c => c.name === 'cross-account')).toMatchObject({ ok: true, skipped: true })
-    expect(calls.some(c => c.file === 'useradd' && c.args.join(' ') === '-r -M -s /bin/sh eterna-selfcheck')).toBe(true)
+    const groupAdd = calls.find(c => c.file === 'groupadd')
+    const userAdd = calls.find(c => c.file === 'useradd')
+    expect(groupAdd?.args.slice(0, 2)).toEqual(['-g', String(createdGid)])
+    expect(userAdd?.args.slice(0, 6)).toEqual([
+      '-r', '-M', '-u', String(createdUid), '-g', String(createdGid),
+    ])
+    expect(userAdd?.args.join(' ')).not.toMatch(/(?:^|\s)-o(?:\s|$)|--non-unique/u)
     expect(calls.some(c => c.file === 'userdel' && c.args.join(' ') === 'eterna-selfcheck')).toBe(true)
+    expect(calls.some(c => c.file === 'groupdel' && c.args.join(' ') === 'eterna-selfcheck')).toBe(true)
     expect(readdirSync(tenantRoot).filter(name => name.startsWith('.selfcheck-ws-'))).toEqual([])
   })
 
-  it('m-1：专用自检账号已存在时直接复用（不 useradd、不 userdel）；userdel 失败记 warning', () => {
+  it('m-1：专用自检账号已存在且不冲突时复用（不 useradd，结束仍必 userdel）；userdel 失败记 warning', () => {
     const calls: ExecCall[] = []
     const reused = runIsolationSelfcheck({
       tenantRoot,
@@ -540,14 +559,19 @@ describe('runIsolationSelfcheck', () => {
       stat: () => statLike(),
       lstat: () => statLike(),
       lookup: () => ({ uid: 501, gid: 501 }),
+      reservedUids: [999],
+      reservedGids: [999],
       exec: okExec(calls),
     })
     expect(reused.ok).toBe(true)
     expect(calls.some(c => c.file === 'useradd')).toBe(false)
-    expect(calls.some(c => c.file === 'userdel')).toBe(false)
+    expect(calls.some(c => c.file === 'userdel' && c.args.join(' ') === 'eterna-selfcheck')).toBe(true)
+    expect(calls.some(c => c.file === 'groupdel')).toBe(false)
 
     const warn: string[] = []
     let created = false
+    let createdUid = 0
+    let createdGid = 0
     const delFail = runIsolationSelfcheck({
       tenantRoot,
       dshHome: dir,
@@ -557,13 +581,27 @@ describe('runIsolationSelfcheck', () => {
       exists: path => path === LAUNCHER || path === WORLD || existsSync(path),
       chown: () => {},
       stat: () => statLike(),
-      lstat: () => statLike(),
+      lstat: (path: string): StatLike => (path.startsWith(join(tenantRoot, '.selfcheck-ws-'))
+        ? statLike({ uid: createdUid || 501, gid: createdGid || 501, mode: 0o700 })
+        : statLike()),
       warn: (message) => { warn.push(message) },
-      lookup: name => (name === 'eterna-selfcheck' && created ? { uid: 501, gid: 501 } : undefined),
+      lookup: name => (name === 'eterna-selfcheck' && created ? { uid: createdUid, gid: createdGid } : undefined),
       exec: (file, args) => {
-        if (file === 'useradd') { created = true; return { status: 0 } }
+        if (file === 'groupadd') {
+          const gFlag = args.indexOf('-g')
+          createdGid = Number(args[gFlag + 1])
+          return { status: 0 }
+        }
+        if (file === 'useradd') {
+          created = true
+          const uFlag = args.indexOf('-u')
+          const gFlag = args.indexOf('-g')
+          createdUid = Number(args[uFlag + 1])
+          createdGid = Number(args[gFlag + 1])
+          return { status: 0 }
+        }
         if (file === 'userdel') return { status: 1, stderr: 'userdel: busy' }
-        return okExec()(file, args)
+        return okExec([], { id: () => ({ status: 0, stdout: `${String(createdUid)}\n` }) })(file, args)
       },
     })
     expect(delFail.ok).toBe(true)
@@ -593,6 +631,178 @@ describe('runIsolationSelfcheck', () => {
       warnings: ['前置告警'],
     })
     expect(result.warnings).toContain('前置告警')
+  })
+
+  it('B1 专用自检账号避让：显式挑选 uid/gid 不在持久集合内（含 accounts/reservedUids/Gids），创建与删除参数精确', () => {
+    const calls: ExecCall[] = []
+    let createdUid: number | undefined
+    let createdGid: number | undefined
+    let seenUids: Set<number> | undefined
+    let seenGids: Set<number> | undefined
+    const result = runIsolationSelfcheck({
+      tenantRoot,
+      dshHome: dir,
+      launcher: LAUNCHER,
+      protectedDir,
+      worldWritablePath: WORLD,
+      exists: path => path === LAUNCHER || path === WORLD || existsSync(path),
+      chown: () => {},
+      stat: () => statLike(),
+      lstat: (path: string): StatLike => (path.startsWith(join(tenantRoot, '.selfcheck-ws-'))
+        ? statLike({ uid: createdUid ?? 0, gid: createdGid ?? 0, mode: 0o700 })
+        : statLike()),
+      lookup: name => (name === 'eterna-selfcheck' && createdUid !== undefined && createdGid !== undefined
+        ? { uid: createdUid, gid: createdGid }
+        : undefined),
+      reservedUids: [999, 998],
+      reservedGids: [999, 998],
+      accounts: [{ account: 'alice', uid: 501, gid: 20, root: workspaceA }],
+      pickDedicatedIds: (uids, gids) => {
+        seenUids = new Set(uids)
+        seenGids = new Set(gids)
+        return { uid: 997, gid: 996 }
+      },
+      exec: (file, args) => {
+        if (file === 'groupadd' || file === 'useradd' || file === 'userdel' || file === 'groupdel') {
+          calls.push({ file, args })
+          if (file === 'groupadd') createdGid = Number(args[args.indexOf('-g') + 1])
+          if (file === 'useradd') {
+            createdUid = Number(args[args.indexOf('-u') + 1])
+            createdGid = Number(args[args.indexOf('-g') + 1])
+          }
+          return { status: 0 }
+        }
+        return okExec(calls, { id: () => ({ status: 0, stdout: `${String(createdUid ?? 0)}\n` }) })(file, args)
+      },
+    })
+    // alice 根属主不匹配（lstat 默认 501:501 vs candidate 501:20）→ 隔离；专用账号应为避让集合之外。
+    expect(seenUids?.has(999)).toBe(true)
+    expect(seenUids?.has(998)).toBe(true)
+    expect(seenUids?.has(501)).toBe(true)
+    expect(seenGids?.has(999)).toBe(true)
+    expect(seenGids?.has(998)).toBe(true)
+    expect(seenGids?.has(20)).toBe(true)
+    const userAdd = calls.find(c => c.file === 'useradd')
+    expect(userAdd?.args).toEqual(['-r', '-M', '-u', '997', '-g', '996', '-s', '/bin/sh', 'eterna-selfcheck'])
+    expect(userAdd?.args.join(' ')).not.toMatch(/(?:^|\s)-o(?:\s|$)|--non-unique/u)
+    expect(calls.some(c => c.file === 'userdel' && c.args.join(' ') === 'eterna-selfcheck')).toBe(true)
+    expect(calls.some(c => c.file === 'groupdel' && c.args.join(' ') === 'eterna-selfcheck')).toBe(true)
+    expect(result.ok).toBe(true)
+    expect(result.ready).toBe(false)
+  })
+
+  it('B1 专用自检账号残留占号（与 users.db 持久 uid 冲突）→ 先删再重建避让；挑选落在持久集合或非法则失败', () => {
+    const calls: ExecCall[] = []
+    let recreated = false
+    let createdUid = 0
+    let createdGid = 0
+    const rebuilt = runIsolationSelfcheck({
+      tenantRoot,
+      dshHome: dir,
+      launcher: LAUNCHER,
+      protectedDir,
+      worldWritablePath: WORLD,
+      exists: path => path === LAUNCHER || path === WORLD || existsSync(path),
+      chown: () => {},
+      stat: () => statLike(),
+      lstat: (path: string): StatLike => (path.startsWith(join(tenantRoot, '.selfcheck-ws-'))
+        ? statLike({ uid: createdUid, gid: createdGid, mode: 0o700 })
+        : statLike()),
+      lookup: name => (name === 'eterna-selfcheck'
+        ? (recreated ? { uid: createdUid, gid: createdGid } : { uid: 999, gid: 999 })
+        : undefined),
+      reservedUids: [999],
+      reservedGids: [999],
+      pickDedicatedIds: () => ({ uid: 700, gid: 700 }),
+      exec: (file, args) => {
+        if (file === 'groupadd' || file === 'useradd' || file === 'userdel' || file === 'groupdel') {
+          calls.push({ file, args })
+          if (file === 'useradd') {
+            recreated = true
+            createdUid = Number(args[args.indexOf('-u') + 1])
+            createdGid = Number(args[args.indexOf('-g') + 1])
+          }
+          return { status: 0 }
+        }
+        return okExec(calls, { id: () => ({ status: 0, stdout: `${String(createdUid)}\n` }) })(file, args)
+      },
+    })
+    expect(calls
+      .filter(c => ['groupadd', 'useradd', 'userdel', 'groupdel'].includes(c.file))
+      .map(c => `${c.file} ${c.args.join(' ')}`)).toEqual([
+      'userdel eterna-selfcheck',
+      'groupdel eterna-selfcheck',
+      'groupadd -g 700 eterna-selfcheck',
+      'useradd -r -M -u 700 -g 700 -s /bin/sh eterna-selfcheck',
+      'userdel eterna-selfcheck',
+      'groupdel eterna-selfcheck',
+    ])
+    expect(rebuilt.ok).toBe(true)
+
+    const reservedPick = runIsolationSelfcheck({
+      ...baseDeps(okExec()),
+      accounts: [],
+      reservedUids: [999],
+      reservedGids: [999],
+      pickDedicatedIds: () => ({ uid: 999, gid: 700 }),
+      lookup: () => undefined,
+      exec: () => ({ status: 0 }),
+    })
+    expect(reservedPick.ok).toBe(false)
+    expect(reservedPick.checks.find(c => c.name === 'drop-privileges')?.detail).toContain(
+      '专用自检账号创建失败（挑选的 uid/gid 落在持久集合内：999/700）',
+    )
+    const badPick = runIsolationSelfcheck({
+      ...baseDeps(okExec()),
+      accounts: [],
+      pickDedicatedIds: () => ({ uid: 0, gid: 700 }),
+      lookup: () => undefined,
+      exec: () => ({ status: 0 }),
+    })
+    expect(badPick.ok).toBe(false)
+    expect(badPick.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('挑选的 uid/gid 非法')
+    const nonePick = runIsolationSelfcheck({
+      ...baseDeps(okExec()),
+      accounts: [],
+      pickDedicatedIds: () => undefined,
+      lookup: () => undefined,
+      exec: () => ({ status: 0 }),
+    })
+    expect(nonePick.ok).toBe(false)
+    expect(nonePick.checks.find(c => c.name === 'drop-privileges')?.detail).toContain('无法挑选避让持久 uid/gid 的空闲编号')
+  })
+
+  it('B1 ready：全部健康账号且无跳过 → ready=true；账号根异常隔离/跳过已隔离账号 → ok 仍 PASS 但 ready=false', () => {
+    const healthy = runIsolationSelfcheck({
+      ...baseDeps(okExec()),
+      accounts: bothAccounts.slice(0, 1),
+    })
+    expect(healthy.ok).toBe(true)
+    expect(healthy.ready).toBe(true)
+
+    const calls: ExecCall[] = []
+    const isolated = runIsolationSelfcheck({
+      ...baseDeps(okExec(calls), {
+        lstat: (path: string): StatLike => {
+          if (path === workspaceA) return statLike({ uid: 501, gid: 501, mode: 0o700 })
+          if (path === workspaceB) return statLike({ uid: 502, gid: 502, mode: 0o755 })
+          return statLike()
+        },
+      }),
+      accounts: bothAccounts,
+    })
+    expect(isolated.ok).toBe(true)
+    expect(isolated.ready).toBe(false)
+    expect(isolated.isolatedAccounts).toEqual(['bob'])
+    expect(isolated.warnings.join('\n')).toContain('账号根权限异常')
+
+    const skipped = runIsolationSelfcheck({
+      ...baseDeps(okExec()),
+      accounts: bothAccounts.slice(0, 1),
+      skippedQuarantinedAccounts: ['bob'],
+    })
+    expect(skipped.ok).toBe(true)
+    expect(skipped.ready).toBe(false)
   })
 })
 
