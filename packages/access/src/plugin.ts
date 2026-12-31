@@ -81,6 +81,7 @@ import { parseLockdownEnv, resolveLockdown, type ActiveLockdown } from './lockdo
 import { isDegradedMode } from './isolation-state.ts'
 import { isAccountQuarantined, updateQuarantine } from './isolation-quarantine.ts'
 import { ensureAccountUser } from './os-identity.ts'
+import { cleanupUser, type CleanupFailedItem, type CleanupReport } from './account-cleanup.ts'
 import {
   bootstrapIsolation,
   createAccountPathResolver,
@@ -289,7 +290,7 @@ function createNodeHandler(deps: AccessDeps): (req: IncomingMessage, res: Server
                       ? await handleWorkspaceFilesRequest(deps, request)
                       : pathname.startsWith(TASKS_SETTINGS_ROUTE_PREFIX)
                         ? await handleTasksSettingsRequest(deps, request)
-                        : handleAccessRequest(deps, request)
+                        : await handleAccessRequest(deps, request)
       res.statusCode = reply.status
       writeReplyHeaders(res, reply.headers)
       if (reply.body === undefined) res.end()
@@ -499,13 +500,27 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
       // 非降级：补分配存量账号 OS 身份 → 自检，失败强制降级并落审计/告警。
       const identityCache = new Map<number, { uid: number; gid: number }>()
       const ensureOsIdentity = (userId: number): { uid: number; gid: number; osUser: string } => {
+        // B1：已持久化的 OS 身份是唯一来源，绝不用新分配值覆盖；stored 与 ensured 不一致必须抛错
+        // （由 bootstrapIsolation 隔离该账号并审计 access.tenant），只允许 stored === undefined 时写入。
+        const stored = store.getOsIdentity(userId)
+        const expected = stored === undefined
+          ? undefined
+          : { uid: stored.uid, ...(stored.gid !== undefined ? { gid: stored.gid } : {}) }
         const ensured = ensureAccountUser(userId, {
           tenantRoot,
           accountOf: (id: number) => store.getUserById(id)?.account,
+          ...(expected !== undefined ? { expected } : {}),
         })
-        const stored = store.getOsIdentity(userId)
-        if (stored === undefined || stored.uid !== ensured.uid || stored.osUser !== ensured.osUser) {
-          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid })
+        if (stored !== undefined) {
+          const gidMismatch = stored.gid !== undefined && stored.gid !== ensured.gid
+          if (stored.uid !== ensured.uid || stored.osUser !== ensured.osUser || gidMismatch) {
+            const storedGid = stored.gid === undefined ? '-' : String(stored.gid)
+            throw new Error(
+              `ensureOsIdentity: 用户 ${userId} 的已持久化 OS 身份与系统不一致（stored uid=${stored.uid} gid=${storedGid} osUser=${stored.osUser}，ensured uid=${ensured.uid} gid=${ensured.gid} osUser=${ensured.osUser}），拒绝覆盖`,
+            )
+          }
+        } else {
+          store.setOsIdentity(userId, { osUser: ensured.osUser, uid: ensured.uid, gid: ensured.gid })
         }
         identityCache.set(userId, { uid: ensured.uid, gid: ensured.gid })
         return ensured
@@ -521,6 +536,17 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
           hasProvisionedWorkspace: userId => store.ownsAnyWorkspace(userId),
           isQuarantined,
           quarantineAccount,
+          reservedOsIds: () => {
+            const uids: number[] = []
+            const gids: number[] = []
+            for (const user of store.listUsers()) {
+              const identity = store.getOsIdentity(user.id)
+              if (identity === undefined) continue
+              uids.push(identity.uid)
+              if (identity.gid !== undefined) gids.push(identity.gid)
+            }
+            return { uids, gids }
+          },
           audit,
         })
         for (const warning of boot.selfcheck?.warnings ?? []) {
@@ -978,23 +1004,91 @@ export function defineAccessPlugin(factoryConfig: AccessPluginConfig = {}) {
         onLogout: (user): void => { void mcpRuntime.disposeUser(user.id) },
         // Skill:删除用户时清掉其个人技能与共享资源缓存(避免同账号重建继承旧技能)。
         // C1:同时吊销该用户全部 companion 设备令牌(relay 每次重读令牌簿,即刻失效)。
-        onUserDeleted: (user): void => {
-          // m-4:两项清理互相独立——个人技能清理失败不得跳过 companion 令牌吊销;
-          // 任一失败都汇总抛回 routes(落 cleanup-failed 审计并在删除响应显式告警)。
-          const failures: string[] = []
+        // 隔离③(B3):随后清理账号目录与 OS 身份（释放句柄 → fs.rm → userdel → 隔离元数据）。
+        // 旧两步彼此独立、且不阻断账号清理；所有失败汇总进 CleanupReport.failed 由路由
+        // 落 cleanup-failed / access.user.cleanup 审计并支持 cleanup-retry 完整重跑。
+        onUserDeleted: async (user): Promise<CleanupReport> => {
+          const cleanMessage = (message: string): string => {
+            let text = message
+            const roots = [tenantRoot, dir, process.cwd()]
+              .filter(root => root.length >= 2)
+              .sort((a, b) => b.length - a.length)
+            for (const root of roots) text = text.split(root).join('<path>')
+            return text
+          }
+          const failures: CleanupFailedItem[] = []
           try {
             for (const message of skillStore.removeUserRoots(user.account)) {
-              failures.push(`技能目录清理失败: ${message}`)
+              failures.push({
+                path: '.eterna/skills',
+                reason: 'skill-cleanup-failed',
+                error: `技能目录清理失败: ${cleanMessage(message)}`,
+              })
             }
           } catch (error) {
-            failures.push(`技能目录清理失败: ${error instanceof Error ? error.message : String(error)}`)
+            const message = error instanceof Error ? error.message : String(error)
+            failures.push({
+              path: '.eterna/skills',
+              reason: 'skill-cleanup-failed',
+              error: `技能目录清理失败: ${cleanMessage(message)}`,
+            })
           }
           try {
             revokeCompanionTokensOfUser(dir, user.id)
           } catch (error) {
-            failures.push(`companion 令牌吊销失败: ${error instanceof Error ? error.message : String(error)}`)
+            const message = error instanceof Error ? error.message : String(error)
+            failures.push({
+              path: 'companion-tokens.json',
+              reason: 'companion-revoke-failed',
+              error: `companion 令牌吊销失败: ${cleanMessage(message)}`,
+            })
           }
-          if (failures.length > 0) throw new Error(failures.join('; '))
+          const reflectClose = (serviceId: string, method: string): ((account: string) => Promise<boolean>) =>
+            async (account: string): Promise<boolean> => {
+              const raw: unknown = ctx.reflect.get(serviceId, false)
+              if (raw === null || typeof raw !== 'object') return false
+              const fn = (raw as Record<string, unknown>)[method]
+              if (typeof fn !== 'function') return false
+              const result = await (fn as (this: unknown, target: string) => unknown).call(raw, account)
+              return result !== false
+            }
+          const releaseTasks: (account: string) => Promise<boolean> = async (account: string): Promise<boolean> => {
+            const raw: unknown = ctx.reflect.get('tasks', false)
+            if (raw === null || typeof raw !== 'object') return false
+            const record = raw as Record<string, unknown>
+            const fn = typeof record['disposeAccount'] === 'function' ? record['disposeAccount'] : record['evict']
+            if (typeof fn !== 'function') return false
+            const result = await (fn as (this: unknown, target: string) => unknown).call(raw, account)
+            return result !== false
+          }
+          let cleanupReport: CleanupReport
+          try {
+            cleanupReport = await cleanupUser(
+              { id: user.id, account: user.account },
+              {
+                tenantRoot,
+                accessDir: dir,
+                env: process.env,
+                store,
+                close: {
+                  memory: reflectClose('eterna-memory-accounts', 'closeAccount'),
+                  knowledge: reflectClose('eterna-knowledge-accounts', 'closeAccount'),
+                  board: reflectClose('eternaBoard', 'closeAccount'),
+                  tasks: releaseTasks,
+                },
+              },
+            )
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            cleanupReport = {
+              removed: [],
+              failed: [{ path: 'account', reason: 'cleanup-exception', error: cleanMessage(message) }],
+              keptSharedPool: true,
+              keptGlobalAttachments: true,
+            }
+          }
+          if (failures.length === 0) return cleanupReport
+          return { ...cleanupReport, failed: [...failures, ...cleanupReport.failed] }
         },
       }
       // 答者随插件卸载解除;disposers 数组在下方 createNodeHandler 后才初始化(TDZ),

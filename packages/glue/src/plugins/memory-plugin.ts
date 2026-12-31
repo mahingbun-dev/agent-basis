@@ -296,6 +296,8 @@ export function defineMemoryPlugin(config: MemoryPluginConfig = {}) {
             accountOfSession: (sessionId: string): string | undefined => resolveAccount?.(sessionId),
             memoryForAccount,
             dbPathForAccount,
+            // 隔离③（B3）：账号删除清理前释放该账号的 memory 实例（未在池返回 false）。
+            closeAccount: (account: string): boolean => router?.closeAccount(account) ?? false,
             // m-B:与写入路径同口径暴露路由状态(动态):auto+身份库缺席时
             // routingActive()=false,memory 网关 domains() 据此回落部署根库。
             routingActive,

@@ -23,6 +23,7 @@ import { UserStore } from '../src/store.ts'
 
 const mocks = vi.hoisted(() => ({
   ensureAccountUser: vi.fn((..._args: unknown[]): unknown => undefined),
+  selfcheckCalls: [] as unknown[],
   wrapCalls: [] as Array<{ deps: FsPermissionsWrapDeps }>,
   wrapImpl: undefined as undefined | ((ctx: unknown, deps: FsPermissionsWrapDeps) => unknown),
   actualInstall: undefined as unknown,
@@ -40,18 +41,21 @@ vi.mock('../src/isolation-selfcheck.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/isolation-selfcheck.ts')>()
   return {
     ...actual,
-    runIsolationSelfcheck: () => ({
-      ok: true,
-      degraded: false,
-      warnings: [],
-      checks: [
-        { name: 'drop-privileges', ok: true, detail: 'ok' },
-        { name: 'account-root-write', ok: true, detail: 'ok' },
-        { name: 'landlock-ro-write-deny', ok: true, detail: 'ok' },
-        { name: 'authenticity', ok: true, detail: 'ok' },
-        { name: 'cross-account', ok: true, detail: 'ok' },
-      ],
-    }),
+    runIsolationSelfcheck: (...args: unknown[]) => {
+      mocks.selfcheckCalls.push(args[0])
+      return {
+        ok: true,
+        degraded: false,
+        warnings: [],
+        checks: [
+          { name: 'drop-privileges', ok: true, detail: 'ok' },
+          { name: 'account-root-write', ok: true, detail: 'ok' },
+          { name: 'landlock-ro-write-deny', ok: true, detail: 'ok' },
+          { name: 'authenticity', ok: true, detail: 'ok' },
+          { name: 'cross-account', ok: true, detail: 'ok' },
+        ],
+      }
+    },
   }
 })
 
@@ -296,6 +300,7 @@ describe('defineAccessPlugin fs-permissions 接线（M-1/m-1）', () => {
 
   beforeEach(() => {
     mocks.ensureAccountUser.mockReset()
+    mocks.selfcheckCalls.length = 0
     mocks.wrapCalls.length = 0
     mocks.wrapImpl = undefined
     mocks.ensureAccountUser.mockImplementation((...raw) => {
@@ -717,6 +722,136 @@ describe('defineAccessPlugin fs-permissions 接线（M-1/m-1）', () => {
     }
     expect(fs1.writeText).toBe(writeText1)
     expect(fs2.writeText).toBe(writeText2)
+  })
+
+  it('B1：已持久化身分与 ensured 不一致时拒绝覆盖、隔离账号并审计 access.tenant', () => {
+    const { accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    let aliceId = 0
+    {
+      const store = new UserStore(join(accessDir, 'users.db'))
+      const alice = store.listUsers().find(user => user.account === 'alice')
+      if (alice === undefined) throw new Error('缺少 alice')
+      aliceId = alice.id
+      store.setOsIdentity(aliceId, { osUser: 'eterna-alice', uid: 9001, gid: 9002 })
+      store.close()
+    }
+    mocks.ensureAccountUser.mockImplementation((...raw) => {
+      const [userId, opts] = raw as [number, Record<string, unknown>]
+      expect(userId).toBe(aliceId)
+      expect(opts.accountOf).toBeTypeOf('function')
+      expect(opts.expected).toEqual({ uid: 9001, gid: 9002 })
+      return { uid: 9003, gid: 9004, osUser: 'eterna-alice' }
+    })
+    const ctx = new FakePluginCtx()
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      const store = new UserStore(join(accessDir, 'users.db'))
+      // 插件绝不把新分配值写回已持久化行。
+      expect(store.getOsIdentity(aliceId)).toEqual({ uid: 9001, gid: 9002, osUser: 'eterna-alice' })
+      store.close()
+      const tenantAudits = ctx.auditEvents.filter(event => event.kind === 'access.tenant')
+      const aliceAudit = tenantAudits.find(event => event.account === 'alice')
+      expect(aliceAudit).toMatchObject({
+        kind: 'access.tenant',
+        account: 'alice',
+        ok: false,
+        detail: { action: 'isolation.quarantine' },
+      })
+      expect(aliceAudit?.detail?.['error']).toEqual(expect.stringContaining('拒绝覆盖'))
+      expect(aliceAudit?.detail?.['reason']).toEqual(expect.stringContaining('拒绝覆盖'))
+      // 被隔离账号传给自检作为跳过对象，且 reserved 包含持久 uid/gid。
+      expect(mocks.selfcheckCalls).toHaveLength(1)
+      const selfcheckDeps = mocks.selfcheckCalls[0] as {
+        accounts: unknown[]
+        reservedUids?: number[]
+        reservedGids?: number[]
+        skippedQuarantinedAccounts?: string[]
+      }
+      expect(selfcheckDeps.accounts).toEqual([])
+      expect(selfcheckDeps.reservedUids).toContain(9001)
+      expect(selfcheckDeps.reservedGids).toContain(9002)
+      expect(selfcheckDeps.skippedQuarantinedAccounts).toEqual(['alice'])
+    } finally {
+      dispose()
+    }
+  })
+
+  it('B1：已持久化身分与 ensured 一致时不重写 users.db，仍传递 expected', () => {
+    const { accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    let aliceId = 0
+    {
+      const store = new UserStore(join(accessDir, 'users.db'))
+      const alice = store.listUsers().find(user => user.account === 'alice')
+      if (alice === undefined) throw new Error('缺少 alice')
+      aliceId = alice.id
+      store.setOsIdentity(aliceId, { osUser: 'eterna-alice', uid: 4321, gid: 4322 })
+      store.close()
+    }
+    mocks.ensureAccountUser.mockImplementation((...raw) => {
+      const [, opts] = raw as [number, Record<string, unknown>]
+      expect(opts.expected).toEqual({ uid: 4321, gid: 4322 })
+      return { uid: 4321, gid: 4322, osUser: 'eterna-alice' }
+    })
+    const setSpy = vi.spyOn(UserStore.prototype, 'setOsIdentity')
+    const ctx = new FakePluginCtx()
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      expect(setSpy).not.toHaveBeenCalled()
+      const store = new UserStore(join(accessDir, 'users.db'))
+      expect(store.getOsIdentity(aliceId)).toEqual({ uid: 4321, gid: 4322, osUser: 'eterna-alice' })
+      store.close()
+      expect(ctx.auditEvents.filter(event => event.kind === 'access.tenant')).toEqual([])
+      expect(mocks.selfcheckCalls).toHaveLength(1)
+      const selfcheckDeps = mocks.selfcheckCalls[0] as {
+        accounts: Array<{ account: string; userId: number; uid: number; gid: number }>
+        skippedQuarantinedAccounts?: string[]
+      }
+      expect(selfcheckDeps.accounts).toEqual([
+        expect.objectContaining({ account: 'alice', userId: aliceId, uid: 4321, gid: 4322 }),
+      ])
+      expect(selfcheckDeps.skippedQuarantinedAccounts).toBeUndefined()
+    } finally {
+      dispose()
+    }
+  })
+
+  it('B1：stored 缺失时传递无 expected 并立即持久化 uid/gid/osUser', () => {
+    const { accessDir, tenantRoot } = makeHarness()
+    setEnv('ETERNA_TENANT_ROOT', tenantRoot)
+    let aliceId = 0
+    {
+      const store = new UserStore(join(accessDir, 'users.db'))
+      const alice = store.listUsers().find(user => user.account === 'alice')
+      if (alice === undefined) throw new Error('缺少 alice')
+      aliceId = alice.id
+      expect(store.getOsIdentity(aliceId)).toBeUndefined()
+      store.close()
+    }
+    mocks.ensureAccountUser.mockImplementation((...raw) => {
+      const [, opts] = raw as [number, Record<string, unknown>]
+      expect(Object.hasOwn(opts, 'expected')).toBe(false)
+      return { uid: 4321, gid: 4322, osUser: 'eterna-alice' }
+    })
+    const ctx = new FakePluginCtx()
+    const dispose = defineAccessPlugin({ dir: accessDir }).apply(ctx as never)
+    try {
+      const store = new UserStore(join(accessDir, 'users.db'))
+      expect(store.getOsIdentity(aliceId)).toEqual({ uid: 4321, gid: 4322, osUser: 'eterna-alice' })
+      store.close()
+      expect(mocks.selfcheckCalls).toHaveLength(1)
+      const selfcheckDeps = mocks.selfcheckCalls[0] as {
+        reservedUids?: number[]
+        reservedGids?: number[]
+        accounts: Array<{ account: string; uid: number; gid: number }>
+      }
+      expect(selfcheckDeps.accounts).toEqual([expect.objectContaining({ account: 'alice', uid: 4321, gid: 4322 })])
+      expect(selfcheckDeps.reservedUids).toContain(4321)
+      expect(selfcheckDeps.reservedGids).toContain(4322)
+    } finally {
+      dispose()
+    }
   })
 
 })

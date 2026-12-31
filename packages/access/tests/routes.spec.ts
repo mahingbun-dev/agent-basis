@@ -489,6 +489,11 @@ describe('access 路由核心', () => {
 
   it('清理重试端点:admin-only、幂等重跑 onUserDeleted、失败仍显式告警并审计', () => {
     const frank = store.createUserWithSuffix({ account: 'frank', password: 'password8' }).user
+    // 隔离③：cleanup-retry 仅允许对已删除账号执行，先正常删除 frank（无清理回调）。
+    expect(handleAccessRequest(deps, req({
+      method: 'DELETE', pathname: `/access/api/users/${frank.id}`, cookie: adminCookie,
+    })).status).toBe(200)
+    expect(store.getUserById(frank.id)).toBeUndefined()
     store.createUserWithSuffix({ account: 'bobretry', password: 'password8' })
     const bobCookie = login('bobretry', 'password8')
     let fail = true
@@ -515,9 +520,19 @@ describe('access 路由核心', () => {
     }))
     expect(failedReply.status).toBe(200)
     expect(bodyOf(failedReply)).toMatchObject({ ok: true, cleanupFailed: true, cleanupError: '技能目录只读' })
-    expect(auditEvents.at(-1)).toMatchObject({
+    expect(auditEvents.filter(e => e.kind === 'access.user.delete').at(-1)).toMatchObject({
       kind: 'access.user.delete', account: 'frank', ok: false,
       detail: { reason: 'cleanup-failed', cleanup: '技能目录只读', retry: true },
+    })
+    expect(auditEvents.at(-1)).toMatchObject({
+      kind: 'access.user.cleanup', account: 'frank', ok: false,
+      detail: {
+        reason: 'cleanup-failed', retry: true, targetId: frank.id, error: '技能目录只读',
+        cleanup: {
+          removed: [], failed: [{ path: 'cleanup', reason: 'cleanup-failed', error: '技能目录只读' }],
+          keptSharedPool: true, keptGlobalAttachments: true,
+        },
+      },
     })
     fail = false
     const okReply = handleAccessRequest(retryDeps, req({
@@ -527,7 +542,10 @@ describe('access 路由核心', () => {
     expect(bodyOf(okReply)).toEqual({ ok: true })
     expect(auditEvents.at(-1)).toMatchObject({
       kind: 'access.user.delete', account: 'frank', ok: true,
-      detail: { retry: true, cleanup: 'ok', targetId: frank.id },
+      detail: {
+        retry: true, targetId: frank.id,
+        cleanup: { removed: [], failed: [], keptSharedPool: true, keptGlobalAttachments: true },
+      },
     })
     expect(calls).toEqual([
       { id: frank.id, account: 'frank' },

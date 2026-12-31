@@ -70,6 +70,7 @@ interface MigrateAccountStats {
 
 interface MigrationStats {
   ok: boolean
+  ready: boolean
   fatal: boolean
   skipped: boolean
   reason?: string
@@ -77,6 +78,8 @@ interface MigrationStats {
   tenantRoot?: string
   warnings: string[]
   errors: string[]
+  fatalErrors: string[]
+  identityErrors: string[]
   quarantined: string[]
   accounts: MigrateAccountStats[]
 }
@@ -90,6 +93,11 @@ interface MigrateModule {
       prepare?: boolean
       account?: string
       lookup?: (name: string) => LookupResult | undefined
+      exec?: (cmd: string, args: string[]) => { status: number | null; stderr?: string }
+      lookupByUid?: (uid: number) => { uid: number; user: string } | undefined
+      lookupGroupByName?: (name: string) => { gid: number; group: string } | undefined
+      lookupGroupByGid?: (gid: number) => { gid: number; group: string } | undefined
+      fchown?: (fd: number, uid: number, gid: number, path: string) => void
     },
   ) => Promise<MigrationStats>
 }
@@ -239,7 +247,7 @@ function makeLoginDeps(
         audit,
         ensureOsIdentity: (target) => {
           const osUser = `eterna-u${String(target.id)}`
-          store.setOsIdentity(target.id, { osUser, uid: tmpUid })
+          store.setOsIdentity(target.id, { osUser, uid: tmpUid, gid: tmpGid })
           return { uid: tmpUid, gid: tmpGid, osUser }
         },
       }, user)
@@ -285,7 +293,7 @@ function bootPlugin(
     hasProvisionedWorkspace: userId => store.ownsAnyWorkspace(userId),
     ensureOsIdentity: (userId) => {
       const osUser = `eterna-u${String(userId)}`
-      store.setOsIdentity(userId, { osUser, uid: tmpUid })
+      store.setOsIdentity(userId, { osUser, uid: tmpUid, gid: tmpGid })
       return { uid: tmpUid, gid: tmpGid, osUser }
     },
     runSelfcheck,
@@ -409,7 +417,7 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
       expect(JSON.parse(reply.body as string)).toMatchObject({ ok: true })
       await flush()
 
-      expect(store.getOsIdentity(adminId)).toEqual({ uid: tmpUid, osUser: `eterna-u${String(adminId)}` })
+      expect(store.getOsIdentity(adminId)).toEqual({ uid: tmpUid, gid: tmpGid, osUser: `eterna-u${String(adminId)}` })
       expect(store.ownsAnyWorkspace(adminId)).toBe(true)
       expect(existsSync(adminRoot)).toBe(true)
       const rootStat = statSync(adminRoot)
@@ -593,8 +601,8 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
     const alice = store.createUserWithSuffix({ account: 'alice', password: PASSWORD }).user
     const bob = store.createUserWithSuffix({ account: 'bob', password: PASSWORD }).user
     // 模拟半迁移：已写 os_uid/os_user（OS 身份存在），但无完成标记，账号根 0755、文件权限未归一
-    store.setOsIdentity(alice.id, { osUser: `eterna-u${String(alice.id)}`, uid: tmpUid })
-    store.setOsIdentity(bob.id, { osUser: `eterna-u${String(bob.id)}`, uid: tmpUid })
+    store.setOsIdentity(alice.id, { osUser: `eterna-u${String(alice.id)}`, uid: tmpUid, gid: tmpGid })
+    store.setOsIdentity(bob.id, { osUser: `eterna-u${String(bob.id)}`, uid: tmpUid, gid: tmpGid })
     store.close()
     for (const account of ['alice', 'bob']) {
       const root = join(tenantRoot, account)
@@ -640,19 +648,78 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
       expect(postLogin(deps, 'bob', PASSWORD).status).toBe(200)
       await flush()
 
-      // 标记存在但 bob 的 OS 身份缺失（如 /etc/passwd 丢失）→ fail-closed 隔离，不自动修复
-      const missingIdentityLookup = (name: string): LookupResult | undefined =>
-        (name === `eterna-u${String(bob.id)}` ? undefined : fakeLookup(name))
-      const failPrepare = await mod.runMigration(env, { prepare: true, lookup: missingIdentityLookup })
-      expect(failPrepare.ok).toBe(true)
-      expect(failPrepare.fatal).toBe(false)
-      expect(failPrepare.quarantined).toEqual(['bob'])
-      expect(failPrepare.accounts.find(a => a.account === 'bob')?.errors.join('\n'))
-        .toContain('迁移完成标记已存在但 OS 身份缺失或与标记不一致')
-      expect(failPrepare.accounts.find(a => a.account === 'alice')).toMatchObject({ markerState: 'complete-healthy' })
-      // 标记保留：下次仍按 fail-closed 隔离
+      // B1：标记存在但 bob 的 OS 身份缺失（如 /etc/passwd 丢失）→ 按持久 uid:gid 显式重建并回读，
+      // 不改号、不复用随机分配；marker 保留，恢复后不是隔离。
+      const bobOsUser = `eterna-u${String(bob.id)}`
+      let bobRestored = false
+      let bobGroupCreated = false
+      const bobExec: Array<{ cmd: string; args: string[] }> = []
+      const missingIdentityLookup = (name: string): LookupResult | undefined => {
+        if (name === bobOsUser) return bobRestored ? { uid: tmpUid, gid: tmpGid, user: name } : undefined
+        return fakeLookup(name)
+      }
+      const restoreExec = (cmd: string, args: string[]): { status: number | null; stderr?: string } => {
+        bobExec.push({ cmd, args })
+        if (cmd === 'groupadd') {
+          expect(args).toEqual(['-g', String(tmpGid), bobOsUser])
+          bobGroupCreated = true
+          return { status: 0 }
+        }
+        if (cmd === 'useradd') {
+          expect(args).toEqual(['-r', '-M', '-u', String(tmpUid), '-g', String(tmpGid), '-d', join(tenantRoot, 'bob'), '-s', '/bin/bash', bobOsUser])
+          expect(args).not.toContain('-o')
+          expect(args).not.toContain('--non-unique')
+          bobRestored = true
+          return { status: 0 }
+        }
+        return { status: 0 }
+      }
+      const restorePrepare = await mod.runMigration(env, {
+        prepare: true,
+        lookup: missingIdentityLookup,
+        exec: restoreExec,
+        lookupByUid: () => undefined,
+        lookupGroupByName: name => (name === bobOsUser && bobGroupCreated ? { gid: tmpGid, group: name } : undefined),
+        lookupGroupByGid: () => undefined,
+      })
+      expect(restorePrepare.ok).toBe(true)
+      expect(restorePrepare.fatal).toBe(false)
+      expect(restorePrepare.identityErrors).toEqual([])
+      expect(restorePrepare.quarantined).toEqual([])
+      expect(restorePrepare.accounts.find(a => a.account === 'bob')).toMatchObject({
+        prepared: true,
+        markerState: 'complete-healthy',
+        identity: 'restored',
+        osUser: bobOsUser,
+        uid: tmpUid,
+        gid: tmpGid,
+      })
+      expect(restorePrepare.accounts.find(a => a.account === 'alice')).toMatchObject({ markerState: 'complete-healthy' })
+      expect(bobExec.map(c => c.cmd)).toEqual(['groupadd', 'useradd'])
       expect(Object.keys((JSON.parse(readFileSync(markerPath, 'utf8')) as { accounts: Record<string, unknown> }).accounts).sort())
         .toEqual(['alice', 'bob'])
+      expect(isAccountQuarantined(accessDir, 'bob')).toBe(false)
+      const restoredBoot = bootPlugin(store1, accessDir, tenantRoot, dir, protectedDir)
+      expect(restoredBoot).toMatchObject({ degraded: false, immediate: false })
+      expect(restoredBoot.selfcheckAccounts).toEqual([['alice', 'bob']])
+
+      // 同名用户已存在但 uid/gid 与持久身份不一致 → 身份完整性失败（fatal/非 0/隔离/不改号），
+      // 其他账号仍正常；alice 不因 bob 冲突被改号。
+      const aliceRootBefore = statSync(join(tenantRoot, 'alice'))
+      const bobRootBefore = statSync(join(tenantRoot, 'bob'))
+      const conflictLookup = (name: string): LookupResult | undefined =>
+        (name === bobOsUser ? { uid: tmpUid + 7, gid: tmpGid + 9, user: name } : fakeLookup(name))
+      const conflictPrepare = await mod.runMigration(env, { prepare: true, lookup: conflictLookup })
+      expect(conflictPrepare.ok).toBe(false)
+      expect(conflictPrepare.fatal).toBe(true)
+      expect(conflictPrepare.ready).toBe(false)
+      expect(conflictPrepare.identityErrors.join('\n')).toContain('与持久身份不一致')
+      expect(conflictPrepare.quarantined).toEqual(['bob'])
+      expect(conflictPrepare.accounts.find(a => a.account === 'alice')).toMatchObject({ markerState: 'complete-healthy' })
+      expect(conflictPrepare.accounts.find(a => a.account === 'bob')?.errors.join('\n')).toContain('不改号')
+      expect(statSync(join(tenantRoot, 'alice')).uid).toBe(aliceRootBefore.uid)
+      expect(statSync(join(tenantRoot, 'bob')).uid).toBe(bobRootBefore.uid)
+      expect(statSync(join(tenantRoot, 'bob')).mode & 0o777).toBe(0o700)
       expect(isAccountQuarantined(accessDir, 'bob')).toBe(true)
 
       const failBoot = bootPlugin(store1, accessDir, tenantRoot, dir, protectedDir)
@@ -668,12 +735,13 @@ describe('A/C 首启、漂移与半迁移连续回归', () => {
       expect(postLogin(failDeps, 'alice', PASSWORD).status).toBe(200)
       await failFlush()
 
-      // 身份恢复（同一 uid/gid 与标记一致）→ prepare 确认健康清隔离 → 不永久锁死，bob 可登录
+      // 冲突消除（同名用户恢复与持久身份一致）→ prepare 确认健康清隔离 → bob 可登录
       const recoveredPrepare = await mod.runMigration(env, { prepare: true, lookup: fakeLookup })
       expect(recoveredPrepare.ok).toBe(true)
+      expect(recoveredPrepare.ready).toBe(true)
       expect(recoveredPrepare.quarantined).toEqual([])
       expect(recoveredPrepare.accounts.find(a => a.account === 'bob')).toMatchObject({
-        prepared: true, markerState: 'complete-healthy',
+        prepared: true, markerState: 'complete-healthy', identity: 'existing',
       })
       expect(loadQuarantine(accessDir).accounts).toEqual({})
       const bootRecovered = bootPlugin(store1, accessDir, tenantRoot, dir, protectedDir)
