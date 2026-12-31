@@ -64,6 +64,8 @@ export interface SelfcheckResult {
   warnings: string[]
   /** 账号根异常/非法而跳过自检并隔离的账号（单账号隔离，不导致全实例降级）。 */
   isolatedAccounts?: string[]
+  /** B1 就绪判定：ok 且无部分账号隔离（isolated/skipped）时为 true；不得只凭 ok 判断就绪。 */
+  ready?: boolean
 }
 
 export interface SelfcheckExecResult {
@@ -111,6 +113,16 @@ export interface IsolationSelfcheckDeps {
   warn?: (message: string) => void
   warnings?: readonly string[]
   pid?: number
+  /** B1：users.db 已持久化 uid/gid 集合（专用自检账号必须避让，不得占号）。 */
+  reservedUids?: readonly number[]
+  reservedGids?: readonly number[]
+  /** B1：自检前跳过的已隔离账号（非空 → ready=false，标注部分账号隔离）。 */
+  skippedQuarantinedAccounts?: readonly string[]
+  /** B1：专用自检账号 uid/gid 挑选器（默认扫描 /etc/passwd、/etc/group 避让占用）。 */
+  pickDedicatedIds?: (
+    reservedUids: ReadonlySet<number>,
+    reservedGids: ReadonlySet<number>,
+  ) => { uid: number; gid: number } | undefined
 }
 
 const DEFAULT_LAUNCHER = '/usr/local/libexec/eterna/landlock-run'
@@ -131,6 +143,45 @@ function defaultExec(file: string, args: string[]): SelfcheckExecResult {
     stderr: result.stderr,
     error: result.error,
   }
+}
+
+function defaultPickDedicatedIds(
+  reservedUids: ReadonlySet<number>,
+  reservedGids: ReadonlySet<number>,
+): { uid: number; gid: number } | undefined {
+  const usedUids = new Set<number>(reservedUids)
+  const usedGids = new Set<number>(reservedGids)
+  try {
+    for (const line of readFileSync('/etc/passwd', 'utf8').split(/\r?\n/u)) {
+      const fields = line.split(':')
+      const uid = Number(fields[2])
+      if (fields.length >= 3 && Number.isInteger(uid) && uid >= 0) usedUids.add(uid)
+    }
+  } catch {
+    // /etc/passwd 不可读时仅依 reserved 集合挑选。
+  }
+  try {
+    for (const line of readFileSync('/etc/group', 'utf8').split(/\r?\n/u)) {
+      const fields = line.split(':')
+      const gid = Number(fields[2])
+      if (fields.length >= 3 && Number.isInteger(gid) && gid >= 0) usedGids.add(gid)
+    }
+  } catch {
+    // /etc/group 不可读时仅依 reserved 集合挑选。
+  }
+  const pick = (used: Set<number>): number | undefined => {
+    for (let candidate = 999; candidate >= 101; candidate -= 1) {
+      if (!used.has(candidate)) return candidate
+    }
+    for (let candidate = 1000; candidate <= 60000; candidate += 1) {
+      if (!used.has(candidate)) return candidate
+    }
+    return undefined
+  }
+  const uid = pick(usedUids)
+  const gid = pick(usedGids)
+  if (uid === undefined || gid === undefined) return undefined
+  return { uid, gid }
 }
 
 function defaultLookup(userName: string): SelfcheckLookupResult | undefined {
@@ -423,6 +474,8 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
   const cleanupPaths: string[] = []
   let dedicatedUser: string | undefined
   let dedicatedCreated = false
+  let dedicatedGroupCreated = false
+  let dedicatedInUse = false
   let selected: { uid: number; gid: number; workspace: string } | undefined
   let eligibilityError = ''
 
@@ -490,31 +543,91 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
     }
   } else {
     dedicatedUser = 'eterna-selfcheck'
+    const reservedUids = new Set<number>(deps.reservedUids ?? [])
+    const reservedGids = new Set<number>(deps.reservedGids ?? [])
+    for (const candidate of candidates) {
+      if (Number.isSafeInteger(candidate.uid) && candidate.uid > 0) reservedUids.add(candidate.uid)
+      if (Number.isSafeInteger(candidate.gid) && candidate.gid > 0) reservedGids.add(candidate.gid)
+    }
     const existing = lookup(dedicatedUser)
-    if (existing && existing.uid > 0) {
-      // m-1：复用已存在的专用自检账号（不重复 useradd，也不在本轮删除）。
+    const existingCollides = existing !== undefined && existing.uid > 0
+      && (reservedUids.has(existing.uid) || reservedGids.has(existing.gid))
+    if (existing && existing.uid > 0 && !existingCollides) {
+      // 复用已存在且不冲突的专用自检账号；B1：结束时仍必删。
       dedicatedCreated = false
+      dedicatedInUse = true
     } else {
-      const add = exec('useradd', ['-r', '-M', '-s', '/bin/sh', dedicatedUser])
-      if (add.status === 0) dedicatedCreated = true
-      else {
-        eligibilityError = add.error
-          ? `专用自检账号创建失败（${add.error.code ?? add.error.message}）`
-          : `专用自检账号创建失败（退出码 ${String(add.status)}）`
+      if (existing && existing.uid > 0) {
+        // 残留专用账号占用 users.db 持久 uid/gid：先删除，再按避让规则重建。
+        try {
+          exec('userdel', [dedicatedUser])
+        } catch {
+          // 清理失败由后续创建失败暴露。
+        }
+        try {
+          exec('groupdel', [dedicatedUser])
+        } catch {
+          // 组可能不存在。
+        }
+      }
+      const pick = deps.pickDedicatedIds ?? defaultPickDedicatedIds
+      const ids = pick(reservedUids, reservedGids)
+      if (ids === undefined) {
+        eligibilityError = '专用自检账号创建失败（无法挑选避让持久 uid/gid 的空闲编号）'
+      } else if (
+        !Number.isSafeInteger(ids.uid) || ids.uid <= 0 || !Number.isSafeInteger(ids.gid) || ids.gid <= 0
+      ) {
+        eligibilityError = `专用自检账号创建失败（挑选的 uid/gid 非法：${String(ids.uid)}/${String(ids.gid)}）`
+      } else if (reservedUids.has(ids.uid) || reservedGids.has(ids.gid)) {
+        eligibilityError = `专用自检账号创建失败（挑选的 uid/gid 落在持久集合内：${String(ids.uid)}/${String(ids.gid)}）`
+      } else {
+        const grp = exec('groupadd', ['-g', String(ids.gid), dedicatedUser])
+        if (grp.status === 0) {
+          dedicatedGroupCreated = true
+        } else {
+          eligibilityError = grp.error
+            ? `专用自检账号创建失败（groupadd：${grp.error.code ?? grp.error.message}）`
+            : `专用自检账号创建失败（groupadd 退出码 ${String(grp.status)}）`
+        }
+        if (eligibilityError.length === 0) {
+          const add = exec('useradd', [
+            '-r', '-M', '-u', String(ids.uid), '-g', String(ids.gid), '-s', '/bin/sh', dedicatedUser,
+          ])
+          if (add.status === 0) {
+            dedicatedCreated = true
+            dedicatedInUse = true
+          } else {
+            eligibilityError = add.error
+              ? `专用自检账号创建失败（${add.error.code ?? add.error.message}）`
+              : `专用自检账号创建失败（退出码 ${String(add.status)}）`
+            if (dedicatedGroupCreated) {
+              try {
+                exec('groupdel', [dedicatedUser])
+              } catch {
+                // 回滚组失败不覆盖原始错误。
+              }
+              dedicatedGroupCreated = false
+            }
+          }
+        }
       }
     }
     if (eligibilityError.length === 0) {
       const found = lookup(dedicatedUser)
       if (found && found.uid > 0) {
-        let workspace: string | undefined
-        try {
-          workspace = mkdtemp(join(tenantRoot, '.selfcheck-ws-'))
-          cleanupPaths.push(workspace)
-          chmod(workspace, 0o700)
-          chown(workspace, found.uid, found.gid)
-          selected = { uid: found.uid, gid: found.gid, workspace }
-        } catch (error) {
-          eligibilityError = `专用自检账号工作区创建失败：${error instanceof Error ? error.message : String(error)}`
+        if (reservedUids.has(found.uid) || reservedGids.has(found.gid)) {
+          eligibilityError = `专用自检账号 uid/gid 与 users.db 持久身份冲突（uid=${String(found.uid)} gid=${String(found.gid)}）`
+        } else {
+          let workspace: string | undefined
+          try {
+            workspace = mkdtemp(join(tenantRoot, '.selfcheck-ws-'))
+            cleanupPaths.push(workspace)
+            chmod(workspace, 0o700)
+            chown(workspace, found.uid, found.gid)
+            selected = { uid: found.uid, gid: found.gid, workspace }
+          } catch (error) {
+            eligibilityError = `专用自检账号工作区创建失败：${error instanceof Error ? error.message : String(error)}`
+          }
         }
       } else {
         eligibilityError = dedicatedCreated
@@ -796,7 +909,7 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       // 清理失败不改变自检结论。
     }
   }
-  if (dedicatedCreated && dedicatedUser !== undefined) {
+  if (dedicatedUser !== undefined && dedicatedInUse) {
     try {
       const del = exec('userdel', [dedicatedUser])
       if (del.status !== 0 || del.error) {
@@ -806,7 +919,19 @@ export function runIsolationSelfcheck(deps: IsolationSelfcheckDeps = {}): Selfch
       warn(`[isolation-selfcheck] WARNING userdel ${dedicatedUser} 异常：${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  if (dedicatedGroupCreated && dedicatedUser !== undefined) {
+    try {
+      const delGroup = exec('groupdel', [dedicatedUser])
+      if (delGroup.status !== 0 || delGroup.error) {
+        warn(`[isolation-selfcheck] WARNING groupdel ${dedicatedUser} 失败：${failureDetail(delGroup)}`)
+      }
+    } catch (error) {
+      warn(`[isolation-selfcheck] WARNING groupdel ${dedicatedUser} 异常：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   const ok = checks.every(c => c.ok || c.skipped === true)
-  return { ok, checks, degraded: !ok, warnings, ...(isolatedAccounts.length > 0 ? { isolatedAccounts } : {}) }
+  const skippedQuarantined = deps.skippedQuarantinedAccounts ?? []
+  const ready = ok && isolatedAccounts.length === 0 && skippedQuarantined.length === 0
+  return { ok, ready, checks, degraded: !ok, warnings, ...(isolatedAccounts.length > 0 ? { isolatedAccounts } : {}) }
 }

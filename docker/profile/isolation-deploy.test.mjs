@@ -76,24 +76,48 @@ case "$1" in
   *migrate-isolation.mjs)
     if [ "\${2-}" = "--prepare" ]; then
       if [ "\${FAKE_MIGRATE_PREPARE_FAIL:-0}" = "1" ]; then
-        printf '%s\\n' '{"ok":false,"prepare":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake prepare fatal"]}'
+        printf '%s\\n' '{"ok":false,"ready":false,"prepare":true,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake prepare fatal"]}'
         exit 2
       fi
-      printf '%s\\n' '{"ok":true,"prepare":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+      if [ "\${FAKE_MIGRATE_PREPARE_NOT_READY:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":true,"ready":false,"prepare":true,"accounts":[{"account":"bob","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":true,"errors":["孤立账号"]}],"errors":["bob：孤立账号"],"identityErrors":[],"warnings":[],"quarantined":["bob"],"fatalErrors":[],"permNormalize":false}'
+        exit 0
+      fi
+      if [ "\${FAKE_MIGRATE_IDENTITY_MERGE:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":true,"ready":true,"prepare":true,"accounts":[{"account":"alice","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"created","quarantined":false},{"account":"dave","userId":3,"osUser":"eterna-u3","uid":998,"gid":998,"identity":"existing","quarantined":false}],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+        exit 0
+      fi
+      if [ "\${FAKE_MIGRATE_PREP_ERROR_ONLY:-0}" = "1" ]; then
+        printf '%s\\n' '{"ok":true,"ready":false,"prepare":true,"accounts":[],"errors":["prepare err"],"identityErrors":["prepare identity err"],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+        exit 0
+      fi
+      printf '%s\\n' '{"ok":true,"ready":true,"prepare":true,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
       exit 0
     fi
     if [ "\${FAKE_MIGRATE_FAIL:-0}" = "1" ]; then
-      printf '%s\\n' '{"ok":false,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake fatal"]}'
+      printf '%s\\n' '{"ok":false,"ready":false,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":["fake fatal"]}'
       exit 2
     fi
-    printf '%s\\n' '{"ok":true,"accounts":[],"errors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+    if [ "\${FAKE_MIGRATE_FULL_NOT_READY:-0}" = "1" ]; then
+      printf '%s\\n' '{"ok":true,"ready":false,"accounts":[{"account":"bob","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":true,"errors":["孤立账号"]}],"errors":["bob：孤立账号"],"identityErrors":[],"warnings":[],"quarantined":["bob"],"fatalErrors":[],"permNormalize":false}'
+      exit 0
+    fi
+    if [ "\${FAKE_MIGRATE_IDENTITY_MERGE:-0}" = "1" ]; then
+      printf '%s\\n' '{"ok":true,"ready":true,"accounts":[{"account":"alice","userId":2,"osUser":"eterna-u2","uid":999,"gid":999,"identity":"existing","quarantined":false},{"account":"dave","userId":3,"osUser":"eterna-u3","uid":998,"gid":998,"identity":"existing","quarantined":false}],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
+      exit 0
+    fi
+    printf '%s\\n' '{"ok":true,"ready":true,"accounts":[],"errors":[],"identityErrors":[],"warnings":[],"quarantined":[],"fatalErrors":[],"permNormalize":false}'
     ;;
   *isolation-selfcheck.mjs)
     if [ "\${FAKE_SELFCHECK_FAIL:-0}" = "1" ]; then
-      printf '%s\\n' '{"ok":false,"degraded":true,"warnings":["fake warn"],"checks":[{"name":"drop-privileges","ok":false,"detail":"fake fail"}]}'
+      printf '%s\\n' '{"ok":false,"ready":false,"degraded":true,"isolatedAccounts":[],"skippedQuarantinedAccounts":[],"warnings":["fake warn"],"checks":[{"name":"drop-privileges","ok":false,"detail":"fake fail"}]}'
       exit 1
     fi
-    printf '%s\\n' '{"ok":true,"degraded":false,"warnings":[],"checks":[{"name":"drop-privileges","ok":true,"detail":"ok"}]}'
+    if [ "\${FAKE_SELFCHECK_PARTIAL:-0}" = "1" ]; then
+      printf '%s\\n' '{"ok":true,"ready":false,"degraded":false,"isolatedAccounts":["bob"],"skippedQuarantinedAccounts":["bob"],"warnings":[],"checks":[{"name":"drop-privileges","ok":true,"detail":"ok"}]}'
+      exit 0
+    fi
+    printf '%s\\n' '{"ok":true,"ready":true,"degraded":false,"isolatedAccounts":[],"skippedQuarantinedAccounts":[],"warnings":[],"checks":[{"name":"drop-privileges","ok":true,"detail":"ok"}]}'
     ;;
   *) exit 0 ;;
 esac
@@ -277,6 +301,7 @@ test('entrypoint 执行级（B-5/M-1/m-6/m-13）：空 /data 首启 prepare→�
       extractFunction('ensure_landlock_launcher'),
       extractFunction('emit_degraded_banner'),
       extractFunction('run_isolation_migration'),
+      extractFunction('write_isolation_readiness'),
       extractFunction('prepare_runtime'),
     ].join('\n')
     const launcher = join(base, 'landlock-run')
@@ -326,6 +351,59 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     }
     assert.equal(mode(join(normal.data, 'agents')), 0o700)
     assert.match(normal.result.stdout, /isolation runtime: 非降级模式/)
+    assert.match(normal.result.stdout, /migrate-isolation\(prepare\): OK/)
+    assert.match(normal.result.stdout, /migrate-isolation\(full\): OK/)
+    // B1：就绪文件原子写入（0600），正常路径 ready:true 且字段齐全。
+    const readinessPath = join(normal.data, 'access', 'isolation-readiness.json')
+    assert.equal(mode(readinessPath), 0o600)
+    const readiness = JSON.parse(readFileSync(readinessPath, 'utf8'))
+    assert.equal(readiness.ready, true)
+    assert.equal(readiness.degraded, false)
+    assert.deepEqual(readiness.accounts, [])
+    assert.deepEqual(readiness.quarantined, [])
+    assert.deepEqual(readiness.errors, [])
+    assert.deepEqual(readiness.identityErrors, [])
+    assert.equal(readiness.selfcheck.ok, true)
+    assert.equal(readiness.selfcheck.ready, true)
+    assert.ok(existsSync(join(normal.data, 'access')))
+    assert.deepEqual(
+      readDirSorted(join(normal.data, 'access')).filter((name) => name.includes('.tmp-')),
+      [],
+      '就绪文件临时文件不应残留',
+    )
+
+    // B1：迁移 rc=0 但 ready=false → 日志改写「完成但不就绪」且不再出现 OK；就绪文件 ready:false。
+    const notReady = runPrepare('prepare-not-ready', { FAKE_MIGRATE_PREPARE_NOT_READY: '1' })
+    assert.match(notReady.result.stdout, /STATE=0\|0\|0/)
+    assert.match(notReady.result.stdout, /migrate-isolation\(prepare\): 完成但不就绪 accounts=1 errors=1 .*quarantined=1/)
+    assert.doesNotMatch(notReady.result.stdout, /migrate-isolation\(prepare\): OK/)
+    const notReadyFile = JSON.parse(readFileSync(join(notReady.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(notReadyFile.ready, false)
+    assert.deepEqual(notReadyFile.quarantined, ['bob'])
+    assert.deepEqual(notReadyFile.accounts, [
+      { account: 'bob', userId: 2, osUser: 'eterna-u2', uid: 999, gid: 999, identity: 'existing', quarantined: true },
+    ])
+
+    // B1：prepare created/restored 不被 full 的 existing 覆盖；prepare 的 errors/identityErrors 与 full 取并集。
+    const identityMerge = runPrepare('identity-merge', { FAKE_MIGRATE_IDENTITY_MERGE: '1' })
+    const identityMergeFile = JSON.parse(readFileSync(join(identityMerge.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(identityMergeFile.ready, true)
+    assert.deepEqual(identityMergeFile.accounts.map((a) => `${a.account}:${a.identity}`), ['alice:created', 'dave:existing'])
+    const prepErrorOnly = runPrepare('prep-error-only', { FAKE_MIGRATE_PREP_ERROR_ONLY: '1' })
+    const prepErrorFile = JSON.parse(readFileSync(join(prepErrorOnly.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(prepErrorFile.ready, false)
+    assert.deepEqual(prepErrorFile.errors, ['prepare err'])
+    assert.deepEqual(prepErrorFile.identityErrors, ['prepare identity err'])
+
+    // B1：自检部分账号隔离（rc=0、ready=false）→ PASS(部分账号隔离)，就绪文件 ready:false。
+    const partial = runPrepare('selfcheck-partial', { FAKE_SELFCHECK_PARTIAL: '1' })
+    assert.match(partial.result.stdout, /STATE=0\|0\|0/)
+    assert.match(partial.result.stdout, /isolation selfcheck: PASS\(部分账号隔离\).*isolated=bob/)
+    const partialFile = JSON.parse(readFileSync(join(partial.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(partialFile.ready, false)
+    assert.equal(partialFile.selfcheck.ready, false)
+    assert.deepEqual(partialFile.selfcheck.isolatedAccounts, ['bob'])
+    assert.deepEqual(partialFile.selfcheck.skippedQuarantinedAccounts, ['bob'])
 
     // 显式降级：横幅准确（m-6/m-13），不做后续目录动作。
     const degraded = runPrepare('degraded', { ETERNA_DEGRADED_MODE: '1' })
@@ -335,6 +413,10 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.deepEqual(degraded.order, [])
     assert.ok(!existsSync(join(degraded.data, 'workspaces')))
     assert.equal(mode(degraded.data), 0o700)
+    const degradedFile = JSON.parse(readFileSync(join(degraded.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(degradedFile.ready, false)
+    assert.equal(degradedFile.degraded, true)
+    assert.equal(degradedFile.selfcheck, null)
 
     // 自检前准备全局失败：重试后降级，不跑自检/全量迁移/管理面收紧。
     const prepareFail = runPrepare('prepare-fail', { FAKE_MIGRATE_PREPARE_FAIL: '1' })
@@ -343,6 +425,9 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.match(prepareFail.result.stdout, /migration-prepare failed \(exit=2\)/)
     assert.ok(!existsSync(join(prepareFail.data, 'cache')))
     assert.equal(mode(prepareFail.data), 0o711)
+    const prepareFailFile = JSON.parse(readFileSync(join(prepareFail.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(prepareFailFile.ready, false)
+    assert.equal(prepareFailFile.degraded, true)
 
     // 全量迁移全局失败：prepare 与自检已通过，全量重试后降级，不做管理面收紧。
     const migrateFail = runPrepare('migrate-fail', { FAKE_MIGRATE_FAIL: '1' })
@@ -371,6 +456,10 @@ printf 'STATE=%s|%s|%s\\n' "\${DEGRADED:-}" "\${ETERNA_ALLOW_FULL_ACCESS:-}" "\$
     assert.equal(mode(join(selfcheckFail.data, 'workspaces')), 0o711)
     assert.match(selfcheckFail.result.stdout, /selfcheck failed \(exit=1\)/)
     assert.deepEqual(selfcheckFail.order, ['migrate-isolation.mjs --prepare', 'isolation-selfcheck.mjs --json'])
+    const selfcheckFailFile = JSON.parse(readFileSync(join(selfcheckFail.data, 'access', 'isolation-readiness.json'), 'utf8'))
+    assert.equal(selfcheckFailFile.ready, false)
+    assert.equal(selfcheckFailFile.degraded, true)
+    assert.equal(selfcheckFailFile.selfcheck.ok, false)
   } finally {
     rmSync(base, { recursive: true, force: true })
     rmSync(binDir, { recursive: true, force: true })
@@ -481,6 +570,18 @@ test('check-accounts.mjs（M-3 严格规则）：_ops/-svc/.bot/.. 等遗留账�
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('Dockerfile B1：HEALTHCHECK 同时校验 HTTP 探活与 isolation-readiness.json ready===true', () => {
+  const start = dockerfile.indexOf('\nHEALTHCHECK ')
+  const end = dockerfile.indexOf('\nENTRYPOINT', start)
+  assert.ok(start >= 0 && end > start, '缺少 HEALTHCHECK')
+  const block = dockerfile.slice(start, end)
+  assert.match(block, /curl -s -o \/dev\/null "http:\/\/\$\(hostname -i/)
+  assert.match(block, /isolation-readiness\.json/)
+  assert.match(block, /ready===true/)
+  assert.match(block, /process\.exit\(ok\?0:1\)/)
+  assert.match(block, /\|\| exit 1/)
 })
 
 test('Dockerfile m-10/n-2：launcher 源限定 linux 平台、安装后 --probe、不重复工具检查', () => {

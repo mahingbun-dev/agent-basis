@@ -9,7 +9,9 @@
  * 复用 TS 实现的专用自检 uid 路径（`eterna-selfcheck` 临时创建/删除），第 3 项
  * 跨账号检查标 skipped。
  *
- * 输出：`--json` 时 stdout 仅输出 `{ok, checks, degraded, warnings, isolatedAccounts}`；日志走 stderr。
+ * B1：收集 users.db 已持久化 uid/gid 作为避让集合传给自检专用账号挑选逻辑（不得占号），
+ * 跳过已隔离账号或 isolatedAccounts 非空时 `ready=false`（PASS 行标注部分账号隔离）。
+ * 输出：`--json` 时 stdout 仅输出 `{ok, ready, checks, degraded, warnings, isolatedAccounts}`；日志走 stderr。
  * 退出码：0 = 通过；1 = 不通过（调用方必须进入降级模式并强制
  * `ETERNA_ALLOW_FULL_ACCESS=0`）。
  */
@@ -51,7 +53,13 @@ function lookupOsUser(userId) {
   return { uid, gid, user: name }
 }
 
-function loadAccounts(env, tenantRoot, warnings = [], invalidAccounts = []) {
+function loadAccounts(env, tenantRoot, warnings = [], invalidAccounts = [], meta = {}) {
+  const reservedUids = Array.isArray(meta.reservedUids) ? meta.reservedUids : []
+  const reservedGids = Array.isArray(meta.reservedGids) ? meta.reservedGids : []
+  const skippedQuarantinedAccounts = Array.isArray(meta.skippedQuarantinedAccounts) ? meta.skippedQuarantinedAccounts : []
+  meta.reservedUids = reservedUids
+  meta.reservedGids = reservedGids
+  meta.skippedQuarantinedAccounts = skippedQuarantinedAccounts
   const dshHome = resolve(env['DSH_HOME'] ?? process.cwd())
   const accessDir = env['ETERNA_ACCESS_DIR'] ? resolve(env['ETERNA_ACCESS_DIR']) : join(dshHome, 'access')
   const dbPath = join(accessDir, 'users.db')
@@ -63,10 +71,20 @@ function loadAccounts(env, tenantRoot, warnings = [], invalidAccounts = []) {
     const columns = db.prepare('PRAGMA table_info(users)').all()
     if (!Array.isArray(columns) || columns.length === 0) return []
     const names = new Set(columns.map(col => String(col.name)))
-    const select = names.has('os_uid')
-      ? 'SELECT id, account, os_uid FROM users ORDER BY id'
-      : 'SELECT id, account FROM users ORDER BY id'
-    const rows = db.prepare(select).all()
+    const selectColumns = ['id', 'account']
+    if (names.has('os_uid')) selectColumns.push('os_uid')
+    if (names.has('os_gid')) selectColumns.push('os_gid')
+    const rows = db.prepare(`SELECT ${selectColumns.join(', ')} FROM users ORDER BY id`).all()
+    for (const row of rows) {
+      if (names.has('os_uid')) {
+        const uid = Number(row.os_uid)
+        if (Number.isSafeInteger(uid) && uid > 0) reservedUids.push(uid)
+      }
+      if (names.has('os_gid')) {
+        const gid = Number(row.os_gid)
+        if (Number.isSafeInteger(gid) && gid > 0) reservedGids.push(gid)
+      }
+    }
     const accounts = []
     let skippedNoOs = 0
     let skippedUnmigrated = 0
@@ -77,6 +95,7 @@ function loadAccounts(env, tenantRoot, warnings = [], invalidAccounts = []) {
       if (!Number.isSafeInteger(userId) || userId <= 0 || account.length === 0) continue
       if (Object.prototype.hasOwnProperty.call(quarantined, account)) {
         skippedQuarantined += 1
+        skippedQuarantinedAccounts.push(account)
         continue
       }
       if (!ACCOUNT_NAME_PATTERN.test(account)) {
@@ -143,7 +162,8 @@ async function main() {
   }
   const accessDir = env['ETERNA_ACCESS_DIR'] ? resolve(env['ETERNA_ACCESS_DIR']) : join(dshHome, 'access')
   const invalidAccounts = []
-  const accounts = loadAccounts(env, tenantRoot, warnings, invalidAccounts)
+  const meta = { reservedUids: [], reservedGids: [], skippedQuarantinedAccounts: [] }
+  const accounts = loadAccounts(env, tenantRoot, warnings, invalidAccounts, meta)
   const rawLauncher = env['ETERNA_LANDLOCK_LAUNCHER']
   const result = runIsolationSelfcheck({
     env,
@@ -152,6 +172,9 @@ async function main() {
     ...(typeof rawLauncher === 'string' && rawLauncher.trim().length > 0 ? { launcher: rawLauncher } : {}),
     accounts,
     warnings,
+    reservedUids: meta.reservedUids,
+    reservedGids: meta.reservedGids,
+    skippedQuarantinedAccounts: meta.skippedQuarantinedAccounts,
   })
   const isolated = [...new Set([
     ...(result.isolatedAccounts ?? []).filter(account => typeof account === 'string' && account.length > 0),
@@ -172,6 +195,8 @@ async function main() {
       result.warnings.push(`写入隔离名单失败：${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  const ready = result.ok && isolated.length === 0 && meta.skippedQuarantinedAccounts.length === 0
+  result.ready = ready
   if (json) {
     process.stdout.write(`${JSON.stringify(result)}\n`)
   } else {
@@ -182,7 +207,12 @@ async function main() {
     for (const warning of result.warnings) {
       process.stderr.write(`[isolation-selfcheck] WARNING ${warning}\n`)
     }
-    process.stdout.write(`[isolation-selfcheck] 结论：${result.ok ? '通过' : '不通过（进入降级模式）'}\n`)
+    const conclusion = !result.ok
+      ? '不通过（进入降级模式）'
+      : ready
+        ? 'PASS（就绪）'
+        : 'PASS(部分账号隔离) ready=false'
+    process.stdout.write(`[isolation-selfcheck] 结论：${conclusion}\n`)
   }
   process.exitCode = result.ok ? 0 : 1
 }
@@ -194,6 +224,7 @@ if (invokedPath === fileURLToPath(import.meta.url)) {
     process.stderr.write(`[isolation-selfcheck] 执行异常：${message}\n`)
     process.stdout.write(`${JSON.stringify({
       ok: false,
+      ready: false,
       degraded: true,
       checks: [{ name: 'drop-privileges', ok: false, detail: `自检执行异常：${message}` }],
       warnings: [`自检执行异常：${message}`],
