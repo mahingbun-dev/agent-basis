@@ -39,24 +39,43 @@ export interface WorkbenchStreamController {
   stop(): void
 }
 
-const RECONNECT_DELAY_MS = 1000
+const deniedMessage = '无权访问工作台实时流'
+const expiredMessage = '登录已失效，请重新登录'
+
+interface Access {
+  id: number
+  canSubscribeWorkbench?: boolean
+}
+
+export async function readWorkbenchAccess(signal: AbortSignal): Promise<Access | string> {
+  const response = await fetch('/access/api/me', { signal, cache: 'no-store' })
+  if (response.status === 401) return expiredMessage
+  if (response.status === 403) return deniedMessage
+  if (!response.ok) throw new Error(`工作台权限查询失败 HTTP ${String(response.status)}`)
+  const me = await response.json() as Access
+  if (!Number.isSafeInteger(me.id)) throw new Error('账号信息无效')
+  return me
+}
 
 /**
  * 真源流控制器:裸 observable 源(panel inject 面保留 hooks 份额纪律:
  * 可变事实只有流状态一个,不建 store)。事件应用走共享纯 reducer
  * (applyWorkbenchEvent),seq ≤ lastSeq 的重放事件跳过(F-14 幂等)。
  * @param url - 显式地址(测试注入临时端口;缺省同源 DEFAULT_LIVE_STREAM_PATH)。
- * @param checkAccess - 面板首次订阅及每次重连前复核权限，返回拒绝原因或 undefined。
+ * @param checkAccess - 面板首次订阅及每次重连前复核权限，返回当前账号或拒绝原因。
  */
 export function createLiveStreamController(
   url?: string,
-  checkAccess?: (signal: AbortSignal) => Promise<string | undefined>,
+  checkAccess?: (signal: AbortSignal) => Promise<Access | string>,
 ): WorkbenchStreamController {
   let state: WorkbenchStreamState = { status: 'connecting' }
   const listeners = new Set<() => void>()
   // 闭包内可变停止位:stop() 写、connect() 读;静态分析视 closure 内赋值不可达,
   // 读点以定向 disable 注释豁免(compaction/src/basic/index.ts:427 同款先例)
   let stopped = false
+  let delay = 1000
+  let account: number | undefined
+  let blocked: string | undefined
   let controller: AbortController | undefined
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -68,20 +87,38 @@ export function createLiveStreamController(
   const scheduleReconnect = (attempt: AbortController): void => {
     if (stopped || attempt.signal.aborted) return
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
-    reconnectTimer = setTimeout(() => { void connect() }, RECONNECT_DELAY_MS)
+    reconnectTimer = setTimeout(() => { void connect() }, delay)
+    delay = Math.min(delay * 2, 30000)
   }
 
   const connect = async (): Promise<void> => {
     if (stopped) return
     const attempt = new AbortController()
     controller = attempt
-    const lastSeq = state.status === 'ready' ? state.lastSeq : 0
+    let lastSeq = state.status === 'ready' ? state.lastSeq : 0
     try {
       if (checkAccess) {
-        const denied = await checkAccess(attempt.signal)
+        const me = await checkAccess(attempt.signal)
         if (attempt.signal.aborted) return
-        if (denied !== undefined) {
-          publish({ status: 'error', message: denied })
+        if (typeof me === 'string') {
+          account = undefined
+          blocked = undefined
+          publish({ status: 'error', message: me })
+          return
+        }
+        if (account !== me.id) {
+          account = me.id
+          blocked = undefined
+          lastSeq = 0
+          delay = 1000
+        }
+        if (me.canSubscribeWorkbench === false) {
+          blocked = undefined
+          publish({ status: 'error', message: deniedMessage })
+          return
+        }
+        if (blocked) {
+          publish({ status: 'error', message: blocked })
           return
         }
       }
@@ -97,11 +134,24 @@ export function createLiveStreamController(
       })
       if (attempt.signal.aborted) return
       if (response.status === 401 || response.status === 403) {
-        publish({ status: 'error', message: response.status === 401 ? '登录已失效，请重新登录' : '无权访问工作台实时流' })
+        blocked = response.status === 401 ? expiredMessage : deniedMessage
+        publish({ status: 'error', message: blocked })
+        // 服务端拒绝优先。刷新账号提示失败也不能进入传输重试。
+        if (checkAccess) {
+          try {
+            const fresh = await checkAccess(attempt.signal)
+            if (controller !== attempt) return
+            if (typeof fresh === 'string' || fresh.id !== account || fresh.canSubscribeWorkbench === false) {
+              blocked = undefined
+            }
+          } catch (error) {
+            if (controller === attempt) console.warn('工作台权限刷新失败', error)
+          }
+        }
         return
       }
       if (!response.ok || response.body === null) {
-        publish({ status: 'error', message: `HTTP ${String(response.status)}` })
+        publish({ status: 'error', message: response.status === 503 ? '工作台尚未就绪，正在重试' : `HTTP ${String(response.status)}` })
         scheduleReconnect(attempt)
         return
       }
@@ -114,6 +164,7 @@ export function createLiveStreamController(
         } catch {
           continue // 坏帧丢弃,不断流
         }
+        delay = 1000
         if (event.kind === 'snapshot') {
           publish({ status: 'ready', snapshot: event.snapshot, lastSeq: event.seq })
           continue
@@ -139,6 +190,14 @@ export function createLiveStreamController(
     controller?.abort()
     controller = undefined
   }
+  // 登录、退出均为整页导航。跨标签切换时丢弃旧账号快照与续传游标。
+  const visible = (): void => {
+    if (document.visibilityState !== 'visible' || !listeners.size) return
+    disconnect()
+    publish({ status: 'connecting' })
+    void connect()
+  }
+  if (checkAccess && typeof document !== 'undefined') document.addEventListener('visibilitychange', visible)
   // 独立传输测试直接连接。面板只在有观察者时运行。
   if (!checkAccess) void connect()
 
@@ -160,11 +219,14 @@ export function createLiveStreamController(
     retry: () => {
       if (stopped || (checkAccess && !listeners.size)) return
       disconnect()
-      publish(state.status === 'ready' ? state : { status: 'connecting' })
+      blocked = undefined
+      delay = 1000
+      publish({ status: 'connecting' })
       void connect()
     },
     stop: () => {
       stopped = true
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visible)
       disconnect()
     },
   }

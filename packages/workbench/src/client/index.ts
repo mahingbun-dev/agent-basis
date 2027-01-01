@@ -20,7 +20,7 @@ import { WorkbenchIcon } from './WorkbenchIcon.tsx'
 import { WorkbenchPage, type WorkbenchPageProps } from './WorkbenchPage.tsx'
 import { NS, en, zh } from './locales.ts'
 import { injectWorkbenchStyles } from './styles.ts'
-import { createLiveStreamController, type WorkbenchStreamController } from './live-stream.ts'
+import { createLiveStreamController, readWorkbenchAccess, type WorkbenchStreamController } from './live-stream.ts'
 import type { WorkbenchClientContext } from './client-types.ts'
 
 export { TaskSidebar, TicketTimeline, type TaskSidebarProps, type TicketTimelineProps } from './TaskSidebar.tsx'
@@ -46,7 +46,7 @@ export function apply(ctx: WorkbenchClientContext): () => void {
   const disposeLocale = ctx.locale.register(NS, { zh, en })
   const t = ctx.locale.bind(NS)
 
-  const stream = createLiveStreamController()
+  const stream = createLiveStreamController(undefined, readWorkbenchAccess)
   const uiWorkspace = ctx.uiWorkspace
 
   ctx.slots.inject('main', () => ctx.slots.register({
