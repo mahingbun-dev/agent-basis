@@ -20,6 +20,7 @@ import type { ActiveLockdown } from './lockdown.ts'
 import { isValidAccountName } from './account-name.ts'
 import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { unauthorizedReply } from './account-http.ts'
+import { workbenchStreamAccess } from './workbench-realm.ts'
 import { renderLoginPage } from './pages.ts'
 import type { CleanupFailedItem, CleanupReport } from './account-cleanup.ts'
 import { SlidingWindow } from './ratelimit.ts'
@@ -422,7 +423,9 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   }
   if (req.pathname === '/access/api/me' && method === 'GET') {
     const user = currentUser(deps, req)
-    return user === undefined ? unauthorizedReply(deps, req) : jsonResponse(200, meView(deps, user))
+    return user === undefined
+      ? unauthorizedReply(deps, req)
+      : jsonResponse(200, meView(deps, user), [['cache-control', 'no-store']])
   }
   if (req.pathname === '/access/api/nickname' && method === 'POST') return handleNickname(deps, req, ip)
   if (req.pathname === '/access/api/password' && method === 'POST') return handlePassword(deps, req, ip)
@@ -1710,12 +1713,18 @@ function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined 
 
 function meView(deps: AccessDeps, user: UserRow): Record<string, unknown> {
   const hasAvatar = deps.store.getAvatar(user.id) !== undefined
+  // workbenchStreamAccess 共享判定(与 stream.ts 守卫单一事实源):canSubscribeWorkbench
+  // = 归属门(不会因权限 403);workbenchStreamReady = 当前可立即进流(归属通过且非多账号
+  // 聚合且 hub 就绪)。reason 仅供守卫内部区分两条 503 文案,不经 /me 暴露;不暴露 realm/hub 细节。
+  const streamAccess = workbenchStreamAccess(user, deps.reflect)
   return {
     id: user.id,
     account: user.account,
     nickname: user.nickname,
     role: user.role,
     avatarUrl: hasAvatar ? `/access/api/avatar/${user.id}` : null,
+    canSubscribeWorkbench: streamAccess.allowed,
+    workbenchStreamReady: streamAccess.ready,
   }
 }
 

@@ -16,6 +16,7 @@ import { hashPassword } from '../src/password.ts'
 import { SessionService } from '../src/session.ts'
 import { SlidingWindow } from '../src/ratelimit.ts'
 import { UserStore } from '../src/store.ts'
+import { WORKBENCH_STREAM_SERVICE_KEY } from '../src/workbench-realm.ts'
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
@@ -313,6 +314,318 @@ describe('access 路由核心', () => {
     expect(me.nickname).toBe('Mr.Ma')
     expect(me.role).toBe('admin')
     expect(me.avatarUrl).toBeNull()
+  })
+
+  const reflectTasks = (raw: unknown) => ({
+    get: (name: string) => name === 'tasks' ? raw : undefined,
+  })
+
+  const reflectAccess = (tasksRaw: unknown, hubRaw: unknown) => ({
+    get: (name: string) => name === 'tasks'
+      ? tasksRaw
+      : name === WORKBENCH_STREAM_SERVICE_KEY
+        ? hubRaw
+        : undefined,
+  })
+
+  function sessionCookieFor(user: { id: number; passwordVersion: number }): string {
+    return `eterna_session=${deps.session.issue({ userId: user.id, passwordVersion: user.passwordVersion })}`
+  }
+
+  function headerOf(reply: AccessReply, name: string): string | undefined {
+    return reply.headers.find(([key]) => key.toLowerCase() === name)?.[1]
+  }
+
+  function getMe(cookie: string): AccessReply {
+    return handleAccessRequest(deps, req({ pathname: '/access/api/me', cookie }))
+  }
+
+  function expectMeAccess(
+    cookie: string, expected: { can: boolean; ready: boolean }, label: string,
+  ): void {
+    const reply = getMe(cookie)
+    expect(reply.status, label).toBe(200)
+    expect(headerOf(reply, 'cache-control'), label).toBe('no-store')
+    const me = bodyOf(reply)
+    expect(typeof me.canSubscribeWorkbench, label).toBe('boolean')
+    expect(typeof me.workbenchStreamReady, label).toBe('boolean')
+    expect(me.canSubscribeWorkbench, label).toBe(expected.can)
+    expect(me.workbenchStreamReady, label).toBe(expected.ready)
+  }
+
+  it('me: canSubscribeWorkbench admin 恒 true(含 reflect 缺席/无 tasks/realm 任意)', () => {
+    const sessions: Array<AccessDeps['reflect']> = [
+      undefined,
+      { get: () => undefined },
+      reflectTasks(undefined),
+      reflectTasks(null),
+      reflectTasks('not-object'),
+      reflectTasks({}),
+      reflectTasks({ realm: '' }),
+      reflectTasks({ realm: 42 }),
+      reflectTasks({ realm: 'some-other-realm' }),
+      reflectTasks({ realm: '*' }),
+    ]
+    for (const reflect of sessions) {
+      deps = { ...deps, reflect }
+      const reply = getMe(adminCookie)
+      expect(reply.status, JSON.stringify(reflect)).toBe(200)
+      expect(bodyOf(reply).canSubscribeWorkbench, JSON.stringify(reflect)).toBe(true)
+    }
+  })
+
+  it('me: canSubscribeWorkbench 非 admin 域主(account===realm)true,其余 false(approver/user 同规则)', () => {
+    const realm = 'e13-domain-owner'
+    deps = { ...deps, reflect: reflectTasks({ realm }) }
+    const owner = store.createUserWithSuffix({ account: realm, password: 'Test-only-pass-9', role: 'user' }).user
+    const approverOwner = store.createUserWithSuffix({ account: 'e13-approver-owner', password: 'Test-only-pass-9', role: 'approver' }).user
+    const other = store.createUserWithSuffix({ account: 'e13-other', password: 'Test-only-pass-9', role: 'user' }).user
+    const approverOther = store.createUserWithSuffix({ account: 'e13-approver-other', password: 'Test-only-pass-9', role: 'approver' }).user
+
+    const ownerMe = getMe(sessionCookieFor(owner))
+    expect(ownerMe.status).toBe(200)
+    expect(bodyOf(ownerMe).canSubscribeWorkbench).toBe(true)
+
+    const approverMe = getMe(sessionCookieFor(approverOwner))
+    expect(approverMe.status).toBe(200)
+    expect(bodyOf(approverMe).canSubscribeWorkbench).toBe(false)
+
+    const otherMe = getMe(sessionCookieFor(other))
+    expect(otherMe.status).toBe(200)
+    expect(bodyOf(otherMe).canSubscribeWorkbench).toBe(false)
+
+    const approverOtherMe = getMe(sessionCookieFor(approverOther))
+    expect(approverOtherMe.status).toBe(200)
+    expect(bodyOf(approverOtherMe).canSubscribeWorkbench).toBe(false)
+
+    // approver 与 user 同规则:approver 账号本身是 realm 域主时放行
+    deps = { ...deps, reflect: reflectTasks({ realm: 'e13-approver-owner' }) }
+    expect(bodyOf(getMe(sessionCookieFor(approverOwner))).canSubscribeWorkbench).toBe(true)
+    expect(bodyOf(getMe(sessionCookieFor(approverOther))).canSubscribeWorkbench).toBe(false)
+    expect(bodyOf(getMe(sessionCookieFor(owner))).canSubscribeWorkbench).toBe(false)
+  })
+
+  it('me: canSubscribeWorkbench 非 admin 在 reflect/realm 缺失或畸形下 false 且不抛', () => {
+    const user = store.createUserWithSuffix({ account: 'e13-defensive', password: 'Test-only-pass-9', role: 'user' }).user
+    const cookie = sessionCookieFor(user)
+    const malformed: Array<{ reflect: AccessDeps['reflect']; label: string }> = [
+      { reflect: undefined, label: 'reflect missing' },
+      { reflect: { get: () => undefined }, label: 'tasks missing' },
+      { reflect: reflectTasks(null), label: 'null' },
+      { reflect: reflectTasks(undefined), label: 'undefined raw' },
+      { reflect: reflectTasks('e13-defensive'), label: 'string raw' },
+      { reflect: reflectTasks(123), label: 'number raw' },
+      { reflect: reflectTasks({}), label: 'realm missing' },
+      { reflect: reflectTasks({ realm: '' }), label: 'empty realm' },
+      { reflect: reflectTasks({ realm: 123 }), label: 'number realm' },
+      { reflect: reflectTasks({ realm: null }), label: 'null realm' },
+      { reflect: reflectTasks({ realm: true }), label: 'boolean realm' },
+      { reflect: reflectTasks({ realm: ['e13-defensive'] }), label: 'array realm' },
+      { reflect: reflectTasks({ realm: { toString: () => 'e13-defensive' } }), label: 'object realm' },
+    ]
+    for (const { reflect, label } of malformed) {
+      deps = { ...deps, reflect }
+      const reply = getMe(cookie)
+      expect(reply.status, label).toBe(200)
+      expect(bodyOf(reply).canSubscribeWorkbench, label).toBe(false)
+    }
+  })
+
+  it('me: 响应 no-store;不暴露 realm 字段/值;保留既有字段;每次请求现算无缓存', () => {
+    const realmCanary = 'e13-realm-canary-7c1f'
+    const other = store.createUserWithSuffix({ account: 'e13-plain', password: 'Test-only-pass-9', role: 'user' }).user
+    const otherCookie = sessionCookieFor(other)
+    deps = { ...deps, reflect: reflectTasks({ realm: realmCanary }) }
+
+    for (const cookie of [adminCookie, otherCookie]) {
+      const reply = getMe(cookie)
+      expect(reply.status).toBe(200)
+      expect(headerOf(reply, 'content-type')).toContain('application/json')
+      expect(headerOf(reply, 'cache-control')).toBe('no-store')
+      expect(typeof reply.body).toBe('string')
+      const raw = reply.body as string
+      expect(raw).not.toContain(realmCanary)
+      expect(raw).not.toContain('"realm"')
+      const me = bodyOf(reply)
+      expect('realm' in me).toBe(false)
+      expect(Object.keys(me).sort()).toEqual([
+        'account', 'avatarUrl', 'canSubscribeWorkbench', 'id', 'nickname', 'role', 'workbenchStreamReady',
+      ])
+      expect(typeof me.canSubscribeWorkbench).toBe('boolean')
+      expect(typeof me.workbenchStreamReady).toBe('boolean')
+    }
+
+    // admin 既有字段完整
+    const me = bodyOf(getMe(adminCookie))
+    expect(me.id).toBe(adminId)
+    expect(me.account).toBe('Mr.Ma')
+    expect(me.nickname).toBe('Mr.Ma')
+    expect(me.role).toBe('admin')
+    expect(me.avatarUrl).toBeNull()
+    expect(me.canSubscribeWorkbench).toBe(true)
+    expect(me.workbenchStreamReady).toBe(false)
+
+    // 未登录 401 行为不变
+    const anonymous = handleAccessRequest(deps, req({ pathname: '/access/api/me' }))
+    expect(anonymous.status).toBe(401)
+    expect(bodyOf(anonymous).error).toBe('未登录')
+
+    // 每次请求现算(无缓存):reflect 变化后同一会话下一请求即反映
+    deps = { ...deps, reflect: reflectTasks({ realm: 'e13-plain' }) }
+    expect(bodyOf(getMe(otherCookie)).canSubscribeWorkbench).toBe(true)
+    deps = { ...deps, reflect: reflectTasks({ realm: 'e13-changed' }) }
+    expect(bodyOf(getMe(otherCookie)).canSubscribeWorkbench).toBe(false)
+    deps = { ...deps, reflect: reflectTasks({ realm: 'e13-plain' }) }
+    expect(bodyOf(getMe(otherCookie)).canSubscribeWorkbench).toBe(true)
+  })
+
+  it('me: workbenchStreamReady 真值矩阵(admin/域主/approver/普通租户 × 固定 realm/多账号/hub ready/缺席/畸形)', () => {
+    const owner = store.createUserWithSuffix({ account: 'e13-owner', password: 'Test-only-pass-9', role: 'user' }).user
+    const approverOwner = store.createUserWithSuffix({ account: 'e13-approver-owner', password: 'Test-only-pass-9', role: 'approver' }).user
+    const other = store.createUserWithSuffix({ account: 'e13-other', password: 'Test-only-pass-9', role: 'user' }).user
+    const approverOther = store.createUserWithSuffix({ account: 'e13-approver-other', password: 'Test-only-pass-9', role: 'approver' }).user
+    const ownerCookie = sessionCookieFor(owner)
+    const approverOwnerCookie = sessionCookieFor(approverOwner)
+    const otherCookie = sessionCookieFor(other)
+    const approverOtherCookie = sessionCookieFor(approverOther)
+    const readyHub = { ready: () => true }
+    const notReadyHub = { ready: () => false }
+
+    // 固定 realm 且 hub ready:admin/域主 true/true;非域主 false/false(权限与就绪分离)
+    deps = { ...deps, reflect: reflectAccess({ realm: 'e13-owner' }, readyHub) }
+    expectMeAccess(adminCookie, { can: true, ready: true }, 'admin 固定 realm hub ready')
+    expectMeAccess(ownerCookie, { can: true, ready: true }, 'user 域主 hub ready')
+    expectMeAccess(otherCookie, { can: false, ready: false }, 'user 非域主 hub ready')
+    expectMeAccess(approverOtherCookie, { can: false, ready: false }, 'approver 非域主 hub ready')
+
+    // approver 与 user 同规则:approver 账号本身是 realm 域主时 true/true
+    deps = { ...deps, reflect: reflectAccess({ realm: 'e13-approver-owner' }, readyHub) }
+    expectMeAccess(approverOwnerCookie, { can: true, ready: true }, 'approver 域主 hub ready')
+
+    // admin/域主 hub 未就绪 → 归属 true / ready false
+    deps = { ...deps, reflect: reflectAccess({ realm: 'e13-owner' }, notReadyHub) }
+    expectMeAccess(adminCookie, { can: true, ready: false }, 'admin hub 未就绪')
+    expectMeAccess(ownerCookie, { can: true, ready: false }, '域主 hub 未就绪')
+
+    // hub 缺席/形状不符/ready 返回非 true → 归属 true / ready false;非域主仍 false/false
+    for (const [i, hub] of [undefined, null, 'hub', 42, {}, { ready: true }, { ready: 'fn' }, { ready: () => 1 }].entries()) {
+      deps = { ...deps, reflect: reflectAccess({ realm: 'e13-owner' }, hub) }
+      expectMeAccess(adminCookie, { can: true, ready: false }, `admin hub 畸形 #${i}`)
+      expectMeAccess(ownerCookie, { can: true, ready: false }, `域主 hub 畸形 #${i}`)
+      expectMeAccess(otherCookie, { can: false, ready: false }, `非域主 hub 畸形 #${i}`)
+    }
+
+    // 多账号聚合 realm='*':admin 归属 true 但 ready false;其余 false/false
+    deps = { ...deps, reflect: reflectAccess({ realm: '*' }, readyHub) }
+    expectMeAccess(adminCookie, { can: true, ready: false }, 'admin realm=*')
+    expectMeAccess(ownerCookie, { can: false, ready: false }, 'user realm=*')
+    expectMeAccess(otherCookie, { can: false, ready: false }, 'user 非域主 realm=*')
+    expectMeAccess(approverOwnerCookie, { can: false, ready: false }, 'approver realm=*')
+  })
+
+  it('me: reflect 缺席/畸形、拒绝与多账号不读 hub、动态现算、无 realm/hub/reason 泄漏、401/旧会话 403 不变', () => {
+    const owner = store.createUserWithSuffix({ account: 'e13-dyn-owner', password: 'Test-only-pass-9', role: 'user' }).user
+    const other = store.createUserWithSuffix({ account: 'e13-dyn-other', password: 'Test-only-pass-9', role: 'user' }).user
+    const ownerCookie = sessionCookieFor(owner)
+    const otherCookie = sessionCookieFor(other)
+    const readyHub = { ready: () => true }
+
+    // reflect 缺席:admin 归属 true 但无 hub → ready false;非 admin false/false
+    deps = { ...deps, reflect: undefined }
+    expectMeAccess(adminCookie, { can: true, ready: false }, 'reflect 缺席 admin')
+    expectMeAccess(ownerCookie, { can: false, ready: false }, 'reflect 缺席 非 admin')
+
+    // tasks 畸形(realm 不可得):admin allowed true,ready 依公式随 hub;非 admin 一律 false/false
+    const malformedTasks: unknown[] = [null, 'str', 42, {}, { realm: '' }, { realm: 7 }, { realm: null }]
+    for (const tasks of malformedTasks) {
+      const label = JSON.stringify(tasks) ?? String(tasks)
+      deps = { ...deps, reflect: reflectAccess(tasks, readyHub) }
+      expectMeAccess(adminCookie, { can: true, ready: true }, `tasks 畸形 admin hub ready ${label}`)
+      deps = { ...deps, reflect: reflectAccess(tasks, undefined) }
+      expectMeAccess(adminCookie, { can: true, ready: false }, `tasks 畸形 admin 无 hub ${label}`)
+      deps = { ...deps, reflect: reflectAccess(tasks, readyHub) }
+      expectMeAccess(ownerCookie, { can: false, ready: false }, `tasks 畸形 非 admin ${label}`)
+    }
+
+    // 权限拒绝与 realm='*' 时不读 hub:坏 hub 不被触达、不抛
+    const poisonHub = {
+      ready: () => { throw new Error('me must not read hub here') },
+      secret: 'e13-hub-canary',
+    }
+    deps = { ...deps, reflect: reflectAccess({ realm: 'e13-dyn-owner' }, poisonHub) }
+    expectMeAccess(otherCookie, { can: false, ready: false }, '非域主不读坏 hub')
+    deps = { ...deps, reflect: reflectAccess({ realm: '*' }, poisonHub) }
+    expectMeAccess(adminCookie, { can: true, ready: false }, 'admin realm=* 不读坏 hub')
+    expectMeAccess(ownerCookie, { can: false, ready: false }, 'user realm=* 不读坏 hub')
+
+    // 同一 deps 下 hub ready / realm 动态切换每次请求现算(无缓存)
+    let hubReady = false
+    let hubReadyCalls = 0
+    let realmRaw: unknown = { realm: 'e13-dyn-owner' }
+    const dynamicHub = {
+      ready: () => {
+        hubReadyCalls += 1
+        return hubReady
+      },
+    }
+    const dynamicReflect = {
+      get: (name: string) => name === 'tasks'
+        ? realmRaw
+        : name === WORKBENCH_STREAM_SERVICE_KEY
+          ? dynamicHub
+          : undefined,
+    }
+    deps = { ...deps, reflect: dynamicReflect }
+
+    expectMeAccess(ownerCookie, { can: true, ready: false }, '动态初始 hub false')
+    expect(hubReadyCalls).toBe(1)
+    hubReady = true
+    expectMeAccess(ownerCookie, { can: true, ready: true }, '动态翻转 hub true')
+    expect(hubReadyCalls).toBe(2)
+    hubReady = false
+    expectMeAccess(ownerCookie, { can: true, ready: false }, '动态翻转 hub false')
+    expect(hubReadyCalls).toBe(3)
+
+    hubReady = true
+    realmRaw = { realm: '*' }
+    expectMeAccess(adminCookie, { can: true, ready: false }, '动态 realm=* admin')
+    expectMeAccess(ownerCookie, { can: false, ready: false }, '动态 realm=* owner')
+    expect(hubReadyCalls).toBe(3) // realm='*' 不读 hub.ready()
+    realmRaw = { realm: 'e13-dyn-owner' }
+    expectMeAccess(ownerCookie, { can: true, ready: true }, '动态 realm 恢复')
+    expect(hubReadyCalls).toBe(4)
+
+    // 不泄漏 realm 值/hub 细节/reason;仅 7 键、no-store
+    const leakRealm = 'e13-realm-leak-canary-3d9a'
+    deps = { ...deps, reflect: reflectAccess({ realm: leakRealm }, { ready: () => true, secret: 'e13-hub-leak-canary' }) }
+    const leakReply = getMe(adminCookie)
+    expect(leakReply.status).toBe(200)
+    expect(headerOf(leakReply, 'cache-control')).toBe('no-store')
+    const raw = leakReply.body as string
+    for (const forbidden of [leakRealm, 'e13-hub-leak-canary', '"realm"', '"reason"', 'not-ready', 'multi-account', 'forbidden']) {
+      expect(raw).not.toContain(forbidden)
+    }
+    const leakMe = bodyOf(leakReply)
+    expect(leakMe.canSubscribeWorkbench).toBe(true)
+    expect(leakMe.workbenchStreamReady).toBe(true)
+    expect(Object.keys(leakMe).sort()).toEqual([
+      'account', 'avatarUrl', 'canSubscribeWorkbench', 'id', 'nickname', 'role', 'workbenchStreamReady',
+    ])
+
+    // 401 / 旧会话策略 403 行为不变;handleAccessRequest 同步返回(非 Promise)
+    const anonymous = handleAccessRequest(deps, req({ pathname: '/access/api/me' }))
+    expect(anonymous.status).toBe(401)
+    expect(bodyOf(anonymous).error).toBe('未登录')
+    const quarantined = store.createUserWithSuffix({ account: 'e13-quarantined', password: 'Test-only-pass-9', role: 'user' }).user
+    const quarantinedCookie = sessionCookieFor(quarantined)
+    deps = { ...deps, isAccountQuarantined: (account: string) => account === 'e13-quarantined' }
+    const denied = getMe(quarantinedCookie)
+    expect(denied.status).toBe(403)
+    expect(bodyOf(denied).error).toBe('账号已被隔离，请联系管理员处理')
+    expect(headerOf(denied, 'set-cookie')).toContain('Max-Age=0')
+    const sync = getMe(adminCookie)
+    expect(sync.status).toBe(200)
+    expect('then' in sync).toBe(false)
   })
 
   it('改昵称:成功+审计;空值 400;超长 400', () => {
