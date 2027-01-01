@@ -20,6 +20,7 @@ import type { ActiveLockdown } from './lockdown.ts'
 import { isValidAccountName } from './account-name.ts'
 import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { unauthorizedReply } from './account-http.ts'
+import { canSubscribeWorkbench } from './workbench-realm.ts'
 import { renderLoginPage } from './pages.ts'
 import type { CleanupFailedItem, CleanupReport } from './account-cleanup.ts'
 import { SlidingWindow } from './ratelimit.ts'
@@ -422,7 +423,9 @@ export function handleAccessRequest(deps: AccessDeps, req: AccessRequest): Acces
   }
   if (req.pathname === '/access/api/me' && method === 'GET') {
     const user = currentUser(deps, req)
-    return user === undefined ? unauthorizedReply(deps, req) : jsonResponse(200, meView(deps, user))
+    return user === undefined
+      ? unauthorizedReply(deps, req)
+      : jsonResponse(200, meView(deps, user), [['cache-control', 'no-store']])
   }
   if (req.pathname === '/access/api/nickname' && method === 'POST') return handleNickname(deps, req, ip)
   if (req.pathname === '/access/api/password' && method === 'POST') return handlePassword(deps, req, ip)
@@ -1716,6 +1719,9 @@ function meView(deps: AccessDeps, user: UserRow): Record<string, unknown> {
     nickname: user.nickname,
     role: user.role,
     avatarUrl: hasAvatar ? `/access/api/avatar/${user.id}` : null,
+    // 工作台 SSE 归属门(与 stream.ts 共用 workbench-realm.ts 单一事实源):仅表达
+    // 「是否通过归属门(不会因权限 403)」,不含 hub 就绪(503);不暴露 realm 值。
+    canSubscribeWorkbench: canSubscribeWorkbench(user, deps.reflect),
   }
 }
 

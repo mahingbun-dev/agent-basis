@@ -56,7 +56,7 @@
 | POST /logout | 已登录 | 清 eterna_session→302 /login |
 | GET /account | 已登录 | 配置页（昵称/头像/密码三卡） |
 | GET /admin/users | admin | 用户管理页（列表/添加/删除） |
-| GET /access/api/me | 已登录 | `{account,nickname,role,avatarUrl?}` |
+| GET /access/api/me | 已登录 | `{id,account,nickname,role,avatarUrl,canSubscribeWorkbench}`（`cache-control: no-store`；`canSubscribeWorkbench` 表达工作台 SSE 归属门，与 `/workbench/api/stream` 共用判定，不含就绪状态、不暴露 realm） |
 | POST /access/api/nickname | 已登录 | 改昵称（1-32 字符） |
 | POST /access/api/password | 已登录 | 验旧密→改新密（≥8 位） |
 | POST /access/api/avatar | 已登录 | 上传 dataURL（白名单 png/jpeg/webp/gif，≤256KB，**禁 SVG**） |

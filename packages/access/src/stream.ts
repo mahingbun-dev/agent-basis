@@ -17,6 +17,10 @@ import type { UserStore } from './store.ts'
 import { WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { cookieAccountRejection } from './account-http.ts'
+import { canSubscribeWorkbench, tasksRealmOf, WORKBENCH_TASKS_SERVICE_KEY } from './workbench-realm.ts'
+
+/** tasks 服务反射键(共享归属判定叶子模块 re-export,既有消费/测试同口径)。 */
+export { WORKBENCH_TASKS_SERVICE_KEY }
 
 /** 服务反射面(tenant.ts AuditReflect 同款结构子集;缺席返回 undefined)。 */
 export interface StreamReflect {
@@ -28,9 +32,6 @@ export interface StreamReflect {
  * 唯一事实源 = packages/workbench/src/stream/live-hub.ts WORKBENCH_STREAM_SERVICE_ID)。
  */
 export const WORKBENCH_STREAM_SERVICE_KEY = 'eternaWorkbenchStream'
-
-/** tasks 服务反射键(读取单 realm 栈绑定的部署账号名,用于工作台数据面归属门)。 */
-export const WORKBENCH_TASKS_SERVICE_KEY = 'tasks'
 
 /**
  * live hub 消费面(结构子集;真实实例由 eterna-workbench bundle provide):
@@ -70,14 +71,6 @@ function currentUser(deps: StreamBridgeDeps, req: IncomingMessage): StreamUser |
   )
   if (user === undefined) return undefined
   return { id: user.id, account: user.account, role: user.role }
-}
-
-/** tasks 单 realm 栈绑定的部署账号名(反射缺席/形态不符 → undefined,fail-closed)。 */
-function tasksRealmOf(deps: StreamBridgeDeps): string | undefined {
-  const raw = deps.reflect.get(WORKBENCH_TASKS_SERVICE_KEY, false)
-  if (raw === null || typeof raw !== 'object') return undefined
-  const realm = (raw as { realm?: unknown }).realm
-  return typeof realm === 'string' && realm !== '' ? realm : undefined
 }
 
 /** JSON 错误应答(中文文案,AGENTS.md「UI 面向用户文字一律中文」)。 */
@@ -128,12 +121,11 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       // 增量覆盖整个部署 realm(工单/冲突/日志/评测等无按用户字段),不能对其它登录
       // 账号开放。admin 全量(与 tasks/settings 管理门同口径),或账号名等于 tasks.realm
       // 的域主;其余 403 fail-closed(逐账号任务分栈/事件过滤交 WP3.1/WP3.4)。
-      const realm = tasksRealmOf(deps)
-      if (user.role !== 'admin') {
-        if (realm === undefined || realm !== user.account) {
-          errorJson(res, 403, '无权访问工作台实时流')
-          return
-        }
+      // 判定与 /access/api/me 的 canSubscribeWorkbench 共用 workbench-realm.ts 单一事实源。
+      const realm = tasksRealmOf(deps.reflect)
+      if (!canSubscribeWorkbench(user, deps.reflect)) {
+        errorJson(res, 403, '无权访问工作台实时流')
+        return
       }
       // 多账号路由形态(realm='*')下工作台 SSE 尚无按账号事件投影/隔离,admin 也
       // fail-closed 503,避免把全员工单/日志流推给单个连接(隔离③/后续 WP)。

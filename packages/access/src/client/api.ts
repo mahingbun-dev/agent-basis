@@ -12,6 +12,8 @@ export interface Me {
   readonly nickname: string
   readonly role: UserRole
   readonly avatarUrl: string | null
+  /** 是否通过工作台实时流归属门(不含 hub 就绪 503);由服务端按请求实算。 */
+  readonly canSubscribeWorkbench: boolean
 }
 
 export interface UserRowView {
