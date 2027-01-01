@@ -3,7 +3,16 @@ export type FileChange =
   | { op: 'delete'; path: string }
   | { op: 'upload'; targetDir: string; file: File }
 
-export class FileConflict extends Error {}
+/** 保留原始文件名，只按完整相对路径比对，不推断大小写或服务端规范化。 */
+export function destinationPath(change: FileChange): string | undefined {
+  if (change.op === 'delete') return undefined
+  const name = change.op === 'upload' ? change.file.name : change.path.slice(change.path.lastIndexOf('/') + 1)
+  return change.targetDir ? change.targetDir + '/' + name : name
+}
+
+export class FileConflict extends Error {
+  constructor() { super(errors['already-exists']) }
+}
 
 const errors = {
   'already-exists': '目标目录已有同名项目，未覆盖',
@@ -46,7 +55,7 @@ export async function changeFile(sessionId: string, change: FileChange, signal: 
   }
   const code = typeof data?.error === 'string' ? data.error.split('/').pop() ?? '' : ''
   if (code === 'already-exists' || (response.status === 409 && !Object.hasOwn(errors, code))) {
-    throw new FileConflict(errors['already-exists'])
+    throw new FileConflict()
   }
   const fallback: Record<number, string> = {
     400: errors['bad-request'],

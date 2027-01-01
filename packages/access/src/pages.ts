@@ -150,7 +150,7 @@ th{color:var(--dim);font-weight:var(--et-weight-emphasis);background:var(--surfa
 
 /** 品牌闪电标(单色,随主题;登录页/页面骨架统一使用)。 */
 function brandMark(size = 20): string {
-  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10.5h-6.5L13 2Z"/></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10.5h-6.5L13 2Z"/></svg>`
 }
 
 /** 页面骨架:topbar(viewer 在场=身份+返回+退出)+main。登录页 viewer 缺省。 */
@@ -172,7 +172,7 @@ ${avatarHtml(viewer.avatarUrl, viewer.nickname, 24)}
 })()</script>`
   const bodyClass = viewer === undefined ? ' class="login-body"' : ''
   const mainClass = viewer === undefined ? ' class="login-main"' : ''
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · 恒灵·EternaAgent</title><style>${STYLE}</style></head><body${bodyClass}>${bar}<main${mainClass}>${body}</main>${logoutScript}${script === '' ? '' : `<script>${script}</script>`}</body></html>`
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:image/svg+xml,${encodeURIComponent(brandMark(32))}"><title>${escapeHtml(title)} · 恒灵·EternaAgent</title><style>${STYLE}</style></head><body${bodyClass}>${bar}<main${mainClass}>${body}</main>${logoutScript}${script === '' ? '' : `<script>${script}</script>`}</body></html>`
 }
 
 function avatarHtml(avatarUrl: string | null, nickname: string, size = 26): string {

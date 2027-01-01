@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { changeFile } from '../src/client/file-api.ts'
+import { changeFile, destinationPath } from '../src/client/file-api.ts'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
@@ -75,4 +75,13 @@ it('401 登录失效时跳转 /login 并提示', async () => {
   await expect(changeFile('s', { op: 'copy', path: 'a', targetDir: 'b' }, signal)).rejects.toThrow('登录已失效，请重新登录')
   expect(location.href).toBe('/login')
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('预判冲突按目标目录和原始文件名匹配，删除不参与', () => {
+  const file = new File(['内容'], ' 资料#.txt')
+  expect(destinationPath({ op: 'upload', targetDir: '', file })).toBe(' 资料#.txt')
+  expect(destinationPath({ op: 'upload', targetDir: 'a', file })).toBe('a/ 资料#.txt')
+  expect(destinationPath({ op: 'copy', path: 'b/c', targetDir: 'a' })).toBe('a/c')
+  expect(destinationPath({ op: 'move', path: 'b/c', targetDir: '' })).toBe('c')
+  expect(destinationPath({ op: 'delete', path: 'b/c' })).toBeUndefined()
 })
