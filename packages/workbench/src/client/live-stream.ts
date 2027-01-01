@@ -45,6 +45,7 @@ const expiredMessage = '登录已失效，请重新登录'
 interface Access {
   id: number
   canSubscribeWorkbench?: boolean
+  workbenchStreamReady?: boolean
 }
 
 export async function readWorkbenchAccess(signal: AbortSignal): Promise<Access | string> {
@@ -117,6 +118,11 @@ export function createLiveStreamController(
           publish({ status: 'error', message: deniedMessage })
           return
         }
+        if (me.workbenchStreamReady === false) {
+          delay = 1000
+          publish({ status: 'error', message: '工作台实时流暂未就绪（不会自动重试）' })
+          return
+        }
         if (blocked) {
           publish({ status: 'error', message: blocked })
           return
@@ -187,6 +193,7 @@ export function createLiveStreamController(
 
   const disconnect = (): void => {
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer)
+    reconnectTimer = undefined
     controller?.abort()
     controller = undefined
   }
