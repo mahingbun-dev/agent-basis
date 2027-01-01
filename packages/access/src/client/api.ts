@@ -12,8 +12,13 @@ export interface Me {
   readonly nickname: string
   readonly role: UserRole
   readonly avatarUrl: string | null
-  /** 是否通过工作台实时流归属门(不含 hub 就绪 503);由服务端按请求实算。 */
+  /** 是否通过工作台实时流归属门(不含就绪);由服务端按请求实算。 */
   readonly canSubscribeWorkbench: boolean
+  /**
+   * 工作台实时流当前是否可订阅(归属通过且非多账号聚合且 hub 就绪);false 时不连流不排程。
+   * 由服务端按请求实算;旧后端缺省 undefined 时前端兼容开流。
+   */
+  readonly workbenchStreamReady: boolean
 }
 
 export interface UserRowView {

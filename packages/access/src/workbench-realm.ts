@@ -1,12 +1,18 @@
 /**
- * 工作台实时流订阅归属判定(叶子模块,零内部依赖;单一事实源):
- * `/access/api/me` 的 `canSubscribeWorkbench` 与 `/workbench/api/stream` 的归属门
- * 共用本模块,避免两套规则漂移。本模块只回答「是否通过归属门(不会因权限 403)」,
- * **不包含** hub 就绪(503)判定;不暴露 tasks.realm 值。
+ * 工作台实时流「归属 + 就绪」共享判定(叶子模块,零内部依赖;单一事实源):
+ * `/access/api/me` 的 `canSubscribeWorkbench` / `workbenchStreamReady` 与
+ * `/workbench/api/stream` 守卫共用本模块,避免两套规则漂移。
+ * 只回答归属是否通过、当前是否可进流;不返回 tasks.realm 值或 hub 名称/细节。
  */
 
 /** tasks 服务反射键(读取单 realm 栈绑定的部署账号名,用于工作台数据面归属门)。 */
 export const WORKBENCH_TASKS_SERVICE_KEY = 'tasks'
+
+/**
+ * eterna-workbench live hub 的反射键(消费侧字面量对齐——panel 不引依赖同款纪律,
+ * 唯一事实源 = packages/workbench/src/stream/live-hub.ts WORKBENCH_STREAM_SERVICE_ID)。
+ */
+export const WORKBENCH_STREAM_SERVICE_KEY = 'eternaWorkbenchStream'
 
 /** 服务反射面最小结构子集(stream/routes 同口径;缺席返回 undefined)。 */
 export interface WorkbenchReflect {
@@ -17,6 +23,21 @@ export interface WorkbenchReflect {
 export interface WorkbenchSubscriptionUser {
   readonly role: string
   readonly account: string
+}
+
+/** 工作台实时流 hub 的最小就绪面(只暴露 ready();完整消费面由 stream.ts PluginStreamHub 声明)。 */
+export interface WorkbenchStreamHub {
+  ready(): boolean
+}
+
+/** 共享判定的内部分支原因(仅供 SSE 守卫区分 403/两条 503 文案;不得经 /me 暴露)。 */
+export type WorkbenchStreamAccessReason = 'ready' | 'forbidden' | 'multi-account' | 'not-ready'
+
+/** 共享判定结果:allowed 与 canSubscribeWorkbench 同义;ready 表达当前是否可立即进流。 */
+export interface WorkbenchStreamAccess {
+  readonly allowed: boolean
+  readonly ready: boolean
+  readonly reason: WorkbenchStreamAccessReason
 }
 
 /**
@@ -42,4 +63,33 @@ export function canSubscribeWorkbench(user: WorkbenchSubscriptionUser, reflect: 
   if (user.role === 'admin') return true
   const realm = tasksRealmOf(reflect)
   return realm !== undefined && realm === user.account
+}
+
+/**
+ * 工作台实时流「归属 + 就绪」共享判定(与 SSE 守卫原判定同序、同异常语义):
+ * 1. 先读 tasks realm(`tasksRealmOf`;reflect 缺席/畸形 fail-closed);
+ * 2. allowed 同 canSubscribeWorkbench;`!allowed` 时直接返回,不读 hub;
+ * 3. allowed 且 realm === '*' → ready=false(reason='multi-account'),不读 hub;
+ * 4. 否则读 hub(反射键 WORKBENCH_STREAM_SERVICE_KEY,strict=false):
+ *    存在且 typeof ready === 'function' 且 ready() === true → ready=true;否则 not-ready。
+ * ready 恒满足 `allowed && ...`(`allowed=false` 时 ready 恒 false);
+ * 不捕获 reflect.get / hub.ready() 异常(由调用方外层按既有语义处理);
+ * 不返回 realm 值、不返回 hub 名称/细节;reason 仅供守卫内部使用,不得经 /me 暴露。
+ */
+export function workbenchStreamAccess(
+  user: WorkbenchSubscriptionUser,
+  reflect: WorkbenchReflect | undefined,
+): WorkbenchStreamAccess {
+  const realm = tasksRealmOf(reflect)
+  const allowed = user.role === 'admin' || (realm !== undefined && realm === user.account)
+  if (!allowed) return { allowed: false, ready: false, reason: 'forbidden' }
+  if (realm === '*') return { allowed: true, ready: false, reason: 'multi-account' }
+  const raw = reflect === undefined ? undefined : reflect.get(WORKBENCH_STREAM_SERVICE_KEY, false)
+  const hub = raw !== undefined && raw !== null && typeof (raw as Partial<WorkbenchStreamHub>).ready === 'function'
+    ? raw as WorkbenchStreamHub
+    : undefined
+  if (hub === undefined) return { allowed: true, ready: false, reason: 'not-ready' }
+  const hubReady: unknown = hub.ready()
+  if (hubReady !== true) return { allowed: true, ready: false, reason: 'not-ready' }
+  return { allowed: true, ready: true, reason: 'ready' }
 }

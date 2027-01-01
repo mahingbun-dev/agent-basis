@@ -20,7 +20,7 @@ import type { ActiveLockdown } from './lockdown.ts'
 import { isValidAccountName } from './account-name.ts'
 import { accountPolicyMessage, accountPolicyRejection, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { unauthorizedReply } from './account-http.ts'
-import { canSubscribeWorkbench } from './workbench-realm.ts'
+import { workbenchStreamAccess } from './workbench-realm.ts'
 import { renderLoginPage } from './pages.ts'
 import type { CleanupFailedItem, CleanupReport } from './account-cleanup.ts'
 import { SlidingWindow } from './ratelimit.ts'
@@ -1713,15 +1713,18 @@ function currentUser(deps: AccessDeps, req: AccessRequest): UserRow | undefined 
 
 function meView(deps: AccessDeps, user: UserRow): Record<string, unknown> {
   const hasAvatar = deps.store.getAvatar(user.id) !== undefined
+  // workbenchStreamAccess 共享判定(与 stream.ts 守卫单一事实源):canSubscribeWorkbench
+  // = 归属门(不会因权限 403);workbenchStreamReady = 当前可立即进流(归属通过且非多账号
+  // 聚合且 hub 就绪)。reason 仅供守卫内部区分两条 503 文案,不经 /me 暴露;不暴露 realm/hub 细节。
+  const streamAccess = workbenchStreamAccess(user, deps.reflect)
   return {
     id: user.id,
     account: user.account,
     nickname: user.nickname,
     role: user.role,
     avatarUrl: hasAvatar ? `/access/api/avatar/${user.id}` : null,
-    // 工作台 SSE 归属门(与 stream.ts 共用 workbench-realm.ts 单一事实源):仅表达
-    // 「是否通过归属门(不会因权限 403)」,不含 hub 就绪(503);不暴露 realm 值。
-    canSubscribeWorkbench: canSubscribeWorkbench(user, deps.reflect),
+    canSubscribeWorkbench: streamAccess.allowed,
+    workbenchStreamReady: streamAccess.ready,
   }
 }
 

@@ -17,21 +17,19 @@ import type { UserStore } from './store.ts'
 import { WORKBENCH_STREAM_ENDPOINT } from './tenant.ts'
 import { accountPolicyMessage, quarantineCheckerOf, sessionAccountUser } from './account-auth.ts'
 import { cookieAccountRejection } from './account-http.ts'
-import { canSubscribeWorkbench, tasksRealmOf, WORKBENCH_TASKS_SERVICE_KEY } from './workbench-realm.ts'
+import {
+  WORKBENCH_STREAM_SERVICE_KEY, WORKBENCH_TASKS_SERVICE_KEY, workbenchStreamAccess,
+} from './workbench-realm.ts'
 
-/** tasks 服务反射键(共享归属判定叶子模块 re-export,既有消费/测试同口径)。 */
+/** tasks 服务反射键(共享判定叶子模块 re-export,既有消费/测试同口径)。 */
 export { WORKBENCH_TASKS_SERVICE_KEY }
+/** 工作台 live hub 反射键(共享判定叶子模块 re-export,既有消费/测试同口径)。 */
+export { WORKBENCH_STREAM_SERVICE_KEY }
 
 /** 服务反射面(tenant.ts AuditReflect 同款结构子集;缺席返回 undefined)。 */
 export interface StreamReflect {
   get(name: string, strict?: boolean): unknown
 }
-
-/**
- * eterna-workbench live hub 的反射键(消费侧字面量对齐——panel 不引依赖同款纪律,
- * 唯一事实源 = packages/workbench/src/stream/live-hub.ts WORKBENCH_STREAM_SERVICE_ID)。
- */
-export const WORKBENCH_STREAM_SERVICE_KEY = 'eternaWorkbenchStream'
 
 /**
  * live hub 消费面(结构子集;真实实例由 eterna-workbench bundle provide):
@@ -121,27 +119,33 @@ export function createStreamBridgeHandler(deps: StreamBridgeDeps): (req: Incomin
       // 增量覆盖整个部署 realm(工单/冲突/日志/评测等无按用户字段),不能对其它登录
       // 账号开放。admin 全量(与 tasks/settings 管理门同口径),或账号名等于 tasks.realm
       // 的域主;其余 403 fail-closed(逐账号任务分栈/事件过滤交 WP3.1/WP3.4)。
-      // 判定与 /access/api/me 的 canSubscribeWorkbench 共用 workbench-realm.ts 单一事实源。
-      const realm = tasksRealmOf(deps.reflect)
-      if (!canSubscribeWorkbench(user, deps.reflect)) {
+      // 归属与就绪判定和 /access/api/me 的 canSubscribeWorkbench / workbenchStreamReady
+      // 共用 workbench-realm.ts 的 workbenchStreamAccess 单一事实源;读取顺序与原守卫一致。
+      // 透传代理仅用于捕获同一次反射读到的 hub 供后续订阅(共享判定本身不返回 hub 细节)。
+      const resolved: { hub?: unknown } = {}
+      const access = workbenchStreamAccess(user, {
+        get: (name, strict) => {
+          const value = deps.reflect.get(name, strict)
+          if (name === WORKBENCH_STREAM_SERVICE_KEY) resolved.hub = value
+          return value
+        },
+      })
+      if (!access.allowed) {
         errorJson(res, 403, '无权访问工作台实时流')
         return
       }
       // 多账号路由形态(realm='*')下工作台 SSE 尚无按账号事件投影/隔离,admin 也
       // fail-closed 503,避免把全员工单/日志流推给单个连接(隔离③/后续 WP)。
-      if (realm === '*') {
+      if (access.reason === 'multi-account') {
         errorJson(res, 503, '多账号任务内核的工作台实时流尚未就绪')
         return
       }
       // 反射服务收敛(fail-closed):缺席/形态不符/未就绪一律 503,不给假流
-      const raw = deps.reflect.get(WORKBENCH_STREAM_SERVICE_KEY, false)
-      const hub = raw !== undefined && raw !== null && typeof (raw as Partial<PluginStreamHub>).ready === 'function'
-        ? raw as PluginStreamHub
-        : undefined
-      if (hub === undefined || !hub.ready()) {
+      if (!access.ready) {
         errorJson(res, 503, '工作台实时流未就绪')
         return
       }
+      const hub = resolved.hub as PluginStreamHub
 
       // 断线续传:Last-Event-ID 请求头优先,查询参数兜底(dev fixture 同款;30 号 §3)
       const url = new URL(req.url ?? '/', 'http://local')
