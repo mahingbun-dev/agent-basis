@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { changeFile, FileConflict, type FileChange } from './file-api.ts'
+import { changeFile, destinationPath, FileConflict, type FileChange } from './file-api.ts'
 import { relativePath, targetDir, transferProblem, type FileClip, type FileEntry } from './file-model.ts'
 import { bindFileTree } from './file-tree.ts'
 
@@ -80,12 +80,18 @@ function FileControls({ sessionId, absolutePath, menus }: FileProps): React.JSX.
       const conflicts: string[] = []
       let failure = ''
       try {
+        // 只预判当前目录树和本批已成功写入的精确路径，未知目标仍由服务端裁决。
+        const known = new Set(Array.from(page.querySelectorAll<HTMLElement>('[data-files-entry][data-files-path]'),
+          row => relativePath(absolutePath, row.dataset.filesPath ?? '')))
         for (const change of changes) {
+          const destination = destinationPath(change)
           try {
+            if (destination && known.has(destination)) throw new FileConflict()
             await changeFile(sessionId, change, signal)
             if (signal.aborted) return
             if ((change.op === 'move' || change.op === 'delete') && clipboard &&
                 (clipboard.path === change.path || clipboard.path.startsWith(change.path + '/'))) remember()
+            if (destination) known.add(destination)
             done++
           } catch (error) {
             if (signal.aborted) return

@@ -7,6 +7,7 @@ describe('登录页与门禁角标', () => {
     const html = renderLoginPage()
     expect(html).toContain('登录')
     expect(html).toContain('恒灵')
+    expect(html).toContain('<link rel="icon" href="data:image/svg+xml,%3Csvg')
     expect(html).toContain('id="password"')
     expect(html).not.toContain('pw-toggle')
     expect(html).toContain('go.disabled=true')
